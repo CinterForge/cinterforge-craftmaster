@@ -1,0 +1,24 @@
+Annotation Features
+
+The Zoomify Image Viewer in the Zoomify HTML5 Enterprise product supports viewing and creating annotations, including icons and polygons, just as supported in the Zoomify Flash Enterprise Annotation Viewer.  The HTML5 Viewer adds support for freehand drawings, rectangles, measurements, and caption-only labels.  The HTML5 Viewer support for editing of color assignments differs somewhat in order to provide more intuitive access and will be refined based on customer feedback in future versions. The HTML5 Viewer also supports HTML in hotspot/label captions - though not in tooltips in the current version.
+
+
+XML and JSON
+
+Zoomify uses XML for storing data about image properties, toolbar skins, hotspots, tours, slideshows, and annotations. XML is well supported by browsers and straightforward to use. Many web designers and developers find JSON easier to read and simpler to manipulate in JavaScript. Zoomify annotations can also be stored in JSON format. Several examples in the Zoomify HTML5 Enterprise product display annotations stored using JSON including the example '58-Storage-JSON-AnnotationsInFile'.
+
+
+Annotation Graphics Files
+
+Zoomify's HTML5 Enterprise product supports annotation using many predefined graphics. These include simple examples such as "labelFromJPEG.jpg" that are designed to demonstrate how hotspot graphics work, as well as more useful examples such as "arrowDown.png" that can be employed in production web sites.
+
+Please note that the latter examples can be easily modified using the editable source files included in the file "annotationLabelSourceFiles.zip".  It is also a simple matter to create new annotation graphics by starting from the included source files - or starting from your own image files.
+
+Users of Zoomify's Flash-based Enterprise Annotation Viewer will find many of the included graphics familiar.  Please note, however, that the graphics in this HTML5-based product are standalone, external graphics files.  These separate files in the Assets/Annotations folder must be uploaded to your webserver to be available for use by the Annotations feature of the HTML5-based Zoomify Image Viewer. 
+
+The reason for this difference is as follows: Zoomify's Flash-based Zoomify Annotation Viewer is a Flash movie - a '.swf' file that includes instructions written in the ActionScript scripting lanugage - plus - an internal, built-in set of vector graphics.  However, Zoomify's HTML5-based Zoomify Image Viewer with annotation features is simply a text file - a '.js' file that includes instructions written in the JavaScript scripting language and stored as text - without any internal graphics or other contents.  The annotation graphics must therefore be stored externally, as separate files.
+
+
+
+
+

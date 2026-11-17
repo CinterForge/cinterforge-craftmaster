@@ -1,0 +1,124 @@
+Local Testing Information
+
+
+Zoomify's products support viewing and editing features intended for use on a web server. These features may be prevented from functioning locally due to browser and/or operating system security precautions. When testing large or complex web site implementations including Zoomify, it may be helpful to set up a 'localhost' test environment.
+
+
+When LocalHost Is Helpful
+
+ - Viewing Zoomify Images on a local machine is currently prevented by browsers other than Firefox.  In some versions of some browsers settings changes can enable local access*, however, for thorough testing of new site content, a web server is needed. Copying test files to an from a server can be avoided by setting up a localhost test environment on your local machine.
+
+ - If storing Zoomify Images in the Zoomify Image Format (ZIF) one-file storage option, local viewing access will be prevented by all browsers. Local testing can be implemented using Zoomify Image Folders for storage, and replacing the Folders with ZIF files upon migration from a local test context to a web server. Or, a localhost setup can be used.
+ 
+  - Editing and saving image annotations. 
+  
+  
+What LocalHost Is
+
+Localhost is a local test server that simulates access to content over the internet.  It uses a computer's internal IP (Internet Protocol) address along with a test server to allow viewing of web content in a web browser - all without leaving the local machine.
+
+
+What Is Needed
+
+Some operating systems include a test server, for others, free server software is available. Popular open source software packages include support for Apache web server software, MySQL database software, and PHP, Perl, and Python scripting languages (AMP). PCs running Microsoft Windows may include Microsoft's Internet Information Services (IIS) program. If not, Windows AMP (WAMP) is available.  PCs running Linux can make use of Linux AMP (LAMP) server. For a Mac running OS X, install a Mac AMP (MAMP) server.
+
+
+Difficulty
+
+Setting up a localhost test environment may require many steps involving many options.  This process can be very simple or very involved depending on the platform and software selected.  The AMP solutions named above provide setup instructions that can be very helpful.  Complications are still possible.  
+
+
+Setup Step Examples
+
+Example steps for setting up various localhost solutions follow.  In all cases, it is advisable to backup your data and update your operating system.
+
+
+
+Microsoft IIS On Windows (v7, v8 differs slightly)
+
+
+1. In Win7 enable IIS:
+	Start menu
+	Control Panel
+	Programs and Features
+	Turn Windows Features On or Off
+	Internet Information Services - check it then click ok
+	
+2. If using ZIF files add a new mimetype to IIS (typically not required):
+	Start menu
+	Internet Information Services (IIS) Manager
+	MimeTypes (square button at bottom right of center pane)
+	Add (link at upper right of right pane)
+	Enter 
+		File name extension: .zif
+		MIME type: application/octet-stream
+		
+3. Add test content to new 'web server':
+	C:
+	innetpub
+	wwwroot
+		Create a folder such as 'myserver':
+		Add files:
+			ZoomifyImageViewer.js - viewer
+			ZoomifyImageExample.zif - example ZIF file
+			myWebPage.htm - test web page
+			Assets - folder containing Skins folder holding toolbar graphics
+
+4. Test the setup:
+
+	Example: http://localhost/myserver/myWebPage.htm
+	 
+ 
+
+
+WAMP on Windows
+
+1. Download WAMP software, for example WampServer, from the WampServer website.
+
+2. Unzip the downloaded product and double-click the provided installer. View a security warning dialog, then click Run to start the setup wizard.  Click Next, accept the license agreement, and accept the default installation location (c:\wamp).
+
+3. Click Next, then click Install to install WampServer. A mail parameters window will be displayed.
+
+4. Click Next to complete the installation, then Finish to close the installer window.
+
+5. Open a browser window, type http://localhost/ into the address bar and press Enter to display the WAMPSERVER homepage.
+
+6. Add test content and test as described steps 3 and 4 of the Microsoft IIS setup example  above.
+
+Additional instructions regarding settings and options are presented on the homepage.
+
+
+
+LAMP On PC Running Linux
+
+1. Click Applications, then click Accessories, and finally click Terminal to display the terminal window.
+
+2. Type "sudo apt-get install lamp-server^" and press Enter to display a password prompt.
+
+3. Type a password and press Enter to display the Ubuntu to be approved for installation.
+
+4. Type 'y' and press 'Enter' to start installing LAMP packages. When prompted, either type "Enter" to skip setting a MySQL password, or type a password and then press Enter to set it and finish installing LAMP.
+
+5. Open a browser window and type http://localhost/ into the address bar. Press Enter. The default Apache test server web page is displayed.
+
+6. Add test content and test as described steps 3 and 4 of the Microsoft IIS setup example  above.
+
+Additional instructions regarding settings and options are presented.
+
+
+
+MAMP on a Mac (OS X)
+
+1. Download a MAMP disc image (zip file) from the MAMP website. The file unzips automatically.  Three folders are included: Applications, MAMP, and MAMP Pro.
+
+2. Drag the MAMP folder into the Applications folder to install MAMP.
+
+3. Add test content and test as described steps 3 and 4 of the Microsoft IIS setup example  above.
+
+Additional instructions regarding settings and options are presented.
+
+
+
+*Chrome, for example, permits calling the Chrome executable with parameters:	
+	
+chrome.exe --allow-file-access-from-files

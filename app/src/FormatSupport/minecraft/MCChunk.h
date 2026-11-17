@@ -107,6 +107,7 @@ public:
     void MergeEntityDataFrom(MCChunk *entityChunk);
     int ResolveCMBlockIndexForPaletteName(const std::string& shortName, MCBlock*& outBlock);
     bool GetDecodedSections(std::vector<MCDecodedSection>& outSections);
+    bool HasNoTerrainSections() const;
 
     
     void    FindMinMaxY(MCRect &extractBounds, long &minY, long &maxY);

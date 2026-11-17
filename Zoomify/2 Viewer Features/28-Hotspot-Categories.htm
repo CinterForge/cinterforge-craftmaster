@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html xml:lang="EN" xmlns="http://www.w3.org/1999/xhtml" lang="en">
+
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+
+		<script type="text/javascript" src="ZoomifyImageViewerPro-min.js"></script>
+		<style type="text/css"> #myContainer { width:900px; height:450px; margin:auto; border:1px; border-style:solid; border-color:#696969;} </style>
+		<script type="text/javascript"> Z.showImage("myContainer", "Images/ZoomifyImageExample4", "zHotspotPath=Assets/Hotspots/Hotspots-Categories&zHotspotListTitle=Example Hotspots"); </script>
+
+		<script>
+			var category1Visibility = true;
+			var category2Visibility = true;
+			var category3Visibility = true;
+		</script>
+
+	</head>
+
+	<body>
+
+		<div style="text-align:center; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">HOTSPOT CATEGORIES EXAMPLE</div>
+
+		<br>
+		<div id="myContainer"></div>
+		<br>
+
+		<div style="text-align:center; padding:10px;">
+			<form name="myForm" id="myForm">
+				<input type="button" name="category1" id="category1" value="Toggle Category 1" onClick="category1Visibility = Z.Viewport.setHotspotsVisibilityByFilter('category', '1', !category1Visibility)" />
+				<input type="button" name="category2" id="category2" value="Toggle Category 2" onClick="category2Visibility = Z.Viewport.setHotspotsVisibilityByFilter('category', '2', !category2Visibility)" />
+				<input type="button" name="category3" id="category3" value="Toggle Category 3" onClick="category3Visibility = Z.Viewport.setHotspotsVisibilityByFilter('category', '3', !category3Visibility)" />
+			</form>
+		</div>
+
+	<br>
+
+		<div style="text-align:justify; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">
+		  Hotspots can optionally include a 'CATEGORY' value that can be used to address
+		  hotspots in sets in order to hide or show groups of them at one time, or for
+		  other purposes. This value is added in the hotspots.xml file. See the Zoomify
+		  Parameter List in the Documentation folder and the Zoomify Function List in
+		  the Developer Resources folder for details. </div>
+		<br>
+
+
+	</body>
+
+</html>

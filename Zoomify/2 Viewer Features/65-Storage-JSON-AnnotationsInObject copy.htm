@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html xml:lang="EN" xmlns="http://www.w3.org/1999/xhtml" lang="en">
+
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+
+		<script type="text/javascript" src="ZoomifyImageViewerEnterprise-src.js"></script>
+		<style type="text/css"> #myContainer { width:900px; height:450px; margin:auto; border:1px; border-style:solid; border-color:#696969;} </style>
+		<script type="text/javascript"> 
+		
+			var category1Visibility = true;
+			var category2Visibility = true;
+			var category3Visibility = true;
+			
+		var zoomifyParameters = new Object();
+	zoomifyParameters.zOverlayJSONObject = new Object();
+	zoomifyParameters.zOverlayJSONObject.OVERLAYDATA = new Object();
+	zoomifyParameters.zOverlayJSONObject.OVERLAYDATA.SETUP = new Object();
+	zoomifyParameters.zOverlayJSONObject.OVERLAYDATA.SETUP.CHOICELIST='0';
+	zoomifyParameters.zOverlayJSONObject.OVERLAYDATA.OVERLAY = new Array();
+	zoomifyParameters.zOverlayJSONObject.OVERLAYDATA.OVERLAY[0] = new Object();
+	zoomifyParameters.zOverlayJSONObject.OVERLAYDATA.OVERLAY[1] = new Object();
+	
+	var gridMediaObject = new Object();
+	gridMediaObject.MEDIA = "Images/ZoomifyImageExample-PNG";
+	gridMediaObject.NAME = "";
+	zoomifyParameters.zOverlayJSONObject.OVERLAYDATA.OVERLAY[0] = gridMediaObject;
+
+	var contoursMediaObject = new Object();
+	contoursMediaObject.MEDIA = "Images/ZoomifyImageExample-PNG";
+	contoursMediaObject.NAME = "";    
+	zoomifyParameters.zOverlayJSONObject.OVERLAYDATA.OVERLAY[1] = contoursMediaObject;
+
+	zoomifyParameters.zAnnotationJSONObject = new Object();
+	zoomifyParameters.zAnnotationJSONObject.ZAS = new Object();
+    
+	zoomifyParameters.zAnnotationJSONObject.ZAS.SETUP = new Object();
+    zoomifyParameters.zAnnotationJSONObject.ZAS.SETUP.PANELPOSITION=2;
+    zoomifyParameters.zAnnotationJSONObject.ZAS.SETUP.INITIALVISIBILITY=1;
+    zoomifyParameters.zAnnotationJSONObject.ZAS.SETUP.MINSCALE=0.2;
+    zoomifyParameters.zAnnotationJSONObject.ZAS.SETUP.MAXSCALE=2;
+   
+   
+	zoomifyParameters.zAnnotationJSONObject.ZAS.POI = new Object();
+	zoomifyParameters.zAnnotationJSONObject.ZAS.POI.ID = 0;
+	zoomifyParameters.zAnnotationJSONObject.ZAS.POI.NAME = "CraftMaster Points Of Interest";
+	zoomifyParameters.zAnnotationJSONObject.ZAS.POI.X = 100;
+	zoomifyParameters.zAnnotationJSONObject.ZAS.POI.Y = 100;
+	zoomifyParameters.zAnnotationJSONObject.ZAS.POI.ZOOM = 100;
+	zoomifyParameters.zAnnotationJSONObject.ZAS.POI.USER = "CraftMaster Software";
+	zoomifyParameters.zAnnotationJSONObject.ZAS.POI.DATE = 19990901200444;
+    
+	zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS = new Array();
+	zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0] = new Object();
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL = new Object();
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.ID = 0;
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.NAME = "Origin";
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.MEDIATYPE = "polygon";
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.MEDIA = "polygon";
+	zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.CATEGORY = "1";
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.X = 100;
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.Y = 100;
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.ZOOM = 100;
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.XSÇALE = 100;
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.YSCALE = 100;
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.YSCALE = 100;
+    
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.CLICKURL = "http://www.zoomify.com";
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.URLTARGET = "_blank";
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.ROLLOVER = "0";
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.CAPTION = "Polygon label (5th POI%27s 1st label)";
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.TOOLTIP = "This is a polygonal label";
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.USER = "Guest";
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.DATE = "20090114073026";
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.LINECOLOR = "ff0000";
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.FILLCOLOR = "990000";
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.CAPTIONPOSITION = "5";
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.POLYGON = new Object();
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.POLYGON.POINT = new Array();
+    
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.POLYGON.POINT[0]=new Object()
+    var tempPoint;
+    tempPoint = new Object();
+    tempPoint.X = 100;
+    tempPoint.Y = 100;
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.POLYGON.POINT[0] = tempPoint;
+    
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.POLYGON.POINT[1]=new Object();
+    tempPoint = new Object();
+    tempPoint.X = 200;
+    tempPoint.Y = 100;
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.POLYGON.POINT[1] = tempPoint;
+    
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.POLYGON.POINT[2]=new Object();
+    tempPoint = new Object();
+    tempPoint.X = 200;
+    tempPoint.Y = 200;
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.POLYGON.POINT[2] = tempPoint;
+    
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.POLYGON.POINT[3]=new Object();
+    tempPoint = new Object();
+    tempPoint.X = 100;
+    tempPoint.Y = 200;
+    zoomifyParameters.zAnnotationJSONObject.ZAS.POI.LABELS[0].LABEL.POLYGON.POINT[3] = tempPoint;
+    
+    zoomifyParameters.zMarkupMode=1;
+    zoomifyParameters.zFreehandVisible=1;
+    zoomifyParameters.zTextVisible=1;
+    zoomifyParameters.zIconVisible=1;
+
+	
+	zoomifyParameters.zTilesPNG=1;
+	zoomifyParameters.zToolbarPosition=0;
+	zoomifyParameters.zNavigatorTop=30;
+	zoomifyParameters.zNavigatorLeft=10;
+	zoomifyParameters.zLogoVisible=0;
+	zoomifyParameters.zMessagesVisible=0;
+	//zoomifyParameters.zMaxZoom=800;
+	//alert(JSON.stringify(zoomifyParameters));
+    Z.annotationPanelVisible = 0;
+	Z.showImage("myContainer","Images/ZoomifyImageExample-PNG", zoomifyParameters);
+    Z.annotationPanelVisible = 0;
+    	</script>
+	</head>
+	<body>
+
+
+<div style="text-align:center; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">ANNOTATION
+  EXAMPLE WITH JSON DATA IN OBJECT</div>
+
+		<br>
+		<div id="myContainer"></div>
+		<br>
+<div style="text-align:center; padding:10px;">
+			<form name="myForm" id="myForm">
+				<input type="button" name="category1" id="category1" value="Toggle Category 1" onClick="category1Visibility = Z.Viewport.setHotspotsVisibilityByFilter('category', '1', !category1Visibility)" />
+			</form>
+		</div>
+
+	<div style="text-align:justify; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">
+	  <p> In prior examples annotation data is provided in JSON format in a file at
+		at path provided as an HTML parameter or in a file at a path provided as a
+		value in an object. JSON data can also be provide directly in the object,
+		without any file being required. View the source of this example to see the
+		format used. This approach is useful if passing limited annotation data to
+		the Viewer in a call to a function such as showImage or setAnnotationPath.
+		Also see the example '44-Parameters-InObjectForm' and the Parameters List
+		and Function List documents in the Documentation folder for more information.</p>
+	  </div>
+	  <br>
+
+
+	</body>
+	</html>
+
+

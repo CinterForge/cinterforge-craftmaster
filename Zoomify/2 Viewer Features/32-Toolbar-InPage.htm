@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html xml:lang="EN" xmlns="http://www.w3.org/1999/xhtml" lang="en">
+
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+
+		<script type="text/javascript" src="ZoomifyImageViewerPro-min.js"></script>
+		<style type="text/css"> #myContainer { width:900px; height:450px; margin:auto; border:1px; border-style:solid; border-color:#696969;} </style>
+		<script type="text/javascript"> Z.showImage("myContainer", "Images/ZoomifyImageExample", "zToolbarVisible=0"); </script>
+
+	</head>
+
+	<body>
+
+		<div style="text-align:center; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">TOOLBAR IN PAGE EXAMPLE</div>
+
+		<br>
+		<div id="myContainer"></div>
+		<br>
+
+		<div style="text-align:center; padding:10px;">
+			<form name="myForm" id="myForm">
+				<input type="button" name="zoomOut" id="zoomOut" value="Zoom Out" onmousedown="Z.Viewport.zoom('out')" onmouseup="Z.Viewport.zoom('stop')" ontouchstart="Z.Viewport.zoom('out')" ontouchend="Z.Viewport.zoom('stop')"/>
+				<input type="button" name="zoomIn" id="zoomIn" value="Zoom In" onmousedown="Z.Viewport.zoom('in')" onmouseup="Z.Viewport.zoom('stop')" ontouchstart="Z.Viewport.zoom('in')" ontouchend="Z.Viewport.zoom('stop')"/>
+				<input type="button" name="panLeft" id="panLeft" value="Pan Left" onmousedown="Z.Viewport.pan('left')" onmouseup="Z.Viewport.pan('stop')" ontouchstart="Z.Viewport.pan('left')" ontouchend="Z.Viewport.pan('stop')"/>
+				<input type="button" name="panUp" id="panUp" value="Pan Up" onmousedown="Z.Viewport.pan('up')" onmouseup="Z.Viewport.pan('stop')" ontouchstart="Z.Viewport.pan('up')" ontouchend="Z.Viewport.pan('stop')"/>
+				<input type="button" name="panDown" id="panDown" value="Pan Down" onmousedown="Z.Viewport.pan('down')" onmouseup="Z.Viewport.pan('stop')" ontouchstart="Z.Viewport.pan('down')" ontouchend="Z.Viewport.pan('stop')"/>
+				<input type="button" name="panRight" id="panRight" value="Pan Right" onmousedown="Z.Viewport.pan('right')" onmouseup="Z.Viewport.pan('stop')" ontouchstart="Z.Viewport.pan('right')" ontouchend="Z.Viewport.pan('stop')"/>
+				<input type="button" name="reset" id="reset" value="Reset" onclick="Z.Viewport.reset()"/>
+				<input type="button" name="fullView" id="fullView" value="Full View" onclick="Z.Viewport.toggleFullViewModeExternal()"/>
+				<input type="button" name="help" id="help" value="Help" onclick="Z.Utils.showHelp(Z.Utils.getResource('CONTENT_HELPTOOLBAR'))"/>
+			</form>
+		</div>
+		<br>
+
+		<div style="text-align:justify; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">
+		The Zoomify Image Viewer can be easily integrated into any web page. This example hides the
+		Toolbar in the Viewer and instead uses functions of the Viewer's JavaScript API to enable buttons
+		within the page itself. See the Zoomify Function List in the Documentation folder for details.
+		</div>
+		<br>
+
+	</body>
+
+</html>

@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html xml:lang="EN" xmlns="http://www.w3.org/1999/xhtml" lang="en">
+
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+
+		<script type="text/javascript" src="ZoomifyImageViewerEnterprise-min.js"></script>
+		<style type="text/css"> #myContainer { width:900px; height:450px; margin:auto; border:1px; border-style:solid; border-color:#696969;} </style>
+		<script type="text/javascript"> Z.showImage("myContainer", "Images/ZoomifyImageExample3", {"zEditMode":"1", "zAnnotationJSONObject":{ "ZAS": { "SETUP": { "PANELPOSITION": "2", "INITIALVISIBILITY": "1", "MINSCALE": "0.20", "MAXSCALE": "2" }, "POI": { "ID": "0", "NAME": "Whole Image", "X": "center", "Y": "center", "ZOOM": "1", "USER": "Example User 1", "DATE": "19990901200444", "LABELS": [ { "LABEL": { "ID": "6", "NAME": "Fifth POI%27s first label", "MEDIATYPE": "polygon", "MEDIA": "polygon", "X": "1100", "Y": "1320", "ZOOM": "100", "XSCALE": "100", "YSCALE": "100", "CLICKURL": "http://www.zoomify.com", "URLTARGET": "_blank", "ROLLOVER": "0", "CAPTION": "Polygon label (5th POI%27s 1st label)", "TOOLTIP": "This is a polygonal label", "USER": "Guest", "DATE": "20090114073026", "LINECOLOR": "ffffff", "FILLCOLOR": "999999", "CAPTIONPOSITION": "5", "POLYGON": { "POINT": [ { "X": "1205", "Y": "1126.25" }, { "X": "997.5", "Y": "1083.75" }, { "X": "843.75", "Y": "1282.5" }, { "X": "975", "Y": "1487.5" }, { "X": "1231.25", "Y": "1496.25" }, { "X": "1346.25", "Y": "1327.5" }]}}}]}}}, "zSaveHandlerPath":"upload.asp" }); </script>
+
+	</head>
+	<body>
+
+
+<div style="text-align:center; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">ANNOTATION
+  EXAMPLE WITH JSON DATA IN OBJECT</div>
+
+		<br>
+		<div id="myContainer"></div>
+		<br>
+
+	<div style="text-align:justify; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">
+	  <p> In prior examples annotation data is provided in JSON format in a file at
+		at path provided as an HTML parameter or in a file at a path provided as a
+		value in an object. JSON data can also be provide directly in the object,
+		without any file being required. View the source of this example to see the
+		format used. This approach is useful if passing limited annotation data to
+		the Viewer in a call to a function such as showImage or setAnnotationPath.
+		Also see the example '44-Parameters-InObjectForm' and the Parameters List
+		and Function List documents in the Documentation folder for more information.</p>
+	  </div>
+	  <br>
+
+
+	</body>
+	</html>
+
+

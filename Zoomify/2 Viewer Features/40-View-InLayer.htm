@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html xml:lang="EN" xmlns="http://www.w3.org/1999/xhtml" lang="en">
+
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+
+		<script type="text/javascript" src="ZoomifyImageViewerPro-min.js"></script>
+		<style type="text/css"> #myContainer { width:800px; height:400px; margin:auto; border:1px; border-style:solid; border-color:#696969;} </style>
+		<script type="text/javascript"> Z.showImage("myContainer", "Images/ZoomifyImageExample", "zToolbarVisible=2&zNavigatorVisible=2"); </script>
+
+
+		<script type="text/javascript">
+			function showLayer(id, visibility) {
+				if(visibility == 'show') { visibility = 'visible'; }
+				if(visibility == 'hide') { visibility = 'hidden'; }
+				document.getElementById(id).style.visibility = visibility;
+				return false;
+			}
+
+			var winW = 600;
+			if (document.body && document.body.offsetWidth) { winW = document.body.offsetWidth; }
+			if (document.compatMode=='CSS1Compat' && document.documentElement && document.documentElement.offsetWidth ) { winW = document.documentElement.offsetWidth; }
+			if (window.innerWidth && window.innerHeight) { winW = window.innerWidth; }
+			var layerLeft = (winW / 2) - (800 / 2);
+		</script>
+
+		</head>
+
+	<body>
+
+		<div class="noprint">
+			<div class="noindex">
+				<script type="text/javascript">
+					document.write("<div id='zoomifyLayer' style='visibility: hidden; position: absolute; left: " + layerLeft + "px; top: 114px; width: 801px; height: 450px; background-color:white;'>");
+				</script>
+				<div style="position: absolute; margin-left: 0px; top: -26px; right: -1px; height: 20px; border:1px solid; padding: 1px 4px 1px 4px;">
+					<a href="#" style="text-decoration: none" onclick="document.getElementById('zoomifyLayer').style.visibility = 'hidden'; return false;">
+						<font face="Verdana, Arial, Helvetica, sans-serif">X</font>
+					</a>
+				</div>
+
+				<div id="myContainer"></div>
+
+				</div>
+			</div>
+		</div>
+
+
+		<div style="text-align:center; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">VIEW IN LAYER EXAMPLE</div>
+		<div style="text-align:justify; width:600px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">
+					The example link below displays a Zoomify Image in a 'CSS layer' so that it hovers over the web page contents when displayed.
+       		</div><br>
+
+		<div style="text-align:center; padding:20px"><a name="layerExample"></a><a href="#" onclick="javascript:showLayer('zoomifyLayer', 'show')"><font size="2" face="Verdana, Arial, Helvetica, sans-serif">CLICK HERE FOR LAYER DISPLAY</font></a> </div>
+
+		<div style="text-align:justify; width:700px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:30px">
+					Click the link above and a Zoomify Image will be displayed in a layer over all the contents of this page.
+					Click the link above and a Zoomify Image will be displayed in a layer over all the contents of this page.
+					Click the link above and a Zoomify Image will be displayed in a layer over all the contents of this page.
+					Click the link above and a Zoomify Image will be displayed in a layer over all the contents of this page.
+					Click the link above and a Zoomify Image will be displayed in a layer over all the contents of this page.
+					Click the link above and a Zoomify Image will be displayed in a layer over all the contents of this page.
+					Click the link above and a Zoomify Image will be displayed in a layer over all the contents of this page.
+					Click the link above and a Zoomify Image will be displayed in a layer over all the contents of this page.
+		</div>
+		<div style="text-align:center; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:30px;">Note: For a transparent layer, remove this from this page's HTML: "background-color:white;"</div>
+
+
+	</body>
+
+</html>

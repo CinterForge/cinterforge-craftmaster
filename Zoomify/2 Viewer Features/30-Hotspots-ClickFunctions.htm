@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html xml:lang="EN" xmlns="http://www.w3.org/1999/xhtml" lang="en">
+
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+
+		<script type="text/javascript" src="ZoomifyImageViewerPro-min.js"></script>
+		<style type="text/css"> #myContainer { width:900px; height:500px; margin:auto; border:1px; border-style:solid; border-color:#696969;} </style>
+		<script type="text/javascript"> Z.showImage("myContainer", "Images/ZoomifyImageExample", "zHotspotPath=Assets/Hotspots/Hotspots-ClickFunctions&zHotspotListTitle=Example Hotspots"); </script>
+
+		<script>
+			var myDIV = null, mdS = null;
+
+			function function1InPage () {
+				alert('Hello from function in page!');
+			}
+
+			function function2InPageCallingFunctionInViewer () {
+				Z.Viewport.zoomAndPanToView(1350, 830, 100);
+				// DEV NOTE: Timer used to allow mouseup to occur prior to (optional) alert interrupting user interaction.
+				var pageFxnTimer = window.setTimeout( function () { alert('Hello from function in page calling zoomAndPanToView function in Viewer!'); }, 1200);
+			}
+
+			function function3InPageCallingFunctionInViewerWithParameters (x, y) {
+				Z.Viewport.zoomAndPanToView(x, y, 100);
+				// DEV NOTE: Timer used to allow mouseup to occur prior to (optional) alert interrupting user interaction.
+				var pageFxnTimer = window.setTimeout( function () { alert('Hello from function in page calling zoomAndPanToView function in Viewer with parameters!'); }, 1200);
+			}
+
+			function function4InPageCallingFunctionInViewer () {
+				var path1 = 'Images/ZoomifyImageExample';
+				var path2 = 'Images/ZoomifyImageExample2';
+				var currentPath = Z.Viewer.getImagePath();
+				var newPath = (currentPath == path1) ? path2 : path1;
+				Z.Viewer.setImage(newPath);
+				// DEV NOTE: Timer used to allow mouseup to occur prior to (optional) alert interrupting user interaction.
+				var pageFxnTimer = window.setTimeout( function () { alert('Hello from function in page calling setImage function in Viewer!'); }, 1200);
+			}
+
+			function function5InPageCreatesDIVInPage () {
+				// DEV NOTE: Timer used to allow mouseup to occur prior to (optional) alert interrupting user interaction.
+				var pageFxnTimer = window.setTimeout(displayDIV, 100);
+			}
+
+			function displayDIV () {
+				if (myDIV != null) {
+					// Show display DIV.
+					mdS.display = 'inline-block';
+				} else {
+					// Create display DIV.
+					myDIV = document.createElement('DIV');
+					mdS = myDIV.style;
+					mdS.position = 'absolute';
+					mdS.width = '200px';
+					mdS.height = '130px';
+					mdS.left = '400px';
+					mdS.top = '200px';
+					mdS.zIndex = '3000';
+					mdS.borderStyle = 'solid'
+					mdS.borderWidth = '1px';
+					mdS.borderColor = 'black';
+					mdS.background = 'white';
+					var pageContainer = document.getElementById('myContainer');
+					pageContainer.appendChild(myDIV);
+					myDIV.innerHTML = '<div align="center"><p><font face="Verdana, Arial, Helvetica, sans-serif"><strong>Hello from display panel created by function in page!</font></strong></p><p>(click to close)</p></div>';
+					myDIV.addEventListener("click", hideDisplayDiv);
+				}
+			}
+
+			function hideDisplayDiv () {
+				mdS.display = 'none';
+			}
+		</script>
+
+	</head>
+
+	<body>
+
+
+<div style="text-align:center; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">HOTSPOT
+  CLICK-FUNCTIONS EXAMPLE</div>
+
+		<br>
+		<div id="myContainer"></div>
+		<br>
+
+
+<div style="text-align:justify; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">
+  As demonstrated in prior examples, hotspots can include click-links that open
+  a URL in a browser window. As a powerful alternative, these click-links can
+  call JavaScript functions in the hotspots.xml file or the web page or the Viewer.
+  The functions can show an alert, change the current view, display a different
+  image, or create a custom display in the web page.<br><br>This feature enables web
+  designers and developers to extend the click of a hotspot to accomplish anything
+  possible with JavaScript and anything supported by the many powerful functions
+  of the Zoomify JavaScript API. Click the hotspots above to see the
+  effect each demonstrates, and view the hotspots.xml file and the source of this
+  example web page to see how easy it is to implement these effects.</div>
+		<br>
+
+	</body>
+
+</html>
+
+

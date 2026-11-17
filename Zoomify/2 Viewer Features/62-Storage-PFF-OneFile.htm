@@ -1,0 +1,42 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1">
+
+		<script type="text/javascript" src="ZoomifyImageViewerEnterprise-min.js"></script>
+		<style type="text/css"> #myContainer { width:900px; height:450px; margin:auto; border:1px; border-style:solid; border-color:#696969;} </style>
+		<script type="text/javascript"> Z.showImage("myContainer", "Images/ZoomifyImageExample.pff", "zServerIP=yourserveripordomain&zServerPort=80&zTileHandlerPath=/servlet/zoomifyservlet/ZoomifyServlet"); </script>
+
+	</head>
+
+	<body>
+
+		<div style="text-align:center; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">PFF ONE-FILE STORAGE EXAMPLE - USE ON WEB SERVER WITH PROPER SETUP</div>
+
+		<br>
+		<div id="myContainer"></div>
+		<br>
+
+		<div style="text-align:justify; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">
+			The Zoomify Pyramidal Image Format (PFF) allows storage of high-resolution, zoomable images megabytes or gigabytes in size in one single file.
+			PFF files can be viewed using the Zoomify Image Viewer. For customers and partners with large collections of large images, this provides simple, fast viewing with
+			efficient content management.
+			<br><br>
+		  Two limitations: First, in all browsers local viewing is not supported because of browser security protections.
+		  More importantly, PFF file viewing requires the use of a 'helper application' on the web server (Java Servlet and C# alternatives are included). This can add setup steps
+		  and is the primary reason the ZIF one file storage solution demonstrated in the prior example was developed. PFF storage is only recommended in legacy
+		  contexts and/or where audience needs require support for viewing in IE8 (not yet supported with ZIF storage).
+		  Note that the Zoomify Converter can easily convert PFF files and Zoomify Image Folders to the ZIF format.
+		  <br><br>
+		  To see this example in action copy this example web page to your web server along with the ZoomifyImageExample.pff file, ZoomifyImageViewerEnterprise-min.js file, and Assets folder
+		  (toolbar skins). Next, install the Tomcat Java servlet container (available free online) and the Zoomify Java Servlet (in this product's Developer Resources folder).  Or, if using IIS,
+		  copy the file Handler.aspx (also in the Developer Resources folder) to your web server, verify that ASP is running, then change the servlet reference above from
+		  zTileHandlerPath=/servlet/zoomifyservlet/ZoomifyServlet to zTileHandlerPath=/zoomifyTileHandler/tileHandler.aspx'. See the Zoomify User's Guide for details.
+		  </div>
+		<br>
+
+	</body>
+	</html>
+
+

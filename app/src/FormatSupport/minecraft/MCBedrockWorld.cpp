@@ -8,18 +8,145 @@
 #include "leveldb/db.h"
 #include "leveldb/options.h"
 #include "leveldb/iterator.h"
+#include "leveldb/write_batch.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <climits>
 #include <cstring>
 #include <filesystem>
+#include <archive.h>
+#include <archive_entry.h>
+#include <fstream>
+#ifdef WIN32
+#include <windows.h>
+#endif
 #include <vector>
 #include <map>
 #include <memory>
 #include <string>
 #include <sstream>
 #include <cstdlib>
+namespace
+{
+// The legacy MCZip helper reads each entire source file into a retained
+// zip_source_buffer. A large Bedrock LevelDB can therefore exhaust RAM while
+// packaging even after region rendering becomes streaming. Use the same
+// libarchive dependency as the native CLI and keep a fixed copy buffer.
+static bool MCWriteBedrockArchiveStreaming(const std::string& outputPath,
+                                          const std::vector<std::string>& files,
+                                          const std::string& root,
+                                          const std::string& logPath)
+{
+    namespace fs = std::filesystem;
+    struct archive* out = archive_write_new();
+    if (!out) return false;
+    archive_write_set_format_zip(out);
+    archive_write_add_filter_none(out);
+    if (archive_write_open_filename(out,outputPath.c_str()) != ARCHIVE_OK)
+    {
+        archive_write_free(out);
+        return false;
+    }
+    const fs::path rootPath = fs::weakly_canonical(fs::path(root));
+    std::vector<char> buffer(1024 * 1024);
+    bool success = true;
+    size_t emitted = 0;
+    for (const std::string& fileName : files)
+    {
+        const fs::path filePath = fs::weakly_canonical(fs::path(fileName));
+        std::error_code ec;
+        const fs::path rel = fs::relative(filePath,rootPath,ec);
+        if (ec || rel.empty() || rel.is_absolute() ||
+            *rel.begin() == fs::path("..") || !fs::is_regular_file(filePath,ec))
+        { success=false; break; }
+        const uintmax_t size = fs::file_size(filePath,ec);
+        if (ec) { success=false; break; }
+        struct archive_entry* entry = archive_entry_new();
+        if (!entry) { success=false; break; }
+        const std::string entryName = rel.generic_string();
+        archive_entry_set_pathname(entry,entryName.c_str());
+        archive_entry_set_filetype(entry,AE_IFREG);
+        archive_entry_set_perm(entry,0644);
+        archive_entry_set_size(entry,(la_int64_t)size);
+        if (archive_write_header(out,entry) != ARCHIVE_OK)
+        {
+            archive_entry_free(entry); success=false; break;
+        }
+        std::ifstream in(filePath,std::ios::binary);
+        if (!in) { archive_entry_free(entry); success=false; break; }
+        uintmax_t copied=0;
+        while (in && copied < size)
+        {
+            in.read(buffer.data(),(std::streamsize)std::min<uintmax_t>(buffer.size(),size-copied));
+            const std::streamsize count=in.gcount();
+            if (count<=0 || archive_write_data(out,buffer.data(),(size_t)count) != count)
+            { success=false; break; }
+            copied+=(size_t)count;
+        }
+        archive_entry_free(entry);
+        if (!success || copied != size) { success=false; break; }
+        ++emitted;
+    }
+    if (archive_write_close(out) != ARCHIVE_OK) success=false;
+    if (archive_write_free(out) != ARCHIVE_OK) success=false;
+    if (!success || emitted != files.size())
+    {
+        MCLog("Bedrock ZIP streamed packaging failed.",logPath);
+        return false;
+    }
+    // Read the complete archive with a bounded buffer, validating central
+    // directory entries and all payload checksums before file promotion.
+    struct archive* in = archive_read_new();
+    if (!in) return false;
+    archive_read_support_filter_all(in);
+    archive_read_support_format_zip(in);
+    if (archive_read_open_filename(in,outputPath.c_str(),10240) != ARCHIVE_OK)
+    { archive_read_free(in); return false; }
+    size_t verified=0;
+    bool levelDat=false, dbCurrent=false, dbFile=false;
+    struct archive_entry* entry=nullptr;
+    int result=ARCHIVE_OK;
+    while ((result=archive_read_next_header(in,&entry)) == ARCHIVE_OK)
+    {
+        const std::string name=archive_entry_pathname(entry);
+        if (name=="level.dat") levelDat=true;
+        if (name=="db/CURRENT") dbCurrent=true;
+        // LevelDB may keep all freshly written chunks in its numbered WAL
+        // (.log) until compaction creates .ldb/.sst table files. A valid
+        // closed database must not be rejected solely for that reason.
+        if (name.size()>6 && name.compare(0,3,"db/")==0 &&
+            (name.rfind(".ldb")==name.size()-4 ||
+             name.rfind(".sst")==name.size()-4 ||
+             name.rfind(".log")==name.size()-4) &&
+             archive_entry_size(entry)>0) dbFile=true;
+        la_ssize_t bytes=0;
+        while ((bytes=archive_read_data(in,buffer.data(),buffer.size()))>0) {}
+        if (bytes<0) { success=false; break; }
+        ++verified;
+    }
+    const std::string readError = archive_error_string(in) ? archive_error_string(in) : "none";
+    if (result != ARCHIVE_EOF) success=false;
+    const int closeResult = archive_read_free(in);
+    if (closeResult != ARCHIVE_OK) success=false;
+    if (!success || verified != emitted || !levelDat || !dbCurrent || !dbFile)
+    {
+        MCLog("Bedrock ZIP verification failed: result=" + std::to_string(result) +
+              " close=" + std::to_string(closeResult) +
+              " verified=" + std::to_string(verified) +
+              " emitted=" + std::to_string(emitted) +
+              " level.dat=" + std::to_string(levelDat) +
+              " CURRENT=" + std::to_string(dbCurrent) +
+              " DBdata=" + std::to_string(dbFile) +
+              " error=" + readError, logPath);
+        return false;
+    }
+    MCLog("Bedrock ZIP streaming package verified: entries="+std::to_string(verified),logPath);
+    return true;
+}
+} // namespace
+
 static bool MCBedrockShouldTraceExportBlock(const std::string &javaLookupName);
 static bool MCBedrockStringEndsWith(const std::string &s, const std::string &suffix);
 static bool MCBedrockStringContains(const std::string &s, const std::string &needle);
@@ -623,23 +750,25 @@ bool MCBedrockWorld::PackageToMCWorld(const std::string &outputMCWorldPath,
         std::string mapPathPartial, mapNamePart;
         GetMapPNGPath(fFolderName, kDimensionOverworld, mapPathPartial, mapNamePart);
 
-        std::string sourcePNG = mapPathPartial + " World Map.png";
+        // The live ZFY tree is the map; the coarsest tile supplies only
+        // the bounded Bedrock icon, not a full-world PNG composite.
+        std::string sourcePNG = mapPathPartial + " Thumbnail.png";
         std::string destIcon = MCJoinPath(fWorldFolderPath, "world_icon.jpeg");
 
         if (FileExists(sourcePNG))
         {
             if (!CopyFileOrDirectory(sourcePNG, destIcon, false, true))
             {
-                MCLog("Failed to copy world map as world_icon.jpeg", GetStateLogPath(kDimensionOverworld));
+                MCLog("Failed to copy Zoomify thumbnail as world_icon.jpeg", GetStateLogPath(kDimensionOverworld));
             }
             else
             {
-                MCLog("Injected world map as Bedrock world icon", GetStateLogPath(kDimensionOverworld));
+                MCLog("Injected Zoomify thumbnail as Bedrock world icon", GetStateLogPath(kDimensionOverworld));
             }
         }
         else
         {
-            MCLog("World map PNG not found for thumbnail injection", GetStateLogPath(kDimensionOverworld));
+            MCLog("Zoomify thumbnail missing for Bedrock world icon", GetStateLogPath(kDimensionOverworld));
         }
     }
 
@@ -650,8 +779,10 @@ bool MCBedrockWorld::PackageToMCWorld(const std::string &outputMCWorldPath,
         return false;
     }
 
-    if (FileExists(outputMCWorldPath))
-        RemoveFileOrDirectory(outputMCWorldPath);
+    // Do not delete the previous valid archive before the new export is
+    // verified. Failed conversions must leave the last release untouched.
+    const std::string pendingArchive = outputMCWorldPath + ".part";
+    std::filesystem::remove(pendingArchive);
 
     std::string zipRootPath = fWorldFolderPath;
 #if WIN32
@@ -662,12 +793,36 @@ bool MCBedrockWorld::PackageToMCWorld(const std::string &outputMCWorldPath,
         zipRootPath += "/";
 #endif
 
-    if (!MCZip(outputMCWorldPath, packageFiles, zipRootPath))
+    if (!MCWriteBedrockArchiveStreaming(pendingArchive, packageFiles, zipRootPath, logPath))
     {
-        MCLog("Bedrock writer: MCZip failed for " + outputMCWorldPath, logPath);
+        std::filesystem::remove(pendingArchive);
+        MCLog("Bedrock writer: MCZip failed for " + pendingArchive, logPath);
         return false;
     }
-
+    std::error_code archiveError;
+    if (!std::filesystem::is_regular_file(pendingArchive, archiveError) ||
+        std::filesystem::file_size(pendingArchive, archiveError) == 0 || archiveError)
+    {
+        std::filesystem::remove(pendingArchive);
+        MCLog("Bedrock writer: incomplete staged mcworld archive.", logPath);
+        return false;
+    }
+#ifdef WIN32
+    // Win32 replacement preserves the existing file until the new file is
+    // ready; plain std::filesystem::rename cannot replace on Windows.
+    const std::wstring oldName = std::filesystem::path(outputMCWorldPath).wstring();
+    const std::wstring newName = std::filesystem::path(pendingArchive).wstring();
+    const bool promoted = MoveFileExW(newName.c_str(), oldName.c_str(),
+                                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    const bool promoted = rename(pendingArchive.c_str(), outputMCWorldPath.c_str()) == 0;
+#endif
+    if (!promoted)
+    {
+        std::filesystem::remove(pendingArchive);
+        MCLog("Bedrock writer: failed promoting staged mcworld; previous archive preserved.", logPath);
+        return false;
+    }
     MCLog("Bedrock writer: packaged mcworld at " + outputMCWorldPath, logPath);
     return true;
 }
@@ -876,6 +1031,59 @@ std::string MCBedrockWorld::GetDBPath() const
     return MCJoinPath(fWorldFolderPath, "db");
 }
 
+bool MCBedrockWorld::RemoveExportedRegion(int regionX, int regionZ, MCDimension dim,
+                                           size_t& deletedRecords)
+{
+    deletedRecords = 0;
+    if (!fDB && !OpenDatabase()) return false;
+
+    // Java .mca regions have exactly 32 by 32 chunks. Seek within the
+    // actual LevelDB key range for each chunk: do not traverse the entire
+    // world database once for every edited region.
+    std::unique_ptr<leveldb::Iterator> it(fDB->NewIterator(leveldb::ReadOptions()));
+    if (!it) return false;
+    leveldb::WriteBatch batch;
+    size_t pending = 0;
+    auto flush = [&]() -> bool
+    {
+        if (!pending) return true;
+        const leveldb::Status status = fDB->Write(leveldb::WriteOptions(), &batch);
+        if (!status.ok()) return false;
+        batch.Clear(); pending = 0;
+        return true;
+    };
+    for (int localZ=0; localZ<32; ++localZ)
+        for (int localX=0; localX<32; ++localX)
+        {
+            const int64_t globalX=(int64_t)regionX*32+localX;
+            const int64_t globalZ=(int64_t)regionZ*32+localZ;
+            if (globalX<INT32_MIN || globalX>INT32_MAX ||
+                globalZ<INT32_MIN || globalZ>INT32_MAX) return false;
+            std::string prefix;
+            size_t tagOffset=0;
+            if (!BuildChunkKeyPrefix((int)globalX,(int)globalZ,dim,prefix,tagOffset)) return false;
+            for (it->Seek(prefix); it->Valid(); it->Next())
+            {
+                const leveldb::Slice key=it->key();
+                if (key.size()<prefix.size() ||
+                    memcmp(key.data(),prefix.data(),prefix.size())!=0) break;
+                if (key.size()<tagOffset+1) continue;
+                const unsigned char tag=(unsigned char)key.data()[tagOffset];
+                // These are exactly the chunk record families emitted by
+                // CraftMaster's Bedrock writer: version, heightmap,
+                // subchunks (variable Y), and finalized state. Do not remove
+                // entity/global keys or a different dimension accidentally.
+                if (tag != 0x2c && tag != 0x2d && tag != 0x2f && tag != 0x36)
+                    continue;
+                batch.Delete(key);
+                ++pending; ++deletedRecords;
+                if (pending>=4096 && !flush()) return false;
+            }
+            if (!it->status().ok()) return false;
+        }
+    return flush();
+}
+
 bool MCBedrockWorld::ExportRenderableChunk(MCChunk *chunk, MCDimension dim)
 {
     if (!chunk)
@@ -903,11 +1111,12 @@ bool MCBedrockWorld::WriteChunkFromJavaChunk(MCChunk *chunk, MCDimension dim)
     const int bz = chunk->zPos;
 
     std::vector<MCDecodedSection> decodedSections;
-    if (!chunk->GetDecodedSections(decodedSections))
+    const bool emptyTerrain=chunk->HasNoTerrainSections();
+    if (!chunk->GetDecodedSections(decodedSections) && !emptyTerrain)
     {
         char msg[256];
         sprintf(msg,
-                "WriteChunkFromJavaChunk: no decoded sections for chunk (%d,%d).",
+                "WriteChunkFromJavaChunk: failed to decode nonempty sections for chunk (%d,%d).",
                 chunk->xPos,
                 chunk->zPos);
         MCLog(msg, statePath);
@@ -966,13 +1175,23 @@ bool MCBedrockWorld::WriteChunkFromJavaChunk(MCChunk *chunk, MCDimension dim)
 
     if (!haveAnyValidSection)
     {
-        char msg[256];
-        sprintf(msg,
-                "WriteChunkFromJavaChunk: no valid decoded sections for chunk (%d,%d).",
-                chunk->xPos,
-                chunk->zPos);
-        MCLog(msg, statePath);
-        return false;
+        if (!emptyTerrain)
+        {
+            char msg[256];
+            sprintf(msg,
+                    "WriteChunkFromJavaChunk: no valid decoded sections for chunk (%d,%d).",
+                    chunk->xPos,
+                    chunk->zPos);
+            MCLog(msg, statePath);
+            return false;
+        }
+        // Keep the chunk present in Bedrock with empty subchunks, heightmap,
+        // version and finalized-state records. Treating it as a conversion
+        // failure used to stop Candlewood at an ungenerated Java chunk.
+        minSectionY=-4;
+        maxSectionY=20;
+        MCLog("WriteChunkFromJavaChunk: empty Java terrain for chunk (" +
+              std::to_string(bx) + "," + std::to_string(bz) + "); writing air.",statePath);
     }
 
     // Force a continuous vertical stack so Bedrock does not see missing

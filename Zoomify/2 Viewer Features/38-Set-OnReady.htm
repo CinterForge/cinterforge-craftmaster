@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html xml:lang="EN" xmlns="http://www.w3.org/1999/xhtml" lang="en">
+
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+
+		<script type="text/javascript" src="ZoomifyImageViewerPro-min.js"></script>
+		<style type="text/css"> #myContainer { width:900px; height:400px; margin:auto; border:1px; border-style:solid; border-color:#696969;} </style>
+		<script type="text/javascript"> Z.showImage("myContainer", "Images/ZoomifyImageExample", {"zInitialX":"546", "zInitialY":"1605", "zInitialZoom":"100", "zOnReady": function () { Z.Utils.showMessage('\nx = ' + Math.round(Z.Viewport.getX()).toString() + ', y = ' + Math.round(Z.Viewport.getY()).toString() + ', zoom = ' + Math.round((Z.Viewport.getZoom() * 100)).toString() + '%', false, null, 'center', false); }}); </script>
+
+	</head>
+
+	<body>
+<div style="text-align:center; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">ON
+  READY EXAMPLE</div>
+
+  		<br>
+  		<div id="myContainer"></div>
+		<br>
+
+	<div style="text-align:justify; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">
+	  This example demonstrates a simple way to set a function to execute when the
+	  Zoomify Image Viewer and its components such as the Navigator and Toolbar have
+	  all completely initialized. See the next example '35-Set-Callback' to assign
+	  function calls or 'callbacks' on many different events. <br><br>
+	  Note that the parameters in this example are passed into the Viewer as an object
+	  rather than as a delimited string. See the example '44-Parameters-InObjectForm'
+	  for an additional example of this approach. See the Parameter List and Function
+	  List in the Developer Resources folder for more information.
+	  </div>
+	<br>
+
+	</body>
+
+</html>
+
+

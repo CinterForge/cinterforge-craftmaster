@@ -36,6 +36,8 @@ public:
     ~MCMapRenderJob();
 
     bool Start(MCWorld* world, MCDimension dim, const std::string& worldFolderName);
+    // Bounded, disk-backed 512x512 Java-region rendering for the native CLI.
+    bool StartStreaming(MCWorld* world, MCDimension dim, const std::string& worldFolderName);
     void Cancel();
     void Join();
 
@@ -49,6 +51,7 @@ public:
 
 private:
     void WorkerMain();
+    void WorkerMainStreaming();
     bool FlushCurrentMapToDisk(bool finalFlush);
     bool FlushFinalArtifactsToDisk();
     void SetFlushRowSpan(int rowSpan);

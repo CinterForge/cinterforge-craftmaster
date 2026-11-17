@@ -1,0 +1,28 @@
+Zoomify Servlet
+
+The Zoomify Servlet serves as a tile request handler - it supports 'byte-range requests' to enable PFF single-file storage of Zoomify Images.  The Servlet can also be used to post XML edits.  When used in conjunction with the version 3 Annotation Viewer the servlet can also be used to parse 'map' files setting image path aliases.
+
+This folder contains class files for the Zoomify Servlet for web server use including both PFF tilehandler and XML posting aspects.  Source '.java' files for the Zoomify Servlet are included in the 'Zoomify Servlet Source' subfolder of the 'Developer Resources' folder. 
+
+Documentation of the setup steps for Zoomify Servlet are included in the Zoomify Enterprise User's Guide with additional information available in the support FAQ on the Zoomify website at http://www.zoomify.com/support.htm. 
+
+Note 1: posting of XML edits can also be achieved using any standard server-side technology including scripts written in ASP, PHP, etc.  Example files are provided in the 'Annotation - Posting Examples' subfolder of the 'Website Publishing' folder) 
+
+Note 2: map file support in the current version of the Annotation Viewer is implemented using alias XML data that is parsed within the Viewer itself.  The enables aliasing of paths without requiring setup of the Servlet and a servlet container.  
+
+Note 3: An additional optional change may be implement depending on your context: add the following to the included web.xml file:
+
+  <servlet-mapping>
+   <servlet-name>zoomify</servlet-name>
+   <url-pattern>/zoomify</url-pattern>
+  </servlet-mapping>
+
+This will permit HTML parameters in a web page to use the simplified servlet reference: “zTileHandlerPath=/zoomifyservlet/zoomify".  
+
+This will not be required for contexts already running existing code.  
+
+Final note: the post class has been added to the main class and should no longer be required as a separate file - however this implementation has not been tested.
+
+
+
+

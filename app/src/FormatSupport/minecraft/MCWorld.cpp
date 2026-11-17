@@ -20,6 +20,9 @@
 
 #include <vector>
 #include <algorithm>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 std::string JSONEscape(const std::string &s)
 {
@@ -1282,10 +1285,13 @@ bool MCWorld::GenerateContours(MCDimension dim)
         break;
     }
 
+    // Use the bounds of the currently allocated depth buffer. Streaming
+    // renders one region at a time; re-querying the whole-world extent here
+    // would reintroduce the enormous contour allocation.
     MCRect worldBounds(0, 0, 0, 0);
-    CalculateWorldBounds(worldBounds, dim, fFolderName);
-    if (worldBounds.right - worldBounds.left == 0 ||
-        worldBounds.bottom - worldBounds.top == 0)
+    GetMapBounds(worldBounds, dim, fFolderName);
+    if (!depthImage.pixels || worldBounds.right - worldBounds.left != depthImage.imageSize.h ||
+        worldBounds.bottom - worldBounds.top != depthImage.imageSize.v)
         return false;
 
     MCImageBuffer contourImage;
@@ -2700,6 +2706,28 @@ void MCWorld::GetWorkingBuffers(MCDimension dim, MCImageBuffer *&worldImage, MCI
         break;
     }
 }
+void MCWorld::GetWorkingContourBuffers(MCDimension dim,
+                                       MCImageBuffer*& contours, MCImageBuffer*& colorContours)
+{
+    contours = nullptr;
+    colorContours = nullptr;
+    switch (dim)
+    {
+        case kDimensionOverworld:
+            contours = &fOverworldContour;
+            colorContours = &fOverworldContourColor;
+            break;
+        case kDimensionNether:
+            contours = &fNetherContour;
+            colorContours = &fNetherContourColor;
+            break;
+        case kDimensionEnd:
+            contours = &fEndContour;
+            colorContours = &fEndContourColor;
+            break;
+    }
+}
+
 void MCWorld::FindSignVolumes(std::map<std::string, MC3DIntBBox> &volumes)
 {
 
@@ -3177,6 +3205,12 @@ void MCWorld::GatherPOIsFromAllRegionsOnDisk(MCDimension dim)
         region->GetVillageEntityPoints(allVillagerPoints, allIronGolemPoints);
 
         delete region;
+#if defined(__GLIBC__)
+        // POI discovery is an independent second pass. Return the decoded
+        // Anvil allocations before loading another region; keeping fragmented
+        // per-region memory beside the large Bedrock export is not bounded.
+        malloc_trim(0);
+#endif
     }
 
     AssignVillageEntitiesToVillages(fVillages, allVillagerPoints, allIronGolemPoints);

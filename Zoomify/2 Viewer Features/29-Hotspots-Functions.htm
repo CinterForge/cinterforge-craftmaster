@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html xml:lang="EN" xmlns="http://www.w3.org/1999/xhtml" lang="en">
+
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+
+		<script type="text/javascript" src="ZoomifyImageViewerPro-min.js"></script>
+		<style type="text/css"> #myContainer { width:900px; height:450px; margin:auto; border:1px; border-style:solid; border-color:#696969;} </style>
+		<script type="text/javascript"> Z.showImage("myContainer", "Images/ZoomifyImageExample", "zHotspotPath=Assets/Hotspots/Hotspots1&zHotspotListTitle=Example Hotspots"); </script>
+
+		<script>
+			var startX = 800;
+			var startY = 800;
+			var hotspotX = startX;
+			var hotspotY = startY;
+			var idForExample = 99;
+
+			function createHotspotFromButton() {
+				// First delete example hotspot if already created and reset coordinates. (For simplicity of this example, otherwise, Modify button would need to identify 'current' hotspot.)
+				Z.Viewport.deleteHotspot(idForExample);
+				hotspotX = startX;
+				hotspotY = startY;
+
+				// Parameters: id, name, mediaType, media, audio, x, y, zoom, xScale, yScale, url, urlTarget, rollover, caption, tooltip, textColor, backColor, lineColor, fillColor, textVisible, backVisible, lineVisible, fillVisible, captionPosition, saved, internalID, poiID.
+				Z.Viewport.createHotspotFromParameters(
+					idForExample,
+					'New Hotspot',
+					'icon',
+					'Assets/Hotspots/Hotspots1/hotspotFromJPG.jpg',
+					null,
+					hotspotX,
+					hotspotY,
+					100,
+					100,
+					100,
+					'http://www.zoomify.com',
+					'_blank',
+					'0',
+					'New Hotspot',
+					'New Tooltip',
+					null,
+					null,
+					null,
+					null,
+					null,
+					null,
+					null,
+					null,
+					null,
+					null,
+					null,
+					null
+				);
+			}
+
+			function modifyHotspotFromButton() {
+				hotspotX += 50;
+				hotspotY += 50;
+
+				// Parameters: (idValue, property, newVal, delay). Set delay parameter to true in all but last call to modifyHotspot.
+				Z.Viewport.modifyHotspot(idForExample, 'caption', ("Hotspot now at (" + hotspotX.toString() + "," + hotspotY.toString() + ")"), true);
+				Z.Viewport.modifyHotspot(idForExample, 'name', ("Hotspot @ (" + hotspotX.toString() + "," + hotspotY.toString() + ")"), true);
+				Z.Viewport.modifyHotspot(idForExample, 'x', hotspotX, true);
+				Z.Viewport.modifyHotspot(idForExample, 'y', hotspotY, false);
+			}
+		</script>
+
+	</head>
+
+	<body>
+
+		<div style="text-align:center; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">HOTSPOT FUNCTIONS EXAMPLE</div>
+
+		<br>
+		<div id="myContainer"></div>
+		<br>
+
+		<div style="text-align:center; padding:10px;">
+			<form name="myForm" id="myForm">
+				<input type="button" name="createHotspot" id="createHotspot" value="Create Hotspot" onClick="createHotspotFromButton()" />
+				<input type="button" name="modifyHotspot" id="modifyHotspot" value="Modify Hotspot" onClick="modifyHotspotFromButton()" />
+			</form>
+		</div>
+		<br>
+
+		<div style="text-align:justify; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">
+		  The Zoomify Image Viewer API enables JavaScript control of hotspots. This example
+		  uses the functions createHotspotFromParameters and modifyHotspot to allow users
+		  to add a hotspot to the display and then to move it to a new position in the
+		  display. The hotspot is also added to the choice list. See the Zoomify Function
+		  List in the Developer Resources folder for details.
+		  </div>
+		<br>
+
+	</body>
+
+</html>

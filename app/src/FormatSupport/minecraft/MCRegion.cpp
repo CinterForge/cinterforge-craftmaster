@@ -6,6 +6,7 @@
 #include "MCRegion.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include "MCNBT.h"
 #include "MCNBTWriter.h"
 #include "MCNBTReader.h"
@@ -210,8 +211,12 @@ MCRegion *ReadRegionFile(char *regionPath, int regionX, int regionZ, char *chunk
     size_t fileSize = ftell(regionFile);
     fseek(regionFile, 0, SEEK_SET);
 
-    if (fileSize < 32767)
+    // Sparse, valid Anvil regions may be as small as the 8192-byte header
+    // plus a single 4096-byte chunk sector. The historical 32767-byte
+    // minimum rejected real terrain (for example r.-5.0.mca in Falcoworld).
+    if (fileSize < 8192)
     {
+        fprintf(stderr, "Invalid Anvil region: header truncated (%zu bytes): %s\n", fileSize, regionPath);
         fclose(regionFile);
         return NULL;
     }
@@ -223,8 +228,13 @@ MCRegion *ReadRegionFile(char *regionPath, int regionX, int regionZ, char *chunk
         return NULL;
     }
 
-    fread(fileData, fileSize, 1, regionFile);
+    const bool readOK = fread(fileData, 1, fileSize, regionFile) == fileSize;
     fclose(regionFile);
+    if (!readOK) {
+        fprintf(stderr, "Invalid Anvil region: short file read: %s\n", regionPath);
+        free(fileData);
+        return NULL;
+    }
 
     std::vector<MCChunk*> chunkList;
     MCRegionFileData header;
@@ -270,16 +280,40 @@ MCRegion *ReadRegionFile(char *regionPath, int regionX, int regionZ, char *chunk
         header.SetChunkInformation(i, offset, size);
 
         MCChunk *tempChunk = NULL;
-        if (offset && size)
+        if (offset || size)
         {
-            uint32 chunkLength = *((uint32*)(&fileData[offset]));
+            // Each header entry is a sector offset and sector count. Do not
+            // dereference corrupt offsets or silently omit damaged chunks.
+            if (!offset || !size || offset < 8192 || offset > fileSize ||
+                size > fileSize - offset || size < 5) {
+                fprintf(stderr, "Invalid Anvil region chunk sector at slot %d: %s\n", i, regionPath);
+                delete regionClass;
+                free(fileData);
+                return NULL;
+            }
+            uint32 chunkLength = 0;
+            memcpy(&chunkLength, &fileData[offset], sizeof(chunkLength));
             MCSwap4((void*)&chunkLength);
-
+            if (chunkLength < 1 || chunkLength > size - 4 ||
+                chunkLength > fileSize - offset - 4) {
+                fprintf(stderr, "Invalid Anvil region chunk length at slot %d: %s\n", i, regionPath);
+                delete regionClass;
+                free(fileData);
+                return NULL;
+            }
+            const unsigned char compression = static_cast<unsigned char>(fileData[offset + 4]);
+            if (compression != 1 && compression != 2) {
+                fprintf(stderr, "Unsupported Anvil chunk compression %u at slot %d: %s\n",
+                        compression, i, regionPath);
+                delete regionClass;
+                free(fileData);
+                return NULL;
+            }
             char *chunkBuffer = &fileData[offset + 5];
 
             MCNodeMap nodeMap;
             MCNodeList nodeList;
-            LoadNBTFromMemory(chunkBuffer, chunkLength, nodeMap, nodeList);
+            LoadNBTFromMemory(chunkBuffer, chunkLength - 1, nodeMap, nodeList);
             if (nodeMap.size() == 0)
             {
                 chunkList.push_back(NULL);
@@ -415,48 +449,22 @@ MCRegion *ReadRegionFile(char *regionPath, int regionX, int regionZ, char *chunk
 
 bool ScanPathForRegionXZ(std::string path, int &regionX, int &regionZ)
 {
-//r.-2.0.mca
-    FILE *regionFile = fopen(path.c_str(),"rb");
-    if(!regionFile)
-        return false;
-    
-    
-    fseek(regionFile,0,SEEK_END);
-    size_t			fileSize = ftell(regionFile);
-    
-    fclose(regionFile);
-    
-    if(fileSize < 32767)
-        return false;
-    
-    std::string slashMarker("/");
-    int slashIndex = (int)path.find_last_of(slashMarker);
-    if(slashIndex == -1)
-        return false;
-    
-	std::string periodMarker(".");
-	int firstPeriod = (int)path.find_first_of(periodMarker,slashIndex+1);
-	if(firstPeriod == -1)
-		return false;
-		
-	int secondPeriod = (int)path.find_first_of(periodMarker,firstPeriod+1);
-	if(secondPeriod == -1)
-		return false;
-		
-	int thirdPeriod = (int)path.find_first_of(periodMarker,secondPeriod+1);
-	if(thirdPeriod == -1)
-		return false;
-	
-	std::string xString = path.substr(firstPeriod+1,secondPeriod-firstPeriod-1);
-	std::string zString = path.substr(secondPeriod+1,thirdPeriod-secondPeriod-firstPeriod);
-	std::string extensionString = path.substr(thirdPeriod+1);
-	
-	regionX = atoi (xString.c_str());
-	regionZ = atoi (zString.c_str());
-	if(strncmp(extensionString.c_str(), "mca", 3))
-        return false;
-    
-	return true;
+    // Accept small but valid Anvil regions.  Exact .mca suffix is mandatory:
+    // backup files must not replace their real source during conversion.
+    const size_t slash=path.find_last_of("/\\");
+    const std::string name=path.substr(slash==std::string::npos?0:slash+1);
+    int x=0,z=0,parsed=0;
+    if (sscanf(name.c_str(),"r.%d.%d.mca%n",&x,&z,&parsed)!=2 ||
+        parsed!=(int)name.size()) return false;
+    FILE* file=fopen(path.c_str(),"rb");
+    if (!file) return false;
+    const int seekOK=fseek(file,0,SEEK_END);
+    const long bytes=seekOK==0?ftell(file):-1;
+    fclose(file);
+    if (bytes<8192) return false;
+    regionX=x;
+    regionZ=z;
+    return true;
 }
 
 MCRegion *MCRegion::LoadRegion(std::string &path, std::string &fileName)
@@ -657,10 +665,13 @@ void MCRegion::LoadEntityRegionIfExists(const std::string &regionPath)
     if (pos != std::string::npos)
         entityPath.replace(pos, 8, "/entities/");
 
-    FILE *test = fopen(entityPath.c_str(), "rb");
-    if (!test)
+    // The Java-world fixture (and older editors) may leave zero-byte
+    // entity-region placeholders.  They contain no NBT to merge and should
+    // not be reported as damaged terrain; nonempty malformed files still
+    // flow through the normal strict region decoder.
+    struct stat entityStat;
+    if (stat(entityPath.c_str(), &entityStat) != 0 || entityStat.st_size == 0)
         return;
-    fclose(test);
 
     if (fEntityRegion)
     {

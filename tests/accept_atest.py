@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import struct
 import shutil
 import subprocess
 import sys
@@ -77,13 +78,13 @@ def main() -> int:
     if not dims:raise RuntimeError('No Java terrain found in atest')
     players=json.loads((root/'Players.json').read_text())['players']
     if not players:raise RuntimeError('Players.json ignored the legacy players/ folder')
-    output=root/'Worlds'/'atest.mcworld'
-    thumbnail=root/'Worlds'/'atest.png'
+    world_output=root/'Worlds'/'atest'
+    output=world_output/'atest.mcworld'
+    thumbnail=world_output/'atest.png'
     # Do not allow an old release or placeholder file to satisfy acceptance.
-    output.unlink(missing_ok=True)
-    thumbnail.unlink(missing_ok=True)
+    if world_output.exists():shutil.rmtree(world_output)
     run(a.cli,'convert','--world',world,'--data-dir',a.data_dir,
-        '--output-root',root,'--dimensions','all')
+        '--output-root',root,'--dimensions','all','--no-open')
     if not output.is_file() or output.stat().st_size<16384:
         raise RuntimeError('Converter returned success without a nontrivial atest.mcworld')
     with zipfile.ZipFile(output) as z:
@@ -99,16 +100,63 @@ def main() -> int:
             if common and not any(z.read(n)!=template.read(n) for n in common):
                 raise RuntimeError('Bedrock database was copied unchanged from template')
     check_png(thumbnail)
+    # The output must be a complete publishable world folder, not just a ZIP.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from lifecycle.world_artifacts import validated_worlds
+    published=validated_worlds(root/'Worlds', only='atest')
+    if 'atest' not in published:raise RuntimeError('Missing validated atest PFF and viewer')
+    # Regression: ZFY tiles are named coarsest-to-finest (0, 1, ...), but
+    # CraftMaster's established PFF packs finest-to-coarsest. A former viewer
+    # assumed the opposite and drew correct PNGs in incorrect locations.
+    pff = world_output/'atest.pff'
+    with pff.open('rb') as packed:
+        header = packed.read(1064)
+        if len(header) != 1064 or struct.unpack_from('>I', header, 108)[0] != 512:
+            raise RuntimeError('Unexpected 512px PFF header')
+        width, height = struct.unpack_from('>II', header, 1052)
+        levels = []
+        while True:
+            levels.append((width, height))
+            if width <= 512 and height <= 512:break
+            width, height = (width + 1)//2, (height + 1)//2
+        levels.reverse()
+        root_tiles = root/'Maps'/'atest'/'Overworld'/'atest Zoomify'
+        expected = []
+        for level in range(len(levels)-1, -1, -1):
+            w, h = levels[level]
+            for y in range((h + 511)//512):
+                for x in range((w + 511)//512):
+                    # Same standard global TileGroup numbering as loose ZFY.
+                    global_id = sum(((a+511)//512)*((b+511)//512) for a,b in levels[:level])
+                    global_id += y*((w+511)//512)+x
+                    expected.append(root_tiles/f'TileGroup{global_id//256}'/f'{level}-{x}-{y}.png')
+        count = struct.unpack_from('>I', header, 124)[0]
+        if count != len(expected):raise RuntimeError('PFF tile count disagrees with cached ZFY')
+        offsets = [struct.unpack('>Q', packed.read(8))[0] for _ in expected]
+        for i, tile in enumerate(expected):
+            blob = packed.read(offsets[i]-(offsets[i-1] if i else 1064+8*count))
+            if blob != tile.read_bytes():
+                raise RuntimeError(f'PFF tile index {i} is not {tile.name}')
+    viewer = (world_output/'zoomify-viewer.min.js').read_text(encoding='utf-8')
+    if ('for(let i=levels.length-1;i>=0;i--)' not in viewer or
+        'levels[li].pffFirst+y*levels[li].cols+x' not in viewer or
+        'l.first+y*l.cols+x' not in viewer):
+        raise RuntimeError('Viewer PFF lookup does not match finest-to-coarsest packed tiles')
     artifacts={}
     for dim in dims:
         folder={'overworld':'Overworld','nether':'Nether','end':'End'}[dim]
-        paths={kind:root/'Maps'/'atest'/folder/f'atest {suffix}.png' for kind,suffix in
-            [('world_map','World Map'),('depth','Depth'),('contour','Contour'),('color_contours','Color Contours')]}
+        map_dir=root/'Maps'/'atest'/folder
+        if (map_dir/'atest World Map.png').exists():
+            raise RuntimeError('Legacy full-world map PNG must not be generated: Zoomify only')
+        paths={kind:map_dir/f'atest {suffix}.png' for kind,suffix in
+            [('zoomify_thumbnail','Thumbnail'),('depth','Depth'),('contour','Contour'),('color_contours','Color Contours')]}
         artifacts[dim]={kind:check_png(path) for kind,path in paths.items()}
     after={str(path.relative_to(world)):sha(path) for path in world.rglob('*') if path.is_file()}
     if before!=after:raise RuntimeError('Java source world was modified by conversion')
     result={'status':'PASS','world':'atest','dimensions':dims,'players':len(players),
-            'mcworld_sha256':sha(output),'thumbnail':str(thumbnail),'map_sizes':artifacts}
+            'mcworld_sha256':sha(output),'thumbnail':str(thumbnail),
+            'pff':str(world_output/'atest.pff'),'viewer':str(world_output/'atest.htm'),
+            'map_sizes':artifacts}
     (root/'TestResult.json').write_text(json.dumps(result,indent=2)+'\n')
     print('[ACCEPT] REAL CONVERSION PASS',flush=True)
     return 0

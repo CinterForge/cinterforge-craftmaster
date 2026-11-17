@@ -1,0 +1,216 @@
+"""Offline publication acceptance: actual small PFF, Bedrock zip and viewer assets.
+No synthetic success path in the converter; this exercises only the publisher.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from lifecycle import driver
+from lifecycle.world_artifacts import VIEWER, inspect_pff, validated_worlds, viewer_html
+
+# Valid tiny PNG, used only for offline publisher/format tests.
+PNG = bytes.fromhex('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000b49444154789c636000020000050001a5f645400000000049454e44ae426082')
+
+
+def make_world(root: Path, name='Candlewood') -> Path:
+    directory = root / name
+    directory.mkdir(parents=True)
+    (directory / (name + '.png')).write_bytes(PNG)
+    with ZipFile(directory / (name + '.mcworld'), 'w') as z:
+        z.writestr('level.dat', b'level')
+        z.writestr('db/CURRENT', b'MANIFEST-000001\n')
+        z.writestr('db/MANIFEST-000001', b'fixture')
+    # Header matches the C++ PFF writer: one base tile and one 64-bit end offset.
+    header = bytearray(1064)
+    for offset, value in ((4, 106), (108, 512), (116, 4), (124, 1), (1052, 1), (1056, 1)):
+        struct.pack_into('>I', header, offset, value)
+    with (directory / (name + '.pff')).open('wb') as f:
+        f.write(header)
+        f.write(struct.pack('>Q', 1064 + 8 + len(PNG)))
+        f.write(PNG)
+    (directory / (name + '.htm')).write_text(viewer_html(name), encoding='utf-8')
+    (directory / VIEWER).write_bytes((Path(driver.REPO) / 'data' / VIEWER).read_bytes())
+    return directory
+
+
+class WorldArtifactsTest(unittest.TestCase):
+    def test_validate_complete_world_and_pff_index(self):
+        with tempfile.TemporaryDirectory() as temp:
+            world = make_world(Path(temp))
+            output = validated_worlds(Path(temp))
+            self.assertEqual(set(output), {'Candlewood'})
+            self.assertEqual(output['Candlewood']['map'], {'width': 1, 'height': 1, 'tiles': 1})
+            self.assertEqual(inspect_pff(world / 'Candlewood.pff')['tiles'], 1)
+
+    def test_reject_corrupt_pff_and_missing_viewer(self):
+        with tempfile.TemporaryDirectory() as temp:
+            world = make_world(Path(temp))
+            (world / VIEWER).unlink()
+            with self.assertRaises(RuntimeError):
+                validated_worlds(Path(temp))
+            (world / VIEWER).write_bytes((driver.REPO / 'data' / VIEWER).read_bytes())
+            with (world / 'Candlewood.pff').open('ab') as stream:
+                stream.write(b'junk')
+            with self.assertRaises(ValueError):
+                validated_worlds(Path(temp))
+
+    def test_ignore_finder_metadata_without_publishing_it(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            world = make_world(root)
+            (root / '.DS_Store').write_bytes(b'Finder metadata')
+            (world / '.DS_Store').write_bytes(b'Finder metadata')
+            (world / '._Candlewood.pff').write_bytes(b'AppleDouble metadata')
+            result = validated_worlds(root)
+            self.assertEqual(list(result), ['Candlewood'])
+            self.assertEqual(set(result['Candlewood']['files']),
+                             {'Candlewood.mcworld', 'Candlewood.pff',
+                              'Candlewood.png', 'Candlewood.htm', VIEWER})
+
+    def test_reject_unexpected_world_files_and_metadata_symlinks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            world = make_world(root)
+            (world / 'unexpected.bin').write_bytes(b'not a deliverable')
+            with self.assertRaises(RuntimeError):
+                validated_worlds(root)
+            (world / 'unexpected.bin').unlink()
+            (root / '.DS_Store').symlink_to(world / 'Candlewood.png')
+            with self.assertRaises(RuntimeError):
+                validated_worlds(root)
+
+    def test_scoped_acceptance_ignores_unrelated_incomplete_world(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            make_world(root, 'atest')
+            partial = root / 'Candlewood'
+            partial.mkdir()
+            (partial / 'Candlewood.png').write_bytes(PNG)
+            self.assertEqual(set(validated_worlds(root, only='atest')), {'atest'})
+            with self.assertRaisesRegex(RuntimeError, 'Candlewood'):
+                validated_worlds(root)
+            with self.assertRaisesRegex(RuntimeError, 'Candlewood'):
+                validated_worlds(root, only='Candlewood')
+            with self.assertRaisesRegex(RuntimeError, 'No completed worlds'):
+                validated_worlds(root, only='missing')
+            # Scoped acceptance is still strict about the selected world.
+            (root / 'atest' / VIEWER).unlink()
+            with self.assertRaisesRegex(RuntimeError, 'atest'):
+                validated_worlds(root, only='atest')
+
+    def test_old_flat_worlds_are_never_published(self):
+        with tempfile.TemporaryDirectory() as temp:
+            make_world(Path(temp))
+            (Path(temp) / 'Candlewood.mcworld').write_bytes(b'old')
+            self.assertEqual(list(validated_worlds(Path(temp))), ['Candlewood'])
+
+    def test_publish_uploads_binary_and_all_world_assets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            worlds_root = root / 'CraftMaster/Worlds'
+            make_world(worlds_root)
+            dist = root / 'CinterForgeCraftMaster/Distribution'
+            dist.mkdir(parents=True)
+            build_file = dist / 'CinterForgeCraftMaster-mac.zip'
+            build_file.write_bytes(b'fake-package-only-for-transport-test')
+            details = {'filename': build_file.name, 'platform': 'mac', 'version': driver.VERSION,
+                       'bytes': build_file.stat().st_size, 'sha256': driver.sha(build_file)}
+            remote: dict[str, bytes] = {}
+
+            def put(_cfg, key, source):
+                remote[key] = source.read_bytes()
+
+            def get(_cfg, key, path, expected_size=None):
+                path.write_bytes(remote[key])
+                if expected_size is not None:
+                    assert path.stat().st_size == expected_size
+
+            def request(_cfg, method, *, key):
+                return 200, {}, remote[key]
+
+            with (patch.object(driver, 'BUILDS', root), patch.object(driver, 'ROOT', root / 'CinterForgeCraftMaster'),
+                  patch.object(driver, 'package', return_value=details),
+                  patch('lifecycle.r2_transport._load_config', return_value={}),
+                  patch('lifecycle.r2_transport._list_remote', return_value=[]),
+                  patch('lifecycle.r2_transport._put_file', side_effect=put),
+                  patch('lifecycle.r2_transport._get_file', side_effect=get),
+                  patch('lifecycle.r2_transport._request', side_effect=request)):
+                driver.publish('internal', targets=('mac',))
+            expected_worlds = {'Candlewood' + suffix for suffix in ('.mcworld', '.pff', '.png', '.htm')}
+            expected_worlds.add(VIEWER)
+            prefix = 'CinterForgeCraftMaster/Worlds/Candlewood/'
+            self.assertEqual({k.removeprefix(prefix) for k in remote if k.startswith(prefix)}, expected_worlds)
+            self.assertFalse(any('/Maps/' in k for k in remote))
+            self.assertIn('CinterForgeCraftMaster/Distribution/CinterForgeCraftMaster-mac.zip', remote)
+            manifest = json.loads(remote['CinterForgeCraftMaster/Distribution/manifest.json'])
+            self.assertEqual(set(manifest['worlds']), {'Candlewood'})
+            self.assertEqual(set(manifest['artifacts']), {'mac'})
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+class LocalPreviewRangeTest(unittest.TestCase):
+    def test_live_zfy_preview_routes_and_cache_headers(self):
+        import http.client
+        import threading
+        from functools import partial
+        from http.server import ThreadingHTTPServer
+        from data.preview import RangeHandler
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            zoomify = folder / 'Candlewood Zoomify' / 'TileGroup0'
+            zoomify.mkdir(parents=True)
+            (zoomify / '0-0-0.png').write_bytes(PNG)
+            (zoomify.parent / 'ImageProperties.xml').write_text(
+                '<IMAGE_PROPERTIES WIDTH="512" HEIGHT="512" NUMTILES="1" TILESIZE="512" />')
+            (folder / 'Live Map.htm').write_text('<canvas data-zfy="Candlewood%20Zoomify"></canvas>')
+            (folder / 'LiveMap.status').write_text('rendering\n')
+            handler = partial(RangeHandler, directory=str(folder))
+            with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=5)
+                    for path, expected in (
+                            ('/Live%20Map.htm', b'data-zfy'),
+                            ('/LiveMap.status?v=7', b'rendering'),
+                            ('/Candlewood%20Zoomify/TileGroup0/0-0-0.png?v=1', PNG)):
+                        conn.request('GET', path)
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, 200, path)
+                        self.assertEqual(response.getheader('Cache-Control'), 'no-store')
+                        self.assertIn(expected, response.read())
+                    conn.close()
+                finally:
+                    server.shutdown()
+                    thread.join(timeout=5)
+
+    def test_range_handler_serves_only_requested_slice(self):
+        import http.client
+        import threading
+        from functools import partial
+        from http.server import ThreadingHTTPServer
+        from data.preview import RangeHandler
+        with tempfile.TemporaryDirectory() as temp:
+            world = make_world(Path(temp))
+            handler = partial(RangeHandler, directory=str(world))
+            with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=5)
+                    conn.request('GET', '/Candlewood.pff', headers={'Range': 'bytes=1052-1059'})
+                    result = conn.getresponse()
+                    self.assertEqual(result.status, 206)
+                    self.assertEqual(result.read(), struct.pack('>II', 1, 1))
+                    conn.close()
+                finally:
+                    server.shutdown()
+                    thread.join(timeout=5)

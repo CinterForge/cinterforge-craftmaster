@@ -136,6 +136,10 @@ public:
                              int64_t seed = 0);
 
     bool ExportRenderableChunk(MCChunk* chunk, MCDimension dim);
+    // Remove only converter-owned chunk keys within one Java region.
+    // Used on a single archive-derived working database before reinsertion.
+    bool RemoveExportedRegion(int regionX, int regionZ, MCDimension dim,
+                              size_t& deletedRecords);
     bool JavaPaletteEntryIsLit(const MCPaletteEntry& srcEntry) const;
     void PackNibbleLightArray(const std::vector<uint8_t>& lightValues,
                               std::string& outPacked) const;

@@ -1,0 +1,28 @@
+Testing Tools
+
+This folder includes simple tools to support setting up a test server on a local machine, and to enable productive testing when encountering difficulties with image viewing, ZIF creation or viewing, or annotation posting.
+
+LocalHost
+
+Localhost is a local test server that simulates access to content over the internet.  It uses a computer's internal IP (Internet Protocol) address along with a test server to allow viewing of web content in a web browser - all without leaving the local machine. The document 'Setting Up Local Host' discusses the advantages of local testing and provides a description of alternatives and the setup steps they require.
+
+
+Viewing test
+
+This folder contains a test case that can help rule out simple - but difficult to spot - errors when facing challenges adding a Zoomify display to a web site. The simplest possible collection of files necessary for display of a Zoomify Image are provide in a single folder that can be copied to a web server for test. Do not reorganize or rename any of the included files or folders. If this example works, your other image displays are likely failing due to typos or path errors. If this example fails, there is a deeper issue with the web server or the upload process (automatic/hidden file renaming, file corruption).
+
+
+XML Post Test
+
+The XML Post Test folder contains one test web page that allows entry of a 'save handler path' along with a text value to save (post) to a web server with the help of that save handler.  This test page uses the simplest posting approach that also mirrors the steps necessary to save Zoomify annotations.  If this example works, the Zoomify Viewer may have a problem we need to debug.  If this example fails, there is a deeper issue with the web server configuration (paths, access privledges, directory issues) or the network.  The status messages and errors that this page displays can help identify problems.
+
+
+ZIF Check
+
+This utility enables direct access to the complete offset and bytecount values for any tier of tiles in a ZIF file to allow verification of values obtained by the Zoomify Viewer during debugging, should viewing difficulties be encountered.
+
+
+ZIF Test
+
+This test tool compliments the ZIF Check utility above by applying a concise set of JavaScript functions to access to the offset and bytecount data of specific tiles, along with a display of any specified tile. This test page uses the simplest data loading approach that also mirrors the steps applied by the Zoomify Image Viewer and can help isolate problems when  viewing a particular ZIF file.
+

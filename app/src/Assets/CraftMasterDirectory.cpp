@@ -468,8 +468,8 @@ std::string MCMakeBedrockExportMCWorldPath(const std::string &javaWorldFolderNam
 {
     std::string craftRoot;
     GetCraftMasterDataPath(craftRoot);
-    return MCJoinPath(MCJoinPath(craftRoot, "Worlds"),
-                      MCWorldExportBaseName(javaWorldFolderName) + ".mcworld");
+    const std::string name = MCWorldExportBaseName(javaWorldFolderName);
+    return MCJoinPath(MCJoinPath(MCJoinPath(craftRoot, "Worlds"), name), name + ".mcworld");
 }
 
 void OpenFinderWindow(std::string path)

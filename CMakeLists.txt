@@ -85,4 +85,6 @@ if(NOT MSVC)
   endif()
 endif()
 install(TARGETS CinterForgeCraftMaster RUNTIME DESTINATION bin)
-install(FILES data/Resources.json data/Contours.json data/MCTemplate.mcworld DESTINATION data)
+install(FILES data/Resources.json data/Contours.json data/MCTemplate.mcworld
+              data/world-template.htm data/zoomify-viewer.min.js
+              data/preview.py DESTINATION data)

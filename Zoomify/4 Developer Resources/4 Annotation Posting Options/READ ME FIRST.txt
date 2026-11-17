@@ -1,0 +1,62 @@
+Annotation - Posting Examples
+
+This folder includes 3rd party examples of scripts used to save edited XML data when requested by the Zoomify Annotation Viewer.  Saving edits, or 'posting' requires overwriting the existing annotations.xml file with new data.  This is accomplished with a script page on the web server. 
+
+Standard web security prevents clients from writing to a server. Instead, clients provide data to a file on the server which has been set up to receive that data and act on it. 
+
+Included examples are written in ASP, JSP, PERL, and PHP.  None of these examples involve more than a small number of lines of script.  Users of Python, and other scripting languages will find these examples useful as well as they are quite simple and can easily be ported to your preferred scripting language.
+
+Each posting alernative requires that the relevant scripting environment be supported on the web server. See the documentation for your scripting choice for details.  
+
+Each posting alternative also requires the appropriate access privledges are set for the folders and files to be accessed.  'Permissions' may include read, write, execute, or delete and they can be set for a file or directory - with different results. 
+
+ - Read: grants permission read a file, or, if set for a directory, grants permission to read the names of files in the directory. The Read permission is necessary for the annotations.xml file to be opened and displayed by the Viewer.
+ 
+ - Write: grants permission to modify a file, or, if set for a directory, to create, delete, and rename contained files. The Write permission is necessary for the annotations.xml file to be updated (overwritten) with edits.
+ 
+ - Execute: grants permission to run a file, or if set for a directory, to access information about files if filenames are specified. The execute permission is necessary for a posting script to run.
+  
+
+Tip: when attempting a first post in a new context, it can be helpful to set broad rights on the files and folders involved. Once the posting is working, privledges can be reset to a more limited level. This approach presents a security risk should privledges not be reset and is therefore best used in a test directory that will be deleted once the setup has been tested and the necessary steps documented for use in a production context.
+
+
+Please note: while the ASP example was created by Zoomify, the other included examples were created by customers or partners of Zoomify and Zoomify has not reviewed or tested them.  If you encounter any difficulties or have any suggestions we are happy to receive your input. It is our goal to refine these examples and increase their number over time, to provide the greatest flexibility and benefit to our customers.
+
+
+:::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+	
+ASP Setup Information
+
+Specific steps vary by Window version and context.  The following steps cover the key aspects of ASP setup:
+
+
+1. Click Start.
+2. Click Control Panel.
+3. In Control Panel, click Programs and Features.
+4. Click Turn Windows Features on or off.
+5. Expand Internet Information Services.
+6. Expand World Wide Web Services.
+7. Expand Application Development Features.
+8. Select ASP, and then click OK.
+
+
+Create a test text file with the following contents and save it with the name 'test.asp':
+
+<!DOCTYPE html>
+<html>
+<body>
+<%
+response.write("Hello World!")
+%>
+</body>
+</html> 
+
+Test in a brower by typing the following into the address bar:
+
+http://www.myDomain.com/whateverFolder/test.asp
+
+Or, if using localhost:
+
+http://localhost/whateverFolder/test.asp
+

@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html xml:lang="EN" xmlns="http://www.w3.org/1999/xhtml" lang="en">
+
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+
+		<script type="text/javascript" src="ZoomifyImageViewerPro-min.js"></script>
+		<style type="text/css"> #myContainer { width:900px; height:500px; margin:auto; border:1px; border-style:solid; border-color:#696969;} </style>
+		<script type="text/javascript"> Z.showImage("myContainer", "Images/ZoomifyImageExample3", "zMeasureVisible=1"); </script>
+
+	</head>
+	<body>
+
+		<div style="text-align:center; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">MEASURING EXAMPLE</div>
+
+		<br>
+		<div id="myContainer"></div>
+		<br>
+
+		<div style="text-align:justify; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">
+			Click the button Toggle Measuring to begin measuring. A first click in the image causes an elastic measuring
+			line to be displayed from the click-point to the current mouse position.  A caption displays the length of the line.
+			A second click causes the cummulative length to be displayed. Click as many times as desired to create additional line segments.  Click the starting point to close the polygon
+		 	and display its area.  Measuring is enabled in the Zoomify Image Viewer using the HTML parameter
+		 	zMeasureVisible=1. Additional parameters allow selection of units for the displayed measurements (by default, measurements are in image pixels).
+		 	See the Zoomify Parameter List in the Documentation folder for details. NOTE: in this simple example measurements are not saved - starting a new measurement
+		 	will erase any prior measurement. To create many measurements and have them persist in the view and be able to save them (on your own web server) see the
+		 	examples '53-Editing-MarkupMode.htm' or '54-Editing-AnnotationMode.htm'.
+		</div>
+		<br>
+
+	</body>
+	</html>
+
+

@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html xml:lang="EN" xmlns="http://www.w3.org/1999/xhtml" lang="en">
+
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+
+		<script type="text/javascript" src="ZoomifyImageViewerPro-min.js"></script>
+		<style type="text/css"> #myContainer { width:900px; height:450px; margin:auto; border:1px; border-style:solid; border-color:#696969;} </style>
+		<script type="text/javascript"> Z.showImage("myContainer", "Images/ZoomifyImageExample2"); </script>
+
+	</head>
+
+	<body>
+
+		<div style="text-align:center; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">SET VIEW EXAMPLE</div>
+
+		<br>
+		<div id="myContainer"></div>
+		<br>
+
+		<div style="text-align:center; padding:10px;">
+			<form name="myForm" id="myForm">
+				<input type="button" name="harbor" id="harbor" value="Harbor" onMouseDown="Z.Viewport.zoomAndPanToView(null, null, 50)" onTouchStart="Z.Viewport.zoomAndPanToView(null, null, 50)" />
+				<input type="button" name="theater" id="theater" value="Theater" onMouseDown="Z.Viewport.zoomAndPanToView(1950, 1100, 100)" onTouchStart="Z.Viewport.zoomAndPanToView(1950, 1100, 100)" />
+				<input type="button" name="overview" id="overview" value="Overview" onMouseDown="Z.Viewport.reset()" onTouchStart="Z.Viewport.reset()"/>
+			</form>
+		</div>
+
+		<div style="text-align:justify; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">
+			The coordinates of the current view can easily be set using the Zoomify Image Viewer API functions
+       		zoomAndPanToView, setView, reset, and more.  See the Zoomify Function List in the Developer Resources folder for details.
+       	</div>
+       	<br>
+
+	</body>
+
+</html>

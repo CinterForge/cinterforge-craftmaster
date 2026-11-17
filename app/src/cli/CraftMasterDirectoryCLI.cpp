@@ -92,7 +92,7 @@ std::string MCGetCraftMasterMergedResourcesOutputRoot(){return (outputRoot()/"Re
 std::string MCMakeBedrockExportWorldPath(const std::string& mapPath,const std::string& world,MCDimension){
  return (fs::path(mapPath).parent_path()/(world+" Bedrock Export Overworld")).string();
 }
-std::string MCMakeBedrockExportMCWorldPath(const std::string& name){return (outputRoot()/"Worlds"/(MCWorldExportBaseName(name)+".mcworld")).string();}
+std::string MCMakeBedrockExportMCWorldPath(const std::string& name){const std::string shortName=MCWorldExportBaseName(name);return (outputRoot()/"Worlds"/shortName/(shortName+".mcworld")).string();}
 bool MCFindBedrockWorldRoot(const std::string& search,std::string& out){
  out.clear();std::error_code ec;
  if(fs::is_regular_file(fs::path(search)/"level.dat")&&fs::is_regular_file(fs::path(search)/"levelname.txt")){out=search;return true;}

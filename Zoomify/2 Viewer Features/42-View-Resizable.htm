@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html xml:lang="EN" xmlns="http://www.w3.org/1999/xhtml" lang="en">
+
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+
+		<script type="text/javascript" src="ZoomifyImageViewerPro-min.js"></script>
+		<style type="text/css"> #myContainer { width:900px; height:500px; margin:auto; border:1px; border-style:solid; border-color:#696969;} </style>
+		<script type="text/javascript"> Z.showImage("myContainer", "Images/ZoomifyImageExample", "zFullPageVisible=0"); </script>
+
+        <script type="text/javascript" src="Assets/ViewResizable/sizeViewerToPage.js"></script>
+
+		<script language="javascript">
+		window.onload = function(e){
+			resizeTest();
+		}
+		</script>
+	</head>
+
+    <body onresize="resizeTest()" leftmargin="0" topmargin="0" bgcolor="#ffffff" marginheight="0" marginwidth="0">
+
+		<div style="text-align:center; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">VIEW RESIZABLE EXAMPLE</div>
+
+		<br>
+		<div id="myContainer"></div>
+		<br>
+
+		<div style="text-align:justify; width:600px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">
+			Resize this web page and the Zoomify Image Viewer will auto-resize to match. This example uses
+			a small JavaScript file that can be found in the folder Assets / ViewResizable.
+       	</div>
+       	<br>
+
+	</body>
+
+</html>
+
+
+
+

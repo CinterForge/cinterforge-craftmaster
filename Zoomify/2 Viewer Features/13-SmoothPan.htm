@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html xml:lang="EN" xmlns="http://www.w3.org/1999/xhtml" lang="en">
+
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+
+		<script type="text/javascript" src="ZoomifyImageViewerPro-min.js"></script>
+		<style type="text/css"> #myContainer { width:900px; height:450px; margin:auto; border:1px; border-style:solid; border-color:#696969;} </style>
+		<script type="text/javascript"> Z.showImage("myContainer", "Images/ZoomifyImageExample", "zInitialX=1120&zInitialY=1400&zInitialZoom=100"); </script>
+
+	</head>
+
+	<body>
+
+		<div style="text-align:center; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">SMOOTH PAN EXAMPLE</div>
+
+		<br>
+		<div id="myContainer"></div>
+		<br>
+
+		<div style="text-align:center; padding:10px;">
+			<form name="myForm" id="myForm">
+				<input type="button" name="direct" id="direct" value="Direct" onMouseDown="Z.Viewport.setSmoothPanEasing(1)" onTouchStart="Z.Viewport.setSmoothPanEasing(1)" />
+				<input type="button" name="fluid" id="fluid" value="Fluid-Default" onMouseDown="Z.Viewport.setSmoothPanEasing(2)" onTouchStart="Z.Viewport.setSmoothPanEasing(2)" />
+				<input type="button" name="gentle" id="gentle" value="Gentle" onMouseDown="Z.Viewport.setSmoothPanEasing(3)" onTouchStart="Z.Viewport.setSmoothPanEasing(3)" />
+				<input type="button" name="relaxed" id="relaxed" value="Relaxed" onMouseDown="Z.Viewport.setSmoothPanEasing(4)" onTouchStart="Z.Viewport.setSmoothPanEasing(4)" />
+				<input type="button" name="loose" id="loose" value="Loose" onMouseDown="Z.Viewport.setSmoothPanEasing(5)" onTouchStart="Z.Viewport.setSmoothPanEasing(5)"/>
+			</form>
+		</div>
+
+		<div style="text-align:justify; width:900px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">
+			To test the smooth pan feature simply click-drag left and right without releasing the mouse. The feature 'eases' the otherwise abrupt change of direction.
+			Toggle the effect off or back on by alt-clicking the Pan Left button.<br><br>
+  In addition, because different site designers prefer different levels of easing,
+  the smooth pan feature can be adjusted using the HTML parameter zSmoothPanEasing
+  ('1'=direct/off, '2'=fluid (default), '3'=gentle, '4'=relaxed, '5'=loose). A
+  related feature, drag-glide, allows for rapid navigation by releasing the mouse
+  while it is still in motion. This feature can also be controlled by HTML parameter:
+  zSmoothPanGlide (similar values to zSmoothPanEasing). The smooth pan feature
+  as a whole can be set on or off with the HTML parameter zSmoothPan (0=off, 1=on
+  default). See the Zoomify Parameter List in the Developer Resources folder for
+  details.<br>
+  <br>
+  Web developers can use the Zoomify Image Viewer JavaScript functions setSmoothPan
+  (on/off), toggleSmoothPan, setSmoothPanEasing, or setSmoothPanGlide to control
+  the effect. See the Zoomify Function List in the Developer Resources folder
+  for details. </div>
+       	<br>
+
+	</body>
+
+</html>

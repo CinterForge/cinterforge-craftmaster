@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html xml:lang="EN" xmlns="http://www.w3.org/1999/xhtml" lang="en">
+
+<head>
+	<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+
+		<script>
+			var xmlHttpRequestSupport;
+			var dispResponses;
+
+			window.onload = function() {
+				dispResponses = document.getElementById('displayResponses');
+				dispResponses.value = '';
+			};
+
+
+			function postBegin () {
+				dispResponses.value = 'Beginning post: ' + '\n\n';
+
+				// Detect network request support
+				if (window.ActiveXObject) {
+					dispResponses.value += 'Detecting network request support: ' + '\n\n';
+					var arrActiveX = ['Msxml2.XMLHTTP.6.0', 'Msxml2.XMLHTTP.3.0', 'Microsoft.XMLHTTP'];
+					for (var i = 0, j = arrActiveX.length; i < j; i++) {
+						try {
+							netReq = new ActiveXObject(arrActiveX[i]);
+							xmlHttpRequestSupport = arrActiveX[i];
+							break;
+						} catch (e) {
+							continue;
+						}
+					}
+				} else if (window.XMLHttpRequest) {
+					netReq = new XMLHttpRequest();
+					xmlHttpRequestSupport =  'XMLHttpRequest';
+				}
+
+				var pPath = document.getElementById('postPath');
+				var dToPost = document.getElementById('dataToPost');
+				if (typeof pPath !== 'undefined' && pPath !== null && pPath.value != '' && typeof dToPost !== 'undefined' && dToPost !== null && dToPost.value != '') {
+					var testXML = xmlConvertTextToDoc('<DATA><TESTDATA TESTVALUE="' + dToPost.value + '" /></DATA>');
+					dispResponses.value += 'Attempting to save XML: ' + xmlConvertDocToText(testXML) + '\n\n';
+					postXML(pPath.value, testXML);
+				} else {
+					dispResponses.value += 'Please enter a save handler path' + '\n\n';
+				}
+			}
+
+			function postXML (xmlPath, data) {
+				dispResponses.value += 'Making network request' + '\n\n';
+				makeNetRequest(xmlPath, receiveResponse, data);
+			}
+
+			function makeNetRequest (url, callback, data) {
+				var netRequest = createXMLHttpRequest();
+				if (!netRequest) {
+					dispResponses.value += 'Browser does not support XMLHttpRequest'+ '\n\n';
+				} else {
+					var isAsync = (typeof callback === 'function');
+					if (isAsync) {
+						var actual = callback;
+						var callback = function () { window.setTimeout(createCallback(null, actual, netRequest), 1); };
+						netRequest.onreadystatechange = function () {
+							if (netRequest.readyState == 4) {
+								netRequest.onreadystatechange = new Function ();
+								callback();
+							}
+						};
+					}
+
+					try {
+						dispResponses.value += 'Sending network request - url: ' + url + '  data: ' + xmlConvertDocToText(data) + '\n\n';
+						netRequest.open('POST', url, true);
+						netRequest.setRequestHeader('Content-Type', 'application/xml');
+						netRequest.send(data);
+
+					} catch (e) {
+						netRequestErrorHandler(e);
+						netRequest.onreadystatechange = netRequest = null;
+					}
+				}
+			}
+
+			function createXMLHttpRequest () {
+				dispResponses.value += 'Creating XMLHTTPRequest object' + '\n\n';
+				var netReq = null;
+				switch (xmlHttpRequestSupport) {
+					case 'XMLHttpRequest' :
+						netReq = new XMLHttpRequest();
+						break;
+					case 'Msxml2.XMLHTTP.6.0' :
+						netReq = new ActiveXObject('Msxml2.XMLHTTP.6.0');
+						break;
+					case 'Msxml2.XMLHTTP.3.0' :
+						netReq = new ActiveXObject('Msxml2.XMLHTTP.3.0');
+						break;
+					case 'Microsoft.XMLHTTP' :
+						netReq = new ActiveXObject('Microsoft.XMLHTTP');
+						break;
+				}
+				return netReq;
+			}
+
+			function netRequestErrorHandler (e) {
+					dispResponses.value += 'Error making network request: ' + e + '\n\n';
+			}
+
+			function receiveResponse (xhr) {
+				dispResponses.value += 'Receiving response'+ '\n\n';
+				if (!xhr || xhr.status !== 200 && xhr.status !== 0 && xhr.status !== 206) {
+					dispResponses.value += 'Error: ' + xhr.status + '\n\n';
+				} else {
+					var doc = null;
+					if (xhr.responseXML && xhr.responseXML.documentElement) {
+						dispResponses.value += 'Receiving xml doc';
+					} else if (xhr.responseText) {
+						dispResponses.value += 'Annotation save successful: ' + xhr.responseText + '\n\n';
+					}
+				}
+			}
+
+			function xmlConvertTextToDoc (xmlText) {
+				var xmlDoc = null;
+				if (window.ActiveXObject) {
+					try {
+						xmlDoc = new ActiveXObject('Microsoft.XMLDOM');
+						xmlDoc.async = false;
+						dispResponses.value += 'Converting XML doc to text (ActiveXObject):' + '\n\n';
+						xmlDoc.loadXML(xmlText);
+					} catch (e) {
+						dispResponses.value += 'Error converting XML text to doc in ActiveXObject' + e.message + '\n\n';
+					}
+				} else if (window.DOMParser) {
+					try {
+						var parser = new DOMParser();
+						dispResponses.value += 'Converting XML text to doc (DOMParser):' + '\n\n';
+						xmlDoc = parser.parseFromString(xmlText, 'text/xml');
+					} catch (e) {
+						dispResponses.value += 'Error converting XML text to doc in DOM parser' + e.message + '\n\n';
+					}
+				} else {
+					dispResponses.value += 'Error XML DOM unsupported' + '\n\n';
+				}
+				return xmlDoc;
+			}
+
+			function xmlConvertDocToText (xmlDoc) {
+				var xmlText = null;
+				if (window.ActiveXObject) {
+					try {
+						dispResponses.value += 'Converting XML doc to text (ActiveXObject):' + '\n\n';
+						xmlText = xmlDoc.xml;
+					} catch (e) {
+						dispResponses.value += 'Error converting XML doc to text in DOM parser' + e.message + '\n\n';
+					}
+				} else if (window.DOMParser) {
+					try {
+						dispResponses.value += 'Converting XML doc to text (DOMParser):' + '\n\n';
+						xmlText = (new XMLSerializer()).serializeToString(xmlDoc);
+					} catch (e) {
+						dispResponses.value += 'Error converting XML doc to text in ActiveXObject' + e.message + '\n\n';
+					}
+				} else {
+					dispResponses.value += 'Error converting XML text to doc in DOM parser' + e.message + '\n\n';
+				}
+				return xmlText;
+			}
+
+			function createCallback (object, method) {
+				var initialArgs = [];
+				for (var i = 2, j = arguments.length; i < j; i++) {
+					initialArgs[initialArgs.length] = arguments[i];
+				}
+				return function () {
+					var args = initialArgs.concat([]);
+					for (var i = 0, j = arguments.length; i < j; i++) {
+						args[args.length] = arguments[i];
+					}
+					return method.apply(object, args);
+				};
+			}
+
+		</script>
+
+	</head>
+
+	<body>
+
+		<div style="text-align:center; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">XML POSTING TEST</div>
+
+		<div style="text-align:center; padding:10px;">
+			<form name="myForm" id="myForm">
+				<label><font size="2" face="Arial, Helvetica, sans-serif">Enter save handler path and value to post:&nbsp;</font></label>
+				<input name="postPath" type="text" id="postPath" value="upload.asp" size="40">&nbsp;
+				<input name="dataToPost" type="text" id="dataToPost" value="This is my test data" size="40">&nbsp;
+				<input type="button" name="postBeginButton" id="postBeginButton" value="Post" onClick="postBegin()" />
+				<br><br>
+				<label><font size="2" face="Arial, Helvetica, sans-serif">Server Responses:&nbsp;</font></label>
+				<textarea name="displayResponses" id="displayResponses" cols="78" rows="20" style="resize: none;" data-role="none"></textarea>
+				</form>
+		</div>
+	</body>
+</html>

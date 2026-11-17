@@ -1,0 +1,29 @@
+Zoomify Image Viewer Source
+
+This folder contains the Zoomify Image Viewer JavaScript source file in full editable form. 
+
+The Zoomify Image Viewer is available in three separate editions: Express, Pro, and Enterprise. The former editions offer smaller, faster downloads and simpler code for easier customization. The latter editions support more features.  The Express and Pro editions are included in the Pro product. The Enterprise edition is added in the Enterprise product.  
+
+The Zoomify License Agreement permits source code modifications. Please see the Agreement in the Documentation folder or on the Zoomify website for complete details (www.zoomify.com/zoomifyLicenseAgreement.htm)
+
+Prior to placing any Viewer JS file on a public web site - whether modified or not - it should be 'minified' - that is, it should be 'compiled' to remove all white space, comments, unused functions (if any), and other text that is not required for browsers to run the JavaScript. Additionally - depending on the level of compression desired - compilation may shorten or replace variable and/or function names and it may even modify the code to make it as concise as possible.
+
+Minifying reduces the size of the Viewer JS file significantly - almost 60% - allowing for faster downloads.  The whitespace, comments, and long variable and function names can be helpful when editing the JavaScript but they are unnecessary when using it on a website. Minification by reputable compilers has no impact on how the Viewer functions.
+
+Zoomify uses the Google Closure Compiler to minify the Viewer JS file.  Closure can be found here: http://closure-compiler.appspot.com/home. Zoomify uses the 'Simple' setting, rather than 'Whitespace Only' or 'Advanced'.
+
+Other popular minification tools exist which produce results that vary in terms of minification speed as well as size of resulting code, and risk (possibility of breaking code logic). Note that different versions of each may produce different results and some may have size limitations for the JS file to be processed:
+
+	JSMin from Douglas Crockford: http://www.crockford.com/javascript/jsmin.html
+	YUI Compressor from Yahoo: http://developer.yahoo.com/yui/compressor/
+	Packer from Dean Edwards: http://dean.edwards.name/packer/
+	Obfuscator by cutesoft.net: http://javascriptobfuscator.com/
+	UglifyJS from Marijn Haverbeke: http://www.marijnhaverbeke.nl/uglifyjs
+
+Minifying can also provide some small measure of protection for source code by making it less convenient to download and use without purchasing a license.  While unscrupulous web developers can work around this to convert the minified code to an editable form, they cannot do so without intentionally violating the copyright and use rights retained by Zoomify.  
+
+For this reason, please always use the minified form of the Viewer JS file on your production web sites, and if you customize the full source version in this folder to suit your own needs, please minify it prior to using it on your web site.  Your effort helps us preserve the value of the product you have purchased and thereby assists us in continued development and support of Zoomify HTML5.
+
+Please note: Zoomify also 'obfuscates' the Viewer JS file prior to minifying it.  This means that Zoomify performs batch search and replace operations on function and variable names in the JavaScript code in order to provide additional protection of the value that our customers pay for. For this reason, your minified Viewer JS file will look different than the obfuscated and minified Viewer file included in the product.
+
+

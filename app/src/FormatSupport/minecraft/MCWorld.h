@@ -155,6 +155,7 @@ public:
     void                                    GetWorkingBuffers(MCDimension dim, MCImageBuffer*& worldImage, MCImageBuffer*& depthImage, MCImageBuffer*& blockIDImage);
     
     bool                                    GenerateMapFromBlockIDBufferRect(MCDimension dim, const MCRect& pixelRect);
+    void                                    GetWorkingContourBuffers(MCDimension dim, MCImageBuffer*& contours, MCImageBuffer*& colorContours);
     bool                                    DumpCurrentWorldMapOnly(std::string filePath, MCDimension dim);
     
     MCImageBuffer                            fOverworldDepth;

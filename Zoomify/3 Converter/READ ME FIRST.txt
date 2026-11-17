@@ -1,0 +1,151 @@
+The Zoomify Converter 
+
+The Zoomify Converter enables one-step, drag-and-drop conversion of high-quality images to support zoom-and-pan viewing and on-the-fly, on-demand, downloading of image content. 
+
+Note: Converters included in Zoomify products DO NOT require Software Registration.
+
+To use the Converter, double-click the Converter and select an output type:
+
+	Zoomify Image Folders are appropriate for local viewing during site development as well as for convenient storage for sites with collections of hundreds of images tens or even hundred of megabytes in size.
+	
+	ZIF files (Zoomify Image Format) create a single file for each converted image, and are ideal for any site but are especially well suited to sites with collections of thousands of images which may be many megabyes or even many gigabytes in size. 
+	images. ZIF files are also helpful for hosted sites that may limit support for uploading folders or large numbers of files. See details in the Read Me First file in the folder 'ZIF Storage'. ZIF files are not for local viewing. 
+	
+	PFF files (Pyramidal File Format) provided single-file storage prior to support for the ZIF format.  PFF files also create a single file for each converted image, however, PFF files require special server-side setup. See details in the Read Me First file in the folder 'PFF Storage'. PFF files are not for local viewing.
+
+After selecting an output type, use the File | Open menu to select a TIF, JPEG, PNG, or BMP source image file to convert. Or, simply drag any your source image file onto the onto the clearly labeled drop zone of the converter dialog.  
+
+Conversion will begin immediately and a visual display will show conversion progress.  The Zoomify Converter can convert files many megabytes in size convert in seconds - or many gigabytes in size in minutes.
+
+The Processing Results panel of the Converter provides conversion details as well as error information, should any occur. Note that each row of the Results can be double-clicked to display additional details.
+
+When the conversion completes, locate the new ZIF file, PFF file, or Zoomify Image Folder that the converter has created.  You will find it directly next to the original source image (that is, in the same folder as the source image).
+
+Zoomify Folder Note: the newly created image folder will have the same name as the source image - without any three letter extension ('.jpg', '.tif', '.bmp').  The new folder IS your new Zoomify Image.  It is NOT necessary to view or modify the contents of the new folder. The XML file and subfolder containing numerous small JPEG image files are for the use of the Zoomify Image Viewer, not a web designer or web site manager.
+
+To publish the new Zoomify Image, simply copy the ZIF file, PFF file, or Zoomify Folder (the entire folder, not just its contents) to your web server along with the Zoomify Image Viewer JavaScript file and the Assets folder and its subfolders.  Then create a web page (html file) and copy it to the server as well. These FOUR items are all that is needed - your Zoomify Image (ZIF, PFF or Zoomify Folder), the ZoomifyImageViewer.js file, the Assets folder, and a web page HTML file.  For additional details on publishing your Zoomify Images please see the User's Guide in the Documentation folder - or for a quick intro, see the READ ME FIRST text file at the top level in the product download folder.
+
+
+No Limits!
+
+All Zoomify HTML5 version 2 products include the Zoomify Unlimited Converter - no size limits on source images!  Whether working with images tens of megabytes or hundreds of gigabytes in size, the Zoomify Unlimited Converter and Zoomify Image Viewer provide rapid, high-quality conversion and viewing.
+
+Customers working with images many gigabytes in size may encounter limits in the file formats themselves – the TIF, PNG, BMP, and JPG formats all have limits (4 gigabytes for TIF and BMP, 2,147,483,647 pixels in either dimension for PNG, and 1-4 gigapixels for JPEG depending on aspect ratio). Two alternatives exist: the Zoomify Tiled-Input Converter (use multiple source images to create one Zoomify Image, separate purchase), and the Photoshop 'Export Zoomify' feature (use files in RAW or PSB format).
+
+
+Upgrade Converters
+
+Zoomify offers several Converter upgrade options to meet specific needs (separate purchase). These products are described in detail on the Zoomify web site Converters page. 
+
+Note: Upgrade Converters DO require Software Registration using an activation key.
+
+Options include:
+
+ - The Zoomify Quad-Threaded Tiled-Input Converter improves performance by increasing support from 2 processing threads to 4. This Converter also adds support for tile input source images including tiled TIF images as well as multiple input source files using the ACI format. This enables the creation of massive Zoomify Images from image sets - exceptionally useful given the size limits of many capture devices and image formats.
+
+ - The Zoomify Command-Line Converter enables scripted conversion. Use PHP, Python, JSP, and other scripting languages to instruct the Converter to convert an image. This powerful functionality enables the integration of conversion within server-side systems and full automation of the conversion process. The Command-Line Converter is available for Windows, Macintosh, or Linux.
+
+ - The Objective Pathology Universal 64-Bit Converter delivers support for the most important microscopy formats with enhancements for maximum performance including 64-bit processing and unlimited threads.  Built by Zoomify's development partner, Objective Pathology, the Universal Converter supports formats including: tiled ACI, Aperio SVS, Bacus CWS, Mirax & 3D Histech MRXS, Motic CS, BioImagene & Ventana TIF, Hamamatsu NDPI, JPEG 2000, Leica SCN, Objective Imaging & MikroScan SWS, and Zeiss CZI. 
+
+For more information on Converter upgrades please see the Zoomify website Converters page. For detailed information on creating and publishing Zoomify Images, please see the User's Guide in the Documentation folder. 
+
+
+
+________________________________________________________
+
+Zoomify Command-Line Converter Instructions (separate purchase)
+
+
+The Zoomify Command-Line Converter enables scripted conversion - the ability to use PHP, Python, JSP, and other scripting languages to instruct the Converter to convert an image. This allows integration of conversion within server-side systems and automation of the conversion process. In addition, see the Zoomify online store for the Zoomify Batch Controller as an optional means to convert batches using the Command-Line Converter (additional separate purchase, Windows only).
+
+To call the command-line converter use this form:  
+
+	converterFilename fileToConvert  
+
+The converter supports several parameters.  Call the command-line converter without any parameters to see a list of supported parameters.
+
+Use the parameters in any order, however, always place the filename to be converted after the parameters, at the end of entire command string.  
+
+Supported parameters include:
+
+	-r		Register with activation key or substitute new activation key.
+	-o		Specify foldername or filename for output.
+	-Z		Uppercase 'Z'. Specify ZIF output rather than folder-based storage 
+			('.zif' will be auto-added to filename if not present).
+	-e		Display list of supported file extensions, separated by semicolons.
+	-qnnn	Sets JPEG quality from 20 to 100
+	-i		Check filename and returns 0 if file can be zoomified, >0 otherwise. 
+			Also prints file information.
+	-b 		Legacy parameter, not supported as there is no user interface to hide.
+	-p		Specify PFF output rather than folder-based storage 
+			('.pff' will be auto-added to filename if not present).
+	
+	
+Additional parameters to be used with caution:
+	
+	-tn 		Enable threading with n loader threads (n = 1-8)
+	-t-		Disable threading (alternative parameter: -t0).
+	-T 		Set tilesize from 128 to 2048. Must be evenly divisible by 16. 
+			Recommended sizes 256, 240, 480, and 512.
+
+
+The Zoomify Command-Line Converter also supports standard exit codes. Use ERRORLEVEL in script or batch file. 0 = success.
+
+	-1 = bad command line options.
+	1 = unrecognized file.
+	2 = bad output file/folder name.
+	3 = input file unreadable.
+	4 = cannot zoomify the input file.
+	5 = zoomify failed.
+
+
+Batch Utility
+
+In addition, see the Zoomify online store for Zoomify Batch Controller as optional means to convert batches using the Command-Line Converter (separate purchase, Windows only).
+
+Example Converter calling scripts
+
+Several 3rd party scripts for calling the Zoomify Enterprise Converter are available on the Zoomify website's Support page under the title "Command-Line Converter - Scripting Examples”. These scripts were created by Zoomify customers or partners and are provided only as examples.  Examples include scripts written in PHP, ASP, Cold Fusion, and more.
+
+Sequential conversion and completion detection
+
+Automated (scripted) conversion of images using the Zoomify Enterprise converter will be faster, less processing intensive, and more reliable, if implemented in a sequential manner. That is, each call to the converter should proceed only after the immediately prior call has completed. The alternative - passing all filenames to the converter without waiting for any to complete - risks causing the converter or the operating system itself to exceed memory, processing, internal variable, or other limitations.
+
+The Zoomify Command-line Converter proceeds through an orderly process in creating a Zoomify Image - whether folder-based storage, or single-file ZIF or PFF storage is chosen. The Converter supports standard return codes as listed above, enabling the detection of conversion completion and the initiation of a new conversion call.
+
+
+
+________________________________________________________
+
+Zoomify Quad-Thread Converter With Tiled Input (separate purchase)
+
+
+The Zoomify Tiled Input Converter enables creation of Zoomify Images from multiple source image files. These image 'tiles' can be created by capturing multiple images with a digital camera, scanning photos or drawings, or by using microscopy equipment frequently employed by digital pathologists.
+
+The requirements for making use of tiled input support are as follows:
+
+    1. This feature is supported only in our special Zoomify Quad-Thread Converter With Tiled Input.
+
+    2. This feature is supported with input tiles in formats including TIF, PNG, BMP, or JPG. For support for other formats please contact us at support@zoomify.com.
+
+    3. The multiple tile files are provided to the Converter using a text file with specific content in a specific format (as noted below) and a specific name extension ('.aci'). This text file is dropped onto the Converter drop zone or opened in the Converter Open dialog in place of any of the image files the text file references.
+
+    4. The format of the text file must be exactly as follows:
+
+	    inputTile1.tif 0 0
+	    inputTile2.tif 0 1038
+	    inputTile3.tif 0 2160
+	    etc.
+
+    The first column contains image strip filenames, the second contains y values and the third contains x values. The columns are separated by a space, not a tab, comma, or other character. The file must not contain any additional content - no extra columns, no extra lines, no notes or comments. The image filenames can include a path but use is simplified if the image files are in the same folder as the text file so that paths are not needed.
+    
+    PLEASE NOTE: THE SECOND COLUMN IS FOR Y VALUES, NOT X VALUES. THE THIRD COLUMN IS FOR THE X VALUES. THE ORDER IS THE REVERSE OF WHAT MIGHT BE EXPECTED. THIS COMPLIES WITH THE ACI FILE FORMAT STANDARD.
+
+    5. The source images' filenames must match those in the text file. They must provide a clear order for the image files. The filenames must be simple, web-friendly names - underscores and dashes are supported, but not spaces, as these are used for delimited the columns.
+
+    6. The filename's extension must be '.aci'. If the text file has a '.txt' extension the converter will ignore its contents.
+
+A text file with the above format can simply be dropped upon the Zoomify Tiled Input Converter and the named image files will be loaded sequentially to produce one Zoomify Image (Zoomify Folder, ZIF, or PFF).
+
+
+_____________________________________________________________

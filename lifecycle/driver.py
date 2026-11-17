@@ -29,7 +29,8 @@ LOGS = BUILDS / 'Logs/CinterForgeCraftMaster/Lifecycle'
 TARGETS = ('mac', 'linux', 'win')
 VERSION = '0.2.0'
 SCHEMA = 'cinterforge.craftmaster.distribution.v1'
-DATA = ('Resources.json', 'Contours.json', 'MCTemplate.mcworld')
+DATA = ('Resources.json', 'Contours.json', 'MCTemplate.mcworld',
+        'world-template.htm', 'zoomify-viewer.min.js', 'preview.py')
 # Acceptance world is deliberately fixed: never substitute the newest save.
 ACCEPTANCE_WORLD = 'Candlewood (Candlewood)'
 PREFIX = 'CinterForgeCraftMaster/Distribution'
@@ -48,6 +49,26 @@ def sha(path: Path) -> str:
         for block in iter(lambda: handle.read(4 * 1024 * 1024), b''):
             hasher.update(block)
     return hasher.hexdigest()
+
+
+def build_source_sha256() -> str:
+    """Fingerprint the native inputs, including headers copied into CMake's include tree.
+
+    This lets Stage/Test refuse a successful but older executable after source
+    edits or a failed rebuild. This is read-only and does not provision anything.
+    """
+    inputs = [REPO / 'CMakeLists.txt']
+    inputs.extend(path for path in (REPO / 'app').rglob('*')
+                  if path.suffix.lower() in ('.c', '.cc', '.cpp', '.h', '.hpp', '.mm'))
+    inputs.extend(REPO / 'data' / name for name in DATA)
+    digest = hashlib.sha256()
+    for path in sorted(inputs, key=lambda item: item.relative_to(REPO).as_posix()):
+        if not path.is_file() or path.is_symlink():
+            raise RuntimeError('Missing or invalid native build input: ' + str(path))
+        digest.update(path.relative_to(REPO).as_posix().encode('utf-8'))
+        digest.update(b'\0')
+        digest.update(bytes.fromhex(sha(path)))
+    return digest.hexdigest()
 
 
 def write_json(path: Path, data: dict) -> None:
@@ -364,11 +385,14 @@ def java_saves_root() -> Path:
 
 
 def verify_converted_world(maps_root: Path, worlds_root: Path, world_name: str,
-                           export_name: str, expected_dimensions: list[str],
-                           previous_export: tuple | None, previous_thumbnail: tuple | None) -> dict:
-    """Keep per-dimension maps and staged LevelDB in Maps/, publish deliverables
-    as Worlds/<basename>.mcworld and Worlds/<basename>.png. The same Bedrock DB
-    contains Overworld, Nether and End. Reused old outputs never count as PASS.
+                           export_name: str, expected_dimensions: list[str]) -> dict:
+    """Verify the converter's completed deliverables, including clean reuse.
+
+    The native converter validates its source fingerprints and Bedrock receipt
+    before reusing a previous archive. Acceptance must not reject that correct
+    outcome merely because the .mcworld/.png timestamps remained unchanged.
+    The dedicated incremental test verifies dirty-region replacement, deletion,
+    and that unchanged artifacts retain their bytes and modification times.
     """
     world_maps = maps_root / world_name
     dimension_dirs = {'overworld': 'Overworld', 'nether': 'Nether', 'end': 'End'}
@@ -394,8 +418,9 @@ def verify_converted_world(maps_root: Path, worlds_root: Path, world_name: str,
 
     staged_export_name = world_name + ' Bedrock Export Overworld'
     export_dir = world_maps / 'Overworld' / staged_export_name
-    export_file = worlds_root / (export_name + '.mcworld')
-    thumbnail_file = worlds_root / (export_name + '.png')
+    world_output = worlds_root / export_name
+    export_file = world_output / (export_name + '.mcworld')
+    thumbnail_file = world_output / (export_name + '.png')
     for item in (export_dir / 'level.dat', export_dir / 'levelname.txt', export_dir / 'db/CURRENT'):
         if not item.is_file() or item.stat().st_size == 0:
             raise RuntimeError('Candlewood conversion missing required Bedrock output: ' + str(item))
@@ -403,18 +428,11 @@ def verify_converted_world(maps_root: Path, worlds_root: Path, world_name: str,
         raise RuntimeError('Candlewood conversion missing Bedrock LevelDB manifest: ' + str(export_dir / 'db'))
     if not export_file.is_file() or export_file.stat().st_size == 0:
         raise RuntimeError('Candlewood conversion missing .mcworld archive: ' + str(export_file))
-    # Require evidence from THIS conversion; a historical output must not pass.
-    current_export = (export_file.stat().st_size, export_file.stat().st_mtime_ns)
-    if previous_export is not None and current_export == previous_export:
-        raise RuntimeError('Candlewood .mcworld is unchanged; conversion did not generate a new archive: ' + str(export_file))
     if not thumbnail_file.is_file() or thumbnail_file.stat().st_size < 24:
         raise RuntimeError('Candlewood conversion missing thumbnail beside .mcworld: ' + str(thumbnail_file))
     with thumbnail_file.open('rb') as stream:
         if stream.read(8) != b'\x89PNG\r\n\x1a\n':
             raise RuntimeError('Candlewood Bedrock thumbnail is not a PNG: ' + str(thumbnail_file))
-    current_thumbnail = (thumbnail_file.stat().st_size, thumbnail_file.stat().st_mtime_ns)
-    if previous_thumbnail is not None and current_thumbnail == previous_thumbnail:
-        raise RuntimeError('Candlewood Bedrock thumbnail is unchanged; no new export: ' + str(thumbnail_file))
     source_thumbnail = world_maps / 'Overworld' / (world_name + ' Thumbnail.png')
     if not source_thumbnail.is_file() or sha(source_thumbnail) != sha(thumbnail_file):
         raise RuntimeError('Candlewood .png does not match the generated Overworld thumbnail')
@@ -424,8 +442,13 @@ def verify_converted_world(maps_root: Path, worlds_root: Path, world_name: str,
         names = set(z.namelist())
         if not any(n.endswith('level.dat') for n in names) or not any(n.endswith('db/CURRENT') for n in names):
             raise RuntimeError('Candlewood .mcworld archive is missing database or level.dat')
+    from lifecycle.world_artifacts import validated_worlds
+    world_files = validated_worlds(worlds_root, only=export_name)
+    if export_name not in world_files:
+        raise RuntimeError('Completed world folder missing: ' + export_name)
     return {'bedrock_world': str(export_dir), 'mcworld': str(export_file),
-            'thumbnail': str(thumbnail_file), 'maps': artifacts}
+            'thumbnail': str(thumbnail_file), 'pff': str(world_output / (export_name + '.pff')),
+            'viewer': str(world_output / (export_name + '.htm')), 'maps': artifacts}
 
 
 def test_candlewood(target: str, binary: Path, data: Path) -> dict:
@@ -469,29 +492,67 @@ def test_candlewood(target: str, binary: Path, data: Path) -> dict:
     if fallback_name != 'FlatLand':
         raise RuntimeError('Java world without parenthesized name must keep folder name')
     say('CraftMaster map output: ' + str(maps_root / ACCEPTANCE_WORLD))
-    say('CraftMaster deliverables: ' + str(worlds_root / (export_name + '.mcworld')) +
-        ' and ' + str(worlds_root / (export_name + '.png')))
+    say('CraftMaster deliverables: ' + str(worlds_root / export_name) +
+        ' (.mcworld, .pff, .png, .htm, minified viewer)')
     say('Converting Candlewood from Java to Bedrock; input is never modified')
-    prior_archive = worlds_root / (export_name + '.mcworld')
-    prior_thumbnail = worlds_root / (export_name + '.png')
-    previous_export = ((prior_archive.stat().st_size, prior_archive.stat().st_mtime_ns)
-                       if prior_archive.is_file() else None)
-    previous_thumbnail = ((prior_thumbnail.stat().st_size, prior_thumbnail.stat().st_mtime_ns)
-                          if prior_thumbnail.is_file() else None)
+    prior_archive = worlds_root / export_name / (export_name + '.mcworld')
+    prior_thumbnail = worlds_root / export_name / (export_name + '.png')
+    prior_export_hash = sha(prior_archive) if prior_archive.is_file() else None
+    prior_thumbnail_hash = sha(prior_thumbnail) if prior_thumbnail.is_file() else None
+    prior_export_mtime = prior_archive.stat().st_mtime_ns if prior_export_hash else None
+    prior_thumbnail_mtime = prior_thumbnail.stat().st_mtime_ns if prior_thumbnail_hash else None
     run_command([str(binary), 'convert', '--world', str(candlewood),
                  '--output-root', str(craft_data), '--dimensions', 'all',
                  '--data-dir', str(data)], stage='Candlewood native conversion')
     result = verify_converted_world(maps_root, worlds_root, ACCEPTANCE_WORLD, export_name,
-                                    dimensions, previous_export, previous_thumbnail)
-    say('Candlewood conversion PASS: fresh Bedrock LevelDB/mcworld, maps for ' + ', '.join(dimensions))
+                                    dimensions)
+    # Report whether the validated output was actually updated or reused.
+    # On a clean run, unchanged hashes *and* mtimes are an incremental success.
+    retained_archive = (prior_export_hash == sha(prior_archive) and
+                        prior_export_mtime == prior_archive.stat().st_mtime_ns)
+    retained_thumbnail = (prior_thumbnail_hash == sha(prior_thumbnail) and
+                          prior_thumbnail_mtime == prior_thumbnail.stat().st_mtime_ns)
+    say('Candlewood conversion PASS: Bedrock=' + ('reused' if retained_archive else 'updated') +
+        ' thumbnail=' + ('reused' if retained_thumbnail else 'updated') +
+        '; verified maps for ' + ', '.join(dimensions))
     return {'world': str(candlewood), 'inventories': {'Worlds.json': sha(worlds_json),
             'Players.json': sha(players_json)}, **result}
 
 
+def valid_build(target: str) -> tuple[Path, dict]:
+    """Require a successful Build of the *current* source before Stage or Test."""
+    build_dir = ROOT / 'Build' / target
+    receipt_path = build_dir / 'receipt.json'
+    if not receipt_path.is_file():
+        raise RuntimeError('No successful current Build for ' + target +
+                           '; run ./Cinter build ' + target + ' before Stage/Test')
+    receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+    binary = build_dir / target_exe(target)
+    if (receipt.get('schema') != 'cinterforge.craftmaster.build.v2' or
+            receipt.get('version') != VERSION or receipt.get('platform') != target or
+            receipt.get('filename') != binary.name or
+            receipt.get('converter_linked') is not True):
+        raise RuntimeError('Stale or invalid Build receipt for ' + target +
+                           '; run ./Cinter build ' + target)
+    if receipt.get('source_sha256') != build_source_sha256():
+        raise RuntimeError('Native source/assets changed since last Build for ' + target +
+                           '; run ./Cinter build ' + target)
+    if not binary.is_file() or binary.is_symlink():
+        raise RuntimeError('Missing native Build binary: ' + str(binary))
+    verify_magic(binary, target)
+    if receipt.get('sha256') != sha(binary) or receipt.get('bytes') != binary.stat().st_size:
+        raise RuntimeError('Build binary changed after receipt: ' + str(binary))
+    return binary, receipt
+
+
 def build(target: str) -> None:
-    setup_doc = validate_setup(target)
-    source = ROOT / 'Intermediates' / target
+    # An attempted but unsuccessful Build must never authorize Stage/Test to
+    # reuse the preceding executable. Preserve old binary bytes for diagnosis.
     output = ROOT / 'Build' / target
+    (output / 'receipt.json').unlink(missing_ok=True)
+    setup_doc = validate_setup(target)
+    source_hash = build_source_sha256()
+    source = ROOT / 'Intermediates' / target
     source.mkdir(parents=True, exist_ok=True)
     args = [setup_doc['cmake'], '-S', str(REPO), '-B', str(source),
             '-DCMAKE_BUILD_TYPE=Release']
@@ -513,14 +574,17 @@ def build(target: str) -> None:
     if binary is None:
         raise RuntimeError('CMake succeeded but produced no target executable: ' + str(candidates))
     verify_magic(binary, target)
+    if build_source_sha256() != source_hash:
+        raise RuntimeError('Native source/assets changed during Build; refusing receipt')
     output.mkdir(parents=True, exist_ok=True)
     destination = output / target_exe(target)
     shutil.copy2(binary, destination)
     if target != 'win':
         destination.chmod(destination.stat().st_mode | stat.S_IXUSR)
     capabilities = run_native(destination, REPO / 'data') if target == native_target() else {}
-    write_json(output / 'receipt.json', {'schema': 'cinterforge.craftmaster.build.v1',
+    write_json(output / 'receipt.json', {'schema': 'cinterforge.craftmaster.build.v2',
                  'version': VERSION, 'platform': target, 'filename': destination.name,
+                 'source_sha256': source_hash,
                  'sha256': sha(destination), 'bytes': destination.stat().st_size,
                  'converter_linked': bool(capabilities.get('java_to_bedrock')) if capabilities else True,
                  'world_discovery': True})
@@ -529,14 +593,7 @@ def build(target: str) -> None:
 
 
 def stage(target: str) -> None:
-    build_dir = ROOT / 'Build' / target
-    receipt = json.loads((build_dir / 'receipt.json').read_text())
-    binary = build_dir / target_exe(target)
-    verify_magic(binary, target)
-    if receipt.get('converter_linked') is not True:
-        raise RuntimeError('Refusing to stage a placeholder/unlinked converter')
-    if receipt.get('sha256') != sha(binary) or receipt.get('bytes') != binary.stat().st_size:
-        raise RuntimeError('Build binary changed after receipt: ' + str(binary))
+    binary, receipt = valid_build(target)
     # Stage only copies, and never configures/builds/repairs a dependency.
     staging = ROOT / 'Stage' / target
     staging.parent.mkdir(parents=True, exist_ok=True)
@@ -551,6 +608,8 @@ def stage(target: str) -> None:
         contents = {file.relative_to(staged).as_posix(): sha(file) for file in staged.rglob('*') if file.is_file()}
         write_json(staged / 'manifest.json', {'schema': 'cinterforge.craftmaster.stage.v1',
                     'platform': target, 'version': VERSION, 'files': contents,
+                    'build_sha256': receipt['sha256'],
+                    'source_sha256': receipt['source_sha256'],
                     'capabilities': {'java_to_bedrock': bool(receipt.get('converter_linked')),
                                      'maps': bool(receipt.get('converter_linked'))}})
         if staging.exists():
@@ -562,8 +621,13 @@ def stage(target: str) -> None:
 
 
 def validate_staged(target: str) -> tuple[Path, Path]:
+    built, receipt = valid_build(target)
     staging = ROOT / 'Stage' / target
     manifest = json.loads((staging / 'manifest.json').read_text())
+    if (manifest.get('source_sha256') != receipt['source_sha256'] or
+            manifest.get('build_sha256') != receipt['sha256']):
+        raise RuntimeError('Staged executable is from an older Build for ' + target +
+                           '; run ./Cinter stage ' + target)
     if manifest.get('platform') != target or manifest.get('version') != VERSION:
         raise RuntimeError('Staged receipt wrong platform/version')
     for name, expected in manifest['files'].items():
@@ -572,6 +636,8 @@ def validate_staged(target: str) -> tuple[Path, Path]:
             raise RuntimeError('Staged file integrity failure: ' + name)
     binary = staging / 'bin' / target_exe(target)
     verify_magic(binary, target)
+    if sha(binary) != receipt['sha256']:
+        raise RuntimeError('Staged binary differs from current Build for ' + target)
     asset_check(staging / 'data')
     return binary, staging / 'data'
 
@@ -583,20 +649,35 @@ def test(target: str) -> None:
         say('Test SKIPPED ' + target + ' (cross-target integrity only; native conversion not run)')
         return
     run_native(binary, data)
-    # Successful self-test and inventory validation are NOT conversion acceptance.
-    # A missing/unlinked exporter must fail here; never issue a passing Test receipt.
+    # Every native platform proves the same genuine converter and incremental
+    # path with atest FIRST. In particular mac must not jump straight to the
+    # 172,601-chunk Candlewood world without validating reuse/replacement.
+    fixture = REPO / 'tests/fixtures/atest.zip'
+    if not fixture.is_file():
+        raise RuntimeError('Native conversion fixture missing: ' + str(fixture))
+    run_command([sys.executable, str(REPO / 'tests/accept_atest.py'),
+                 '--cli', str(binary), '--fixture', str(fixture),
+                 '--data-dir', str(data), '--builds-root', str(BUILDS)],
+                stage='atest real native conversion')
+    result = json.loads((BUILDS / 'CraftMaster/TestResult.json').read_text())
+    if result.get('status') != 'PASS':
+        raise RuntimeError('Real atest conversion acceptance failed')
+    # A separate two-region fixture must prove clean runs do zero native
+    # chunk writes, dirty updates replace only one LevelDB region, deletion
+    # removes old records, and corrupt input preserves the published output.
+    run_command([sys.executable, str(REPO / 'tests/accept_incremental.py'),
+                 '--cli', str(binary), '--fixture', str(fixture),
+                 '--data-dir', str(data), '--builds-root', str(BUILDS)],
+                stage='atest incremental Bedrock/Zoomify regression')
+    incremental = json.loads((BUILDS / 'CraftMaster/IncrementalResult.json').read_text())
+    if incremental.get('status') != 'PASS':
+        raise RuntimeError('Incremental Bedrock/Zoomify acceptance failed')
+    result['incremental'] = incremental
     if target == 'mac':
-        result = test_candlewood(target, binary, data)
-    else:
-        fixture = REPO / 'tests/fixtures/atest.zip'
-        if not fixture.is_file():
-            raise RuntimeError('Native cross-platform conversion fixture missing: ' + str(fixture))
-        run_command([sys.executable, str(REPO / 'tests/accept_atest.py'),
-                     '--cli', str(binary), '--fixture', str(fixture),
-                     '--data-dir', str(data), '--builds-root', str(BUILDS)])
-        result = json.loads((BUILDS / 'CraftMaster/TestResult.json').read_text())
-        if result.get('status') != 'PASS':
-            raise RuntimeError('Real fixture acceptance failed')
+        # Candlewood is the final, real-world acceptance on the Mac host.
+        # Never substitute a different user save or treat a clean cached run
+        # as an invalid conversion because the outputs were reused.
+        result['candlewood'] = test_candlewood(target, binary, data)
     write_json(ROOT / 'Test' / target / 'acceptance.json',
                {'schema': 'cinterforge.craftmaster.acceptance.v1', 'target': target,
                 'version': VERSION, 'binary_sha256': sha(binary), 'result': result})
@@ -640,28 +721,52 @@ def package(target: str) -> dict:
             'platform': target, 'version': VERSION, 'converter_linked': True}
 
 
-def publish(channel: str) -> None:
+def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
+    """Publish validated native builds AND complete Worlds trees, never Maps.
+
+    The standalone CraftMaster lifecycle publishes only its native platform
+    (Mac on the development machine). Terminal owns three-platform builds.
+    """
     if channel not in ('dryrun', *CHANNELS):
         raise ValueError('Publish channel must be dryrun|internal|beta|release')
-    artifacts = {target: package(target) for target in TARGETS}
+    from lifecycle.world_artifacts import validated_worlds
+
+    targets = targets if targets is not None else (native_target(),)
+    artifacts = {target: package(target) for target in targets}
+    worlds_root = BUILDS / 'CraftMaster' / 'Worlds'
+    worlds = validated_worlds(worlds_root)
     root = ROOT / 'Distribution'
+    bucket_prefix = CHANNELS.get(channel, CHANNELS['release'])[1]
+    # World assets are siblings of Distribution, separated by channel just like
+    # the executables. In particular none of Maps/ is recursively published.
+    world_prefix = bucket_prefix.replace('/Distribution', '/Worlds', 1)
     manifest = {'schema': SCHEMA, 'version': VERSION, 'channel': channel,
-                'capabilities': {'java_to_bedrock': True, 'maps': True},
-                'artifacts': artifacts}
+                'capabilities': {'java_to_bedrock': True, 'maps': True, 'pff': True},
+                'artifacts': artifacts, 'worlds': worlds, 'worlds_prefix': world_prefix}
     write_json(root / 'manifest.json', manifest)
     from lifecycle import r2_transport as r2
+
     def config(bucket: str) -> dict:
         path = Path(os.environ.get('CINTERFORGE_CLOUDFLARE_CONFIG') or
                     os.environ.get('CINTER_CLOUDFLARE_CONFIG') or
                     str(Path.home() / 'cfdev/config.json')).expanduser()
         return r2._load_config(path, 'auto', required_bucket=bucket)
+
+    jobs: list[tuple[Path, str, dict]] = []
+    for target, details in artifacts.items():
+        jobs.append((root / details['filename'], bucket_prefix + '/' + details['filename'], details))
+    for name, entry in worlds.items():
+        for filename, details in sorted(entry['files'].items()):
+            jobs.append((worlds_root / name / filename, world_prefix + '/' + name + '/' + filename, details))
+    say('Publish validated ' + str(len(artifacts)) + ' native build(s) and ' +
+        str(len(worlds)) + ' world(s); ' + str(len(jobs)) + ' files total')
     if channel == 'dryrun':
         for route in ('internal', 'release'):
             bucket, prefix = CHANNELS[route]
             cfg = config(bucket)
             r2._list_remote(cfg, prefix)
             say('Publish dryrun read-only connection PASS ' + route + ' (' + bucket + ')')
-        say('Publish DRYRUN PASS: local packages verified, zero uploads')
+        say('Publish DRYRUN PASS: validated build and world files, zero uploads')
         return
     if os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS') == '1':
         raise RuntimeError('Publishing explicitly disabled on this setup/test machine')
@@ -669,20 +774,21 @@ def publish(channel: str) -> None:
     cfg = config(bucket)
     previous = r2._list_remote(cfg, prefix)
     with tempfile.TemporaryDirectory(prefix='craftmaster-publish-', dir=root) as temp:
-        for target, detail in artifacts.items():
-            name = detail['filename']
-            upload = root / name
-            # No shared mutable archive or manifest between products.
-            r2._put_file(cfg, prefix + '/' + name, upload)
-            received = Path(temp) / name
-            r2._get_file(cfg, prefix + '/' + name, received, expected_size=detail['bytes'])
-            if sha(received) != detail['sha256']:
-                raise RuntimeError('R2 archive checksum mismatch: ' + name)
-            say('Publish R2 roundtrip PASS ' + name)
-        # Public archive bytes must be downloadable BEFORE manifest commit.
+        for index, (source, key, details) in enumerate(jobs):
+            # Guard against source mutation during a long publish. Every file
+            # was validated before packaging; inspect its fingerprint again.
+            if source.stat().st_size != details['bytes'] or sha(source) != details['sha256']:
+                raise RuntimeError('World/build artifact changed during publication: ' + str(source))
+            r2._put_file(cfg, key, source)
+            received = Path(temp) / ('verify-' + str(index))
+            r2._get_file(cfg, key, received, expected_size=details['bytes'])
+            if sha(received) != details['sha256']:
+                raise RuntimeError('R2 checksum mismatch: ' + key)
+            received.unlink()
+            say('Publish R2 roundtrip PASS ' + key)
         if channel in ('beta', 'release'):
-            for target, detail in artifacts.items():
-                url = f'https://cinterforge.ucreg.io/{prefix}/{detail["filename"]}'
+            for source, key, details in jobs:
+                url = 'https://cinterforge.ucreg.io/' + key
                 say('Public verification ' + url)
                 digest = hashlib.sha256()
                 size = 0
@@ -690,22 +796,29 @@ def publish(channel: str) -> None:
                     for block in iter(lambda: stream.read(1024 * 1024), b''):
                         digest.update(block)
                         size += len(block)
-                if size != detail['bytes'] or digest.hexdigest() != detail['sha256']:
-                    raise RuntimeError('Public CDN archive not yet verifiable: ' + url)
-            say('Public archive HTTP verification PASS')
-        # Commit marker only after all archives have roundtrip verification.
+                if size != details['bytes'] or digest.hexdigest() != details['sha256']:
+                    raise RuntimeError('Public CDN file not yet verifiable: ' + url)
+            say('Public builds and Worlds HTTP verification PASS')
+        # Commit the version manifest only once every binary/world file is live.
         manifest_path = root / 'manifest.json'
         r2._put_file(cfg, prefix + '/manifest.json', manifest_path)
         _, _, remote_manifest = r2._request(cfg, 'GET', key=prefix + '/manifest.json')
         if hashlib.sha256(remote_manifest).hexdigest() != sha(manifest_path):
             raise RuntimeError('R2 manifest roundtrip mismatch')
     if channel in ('beta', 'release'):
-        url = f'https://cinterforge.ucreg.io/{prefix}/manifest.json'
+        url = 'https://cinterforge.ucreg.io/' + prefix + '/manifest.json'
         with urllib.request.urlopen(url, timeout=90) as stream:
             published_manifest = stream.read(1024 * 1024)
         if hashlib.sha256(published_manifest).hexdigest() != sha(root / 'manifest.json'):
             raise RuntimeError('Public CDN manifest not yet verifiable: ' + url)
-    say(f'Publish PASS {channel} -> {bucket}/{prefix}; previous remote entries: {len(previous)}')
+    from urllib.parse import quote
+    for name in worlds:
+        if channel in ('beta', 'release'):
+            say('World viewer: https://cinterforge.ucreg.io/' + world_prefix + '/' +
+                quote(name, safe='') + '/' + quote(name, safe='') + '.htm')
+        else:
+            say('World output: ' + bucket + '/' + world_prefix + '/' + name)
+    say(f'Publish PASS {channel} -> {bucket}/{prefix} + {world_prefix}; previous remote entries: {len(previous)}')
 
 
 def dispatch(args: list[str]) -> None:
@@ -713,6 +826,11 @@ def dispatch(args: list[str]) -> None:
         print('Usage: ./Cinter setup|build|stage|test|all [mac|linux|win|all] | publish [craftmaster] [dryrun|internal|beta|release] | all all publish [channel]')
         return
     action = args[0]
+    if action == 'preview':
+        if len(args) != 2:
+            raise ValueError('Usage: ./Cinter preview <world-name>')
+        from lifecycle.preview import serve
+        return serve(BUILDS / 'CraftMaster' / 'Worlds' / args[1])
     if action == 'publish':
         values = list(args[1:])
         if values and values[0] in ('craftmaster', 'cinterforge-craftmaster'):

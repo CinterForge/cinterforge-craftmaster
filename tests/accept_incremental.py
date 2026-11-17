@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""Real Java-region incremental acceptance using two regions from atest.zip.
+
+Tests initial conversion, clean reuse, one changed Java region, and removal.
+Never modifies the source fixture or a user's Minecraft save. Every conversion
+uses the production native CLI and opens/updates a real Bedrock LevelDB.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import shutil
+import struct
+import zlib
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+REGIONS = ('r.-2.1.mca', 'r.-2.2.mca')
+
+
+def digest(path: Path) -> tuple[str, int]:
+    h = hashlib.sha256()
+    with path.open('rb') as src:
+        for block in iter(lambda: src.read(1024 * 1024), b''):
+            h.update(block)
+    return h.hexdigest(), path.stat().st_mtime_ns
+
+
+def require(condition: bool, explanation: str) -> None:
+    if not condition:
+        raise RuntimeError(explanation)
+
+
+def run_native(cli: Path, world: Path, output: Path, data: Path, stage: str) -> str:
+    command = [str(cli), 'convert', '--world', str(world), '--data-dir', str(data),
+               '--output-root', str(output), '--dimensions', 'all', '--no-open']
+    print('[INCREMENTAL] START ' + stage + ': ' + ' '.join(command), flush=True)
+    log_file = output / 'Test' / ('incremental-' + stage + '.log')
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    with log_file.open('w', encoding='utf-8') as log:
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, bufsize=1) as proc:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                lines.append(line)
+                log.write(line)
+                print(line, end='', flush=True)
+            code = proc.wait()
+    require(code == 0, stage + ' native converter failed rc=' + str(code) +
+            ' log=' + str(log_file))
+    print('[INCREMENTAL] PASS ' + stage, flush=True)
+    return ''.join(lines)
+
+
+def check_artifacts(output: Path) -> dict[str, tuple[str, int]]:
+    world = output / 'Worlds' / 'atest'
+    required = [world / ('atest' + ext) for ext in ('.mcworld', '.pff', '.png', '.htm')]
+    required.append(world / 'zoomify-viewer.min.js')
+    for path in required:
+        require(path.is_file() and path.stat().st_size > 0, 'Missing final artifact: ' + str(path))
+    with zipfile.ZipFile(world / 'atest.mcworld') as z:
+        require(z.testzip() is None, 'Corrupt packaged Bedrock world')
+        require({'level.dat', 'db/CURRENT'} <= set(z.namelist()), 'Missing Bedrock contents')
+        require(any(n.startswith('db/') and n.endswith(('.ldb', '.sst', '.log')) and
+                    z.getinfo(n).file_size > 0 for n in z.namelist()),
+                'Missing nonempty exported Bedrock LevelDB')
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from lifecycle.world_artifacts import validated_worlds
+    require('atest' in validated_worlds(output / 'Worlds'), 'World publisher rejected output')
+    return {path.name: digest(path) for path in required}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--cli', required=True, type=Path)
+    ap.add_argument('--fixture', required=True, type=Path)
+    ap.add_argument('--builds-root', required=True, type=Path)
+    ap.add_argument('--data-dir', required=True, type=Path)
+    args = ap.parse_args()
+    require(args.cli.is_file() and args.fixture.is_file(), 'Missing native executable or real fixture')
+    root = args.builds_root / 'CraftMaster'
+    output = root / 'IncrementalAcceptance'
+    # The test owns this entire output tree; no persistent user data lives here.
+    if output.exists():
+        shutil.rmtree(output)
+    output.mkdir(parents=True)
+    world = output / 'Inputs' / 'atest'
+    region = world / 'region'
+    region.mkdir(parents=True)
+    with zipfile.ZipFile(args.fixture) as z:
+        for entry in ('atest/level.dat',) + tuple('atest/dimensions/minecraft/overworld/region/' + r for r in REGIONS):
+            require(entry in z.namelist(), 'Real fixture is missing ' + entry)
+            with z.open(entry) as source, (world / ('level.dat' if entry.endswith('level.dat') else 'region/' + Path(entry).name)).open('wb') as dest:
+                shutil.copyfileobj(source, dest)
+    input_hashes = {p.name: digest(p)[0] for p in (world / 'level.dat', *(region / r for r in REGIONS))}
+    # Editors leave zero-byte .mca placeholders, often at coordinates outside
+    # the real world. They must not grow map bounds or become fake chunks.
+    placeholder = region / 'r.50.50.mca'
+    placeholder.touch()
+
+    baseline = run_native(args.cli, world, output, args.data_dir, 'baseline')
+    require('STREAM regions=2' in baseline and 'Skipped 1 zero-byte Java region placeholders' in baseline,
+            'Zero-byte placeholder incorrectly extended the source world or failed discovery')
+    require('STREAM base tiles: dirty=2 clean=0' in baseline, 'Expected 2 real source regions')
+    require('Bedrock replaced=2 Bedrock reused=0' in baseline, 'Initial Bedrock conversion incomplete')
+    original_artifacts = check_artifacts(output)
+    map_folder = output / 'Maps' / 'atest' / 'Overworld'
+    zoomify_root = map_folder / 'atest Zoomify'
+    require((map_folder / 'Live Map.htm').is_file() and
+            (map_folder / 'zoomify-viewer.min.js').is_file(),
+            'Live Zoomify page or shared viewer asset was not created in Maps')
+    require((map_folder / 'LiveMap.status').read_text().strip() == 'complete',
+            'Live Zoomify viewer did not receive final completion status')
+    require(not (map_folder / 'Progress.png').exists(),
+            'Obsolete composite Progress.png should not be generated')
+    require('MAP ZFY tiles:' in baseline and 'MAP live viewer:' in baseline,
+            'The native converter did not report its live unpacked ZFY tree and viewer')
+    import xml.etree.ElementTree as ET
+    properties = ET.parse(zoomify_root / 'ImageProperties.xml').getroot().attrib
+    require(int(properties['TILESIZE']) == 512 and int(properties['NUMTILES']) == 3,
+            'Live Zoomify properties do not describe full 512-pixel pyramid')
+    expected_tiles = [zoomify_root / 'TileGroup0' / t for t in
+                      ('0-0-0.png', '1-0-0.png', '1-0-1.png')]
+    for tile in expected_tiles:
+        require(tile.is_file() and tile.read_bytes()[:8] == b'\x89PNG\r\n\x1a\n',
+                'Full live Zoomify tree is missing tile ' + str(tile))
+    zoomify = zoomify_root / 'TileGroup0'
+    original_tiles = {p.name: digest(p) for p in zoomify.glob('1-*.png')}
+    require(len(original_tiles) == 2, 'Missing 2 region-aligned 512x512 base tiles')
+
+    clean = run_native(args.cli, world, output, args.data_dir, 'clean')
+    require('STREAM base tiles: dirty=0 clean=2' in clean, 'Clean run re-rendered source regions')
+    require('Bedrock replaced=0 Bedrock reused=2' in clean, 'Clean run rewrote Bedrock chunks')
+    require('WriteChunkFromJavaChunk:' not in clean,
+            'Clean run unexpectedly entered the native chunk converter')
+    require('BEDROCK baseline=validated source_regions=2 update_regions=0 delete_regions=0 mode=incremental' in clean,
+            'Clean run did not select the actual verified incremental database')
+    require('BEDROCK unchanged: retained verified .mcworld without repackaging' in clean,
+            'Clean run repackaged Bedrock archive')
+    require(check_artifacts(output) == original_artifacts, 'Clean run rewrote final outputs')
+    require({p.name: digest(p) for p in zoomify.glob('1-*.png')} == original_tiles,
+            'Clean run rewrote cached base tiles')
+
+    # A Java .mca's second 4-KiB header sector contains per-chunk timestamps.
+    # Change one header byte: real file content changes but all NBT is still valid.
+    changed = region / REGIONS[1]
+    with changed.open('r+b') as stream:
+        stream.seek(4096)
+        before = stream.read(1)
+        require(len(before) == 1, 'Source region missing timestamp table')
+        stream.seek(4096)
+        stream.write(bytes([before[0] ^ 1]))
+    dirty = run_native(args.cli, world, output, args.data_dir, 'changed-region')
+    require('STREAM base tiles: dirty=1 clean=1' in dirty, 'Dirty update did not isolate one source region')
+    require('Bedrock replaced=1 Bedrock reused=1' in dirty, 'Dirty Bedrock update was not selective')
+    require(re.search(r'BEDROCK replaced region -2,2 removed_records=[1-9]\d*', dirty),
+            'Old Bedrock records were not deleted before replacement')
+    check_artifacts(output)
+    require(digest(zoomify / '1-0-0.png') == original_tiles['1-0-0.png'],
+            'Unchanged region tile was rewritten during incremental update')
+
+    # Replacing a formerly valid region with a zero-byte placeholder must
+    # remove its old Bedrock chunks just as deleting the region would.
+    changed.write_bytes(b'')
+    deleted = run_native(args.cli, world, output, args.data_dir, 'removed-region')
+    require('Skipped 2 zero-byte Java region placeholders' in deleted,
+            'Empty region was not skipped during incremental deletion')
+    require(re.search(r'BEDROCK deleted source region 0:-2,2 records=[1-9]\d*', deleted),
+            'Deleted Java region left stale LevelDB records')
+    require('uniqueCoords=384' in deleted, 'Expected remaining 384 chunks in Bedrock')
+    last_valid_artifacts = check_artifacts(output)
+    # Bad terrain must fail rather than masquerade as a removed/unchanged
+    # region. The last fully verified mcworld and viewer remain untouched.
+    survivor = region / REGIONS[0]
+    original_bytes = survivor.read_bytes()
+    try:
+        with survivor.open('r+b') as broken:
+            broken.truncate(100)
+        command = [str(args.cli), 'convert', '--world', str(world), '--data-dir',
+                   str(args.data_dir), '--output-root', str(output),
+                   '--dimensions', 'all', '--no-open']
+        failed = subprocess.run(command, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, check=False)
+        (output / 'Test' / 'incremental-corrupt-input.log').write_text(failed.stdout)
+        require(failed.returncode != 0, 'Truncated Java source was silently accepted')
+        require('Truncated nonempty Java region' in failed.stdout,
+                'Corrupt source was not diagnosed as a truncated region')
+        require(check_artifacts(output) == last_valid_artifacts,
+                'Failed update overwrote previously validated world outputs')
+        print('[INCREMENTAL] PASS corrupt-source rollback', flush=True)
+    finally:
+        survivor.write_bytes(original_bytes)
+    # A chunk with no sections is a valid ungenerated Java chunk, not an
+    # exporter failure. Exercise it through the real Anvil/NBT decoder and
+    # LevelDB writer; malformed nonempty sections must still fail closed.
+    empty_root = root / 'EmptySectionAcceptance'
+    if empty_root.exists():
+        shutil.rmtree(empty_root)
+    empty_world = empty_root / 'Inputs' / 'EmptySections'
+    empty_region = empty_world / 'region' / 'r.0.0.mca'
+    empty_region.parent.mkdir(parents=True)
+    shutil.copyfile(world / 'level.dat', empty_world / 'level.dat')
+    def make_region(malformed: bool) -> bytes:
+        def field(kind: int, name: str, value: bytes) -> bytes:
+            encoded = name.encode('utf-8')
+            return bytes([kind]) + struct.pack('>H', len(encoded)) + encoded + value
+        status = b'minecraft:empty'
+        nbt = (b'\x0a\x00\x00' +
+               field(3, 'xPos', struct.pack('>i', 0)) +
+               field(3, 'zPos', struct.pack('>i', 0)) +
+               field(8, 'Status', struct.pack('>H', len(status)) + status) +
+               field(9, 'sections', b'\x0a' + struct.pack('>i', 1 if malformed else 0) +
+                     (b'\x00' if malformed else b'')) + b'\x00')
+        compressed = zlib.compress(nbt)
+        chunk = struct.pack('>I', len(compressed) + 1) + b'\x02' + compressed
+        sectors = (len(chunk) + 4095) // 4096
+        header = bytearray(8192)
+        header[0:4] = bytes([0, 0, 2, sectors])
+        return bytes(header) + chunk + bytes(4096 * sectors - len(chunk))
+    empty_region.write_bytes(make_region(False))
+    empty_log = run_native(args.cli, empty_world, empty_root, args.data_dir, 'empty-terrain')
+    require('empty Java terrain for chunk (0,0); writing air' in empty_log and
+            'javaChunk=(0,0) -> bedrockChunk=(0,0) wrote 25 subchunks' in empty_log,
+            'Empty Java chunk was not converted through the production Bedrock writer')
+    empty_output = empty_root / 'Worlds' / 'EmptySections' / 'EmptySections.mcworld'
+    require(empty_output.is_file(), 'Missing Bedrock world for empty terrain')
+    with zipfile.ZipFile(empty_output) as packed:
+        require(packed.testzip() is None and 'db/CURRENT' in packed.namelist(),
+                'Empty Java terrain did not produce a valid Bedrock LevelDB archive')
+    empty_snapshot = digest(empty_output)
+    empty_region.write_bytes(make_region(True))
+    command = [str(args.cli), 'convert', '--world', str(empty_world), '--data-dir',
+               str(args.data_dir), '--output-root', str(empty_root),
+               '--dimensions', 'all', '--no-open']
+    invalid = subprocess.run(command, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, check=False)
+    require(invalid.returncode != 0 and 'failed to decode nonempty sections' in invalid.stdout,
+            'Malformed nonempty Java chunk sections were silently accepted')
+    require(digest(empty_output) == empty_snapshot,
+            'Malformed Java chunk replaced the last validated Bedrock world')
+    print('[INCREMENTAL] PASS empty terrain and malformed-sections rollback', flush=True)
+    # Java 1.13-1.17 puts Palette and BlockStates directly in each section.
+    # Test both 1.13-1.15 contiguous words and 1.16-1.17 word-aligned data
+    # through the production Anvil decoder, renderer and Bedrock writer.
+    legacy_root = root / 'LegacyPaletteAcceptance'
+    if legacy_root.exists():
+        shutil.rmtree(legacy_root)
+    palette_names = ('air', 'stone', 'dirt', 'grass_block', 'sand', 'oak_log',
+                     'bedrock', 'deepslate', 'granite', 'diorite', 'andesite',
+                     'clay', 'gravel', 'oak_planks', 'snow_block', 'cobblestone',
+                     'moss_block')
+    voxel_indices = [(i * 7) % len(palette_names) for i in range(4096)]
+
+    def legacy_region(continuous: bool) -> bytes:
+        def field(kind: int, name: str, value: bytes) -> bytes:
+            b = name.encode('utf-8')
+            return bytes([kind]) + struct.pack('>H', len(b)) + b + value
+        palette = bytearray()
+        for name in palette_names:
+            encoded = ('minecraft:' + name).encode('utf-8')
+            palette += field(8, 'Name', struct.pack('>H', len(encoded)) + encoded) + b'\x00'
+        bits = 5
+        entries_per_long = 64 // bits
+        words = [0] * ((4096 * bits + 63) // 64 if continuous else
+                       (4096 + entries_per_long - 1) // entries_per_long)
+        for voxel, index in enumerate(voxel_indices):
+            if continuous:
+                bit = voxel * bits
+                offset = bit % 64
+                words[bit // 64] |= (index << offset) & ((1 << 64) - 1)
+                if offset + bits > 64:
+                    words[bit // 64 + 1] |= index >> (64 - offset)
+            else:
+                words[voxel // entries_per_long] |= index << ((voxel % entries_per_long) * bits)
+        longs = struct.pack('>i', len(words)) + b''.join(struct.pack('>Q', w) for w in words)
+        section = (field(1, 'Y', b'\x00') +
+                   field(9, 'Palette', b'\x0a' + struct.pack('>i', len(palette_names)) + bytes(palette)) +
+                   field(12, 'BlockStates', longs) + b'\x00')
+        level = (field(3, 'xPos', struct.pack('>i', 0)) +
+                 field(3, 'zPos', struct.pack('>i', 0)) +
+                 field(9, 'Sections', b'\x0a' + struct.pack('>i', 1) + section) + b'\x00')
+        nbt = b'\x0a\x00\x00' + field(10, 'Level', level) + b'\x00'
+        compressed = zlib.compress(nbt)
+        chunk = struct.pack('>I', len(compressed) + 1) + b'\x02' + compressed
+        sectors = (len(chunk) + 4095) // 4096
+        header = bytearray(8192)
+        header[:4] = bytes([0, 0, 2, sectors])
+        return bytes(header) + chunk + bytes(sectors * 4096 - len(chunk))
+
+    legacy_pngs = []
+    for mode, continuous in (('Contiguous', True), ('Aligned', False)):
+        legacy_world = legacy_root / mode / 'Inputs' / ('Legacy' + mode)
+        legacy_region_path = legacy_world / 'region' / 'r.0.0.mca'
+        legacy_region_path.parent.mkdir(parents=True)
+        shutil.copyfile(world / 'level.dat', legacy_world / 'level.dat')
+        legacy_region_path.write_bytes(legacy_region(continuous))
+        native_log = run_native(args.cli, legacy_world, legacy_root / mode,
+                                args.data_dir, 'legacy-' + mode.lower())
+        require('javaChunk=(0,0) -> bedrockChunk=(0,0) wrote 25 subchunks' in native_log,
+                'Java 1.13-1.17 direct Palette/BlockStates layout did not export')
+        output_png = legacy_root / mode / 'Worlds' / ('Legacy' + mode) / ('Legacy' + mode + '.png')
+        require(output_png.is_file() and output_png.stat().st_size > 0,
+                'Legacy Java chunk map was not generated')
+        legacy_pngs.append(digest(output_png)[0])
+    require(legacy_pngs[0] == legacy_pngs[1],
+            'Continuous and word-aligned legacy palette encodings rendered different terrain')
+    print('[INCREMENTAL] PASS legacy Java palette layouts and bit packing', flush=True)
+    # Real Candlewood sections contain three modern nested-palette representations:
+    # a list of strings, compounds with unnamed block-name strings, and
+    # compounds with id/properties. Test each through native Anvil -> Bedrock
+    # and map rendering, not through a mock NBT parser.
+    def modern_palette_region(style: str) -> bytes:
+        def field(kind: int, name: str, value: bytes) -> bytes:
+            b = name.encode('utf-8')
+            return bytes([kind]) + struct.pack('>H', len(b)) + b + value
+
+        def nbt_string(value: str) -> bytes:
+            b = value.encode('utf-8')
+            return struct.pack('>H', len(b)) + b
+
+        palette = bytearray()
+        for name in ('minecraft:oak_log', 'minecraft:air'):
+            if style == 'Strings':
+                palette += nbt_string(name)
+            elif style == 'Unnamed':
+                palette += field(8, '', nbt_string(name)) + b'\x00'
+            else:
+                compound = field(8, 'id', nbt_string(name))
+                if name == 'minecraft:oak_log':
+                    compound += field(10, 'properties',
+                                      field(8, 'axis', nbt_string('y')) + b'\x00')
+                palette += compound + b'\x00'
+        palette_type = 8 if style == 'Strings' else 10
+        words = [0] * 256  # 4096 four-bit indices; every voxel is oak_log.
+        packed = struct.pack('>i', len(words)) + b''.join(struct.pack('>Q', w) for w in words)
+        states = (field(9, 'palette', bytes([palette_type]) +
+                        struct.pack('>i', 2) + bytes(palette)) +
+                  field(12, 'data', packed) + b'\x00')
+        section = (field(1, 'Y', b'\x00') +
+                   field(10, 'block_states', states) + b'\x00')
+        nbt = (b'\x0a\x00\x00' +
+               field(3, 'DataVersion', struct.pack('>i', 5023)) +
+               field(3, 'xPos', struct.pack('>i', 0)) +
+               field(3, 'zPos', struct.pack('>i', 0)) +
+               field(9, 'sections', b'\x0a' + struct.pack('>i', 1) + section) +
+               b'\x00')
+        compressed = zlib.compress(nbt)
+        chunk = struct.pack('>I', len(compressed) + 1) + b'\x02' + compressed
+        sectors = (len(chunk) + 4095) // 4096
+        header = bytearray(8192)
+        header[:4] = bytes([0, 0, 2, sectors])
+        return bytes(header) + chunk + bytes(sectors * 4096 - len(chunk))
+
+    modern_pngs = []
+    for style in ('Strings', 'Unnamed', 'ID'):
+        modern_world = legacy_root / 'Modern' / style / 'Inputs' / ('Modern' + style)
+        modern_region = modern_world / 'region' / 'r.0.0.mca'
+        modern_region.parent.mkdir(parents=True)
+        shutil.copyfile(world / 'level.dat', modern_world / 'level.dat')
+        modern_region.write_bytes(modern_palette_region(style))
+        native_log = run_native(args.cli, modern_world,
+                                legacy_root / 'Modern' / style,
+                                args.data_dir, 'modern-' + style.lower())
+        require('javaChunk=(0,0) -> bedrockChunk=(0,0) wrote 25 subchunks' in native_log,
+                'Modern Candlewood ' + style + ' palette did not export')
+        generated = legacy_root / 'Modern' / style / 'Worlds' / ('Modern' + style)
+        png = generated / ('Modern' + style + '.png')
+        archive = generated / ('Modern' + style + '.mcworld')
+        require(png.is_file() and png.stat().st_size > 0 and archive.is_file(),
+                'Modern ' + style + ' generated no map/Bedrock output')
+        with zipfile.ZipFile(archive) as packed:
+            require(packed.testzip() is None and 'db/CURRENT' in packed.namelist(),
+                    'Modern ' + style + ' failed Bedrock ZIP verification')
+        modern_pngs.append(digest(png)[0])
+    require(len(set(modern_pngs)) == 1,
+            'Candlewood modern palette variants rendered different terrain')
+    print('[INCREMENTAL] PASS modern string, unnamed, and id/properties palettes', flush=True)
+    require(digest(world / 'level.dat')[0] == input_hashes['level.dat'] and
+            digest(region / REGIONS[0])[0] == input_hashes[REGIONS[0]],
+            'Converter modified original Java region inputs')
+    result = {'status': 'PASS', 'fixture': 'atest', 'scenarios':
+              ['two-region baseline', 'unchanged source reuse',
+               'one changed region replace', 'zero-byte region deletion',
+               'corrupt-source rollback', 'empty terrain', 'invalid sections rollback'],
+              'remaining_bedrock_chunk_count': 384,
+              'test_logs': str(output / 'Test')}
+    receipt = root / 'IncrementalResult.json'
+    receipt.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+    print('[INCREMENTAL] REAL LEVELDB INCREMENTAL ACCEPTANCE PASS', flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except (RuntimeError, subprocess.CalledProcessError, OSError, zipfile.BadZipFile) as err:
+        print('[INCREMENTAL] FAIL: ' + str(err), file=sys.stderr, flush=True)
+        raise SystemExit(1)

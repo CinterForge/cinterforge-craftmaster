@@ -1,0 +1,23 @@
+
+use strict;
+
+my $path = "/var/www/htdocs";
+
+my $r = shift;
+$r->read(my $buf, $r->headers_in->{'Content-length'});
+
+$ENV{'QUERY_STRING'} =~ /file=([\w\/\.]+)/;
+my $filename = $1;
+
+if( $filename ) {
+
+  open (OUTFILE, ">$path$filename") || die "Cannot write to file: $!";
+  print OUTFILE $buf;
+  close OUTFILE;
+  print "XML file saved.";
+
+} else {
+
+  print "XML Save Failed!";
+
+}

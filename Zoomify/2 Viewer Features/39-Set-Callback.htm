@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html xml:lang="EN" xmlns="http://www.w3.org/1999/xhtml" lang="en">
+
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+
+		<script type="text/javascript" src="ZoomifyImageViewerPro-min.js"></script>
+		<style type="text/css"> #myContainer { width:900px; height:400px; margin:auto; border:1px; border-style:solid; border-color:#696969;} </style>
+		<script type="text/javascript"> Z.showImage("myContainer", "Images/ZoomifyImageExample"); </script>
+
+		<script>
+			function showViewChanged () {
+				var newX = 'x = ' + Math.round(Z.Viewport.getX()).toString();
+				var newY = 'y = ' + Math.round(Z.Viewport.getY()).toString();
+				var newZoom = 'zoom = ' + Math.round((Z.Viewport.getZoom() * 100)).toString() + '%';
+				Z.Utils.showMessage('\nNew view: ' + newX + ', ' + newY + ', ' + newZoom, false, 2000, 'center', false);
+			}
+
+			// Debug option: callback staging within Z.Viewer enables setting of callbacks prior to full Viewer initialization.
+			//Z.setCallback('viewUpdateComplete', showViewChanged);
+		</script>
+
+	</head>
+
+	<body>
+
+		<div style="text-align:center; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">SET CALLBACK EXAMPLE</div>
+
+		<br>
+		<div id="myContainer"></div>
+		<br>
+
+		<div style="text-align:center; padding:10px;">
+			<form name="myForm" id="myForm">
+				<input type="button" name="setCallback" id="setCallback" value="Set Callback" onMouseDown="Z.setCallback('viewUpdateComplete', showViewChanged)" onTouchStart="Z.setCallback('viewUpdateComplete', showViewChanged)" />
+				<input type="button" name="clearCallback" id="clearCallback" value="Clear Callback" onMouseDown="Z.clearCallback('viewUpdateComplete', showViewChanged)" onTouchStart="Z.clearCallback('viewUpdateComplete', showViewChanged)" />
+			</form>
+		</div>
+
+		<div style="text-align:justify; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">
+
+  <p>This example demonstrates the callback support of the Zoomify Image Viewer.
+    Use the Set Callback and Clear Callback buttons to assign a function to execute
+    whenever the view is changed by zooming or panning. The Zoomify Image Viewer
+    supports callback assignments on initialization, view changes, data loading,
+    and more. </p>
+  <p>To see this example callback in action simply click the Set Callback button,
+    then click the image to zoom - notice the alert when the zoom completes. Click
+    the Clear Callback button and zoom again to verify the callback has been cleared.
+  </p>
+  <p>Additional callback options are listed below. Note that creation of custom 
+    callbacks simply requires adding a validation call at the desired point in 
+    the code. For example: Z.Utils.validateCallback('myCustomCallback'); See the 
+    Zoomify Function List in the Developer Resources folder for details. Supported 
+    callbacks include: </p>
+</div>
+<div style="text-align:center; width:800px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">
+<table width="700" align="center">
+<tr align="center" valign="middle">
+<td>annotationsLoaded<br></td>
+<td>hotspotsLoaded<br></td>
+<td>labelCreated<br></td>
+</tr>
+<tr align="center" valign="middle">
+<td>labelSaved<br></td>
+<td>loadingTilesComplete<br></td>
+<td>loadingTilesCompleteGetLabelIDs<br></td>
+</tr>
+<tr align="center" valign="middle">
+<td>navigatorInitialized<br></td>
+<td>noteSaved<br></td>
+<td>panConstrained<br></td>
+</tr>
+<tr align="center" valign="middle">
+<td>poiSaved<br></td>
+<td>slideshowLoaded<br></td>
+<td>toolbarInitialized<br></td>
+</tr>
+<tr align="center" valign="middle">
+<td>tourLoaded<br></td>
+<td>viewChanged<br></td>
+<td>viewUpdateComplete<br></td>
+</tr>
+<tr align="center" valign="middle">
+<td>viewUpdateCompleteGetLabelIDs<br></td>
+<td>viewZoomingGetCurrentZoom<br></td>
+<td>viewerInitialized<br></td>
+</tr>
+<tr align="center" valign="middle">
+<td>viewportInitialized<br></td>
+<td>zoomConstrainedMax<br></td>
+<td>zoomConstrainedMin<br></td>
+</tr>
+  </table>
+
+  <div style="text-align:left; width:700px; margin:auto; font-family:verdana, ariel, helvetica, sans-serif; color:#333333; font-size:small; padding:10px">
+  <br><br>
+  </div>
+</div>
+	</body>
+
+</html>
+
+

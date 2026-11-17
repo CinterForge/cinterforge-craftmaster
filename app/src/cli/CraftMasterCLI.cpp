@@ -5,6 +5,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #include <iostream>
 #include <map>
 #include <set>
@@ -275,6 +280,11 @@ int main(int argc, char** argv) {
     }
     if (command == "convert" || command == "render") {
         fs::path world, data, outputRoot;
+#ifdef _WIN32
+        bool openPreview = _isatty(_fileno(stdout)) != 0;
+#else
+        bool openPreview = isatty(fileno(stdout)) != 0;
+#endif
         std::string dimensions = "all";
         for (int i = 2; i < argc; ++i) {
             const std::string option = argv[i];
@@ -282,6 +292,8 @@ int main(int argc, char** argv) {
             else if (option == "--data-dir" && i + 1 < argc) data = argv[++i];
             else if (option == "--output-root" && i + 1 < argc) outputRoot = argv[++i];
             else if (option == "--dimensions" && i + 1 < argc) dimensions = argv[++i];
+            else if (option == "--open") openPreview = true;
+            else if (option == "--no-open") openPreview = false;
             else { std::cerr << "Unknown conversion argument: " << option << '\n';return 2; }
         }
         if (world.empty() || data.empty() || outputRoot.empty() || dimensions != "all") {
@@ -300,7 +312,12 @@ int main(int argc, char** argv) {
             setEnv("CINTER_CRAFTMASTER_DATA_DIR",fs::absolute(data).string());
             setEnv("CINTER_CRAFTMASTER_OUTPUT_ROOT",outputRoot.string());
             setEnv("CINTER_CRAFTMASTER_JAVA_SAVES_ROOT",world.parent_path().string());
-            return CraftMasterConvertNative(world.string());
+            const int code = CraftMasterConvertNative(world.string());
+            if (code != 0 || !openPreview) return code;
+            // A locally opened file:// page cannot byte-range fetch a PFF.
+            // Preview runs an owned foreground HTTP server with Range support.
+            extern int CraftMasterOpenPreview(const std::string&, const std::string&, const std::string&);
+            return CraftMasterOpenPreview(data.string(), outputRoot.string(), world.filename().string());
         } catch(const std::exception& ex) {
             std::cerr << "CraftMaster conversion failed: " << ex.what() << '\n';return 1;
         }

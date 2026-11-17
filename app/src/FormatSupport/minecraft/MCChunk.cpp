@@ -19,9 +19,17 @@ MCChunk::MCChunk()
 {
 }
 
-MCChunk::~MCChunk() 
+MCChunk::~MCChunk()
 {
-    delete ((MCCompoundNode*)chunkNodeList[0]);
+    // The flat NBT reader's TAG_END sentinels are not children of the root
+    // compound (the owning MCListNode tree owns all the other nodes). Release
+    // these standalone sentinels before destroying the root. Large modern
+    // worlds otherwise leak one sentinel per nested compound in every chunk.
+    for (MCNode* node : chunkNodeList)
+        if (node && node->GetType() == TAG_INVALID)
+            delete node;
+    if (!chunkNodeList.empty())
+        delete chunkNodeList.front();
 }
     
 MCChunk *MCChunk::Make(int chunkX,int chunkZ)
@@ -84,6 +92,12 @@ void MCChunk::SetNodes(MCNodeMap &nodeMap, MCNodeList &nodeListi)
 {
     chunkNodeMap = nodeMap;
     chunkNodeList = nodeListi;
+
+    // Java 1.13-1.17 stores chunk contents under the root Level compound.
+    // Keep the original root node list for ownership, but decode its Level map.
+    MCNode* levelNode = FindNodeAny(chunkNodeMap, "Level", "level");
+    if (levelNode && levelNode->GetType() == TAG_COMPOUND)
+        chunkNodeMap = static_cast<MCCompoundNode*>(levelNode)->GetNodeMap();
 
     MCListNode *tileList = nullptr;
 
@@ -1667,16 +1681,18 @@ bool MCChunk::BuildDecodedSection(MCCompoundNode* sectionNode, MCDecodedSection&
     else
         return false;
 
-    MCCompoundNode* blockStatesNode =
-        (MCCompoundNode*)FindNodeAny(sectionMap, "block_states", "BlockStates");
-
-    // Fallback for legacy section format using Blocks/Data arrays.
-    if (!blockStatesNode)
-        return BuildLegacyDecodedSection(sectionNode, outSection);
-
-    MCNodeMap& blockStatesMap = blockStatesNode->GetNodeMap();
-
-    MCNode* paletteBase = FindNodeAny(blockStatesMap, "palette", "Palette");
+    // Java 1.18+: nested block_states.palette/data. Java 1.13-1.17:
+    // Palette and BlockStates are direct fields of each section. Older
+    // numeric Blocks/Data sections are handled by BuildLegacyDecodedSection.
+    MCNode* blockStatesBase = FindNodeAny(sectionMap, "block_states", "BlockStates");
+    const bool nestedStates = blockStatesBase && blockStatesBase->GetType() == TAG_COMPOUND;
+    if (blockStatesBase && !nestedStates && blockStatesBase->GetType() != TAG_LONG_ARRAY)
+        return false;
+    MCNodeMap& blockStatesMap = nestedStates
+        ? static_cast<MCCompoundNode*>(blockStatesBase)->GetNodeMap() : sectionMap;
+    MCNode* paletteBase = nestedStates
+        ? FindNodeAny(blockStatesMap, "palette", "Palette")
+        : FindNodeAny(sectionMap, "Palette", "palette");
     if (!paletteBase || paletteBase->GetType() != TAG_LIST)
         return BuildLegacyDecodedSection(sectionNode, outSection);
     MCListNode* paletteNode = static_cast<MCListNode*>(paletteBase);
@@ -1690,18 +1706,43 @@ bool MCChunk::BuildDecodedSection(MCCompoundNode* sectionNode, MCDecodedSection&
     for (size_t i = 0; i < paletteNodes.size(); ++i)
     {
         MCNode* paletteEntry = paletteNodes[i];
-        if (!paletteEntry || paletteEntry->GetType() != TAG_COMPOUND)
-            continue;
-        MCCompoundNode* palEntryNode = static_cast<MCCompoundNode*>(paletteEntry);
+        if (!paletteEntry)
+            return false;
 
-        MCNodeMap& palMap = palEntryNode->GetNodeMap();
-        MCNode* nameBase = FindNodeAny(palMap, "Name", "name");
-        if (!nameBase || nameBase->GetType() != TAG_STRING)
-            continue;
-        MCStringNode* nameNode = static_cast<MCStringNode*>(nameBase);
+        MCCompoundNode* palEntryNode = NULL;
+        MCStringNode* nameNode = NULL;
+        if (paletteEntry->GetType() == TAG_STRING)
+        {
+            // Some Java region writers encode the palette as a list of
+            // block-name strings rather than a list of compounds.
+            nameNode = static_cast<MCStringNode*>(paletteEntry);
+        }
+        else if (paletteEntry->GetType() == TAG_COMPOUND)
+        {
+            palEntryNode = static_cast<MCCompoundNode*>(paletteEntry);
+            MCNodeMap& palMap = palEntryNode->GetNodeMap();
+            MCNode* nameBase = FindNodeAny(palMap, "Name", "name");
+            if (!nameBase)
+                nameBase = FindNodeAny(palMap, "id");
+            if (!nameBase)
+            {
+                // Some palette compounds use an unnamed TAG_String for
+                // the block identifier. This is present in Candlewood.
+                MCNodeMap::iterator unnamed = palMap.find("");
+                if (unnamed != palMap.end())
+                    nameBase = unnamed->second;
+            }
+            if (!nameBase || nameBase->GetType() != TAG_STRING)
+                return false;
+            nameNode = static_cast<MCStringNode*>(nameBase);
+        }
+        else
+            return false;
 
         MCPaletteEntry entry;
         entry.fullName = nameNode->GetValue();
+        if (entry.fullName.empty())
+            return false;
         entry.shortName = StripMinecraftNamespace(entry.fullName);
 
         entry.isWater = (entry.fullName == "minecraft:water");
@@ -1722,7 +1763,8 @@ bool MCChunk::BuildDecodedSection(MCCompoundNode* sectionNode, MCDecodedSection&
              entry.isAir ||
              alpha == 0);
 
-        ReadJavaPaletteStates(palEntryNode, entry.javaStates);
+        if (palEntryNode)
+            ReadJavaPaletteStates(palEntryNode, entry.javaStates);
         outSection.palette.push_back(entry);
     }
 
@@ -1747,18 +1789,71 @@ bool MCChunk::BuildDecodedSection(MCCompoundNode* sectionNode, MCDecodedSection&
 
     outSection.entriesPerLong = 64 / outSection.bitsPerEntry;
 
-    MCLongArrayNode* dataNode = (MCLongArrayNode*)FindNodeAny(blockStatesMap, "data", "Data");
-    if (!dataNode)
-        return BuildLegacyDecodedSection(sectionNode, outSection);
+    MCNode* dataBase = nestedStates
+        ? FindNodeAny(blockStatesMap, "data", "Data")
+        : FindNodeAny(sectionMap, "BlockStates", "blockstates");
+    if (!dataBase || dataBase->GetType() != TAG_LONG_ARRAY)
+        return false;
+    MCLongArrayNode* dataNode = static_cast<MCLongArrayNode*>(dataBase);
+    const int packedCount = (int)dataNode->GetDataSize();
+    int64_t* packedData = reinterpret_cast<int64_t*>(dataNode->GetValue());
+    if (!packedData)
+        return false;
 
-    outSection.packedData = reinterpret_cast<int64_t*>(dataNode->GetValue());
-    outSection.packedCount = dataNode->GetDataSize();
+    const int paddedCount = (4096 + outSection.entriesPerLong - 1) / outSection.entriesPerLong;
+    const int continuousCount = (4096 * outSection.bitsPerEntry + 63) / 64;
+    if (packedCount == paddedCount)
+    {
+        // 1.16+ long-aligned encoding. Both downstream renderers use this.
+        outSection.packedData = packedData;
+        outSection.packedCount = packedCount;
+    }
+    else if (!nestedStates && packedCount == continuousCount)
+    {
+        // 1.13-1.15 packed indices can straddle 64-bit boundaries. Repack
+        // into the existing long-aligned layout rather than changing the
+        // renderer and Bedrock export indexing contracts.
+        const uint64_t mask = (1ULL << outSection.bitsPerEntry) - 1ULL;
+        gLegacySectionPackedStorage.push_back(std::vector<int64_t>((size_t)paddedCount, 0));
+        std::vector<int64_t>& aligned = gLegacySectionPackedStorage.back();
+        for (int voxelIndex = 0; voxelIndex < 4096; ++voxelIndex)
+        {
+            const int bit = voxelIndex * outSection.bitsPerEntry;
+            const int wordIndex = bit / 64;
+            const int shift = bit % 64;
+            uint64_t index = ((uint64_t)packedData[wordIndex]) >> shift;
+            if (shift + outSection.bitsPerEntry > 64)
+                index |= ((uint64_t)packedData[wordIndex + 1]) << (64 - shift);
+            index &= mask;
+            if (index >= (uint64_t)paletteSize)
+                return false;
+            const int targetWord = voxelIndex / outSection.entriesPerLong;
+            const int targetShift = (voxelIndex % outSection.entriesPerLong) * outSection.bitsPerEntry;
+            aligned[(size_t)targetWord] |= (int64_t)(index << targetShift);
+        }
+        outSection.packedData = aligned.data();
+        outSection.packedCount = paddedCount;
+    }
+    else
+        return false;
 
     outSection.valid = true;
     return true;
 }
 
 
+
+bool MCChunk::HasNoTerrainSections() const
+{
+    // Empty or missing section lists occur in valid ungenerated Java chunks.
+    // An existing nonempty list with unreadable sections is NOT an empty chunk:
+    // it must continue to fail rather than silently drop world content.
+    auto it=chunkNodeMap.find("sections");
+    if (it==chunkNodeMap.end()) it=chunkNodeMap.find("Sections");
+    if (it==chunkNodeMap.end()) return true;
+    if (!it->second || it->second->GetType()!=TAG_LIST) return false;
+    return ((MCListNode*)it->second)->GetValue().empty();
+}
 
 bool MCChunk::GetDecodedSections(std::vector<MCDecodedSection>& outSections)
 {
@@ -1778,14 +1873,41 @@ bool MCChunk::GetDecodedSections(std::vector<MCDecodedSection>& outSections)
     bool anyValid = false;
     for (size_t i = 0; i < nodeList.size(); ++i)
     {
-        MCCompoundNode* sectionNode = (MCCompoundNode*)nodeList[i];
-        if (!sectionNode)
+        MCNode* rawSection = nodeList[i];
+        if (!rawSection || rawSection->GetType() != TAG_COMPOUND)
             continue;
-
+        MCCompoundNode* sectionNode = static_cast<MCCompoundNode*>(rawSection);
         if (BuildDecodedSection(sectionNode, outSections[i]))
             anyValid = true;
     }
 
+    if (!anyValid)
+    {
+        // Preserve the real failure rather than silently exporting air.
+        // A bounded description identifies an unsupported Java NBT layout
+        // without dumping large palettes or entire region files into logs.
+        fprintf(stderr, "[CraftMaster] Java chunk (%d,%d) has %zu undecodable sections:",
+                xPos, zPos, nodeList.size());
+        for (size_t i = 0; i < nodeList.size() && i < 3; ++i)
+        {
+            MCNode* rawSection = nodeList[i];
+            if (!rawSection || rawSection->GetType() != TAG_COMPOUND)
+            {
+                fprintf(stderr, " [section %zu type=%d]", i,
+                        rawSection ? (int)rawSection->GetType() : -1);
+                continue;
+            }
+            MCNodeMap& fields = static_cast<MCCompoundNode*>(rawSection)->GetNodeMap();
+            fprintf(stderr, " [section %zu", i);
+            size_t count = 0;
+            for (MCNodeMap::const_iterator it = fields.begin();
+                 it != fields.end() && count < 12; ++it, ++count)
+                fprintf(stderr, " %s:%d", it->first.c_str(),
+                        it->second ? (int)it->second->GetType() : -1);
+            fprintf(stderr, "]");
+        }
+        fprintf(stderr, "\n");
+    }
     return anyValid;
 }
 

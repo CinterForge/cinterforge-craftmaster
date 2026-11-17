@@ -1,0 +1,24 @@
+ZIF One-File Storage
+
+The Zoomify Image Format (ZIF) allows any Zoomify Image to be stored as a single file with a '.zif' extension.
+
+Publish ZIF files without any special server-side setup or helper application (no servlet, no special scripts).*
+
+View ZIF files with the same new Zoomify Image Viewer (v2) used to view Zoomify Image Folders and PFF files.
+
+Create ZIF files with the new Zoomify Converters (v2) - from TIF, JPEG, PNG, or BMP files, as well as from existing Zoomify Image Folders or PFF files - for fast transition of large image collections with no data recompression and full image quality protection.
+
+This new storage alternative is ideal for sites with large collections of large images - as well as for hosted sites that may limit support for uploading folders or large numbers of files.
+
+ZIF viewing in the new Zoomify Image Viewer is supported in all recent versions of popular browsers representing over 95% of web browser users.  Most web sites with high-quality image content have visitors using recent browser versions. This is especially true of education, entertainment, professional, and commercial sites hosting many very large images - sites where ZIF one-file storage is most beneficial. (The Internet Explorer v8 audience has decreased by 50% in 2013 alone - a pace that will quicken with Microsoft ending support for Windows XP.)
+
+Supported browser versions are known to include the following - but also include many older and less common browser versions:
+
+Google Chrome version 25 and newer (February, 2013)
+Mozilla Firefox version 20 and newer (April, 2013)
+Microsoft Internet Explorer version 9 and newer (March, 2011)
+Apple Safari version 5 and newer (June, 2011)
+Opera Software Opera version 15 and newer (July, 2013)
+
+
+*When hosting ZIF images a Windows server using Internet Information Services (IIS) Manager it may be necessary to set a 'MIME type'. Simply open IIS from the Start menu, click the MimeTypes button, click Add, then enter File name extension: .zif and MIME type: image/zif.
