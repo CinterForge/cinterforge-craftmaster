@@ -1,0 +1,314 @@
+// !$*UTF8*$!
+{
+archiveVersion = 1;
+classes = {};
+objectVersion = 56;
+objects = {
+
+/* Begin PBXFileReference section */
+		8AEE9E401E994D020FC16F14 /* CMakeLists.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = "CMakeLists.txt"; path = "CMakeLists.txt"; sourceTree = SOURCE_ROOT; };
+		D7D0CCE37D1F8970325B6488 /* Cinter */ = {isa = PBXFileReference; lastKnownFileType = text; name = "Cinter"; path = "Cinter"; sourceTree = SOURCE_ROOT; };
+		381F256585C5F6A07579457F /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; name = "README.md"; path = "README.md"; sourceTree = SOURCE_ROOT; };
+		45673C5F816CDEE66F628CE8 /* CraftMasterCLI.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "CraftMasterCLI.cpp"; path = "app/src/cli/CraftMasterCLI.cpp"; sourceTree = SOURCE_ROOT; };
+		F7C6EB923CEC9727577D2970 /* CraftMasterDirectoryCLI.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "CraftMasterDirectoryCLI.cpp"; path = "app/src/cli/CraftMasterDirectoryCLI.cpp"; sourceTree = SOURCE_ROOT; };
+		C4FD31DAF97302F41A8B0F98 /* CraftMasterHostCLI.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "CraftMasterHostCLI.cpp"; path = "app/src/cli/CraftMasterHostCLI.cpp"; sourceTree = SOURCE_ROOT; };
+		4A84C28D80EBC672B57FE34C /* CraftMasterNative.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "CraftMasterNative.cpp"; path = "app/src/cli/CraftMasterNative.cpp"; sourceTree = SOURCE_ROOT; };
+		670493F09BA2330D7CD3074A /* CraftMasterZipCLI.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "CraftMasterZipCLI.cpp"; path = "app/src/cli/CraftMasterZipCLI.cpp"; sourceTree = SOURCE_ROOT; };
+		7E76291746066D7331FA2DB9 /* MCBedrockChunk.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCBedrockChunk.cpp"; path = "app/src/FormatSupport/minecraft/MCBedrockChunk.cpp"; sourceTree = SOURCE_ROOT; };
+		D871F81D5658CDDB060C5133 /* MCBedrockWorld.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCBedrockWorld.cpp"; path = "app/src/FormatSupport/minecraft/MCBedrockWorld.cpp"; sourceTree = SOURCE_ROOT; };
+		97BF611B05001A0408CB00AC /* MCBedrockWorldWriter.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCBedrockWorldWriter.cpp"; path = "app/src/FormatSupport/minecraft/MCBedrockWorldWriter.cpp"; sourceTree = SOURCE_ROOT; };
+		DC8FF96AEE88650EEA18A91C /* MCBlock.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCBlock.cpp"; path = "app/src/FormatSupport/minecraft/MCBlock.cpp"; sourceTree = SOURCE_ROOT; };
+		3D4959367E0297739B2AFF73 /* MCBlocks.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCBlocks.cpp"; path = "app/src/FormatSupport/minecraft/MCBlocks.cpp"; sourceTree = SOURCE_ROOT; };
+		321AF05D1E97C7BEA2CCC520 /* MCChunk.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCChunk.cpp"; path = "app/src/FormatSupport/minecraft/MCChunk.cpp"; sourceTree = SOURCE_ROOT; };
+		62215B67417E4BCE3701ECD0 /* MCContourMap.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCContourMap.cpp"; path = "app/src/FormatSupport/minecraft/MCContourMap.cpp"; sourceTree = SOURCE_ROOT; };
+		E2B27B19ED1D3FF13F948594 /* MCContours.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCContours.cpp"; path = "app/src/FormatSupport/minecraft/MCContours.cpp"; sourceTree = SOURCE_ROOT; };
+		A4656B20687FFAB04C2ABF2A /* MCLevel.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCLevel.cpp"; path = "app/src/FormatSupport/minecraft/MCLevel.cpp"; sourceTree = SOURCE_ROOT; };
+		0D967AD46CFB2BCBCAE47636 /* MCMapRenderJob.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCMapRenderJob.cpp"; path = "app/src/FormatSupport/minecraft/MCMapRenderJob.cpp"; sourceTree = SOURCE_ROOT; };
+		37A253208FBF9EE5AD0DB8BE /* MCNBT.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCNBT.cpp"; path = "app/src/FormatSupport/minecraft/MCNBT.cpp"; sourceTree = SOURCE_ROOT; };
+		1BE319978035683BC899EABA /* MCNBTReader.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCNBTReader.cpp"; path = "app/src/FormatSupport/minecraft/MCNBTReader.cpp"; sourceTree = SOURCE_ROOT; };
+		6CECAFB0A8D1BFF024FD093E /* MCNBTWriter.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCNBTWriter.cpp"; path = "app/src/FormatSupport/minecraft/MCNBTWriter.cpp"; sourceTree = SOURCE_ROOT; };
+		59164EF4C0A99851510A7E73 /* MCPlayers.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCPlayers.cpp"; path = "app/src/FormatSupport/minecraft/MCPlayers.cpp"; sourceTree = SOURCE_ROOT; };
+		B973A674F8D0BD6074345B01 /* MCRegion.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCRegion.cpp"; path = "app/src/FormatSupport/minecraft/MCRegion.cpp"; sourceTree = SOURCE_ROOT; };
+		37253D7C83B56B6253701DD5 /* MCSchematic.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCSchematic.cpp"; path = "app/src/FormatSupport/minecraft/MCSchematic.cpp"; sourceTree = SOURCE_ROOT; };
+		C83558058DD48234292A6F35 /* MCWorld.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCWorld.cpp"; path = "app/src/FormatSupport/minecraft/MCWorld.cpp"; sourceTree = SOURCE_ROOT; };
+		7D20D24324FB1414689CCE34 /* MCWorlds.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "MCWorlds.cpp"; path = "app/src/FormatSupport/minecraft/MCWorlds.cpp"; sourceTree = SOURCE_ROOT; };
+		948C809B3F5A5D438E010FB3 /* MCBedrockChunk.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCBedrockChunk.h"; path = "app/src/FormatSupport/minecraft/MCBedrockChunk.h"; sourceTree = SOURCE_ROOT; };
+		12608A511D72479F9F1CF696 /* MCBedrockWorld.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCBedrockWorld.h"; path = "app/src/FormatSupport/minecraft/MCBedrockWorld.h"; sourceTree = SOURCE_ROOT; };
+		D5ED7B65F3DED6E163540F5C /* MCBlock.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCBlock.h"; path = "app/src/FormatSupport/minecraft/MCBlock.h"; sourceTree = SOURCE_ROOT; };
+		3953659FD3435D5A8C7C958C /* MCBlocks.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCBlocks.h"; path = "app/src/FormatSupport/minecraft/MCBlocks.h"; sourceTree = SOURCE_ROOT; };
+		6DAB697F1CB4294A2E11F1CC /* MCChunk.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCChunk.h"; path = "app/src/FormatSupport/minecraft/MCChunk.h"; sourceTree = SOURCE_ROOT; };
+		9C1D6957734C7CD73A3828B7 /* MCContourMap.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCContourMap.h"; path = "app/src/FormatSupport/minecraft/MCContourMap.h"; sourceTree = SOURCE_ROOT; };
+		63435D514E09AFEC6350C8DE /* MCContours.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCContours.h"; path = "app/src/FormatSupport/minecraft/MCContours.h"; sourceTree = SOURCE_ROOT; };
+		D6244DD264384B753DBAC328 /* MCLevel.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCLevel.h"; path = "app/src/FormatSupport/minecraft/MCLevel.h"; sourceTree = SOURCE_ROOT; };
+		1FD42E7A1570647ED8B2D9E8 /* MCMapRenderJob.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCMapRenderJob.h"; path = "app/src/FormatSupport/minecraft/MCMapRenderJob.h"; sourceTree = SOURCE_ROOT; };
+		642DFEE2CB8467B6E49119F1 /* MCNBT.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCNBT.h"; path = "app/src/FormatSupport/minecraft/MCNBT.h"; sourceTree = SOURCE_ROOT; };
+		5FBF3B7717BDEDC328BE967B /* MCNBTReader.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCNBTReader.h"; path = "app/src/FormatSupport/minecraft/MCNBTReader.h"; sourceTree = SOURCE_ROOT; };
+		26CE131E6A9F5A6CC4199BA9 /* MCNBTTypes.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCNBTTypes.h"; path = "app/src/FormatSupport/minecraft/MCNBTTypes.h"; sourceTree = SOURCE_ROOT; };
+		FA1F33BF6B853AB121353F3F /* MCNBTWriter.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCNBTWriter.h"; path = "app/src/FormatSupport/minecraft/MCNBTWriter.h"; sourceTree = SOURCE_ROOT; };
+		B2030AB5F82CAA9E8CC8A190 /* MCPlayers.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCPlayers.h"; path = "app/src/FormatSupport/minecraft/MCPlayers.h"; sourceTree = SOURCE_ROOT; };
+		E399B1BD78C64DFDF34F28D9 /* MCRegion.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCRegion.h"; path = "app/src/FormatSupport/minecraft/MCRegion.h"; sourceTree = SOURCE_ROOT; };
+		A033329915832E59DBD89845 /* MCSchematic.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCSchematic.h"; path = "app/src/FormatSupport/minecraft/MCSchematic.h"; sourceTree = SOURCE_ROOT; };
+		43FAFE655A003C306C8E6E71 /* MCServers.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCServers.h"; path = "app/src/FormatSupport/minecraft/MCServers.h"; sourceTree = SOURCE_ROOT; };
+		726B4FD4D90EADD113818121 /* MCWorld.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCWorld.h"; path = "app/src/FormatSupport/minecraft/MCWorld.h"; sourceTree = SOURCE_ROOT; };
+		80F71D1E85D9F915456F25EF /* MCWorldExportNaming.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCWorldExportNaming.h"; path = "app/src/FormatSupport/minecraft/MCWorldExportNaming.h"; sourceTree = SOURCE_ROOT; };
+		3FC70E7D2FCBFAEFBCDE14B7 /* MCWorlds.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "MCWorlds.h"; path = "app/src/FormatSupport/minecraft/MCWorlds.h"; sourceTree = SOURCE_ROOT; };
+		E55297E78FF3DE4A471A3672 /* CraftMaster3D.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "CraftMaster3D.cpp"; path = "app/src/Assets/CraftMaster3D.cpp"; sourceTree = SOURCE_ROOT; };
+		A0CDED3E50C1E30FAE1EC335 /* CraftMaster3DAsset.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "CraftMaster3DAsset.cpp"; path = "app/src/Assets/CraftMaster3DAsset.cpp"; sourceTree = SOURCE_ROOT; };
+		0962711CFB7FBFCA1354172B /* CraftMasterAsset.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "CraftMasterAsset.cpp"; path = "app/src/Assets/CraftMasterAsset.cpp"; sourceTree = SOURCE_ROOT; };
+		E3E2A0127D89E925F8F5444B /* CraftMasterDirectory.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "CraftMasterDirectory.cpp"; path = "app/src/Assets/CraftMasterDirectory.cpp"; sourceTree = SOURCE_ROOT; };
+		8CECE1E6D9A38D99EBFBE228 /* CraftMasterImageLoader.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "CraftMasterImageLoader.cpp"; path = "app/src/Assets/CraftMasterImageLoader.cpp"; sourceTree = SOURCE_ROOT; };
+		0610D70D0BFDA80904FC910C /* CraftMasterImageProcessing.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "CraftMasterImageProcessing.cpp"; path = "app/src/Assets/CraftMasterImageProcessing.cpp"; sourceTree = SOURCE_ROOT; };
+		E2078581EFD7E56CF5F575E0 /* CraftMasterMarchingSquares.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "CraftMasterMarchingSquares.cpp"; path = "app/src/Assets/CraftMasterMarchingSquares.cpp"; sourceTree = SOURCE_ROOT; };
+		531911074F1398C3EBF9AF88 /* CraftMasterPacker.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "CraftMasterPacker.cpp"; path = "app/src/Assets/CraftMasterPacker.cpp"; sourceTree = SOURCE_ROOT; };
+		63E8B91D4C5D2E925B247C7D /* CraftMasterPalettes.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "CraftMasterPalettes.cpp"; path = "app/src/Assets/CraftMasterPalettes.cpp"; sourceTree = SOURCE_ROOT; };
+		ECE726797F08ECD327AF196A /* CraftMasterVoxelizer.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "CraftMasterVoxelizer.cpp"; path = "app/src/Assets/CraftMasterVoxelizer.cpp"; sourceTree = SOURCE_ROOT; };
+		F60977386B497A6675D1F1B4 /* CraftMasterZip.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = "CraftMasterZip.cpp"; path = "app/src/Assets/CraftMasterZip.cpp"; sourceTree = SOURCE_ROOT; };
+		DB908BAABC8181DDCF6C19AD /* CraftMaster3D.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "CraftMaster3D.h"; path = "app/src/Assets/CraftMaster3D.h"; sourceTree = SOURCE_ROOT; };
+		D0CB554E3E253E38A0605CBF /* CraftMaster3DAsset.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "CraftMaster3DAsset.h"; path = "app/src/Assets/CraftMaster3DAsset.h"; sourceTree = SOURCE_ROOT; };
+		7A279D771B182C9121B07531 /* CraftMasterAsset.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "CraftMasterAsset.h"; path = "app/src/Assets/CraftMasterAsset.h"; sourceTree = SOURCE_ROOT; };
+		82C30FE8E345F0630FBC60F0 /* CraftMasterDirectory.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "CraftMasterDirectory.h"; path = "app/src/Assets/CraftMasterDirectory.h"; sourceTree = SOURCE_ROOT; };
+		583B4EEC61FF4A77C4BF2159 /* CraftMasterImageLoader.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "CraftMasterImageLoader.h"; path = "app/src/Assets/CraftMasterImageLoader.h"; sourceTree = SOURCE_ROOT; };
+		6B32F7DDA3900E75279FDEF1 /* CraftMasterImageProcessing.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "CraftMasterImageProcessing.h"; path = "app/src/Assets/CraftMasterImageProcessing.h"; sourceTree = SOURCE_ROOT; };
+		5EE645CB60EAE865651A45E8 /* CraftMasterMarchingSquares.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "CraftMasterMarchingSquares.h"; path = "app/src/Assets/CraftMasterMarchingSquares.h"; sourceTree = SOURCE_ROOT; };
+		4D837A33BF21DD5373C6778C /* CraftMasterPacker.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "CraftMasterPacker.h"; path = "app/src/Assets/CraftMasterPacker.h"; sourceTree = SOURCE_ROOT; };
+		70D135A8EA2DDEF873A2BE8F /* CraftMasterPalettes.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "CraftMasterPalettes.h"; path = "app/src/Assets/CraftMasterPalettes.h"; sourceTree = SOURCE_ROOT; };
+		91449802B11BEBF0AD6AE61F /* CraftMasterVoxelizer.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "CraftMasterVoxelizer.h"; path = "app/src/Assets/CraftMasterVoxelizer.h"; sourceTree = SOURCE_ROOT; };
+		2B15372130E02076416F9E96 /* CraftMasterZip.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "CraftMasterZip.h"; path = "app/src/Assets/CraftMasterZip.h"; sourceTree = SOURCE_ROOT; };
+		DD16565B1013F490B961CAA8 /* Resources.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; name = "Resources.json"; path = "data/Resources.json"; sourceTree = SOURCE_ROOT; };
+		B6769F64534028FB82E2FA20 /* Contours.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; name = "Contours.json"; path = "data/Contours.json"; sourceTree = SOURCE_ROOT; };
+		F4069CE5473A55AFEEFAF831 /* MCTemplate.mcworld */ = {isa = PBXFileReference; lastKnownFileType = file; name = "MCTemplate.mcworld"; path = "data/MCTemplate.mcworld"; sourceTree = SOURCE_ROOT; };
+		711DB1B7162B0ED26AAF4C39 /* driver.py */ = {isa = PBXFileReference; lastKnownFileType = text.script.python; name = "driver.py"; path = "lifecycle/driver.py"; sourceTree = SOURCE_ROOT; };
+		41DC597C900E182305A3E9FD /* accept_atest.py */ = {isa = PBXFileReference; lastKnownFileType = text.script.python; name = "accept_atest.py"; path = "tests/accept_atest.py"; sourceTree = SOURCE_ROOT; };
+		A3A2752108E5E4CD9478E7D8 /* build_debug.sh */ = {isa = PBXFileReference; lastKnownFileType = text.script.sh; name = "build_debug.sh"; path = "xcode/build_debug.sh"; sourceTree = SOURCE_ROOT; };
+		1F4C75621C8230C79282A848 /* prepare.command */ = {isa = PBXFileReference; lastKnownFileType = text.script.sh; name = "prepare.command"; path = "xcode/prepare.command"; sourceTree = SOURCE_ROOT; };
+		E3BFFBA5BC6FD3D6D30211E6 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; name = "README.md"; path = "xcode/README.md"; sourceTree = SOURCE_ROOT; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		10E4D519E17E75E8A1ABFA0B /* CraftMaster */ = {
+			isa = PBXGroup;
+			children = (
+				414286017DFC2473DCD8DED9 /* Main */,
+				661C00BB7B10CB0372A88D7E /* CLI */,
+				4DA95C83FE6494F4DC61F300 /* Minecraft Engine */,
+				284B83FAC7777DF41B20A5D0 /* Image Processing */,
+				BEC0A334AD9F68AAE0A45612 /* Assets */,
+				844BA856B88E77B797EA09F2 /* Lifecycle */,
+				87525A44E596E85E9793C145 /* Xcode */,
+			);
+			sourceTree = "<group>";
+		};
+		414286017DFC2473DCD8DED9 /* Main */ = {
+			isa = PBXGroup;
+			children = (
+				8AEE9E401E994D020FC16F14 /* CMakeLists.txt */,
+				D7D0CCE37D1F8970325B6488 /* Cinter */,
+				381F256585C5F6A07579457F /* README.md */,
+			);
+			name = "Main";
+			sourceTree = "<group>";
+		};
+		661C00BB7B10CB0372A88D7E /* CLI */ = {
+			isa = PBXGroup;
+			children = (
+				45673C5F816CDEE66F628CE8 /* CraftMasterCLI.cpp */,
+				F7C6EB923CEC9727577D2970 /* CraftMasterDirectoryCLI.cpp */,
+				C4FD31DAF97302F41A8B0F98 /* CraftMasterHostCLI.cpp */,
+				4A84C28D80EBC672B57FE34C /* CraftMasterNative.cpp */,
+				670493F09BA2330D7CD3074A /* CraftMasterZipCLI.cpp */,
+			);
+			name = "CLI";
+			sourceTree = "<group>";
+		};
+		4DA95C83FE6494F4DC61F300 /* Minecraft Engine */ = {
+			isa = PBXGroup;
+			children = (
+				7E76291746066D7331FA2DB9 /* MCBedrockChunk.cpp */,
+				D871F81D5658CDDB060C5133 /* MCBedrockWorld.cpp */,
+				97BF611B05001A0408CB00AC /* MCBedrockWorldWriter.cpp */,
+				DC8FF96AEE88650EEA18A91C /* MCBlock.cpp */,
+				3D4959367E0297739B2AFF73 /* MCBlocks.cpp */,
+				321AF05D1E97C7BEA2CCC520 /* MCChunk.cpp */,
+				62215B67417E4BCE3701ECD0 /* MCContourMap.cpp */,
+				E2B27B19ED1D3FF13F948594 /* MCContours.cpp */,
+				A4656B20687FFAB04C2ABF2A /* MCLevel.cpp */,
+				0D967AD46CFB2BCBCAE47636 /* MCMapRenderJob.cpp */,
+				37A253208FBF9EE5AD0DB8BE /* MCNBT.cpp */,
+				1BE319978035683BC899EABA /* MCNBTReader.cpp */,
+				6CECAFB0A8D1BFF024FD093E /* MCNBTWriter.cpp */,
+				59164EF4C0A99851510A7E73 /* MCPlayers.cpp */,
+				B973A674F8D0BD6074345B01 /* MCRegion.cpp */,
+				37253D7C83B56B6253701DD5 /* MCSchematic.cpp */,
+				C83558058DD48234292A6F35 /* MCWorld.cpp */,
+				7D20D24324FB1414689CCE34 /* MCWorlds.cpp */,
+				948C809B3F5A5D438E010FB3 /* MCBedrockChunk.h */,
+				12608A511D72479F9F1CF696 /* MCBedrockWorld.h */,
+				D5ED7B65F3DED6E163540F5C /* MCBlock.h */,
+				3953659FD3435D5A8C7C958C /* MCBlocks.h */,
+				6DAB697F1CB4294A2E11F1CC /* MCChunk.h */,
+				9C1D6957734C7CD73A3828B7 /* MCContourMap.h */,
+				63435D514E09AFEC6350C8DE /* MCContours.h */,
+				D6244DD264384B753DBAC328 /* MCLevel.h */,
+				1FD42E7A1570647ED8B2D9E8 /* MCMapRenderJob.h */,
+				642DFEE2CB8467B6E49119F1 /* MCNBT.h */,
+				5FBF3B7717BDEDC328BE967B /* MCNBTReader.h */,
+				26CE131E6A9F5A6CC4199BA9 /* MCNBTTypes.h */,
+				FA1F33BF6B853AB121353F3F /* MCNBTWriter.h */,
+				B2030AB5F82CAA9E8CC8A190 /* MCPlayers.h */,
+				E399B1BD78C64DFDF34F28D9 /* MCRegion.h */,
+				A033329915832E59DBD89845 /* MCSchematic.h */,
+				43FAFE655A003C306C8E6E71 /* MCServers.h */,
+				726B4FD4D90EADD113818121 /* MCWorld.h */,
+				80F71D1E85D9F915456F25EF /* MCWorldExportNaming.h */,
+				3FC70E7D2FCBFAEFBCDE14B7 /* MCWorlds.h */,
+			);
+			name = "Minecraft Engine";
+			sourceTree = "<group>";
+		};
+		284B83FAC7777DF41B20A5D0 /* Image Processing */ = {
+			isa = PBXGroup;
+			children = (
+				E55297E78FF3DE4A471A3672 /* CraftMaster3D.cpp */,
+				A0CDED3E50C1E30FAE1EC335 /* CraftMaster3DAsset.cpp */,
+				0962711CFB7FBFCA1354172B /* CraftMasterAsset.cpp */,
+				E3E2A0127D89E925F8F5444B /* CraftMasterDirectory.cpp */,
+				8CECE1E6D9A38D99EBFBE228 /* CraftMasterImageLoader.cpp */,
+				0610D70D0BFDA80904FC910C /* CraftMasterImageProcessing.cpp */,
+				E2078581EFD7E56CF5F575E0 /* CraftMasterMarchingSquares.cpp */,
+				531911074F1398C3EBF9AF88 /* CraftMasterPacker.cpp */,
+				63E8B91D4C5D2E925B247C7D /* CraftMasterPalettes.cpp */,
+				ECE726797F08ECD327AF196A /* CraftMasterVoxelizer.cpp */,
+				F60977386B497A6675D1F1B4 /* CraftMasterZip.cpp */,
+				DB908BAABC8181DDCF6C19AD /* CraftMaster3D.h */,
+				D0CB554E3E253E38A0605CBF /* CraftMaster3DAsset.h */,
+				7A279D771B182C9121B07531 /* CraftMasterAsset.h */,
+				82C30FE8E345F0630FBC60F0 /* CraftMasterDirectory.h */,
+				583B4EEC61FF4A77C4BF2159 /* CraftMasterImageLoader.h */,
+				6B32F7DDA3900E75279FDEF1 /* CraftMasterImageProcessing.h */,
+				5EE645CB60EAE865651A45E8 /* CraftMasterMarchingSquares.h */,
+				4D837A33BF21DD5373C6778C /* CraftMasterPacker.h */,
+				70D135A8EA2DDEF873A2BE8F /* CraftMasterPalettes.h */,
+				91449802B11BEBF0AD6AE61F /* CraftMasterVoxelizer.h */,
+				2B15372130E02076416F9E96 /* CraftMasterZip.h */,
+			);
+			name = "Image Processing";
+			sourceTree = "<group>";
+		};
+		BEC0A334AD9F68AAE0A45612 /* Assets */ = {
+			isa = PBXGroup;
+			children = (
+				DD16565B1013F490B961CAA8 /* Resources.json */,
+				B6769F64534028FB82E2FA20 /* Contours.json */,
+				F4069CE5473A55AFEEFAF831 /* MCTemplate.mcworld */,
+			);
+			name = "Assets";
+			sourceTree = "<group>";
+		};
+		844BA856B88E77B797EA09F2 /* Lifecycle */ = {
+			isa = PBXGroup;
+			children = (
+				711DB1B7162B0ED26AAF4C39 /* driver.py */,
+				41DC597C900E182305A3E9FD /* accept_atest.py */,
+			);
+			name = "Lifecycle";
+			sourceTree = "<group>";
+		};
+		87525A44E596E85E9793C145 /* Xcode */ = {
+			isa = PBXGroup;
+			children = (
+				A3A2752108E5E4CD9478E7D8 /* build_debug.sh */,
+				1F4C75621C8230C79282A848 /* prepare.command */,
+				E3BFFBA5BC6FD3D6D30211E6 /* README.md */,
+			);
+			name = "Xcode";
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXLegacyTarget section */
+		93EB77E10584249A0DDD95E2 /* CinterForgeCraftMaster */ = {
+			isa = PBXLegacyTarget;
+			buildArgumentsString = "xcode/build_debug.sh";
+			buildConfigurationList = 94983210D5F252EF47A35042 /* Build configuration list for PBXLegacyTarget "CinterForgeCraftMaster" */;
+			buildPhases = ();
+			buildToolPath = /bin/bash;
+			buildWorkingDirectory = "$(PROJECT_DIR)";
+			dependencies = ();
+			name = CinterForgeCraftMaster;
+			passBuildSettingsInEnvironment = 1;
+			productName = CinterForgeCraftMaster;
+		};
+/* End PBXLegacyTarget section */
+
+/* Begin PBXProject section */
+		1188259F1963C85C2098D526 /* Project object */ = {
+			isa = PBXProject;
+			attributes = { LastUpgradeCheck = 1600; };
+			buildConfigurationList = 093DB69E851A32EEDFFC6897 /* Build configuration list for PBXProject "CinterForgeCraftMaster" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base);
+			mainGroup = 10E4D519E17E75E8A1ABFA0B /* CraftMaster */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (93EB77E10584249A0DDD95E2 /* CinterForgeCraftMaster */);
+		};
+/* End PBXProject section */
+
+/* Begin XCBuildConfiguration section */
+		DF21991CEB12D44D6CDD9559 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = macosx;
+				CODE_SIGNING_ALLOWED = NO;
+				PRODUCT_NAME = CinterForgeCraftMaster;
+			};
+			name = Debug;
+		};
+		60804D46A325C2FFD2CAFECC /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = macosx;
+				CODE_SIGNING_ALLOWED = NO;
+				PRODUCT_NAME = CinterForgeCraftMaster;
+			};
+			name = Release;
+		};
+		182F614B21B3315CE71CABC5 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = macosx;
+				CODE_SIGNING_ALLOWED = NO;
+				PRODUCT_NAME = CinterForgeCraftMaster;
+			};
+			name = Debug;
+		};
+		26C236B1BD7F845D5DED8FEF /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = macosx;
+				CODE_SIGNING_ALLOWED = NO;
+				PRODUCT_NAME = CinterForgeCraftMaster;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		093DB69E851A32EEDFFC6897 /* Build configuration list for project */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (DF21991CEB12D44D6CDD9559 /* Debug */, 60804D46A325C2FFD2CAFECC /* Release */);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		94983210D5F252EF47A35042 /* Build configuration list for target */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (182F614B21B3315CE71CABC5 /* Debug */, 26C236B1BD7F845D5DED8FEF /* Release */);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+};
+rootObject = 1188259F1963C85C2098D526 /* Project object */;
+}

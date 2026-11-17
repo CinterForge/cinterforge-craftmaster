@@ -1,0 +1,33 @@
+<?xml version='1.0' encoding='utf-8'?>
+<Scheme LastUpgradeVersion="1600" version="1.7">
+  <BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES">
+    <BuildActionEntries>
+      <BuildActionEntry buildForTesting="YES" buildForRunning="YES" buildForProfiling="YES" buildForArchiving="NO" buildForAnalyzing="YES">
+        <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="93EB77E10584249A0DDD95E2" BuildableName="CinterForgeCraftMaster" BlueprintName="CinterForgeCraftMaster" ReferencedContainer="container:CinterForgeCraftMaster.xcodeproj" />
+      </BuildActionEntry>
+    </BuildActionEntries>
+  </BuildAction>
+  <TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.PosixSpawn" shouldUseLaunchSchemeArgsEnv="YES" />
+  <LaunchAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.DebuggerFoundation.Launcher.LLDB" launchStyle="0" useCustomWorkingDirectory="YES" customWorkingDirectory="/Users/petefalco/Source/cinterforge-craftmaster" ignoresPersistentStateOnLaunch="NO" debugDocumentVersioning="YES" debugServiceExtension="internal" allowLocationSimulation="NO">
+    <PathRunnable runnableDebuggingMode="0" FilePath="/Users/petefalco/Source/Builds/CinterForgeCraftMaster/Intermediates/XcodeDebug/CinterForgeCraftMaster" />
+    <CommandLineArguments>
+      <CommandLineArgument argument="convert" isEnabled="YES" />
+      <CommandLineArgument argument="--world" isEnabled="YES" />
+      <CommandLineArgument argument="&quot;/Users/petefalco/Library/Application Support/minecraft/saves/Candlewood (Candlewood)&quot;" isEnabled="YES" />
+      <CommandLineArgument argument="--output-root" isEnabled="YES" />
+      <CommandLineArgument argument="/Users/petefalco/Source/Builds/CraftMaster" isEnabled="YES" />
+      <CommandLineArgument argument="--dimensions" isEnabled="YES" />
+      <CommandLineArgument argument="all" isEnabled="YES" />
+      <CommandLineArgument argument="--data-dir" isEnabled="YES" />
+      <CommandLineArgument argument="/Users/petefalco/Source/cinterforge-craftmaster/data" isEnabled="YES" />
+    </CommandLineArguments>
+    <AdditionalOptions />
+  </LaunchAction>
+  <ProfileAction buildConfiguration="Release" shouldUseLaunchSchemeArgsEnv="YES" savedToolIdentifier="" useCustomWorkingDirectory="NO" debugDocumentVersioning="YES">
+    <MacroExpansion>
+      <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="93EB77E10584249A0DDD95E2" BuildableName="CinterForgeCraftMaster" BlueprintName="CinterForgeCraftMaster" ReferencedContainer="container:CinterForgeCraftMaster.xcodeproj" />
+    </MacroExpansion>
+  </ProfileAction>
+  <AnalyzeAction buildConfiguration="Debug" />
+  <ArchiveAction buildConfiguration="Release" revealArchiveInOrganizer="YES" />
+</Scheme>
