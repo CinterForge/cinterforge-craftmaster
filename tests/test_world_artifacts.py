@@ -214,3 +214,57 @@ class LocalPreviewRangeTest(unittest.TestCase):
                 finally:
                     server.shutdown()
                     thread.join(timeout=5)
+
+class BedrockCatalogHandoffTest(unittest.TestCase):
+    def test_validated_conversion_registers_only_bedrock_worlds(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            world = make_world(root / 'Worlds', 'Candlewood')
+            destination = root / 'Servers/Bedrock/CuratedWorlds'
+            source = world / 'Candlewood.mcworld'
+            installed = driver.install_converted_bedrock_world(source, 'Candlewood', destination_root=destination)
+            self.assertEqual(installed, destination / 'Candlewood')
+            self.assertEqual((installed / 'levelname.txt').read_text(), 'Candlewood\n')
+            self.assertTrue((installed / 'db/MANIFEST-000001').is_file())
+            self.assertEqual(driver.install_converted_bedrock_world(source, 'Candlewood', destination_root=destination), installed)
+            # The Terminal contract is a normal unpacked Bedrock save.
+            self.assertTrue((installed / 'level.dat').is_file())
+            self.assertTrue((installed / 'db').is_dir())
+            self.assertEqual((installed / 'levelname.txt').read_text(), 'Candlewood\n')
+
+    def test_rejects_unowned_world_or_unsafe_mcworld(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            destination = root / 'CuratedWorlds'
+            old = destination / 'Candlewood'
+            old.mkdir(parents=True)
+            (old / 'important-user-data.txt').write_text('do not overwrite')
+            world = make_world(root / 'Worlds', 'Candlewood')
+            source = world / 'Candlewood.mcworld'
+            with self.assertRaisesRegex(RuntimeError, 'unowned'):
+                driver.install_converted_bedrock_world(source, 'Candlewood', destination_root=destination)
+            self.assertEqual((old / 'important-user-data.txt').read_text(), 'do not overwrite')
+            bad = root / 'invalid.mcworld'
+            with ZipFile(bad, 'w') as z:
+                z.writestr('../escape.txt', 'payload')
+            with self.assertRaisesRegex(RuntimeError, 'Unsafe Bedrock archive'):
+                driver.install_converted_bedrock_world(bad, 'OtherWorld', destination_root=destination)
+            self.assertFalse((root / 'escape.txt').exists())
+            self.assertFalse((destination / 'OtherWorld').exists())
+
+    def test_reconversion_updates_only_its_owned_world(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            destination = root / 'CuratedWorlds'
+            world = make_world(root / 'Worlds', 'Candlewood')
+            source = world / 'Candlewood.mcworld'
+            target = driver.install_converted_bedrock_world(source, 'Candlewood', destination_root=destination)
+            with ZipFile(source, 'w') as z:
+                z.writestr('level.dat', b'updated')
+                z.writestr('db/CURRENT', b'MANIFEST-000002\n')
+                z.writestr('db/MANIFEST-000002', b'new fixture')
+            target_after = driver.install_converted_bedrock_world(source, 'Candlewood', destination_root=destination)
+            self.assertEqual(target_after, target)
+            self.assertEqual((target / 'level.dat').read_bytes(), b'updated')
+            self.assertFalse((target / 'db/MANIFEST-000001').exists())
+            self.assertTrue((target / 'db/MANIFEST-000002').is_file())
