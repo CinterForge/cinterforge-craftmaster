@@ -55,11 +55,11 @@ int MCCCollectPathsFromDirectory(std::string path,std::vector<std::string>& file
    if(it->is_regular_file(ec)&&!it->is_symlink(ec))files.push_back(it->path().string());
  std::sort(files.begin(),files.end());return ec?1:0;
 }
-void GetCraftMasterDataPath(std::string& out){out=outputRoot().string()+fs::path::preferred_separator;}
-void GetCraftMasterTempPath(std::string& out){out=(outputRoot()/"Temp").string()+fs::path::preferred_separator;}
-void GetMinecraftSavesPath(std::string& out){out=javaSaves().string()+fs::path::preferred_separator;}
-void GetCurrentWWWPath(std::string& out){out=assetRoot().string()+fs::path::preferred_separator;}
-void GetMinecraftPath(std::string& out){out=javaSaves().parent_path().string()+fs::path::preferred_separator;}
+void GetCraftMasterDataPath(std::string& out){out=outputRoot().string()+static_cast<char>(fs::path::preferred_separator);}
+void GetCraftMasterTempPath(std::string& out){out=(outputRoot()/"Temp").string()+static_cast<char>(fs::path::preferred_separator);}
+void GetMinecraftSavesPath(std::string& out){out=javaSaves().string()+static_cast<char>(fs::path::preferred_separator);}
+void GetCurrentWWWPath(std::string& out){out=assetRoot().string()+static_cast<char>(fs::path::preferred_separator);}
+void GetMinecraftPath(std::string& out){out=javaSaves().parent_path().string()+static_cast<char>(fs::path::preferred_separator);}
 bool GetMinecraftLatestMinecraftVersionPath(std::string&,std::string&){return false;}
 void GetDimensionName(MCDimension d,std::string& out){out=d==kDimensionNether?"Nether":(d==kDimensionEnd?"End":"Overworld");}
 MCDimension GetDimensionID(std::string& n){return n=="Nether"?kDimensionNether:(n=="End"?kDimensionEnd:kDimensionOverworld);}

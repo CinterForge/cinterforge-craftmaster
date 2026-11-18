@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 #include <cstring>
+#include <stdint.h>
 
 /*
  TYPE: 0  NAME: TAG_End
