@@ -125,7 +125,8 @@ typedef int MCImageType;
 #define uint32 unsigned int
 #define int32  int
 #define uint64 unsigned long long
-#define int64  long long
+// Preserve the legacy type without leaking a macro into Windows SDK headers.
+typedef long long int64;
 
 
 #endif
