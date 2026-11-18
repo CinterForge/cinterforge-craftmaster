@@ -4,15 +4,8 @@
 //  Copyright (c) 2015 falco. All rights reserved.
 //
 
-#ifdef WIN32
-#define NOMINMAX
-#include <errno.h>
-#include <stdio.h>
-#include <stdlib.h>
-
-#include "zipint.h"
-#include "zipwin32.h"
-#endif
+#include <cstdio>
+#include <cstdlib>
 #include "CraftMaster/Core/CraftMaster.h"
 #include "CraftMaster/Assets/CraftMasterImageLoader.h"
 #include "CraftMaster/FormatSupport/libpng/png.h"
@@ -477,15 +470,8 @@ static std::string MCMakeAtomicTempPNGPath(const char* destPath)
 
 static bool MCReplaceFileAtomic(const char* tempPath, const char* destPath)
 {
-#ifdef WIN32
-    remove(destPath);
-    return MoveFileExA(tempPath,
-                       destPath,
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-#else
     remove(destPath);
     return rename(tempPath, destPath) == 0;
-#endif
 }
 
 
