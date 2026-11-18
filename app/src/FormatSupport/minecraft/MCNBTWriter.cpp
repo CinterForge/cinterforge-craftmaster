@@ -5,7 +5,6 @@
 //
 
 #include "CraftMaster/Core/CraftMasterTypes.h"
-#include "CraftMaster/Core/CraftMasterConvertUTF.h"
 #include "CraftMaster/FormatSupport/minecraft/MCNBTWriter.h"
 #include "CraftMaster/FormatSupport/cnbt/nbt.h"
 
@@ -14,9 +13,7 @@
 #include <vector>
 #include <stdio.h>
 #include <errno.h>
-#ifdef WIN32
-#include <Windows.h>
-#endif
+#include <climits>
 void dump_nbt(const char *filename)
 {
     //assert(errno == NBT_OK);
@@ -48,72 +45,90 @@ void dump_nbt(const char *filename)
 }
 
 
-int SaveNBT(FILE *destFile, MCNodeList &levelNodeList, nbt_compression_strategy compressionStrategy)
+// Compress an existing NBT stream without relying on a named temporary file.
+// The same compressor and compression strategy are used by SaveNBT and GZIPFile.
+static int GZIPStream(FILE *uncompressedFile, FILE *destFile,
+                      nbt_compression_strategy compressionStrategy)
 {
-	char tempPath [L_tmpnam];
-#if WIN32
-	TCHAR winAppPath[MAX_PATH];
-	winAppPath[0] = 0;
-	GetTempPath(L_tmpnam, winAppPath);
+    if (!uncompressedFile || !destFile || fseek(uncompressedFile, 0, SEEK_END) != 0)
+        return NBT_EIO;
 
-	MCUtf16ToUtf8((UTF16*)winAppPath, (UTF8*)tempPath, L_tmpnam);
+    const long end = ftell(uncompressedFile);
+    if (end < 0 || fseek(uncompressedFile, 0, SEEK_SET) != 0)
+        return NBT_EIO;
 
-#else
-	mkstemp (tempPath);
-#endif
-	remove(tempPath);
-	
-	FILE *uncompressedFile = fopen(tempPath, "wb");
-	levelNodeList[0]->WriteNode(uncompressedFile);
-	fflush(uncompressedFile);
-	fclose(uncompressedFile);
-	
-	int compressedSize = GZIPFile(tempPath,destFile,compressionStrategy);
-	remove(tempPath);
-	return compressedSize;
+    const size_t fileSize = static_cast<size_t>(end);
+    void *fileData = malloc(fileSize ? fileSize : 1);
+    if (!fileData)
+        return 0;
+
+    if (fileSize && fread(fileData, 1, fileSize, uncompressedFile) != fileSize)
+    {
+        free(fileData);
+        return NBT_EIO;
+    }
+
+    struct buffer compressed = __compress(fileData, fileSize, compressionStrategy);
+    free(fileData);
+    if (!compressed.data)
+        return 0;
+
+    if (compressed.len > static_cast<size_t>(INT_MAX))
+    {
+        buffer_free(&compressed);
+        return NBT_EIO;
+    }
+
+    const char *data = reinterpret_cast<const char *>(compressed.data);
+    size_t remaining = compressed.len;
+    while (remaining)
+    {
+        const size_t written = fwrite(data, 1, remaining, destFile);
+        if (!written)
+        {
+            buffer_free(&compressed);
+            return NBT_EIO;
+        }
+        remaining -= written;
+        data += written;
+    }
+
+    const int result = static_cast<int>(compressed.len);
+    buffer_free(&compressed);
+    return result;
 }
 
-int GZIPFile(std::string srcPath, FILE *file, nbt_compression_strategy compressionStrategy)
+int SaveNBT(FILE *destFile, MCNodeList &levelNodeList,
+            nbt_compression_strategy compressionStrategy)
 {
+    if (!destFile || levelNodeList.empty() || !levelNodeList[0])
+        return NBT_EIO;
 
-	//dump_nbt(tempPath);
-	FILE *uncompressedFile = fopen(srcPath.c_str(), "rb");
-	fseek(uncompressedFile,0,SEEK_END);
-	size_t			fileSize = ftell(uncompressedFile);
-	fseek(uncompressedFile,0,SEEK_SET);
+    // tmpfile creates an exclusive temporary stream and removes it on fclose.
+    // No Windows API, filename generation, or manual unlink is required.
+    FILE *uncompressedFile = tmpfile();
+    if (!uncompressedFile)
+        return NBT_EIO;
 
-	char			*fileData = (char*)malloc(fileSize);
-	if(!fileData)
-		return 0;
+    levelNodeList[0]->WriteNode(uncompressedFile);
+    int result = NBT_EIO;
+    if (fflush(uncompressedFile) == 0 && !ferror(uncompressedFile))
+        result = GZIPStream(uncompressedFile, destFile, compressionStrategy);
 
-	fread(fileData,fileSize,1,uncompressedFile);
-	fclose(uncompressedFile);
-	struct buffer compressed = __compress(fileData, fileSize, compressionStrategy);
-	free(fileData);
+    fclose(uncompressedFile);
+    return result;
+}
 
-    if(compressed.data == NULL)
-        return 0;
-	
-	//Dump compressed data to file
-	 const char* cdata = (const char*)compressed.data;
-    size_t bytes_left = compressed.len;
+int GZIPFile(std::string srcPath, FILE *destFile,
+             nbt_compression_strategy compressionStrategy)
+{
+    FILE *uncompressedFile = fopen(srcPath.c_str(), "rb");
+    if (!uncompressedFile)
+        return NBT_EIO;
 
-    size_t bytes_written;
-
-    do {
-        bytes_written = fwrite(cdata, 1, bytes_left, file);
-        if(ferror(file)) return NBT_EIO;
-
-        bytes_left -= bytes_written;
-        cdata      += bytes_written;
-
-    } while(bytes_left > 0);
-
-
-	int chunkSize = (int)compressed.len;
-    buffer_free(&compressed);
-	
-    return chunkSize;
+    const int result = GZIPStream(uncompressedFile, destFile, compressionStrategy);
+    fclose(uncompressedFile);
+    return result;
 }
 
 void WriteNBTCompoundBegin(FILE *file, const char *stringToWrite)
