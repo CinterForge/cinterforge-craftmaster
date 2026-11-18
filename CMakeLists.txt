@@ -37,7 +37,10 @@ set(MC "${CMAKE_SOURCE_DIR}/app/src/FormatSupport/minecraft")
 set(ASSET "${CMAKE_SOURCE_DIR}/app/src/Assets")
 set(FORMAT "${CMAKE_SOURCE_DIR}/app/src/FormatSupport")
 file(GLOB MC_SOURCES "${MC}/*.cpp")
-list(REMOVE_ITEM MC_SOURCES "${MC}/MCPlayers.cpp" "${MC}/MCWorlds.cpp")
+# The native Terminal converter does not expose the legacy schematic/3D editor.
+# Do not link its GUI-only implementation into the standalone CLI.
+list(REMOVE_ITEM MC_SOURCES
+  "${MC}/MCPlayers.cpp" "${MC}/MCWorlds.cpp" "${MC}/MCSchematic.cpp")
 add_executable(CinterForgeCraftMaster
   app/src/cli/CraftMasterCLI.cpp
   app/src/cli/CraftMasterNative.cpp
@@ -57,6 +60,9 @@ add_executable(CinterForgeCraftMaster
   ${FORMAT}/cnbt/nbt_treeops.c
   ${FORMAT}/cnbt/nbt_util.c
 )
+# Keep the legacy schematic implementations in the original app but omit
+# their unused entry points from this converter-only executable.
+target_compile_definitions(CinterForgeCraftMaster PRIVATE CINTER_CRAFTMASTER_CLI=1)
 target_include_directories(CinterForgeCraftMaster PRIVATE
  "${CMAKE_CURRENT_BINARY_DIR}/include"
  "${FORMAT}/cnbt" "${MC}" "${ASSET}")

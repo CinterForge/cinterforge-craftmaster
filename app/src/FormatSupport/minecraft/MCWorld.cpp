@@ -1411,6 +1411,7 @@ void MCWorld::GetBlockIDImage(MCDimension dim, MCImageBuffer &blockIDImage)
     }
 }
 
+#ifndef CINTER_CRAFTMASTER_CLI
 void MCWorld::ExtractSchematic(MCRect &extractBounds, int minY_i, int maxY_i, MCDimension dim, std::string fileName, MCSchematic &schematic, std::string &schematicPath)
 {
     // Send a message back to the render process with the list of file paths.
@@ -1486,6 +1487,7 @@ void MCWorld::ExtractSchematic(MCRect &extractBounds, int minY_i, int maxY_i, MC
 
     UnloadRegions();
 }
+#endif  // CINTER_CRAFTMASTER_CLI
 
 bool MCWorld::GenerateMapFromBlockIDBuffer(MCDimension dim)
 {

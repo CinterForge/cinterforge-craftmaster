@@ -55,6 +55,10 @@ int MCCCollectPathsFromDirectory(std::string path,std::vector<std::string>& file
    if(it->is_regular_file(ec)&&!it->is_symlink(ec))files.push_back(it->path().string());
  std::sort(files.begin(),files.end());return ec?1:0;
 }
+// The standalone CLI resolves these legacy directory hooks to its existing
+// output and staged-asset roots; the editor/Steam directory layer is not linked.
+void GetCinterForgeDataPath(std::string& out){out=(outputRoot()/"").string();}
+void GetCurrentAppResourcesPath(std::string& out){out=(assetRoot()/"").string();}
 void GetCraftMasterDataPath(std::string& out){out=outputRoot().string()+static_cast<char>(fs::path::preferred_separator);}
 void GetCraftMasterTempPath(std::string& out){out=(outputRoot()/"Temp").string()+static_cast<char>(fs::path::preferred_separator);}
 void GetMinecraftSavesPath(std::string& out){out=javaSaves().string()+static_cast<char>(fs::path::preferred_separator);}

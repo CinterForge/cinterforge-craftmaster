@@ -517,6 +517,7 @@ void	MCRegion::FindMinMaxY(MCRect &extractBounds, long &minY, long &maxY)
 	
 }
 
+#ifndef CINTER_CRAFTMASTER_CLI
 void MCRegion::FillSchematic(MCRect &extractBounds, MCRect &worldBounds, long minY, long maxY, MCSchematic &schematic)
 {
     for(int z=0; z< Z_CHUNKS_PER_REGION;z++)
@@ -530,6 +531,7 @@ void MCRegion::FillSchematic(MCRect &extractBounds, MCRect &worldBounds, long mi
 		}
 	}
 }
+#endif  // CINTER_CRAFTMASTER_CLI
 
 void MCRegion::GetSignsList(std::vector<MCSign *> &signs)
 {

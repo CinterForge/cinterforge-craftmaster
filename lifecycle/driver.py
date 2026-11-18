@@ -520,8 +520,12 @@ def build(target: str) -> None:
     source_hash = build_source_sha256()
     source = ROOT / 'Intermediates' / target
     source.mkdir(parents=True, exist_ok=True)
+    # Build explicitly configures CMake before every compile. On host-shared
+    # build directories, Ninja's automatic CMake regeneration can otherwise
+    # loop indefinitely on file timestamp differences across the VM mount.
+    # Keep dependency discovery and reconfiguration in this explicit step.
     args = [setup_doc['cmake'], '-S', str(REPO), '-B', str(source),
-            '-DCMAKE_BUILD_TYPE=Release']
+            '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_SUPPRESS_REGENERATION=ON']
     args.append('-DCINTER_LEVELDB_SOURCE=' + setup_doc['leveldb_source'])
     if setup_doc.get('libarchive'):
         # Use the Setup-verified keg-only Homebrew SDK rather than guessing

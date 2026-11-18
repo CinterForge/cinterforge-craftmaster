@@ -844,6 +844,7 @@ int MCChunk::ResolveCMBlockIndexForPaletteName(const std::string& shortName, MCB
     return outBlock->GetBlockID();
 }
 
+#ifndef CINTER_CRAFTMASTER_CLI
 void    MCChunk::FillSchematic(MCRect &extractBounds, MCRect &, long minY, long maxY, MCSchematic &schematic)
 {
     
@@ -1062,6 +1063,8 @@ void    MCChunk::FillSchematic(MCRect &extractBounds, MCRect &, long minY, long 
     }
     
 }
+#endif  // CINTER_CRAFTMASTER_CLI
+
 //
 //void MCChunk::FillBlockIDs(MCImageBuffer &blockIDImage, MCImageBuffer &depthImage, MCRect &worldBounds, MCDimension dim)
 //{
