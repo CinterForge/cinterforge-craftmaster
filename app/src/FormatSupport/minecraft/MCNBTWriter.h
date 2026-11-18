@@ -8,6 +8,7 @@
 
 #include "MCNBT.h"
 #include <stdio.h>
+#include <cstdint>
 
 
 int SaveNBT(FILE *file, MCNodeList &levelNodeList, nbt_compression_strategy compressionStrategy);
@@ -18,7 +19,7 @@ void WriteNBTCompoundBegin(FILE *file, const char *stringToWrite);
 void WriteNBTByte(FILE *file, const char *tagName, unsigned char value);
 void WriteNBTShort(FILE *file, const char *tagName, unsigned short value);
 void WriteNBTInt(FILE *file, const char *tagName, unsigned int value);
-void WriteNBTLong(FILE *file, const char *tagName, unsigned long value);
+void WriteNBTLong(FILE *file, const char *tagName, std::uint64_t value);
 void WriteNBTFloat(FILE *file, const char *tagName, float value);
 void WriteNBTDouble(FILE *file, const char *tagName, double value);
 void WriteNBTBeginList(FILE *file, const char *tagName, unsigned char	NBTListType, unsigned int listLength);

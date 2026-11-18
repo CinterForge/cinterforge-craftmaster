@@ -20,6 +20,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
@@ -836,8 +837,7 @@ void	MCLongNode::WriteNode(FILE *file)
 	if(!fParentIsList)
 		WriteHeader(file);
 	
-	unsigned long	dataToWrite;	
-	dataToWrite=(unsigned long)data;
+	std::uint64_t	dataToWrite = static_cast<std::uint64_t>(data);
 	MCSwap8((void*)&dataToWrite);
 	fwrite(&dataToWrite, 8, 1, file);
 }

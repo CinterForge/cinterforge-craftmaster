@@ -4,14 +4,12 @@
 //  Copyright (c) 2015 falco. All rights reserved.
 //
 
-#ifdef WIN32
-#include "stdafx.h"
-#endif
 #include "CraftMaster/Core/CraftMasterTypes.h"
 #include "CraftMaster/Core/CraftMasterConvertUTF.h"
 #include "CraftMaster/FormatSupport/minecraft/MCNBTWriter.h"
 #include "CraftMaster/FormatSupport/cnbt/nbt.h"
 
+#include <cstdint>
 #include <iostream>
 #include <vector>
 #include <stdio.h>
@@ -232,10 +230,10 @@ void WriteNBTDouble(FILE *file, const char *tagName, double value)
 void WriteNBTFloat(FILE *file, const char *tagName, float value);
 void WriteNBTDouble(FILE *file, const char *tagName, double value);
 
-void WriteNBTLong(FILE *file, const char *tagName, unsigned long value)
+void WriteNBTLong(FILE *file, const char *tagName, std::uint64_t value)
 {
 	unsigned short	shortToWrite;
-	unsigned long	longToWrite;
+	std::uint64_t	longToWrite;
 	char			stringToWrite[256];
 	unsigned char	NBTType=4;
 	fwrite(&NBTType, 1, 1, file);

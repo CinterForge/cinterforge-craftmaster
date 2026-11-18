@@ -4,9 +4,6 @@
 //  Copyright (c) 2015 falco. All rights reserved.
 //
 
-#ifdef WIN32
-#include "stdafx.h"
-#endif
 #include "CraftMaster/Core/CraftMaster.h"
 #include "CraftMaster/FormatSupport/minecraft/MCNBTReader.h"
 #include "CraftMaster/FormatSupport/cnbt/nbt.h"
