@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import tempfile
+import os
+import shutil
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -9,7 +11,23 @@ from unittest.mock import patch
 from lifecycle import driver
 
 
+def fixture_resources(target):
+    """Actual authored assets, plus test-only data closure hashes."""
+    data = driver.build_runtime_data(target)
+    data.mkdir(parents=True)
+    for name in driver.DATA:
+        shutil.copy2(driver.REPO / 'data' / name, data / name)
+    return {p.name: driver.sha(p) for p in data.iterdir()}
+
+
 class StageProvenanceTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        env = patch.dict(os.environ, {'CINTER_CRAFTMASTER_SAVES_ROOT': temp.name})
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_failed_build_invalidates_previous_success_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -37,8 +55,10 @@ class StageProvenanceTest(unittest.TestCase):
                        'filename': binary.name, 'converter_linked': True,
                        'sha256': driver.sha(binary), 'bytes': binary.stat().st_size,
                        'source_sha256': 'stale'}
+            receipt['resources'] = fixture_resources('linux')
             driver.write_json(output / 'receipt.json', receipt)
-            with patch.object(driver, 'ROOT', root), patch.object(driver, 'verify_magic'):
+            with (patch.object(driver, 'ROOT', root), patch.object(driver, 'verify_magic'),
+                  patch.object(driver.minecraft_data, 'runtime_resource_hashes', return_value=receipt['resources'])):
                 with self.assertRaisesRegex(RuntimeError, 'source/assets changed'):
                     driver.stage('linux')
                 receipt['source_sha256'] = driver.build_source_sha256()
@@ -61,8 +81,10 @@ class StageProvenanceTest(unittest.TestCase):
                        'filename': binary.name, 'converter_linked': True,
                        'sha256': driver.sha(binary), 'bytes': binary.stat().st_size,
                        'source_sha256': driver.build_source_sha256()}
+            receipt['resources'] = fixture_resources('linux')
             driver.write_json(output / 'receipt.json', receipt)
-            with patch.object(driver, 'ROOT', root), patch.object(driver, 'verify_magic'):
+            with (patch.object(driver, 'ROOT', root), patch.object(driver, 'verify_magic'),
+                  patch.object(driver.minecraft_data, 'runtime_resource_hashes', return_value=receipt['resources'])):
                 driver.stage('linux')
                 staged_binary, _ = driver.validate_staged('linux')
                 self.assertEqual(driver.sha(staged_binary), receipt['sha256'])

@@ -17,7 +17,7 @@
       <CommandLineArgument argument="--dimensions" isEnabled="YES" />
       <CommandLineArgument argument="all" isEnabled="YES" />
       <CommandLineArgument argument="--data-dir" isEnabled="YES" />
-      <CommandLineArgument argument="/Users/petefalco/Source/cinterforge-craftmaster/data" isEnabled="YES" />
+      <CommandLineArgument argument="/Users/petefalco/Library/Application Support/minecraft/saves/CinterForge/ReferenceData/Runtime/mac/data" isEnabled="YES" />
     </CommandLineArguments>
     <AdditionalOptions />
   </LaunchAction>

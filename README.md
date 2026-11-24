@@ -17,6 +17,66 @@ CraftMaster Setup checks for the actual LevelDB fork's CMake project and headers
 
 The source and dependency were compiled and tested here on **Linux x86-64**. No claim is made that macOS or Windows builds have been executed in this environment; the platform lifecycle remains in place for Terminal to orchestrate with its existing native/guest toolchains.
 
+## Minecraft reference data and block parity
+
+CraftMaster owns its Mojang acquisition and conversion mapping generators;
+Plugins owns RAG indexing, not the native conversion database. The recovered
+Java acquisition uses the original `net.minecraft.data.Main --all` invocation
+and pins the official Java 26.2 metadata/server jar and the full block and
+registry report hashes from the supplied Downloads cache. No truncated RAG
+records are used for block-state inference.
+
+```sh
+./Cinter setup data        # acquisition/validation only; no native compile or world conversion
+./Cinter build data        # offline reference inventory and mapping generation when complete
+```
+
+Normal `setup mac|linux|win` and `build mac|linux|win` also perform these
+operations. The Terminal-managed networkless compiler guest consumes the
+host-acquired and host-generated data; it never downloads Minecraft data.
+
+* All shared reference downloads, generated tables and coverage reports live under
+  `minecraft/saves/CinterForge/ReferenceData/`. Setup adopts the old verified Java
+  cache read-only; it never writes to the old Downloads directory. Missing data
+  requires Java 25+ and the pinned official acquisition. The supplied Java 26.2
+  cache contains 1,196 IDs and 32,366 state permutations.
+* The recovered original 26.1 conversion inputs, authored CSV, workbook, Wiki
+  tables and Microsoft reference documents are source resources in `data/mappings/`.
+  `Recovery.json` records the original archive member and checksum. Setup verifies
+  the recovered tables and input identities and copies reference tables into saves.
+* Build projects the recovered enriched Resources.json onto the existing Java IDs
+  and block indices and writes `ReferenceData/RuntimeMappings/ResourcesNew.json`.
+  It retains original rule/default data; duplicate IDs follow the original native
+  last-row-wins behavior, recorded in MappingCoverage.json. No recovered visual
+  attributes or block indices replace the current Resources.json. Name-only mappings
+  do not invent visual indices. ReferenceCoverage.json reports remaining gaps.
+* Build generates the per-target resource closure under
+  `saves/CinterForge/ReferenceData/Runtime/<target>/data/`. Stage copies those
+  verified resources beside the executable in the software distribution so installed
+  apps work offline. The staged resource copies are software deliverables, not save caches. All world artifacts, test fixtures,
+  reports, generated tables and scratch remain in Java saves. The networkless
+  compiler guest mounts only the shared saves/CinterForge workspace, not user worlds.
+* Test runs the actual native exporter and verifies that it loaded the recovered
+  tables and overlay. Software Publish requires acceptance for both binary and
+  runtime resource hashes. World Publish still packages only existing save data.
+
+### Recovered mapping generators
+
+The five original generators remain under `lifecycle/mappings/`. Normal Build uses
+ the recovered authoritative conversion snapshot; `./Cinter build mappings` uses
+ the recovered editable CSV, workbook and state CSV to generate a review candidate
+ in `ReferenceData/ReviewedMappings/` (requires openpyxl). It does not silently
+ replace the recovered snapshot: the generator output is not byte- or coverage-
+ equivalent to the original enriched data. Review changes before promoting a
+ complete overlay to `data/ResourcesNew.json`. `./Cinter build draft-mappings`
+ runs the earlier extract/build/merge pipeline using the recovered Wiki HTML,
+ reference tables, full Java report and manual overrides; draft data lives in
+ `ReferenceData/DraftMappings/`. The optional network scraper writes to
+ `ReferenceData/WikiMappings/`. No network scraping runs during ordinary Build.
+
+Native state serialization, waterlogging, block entities, entities and
+cross-version conversion fidelity still need native parity acceptance.
+
 ## Native CLI
 
 ```sh
@@ -25,10 +85,10 @@ CinterForgeCraftMaster capabilities --json
 CinterForgeCraftMaster worlds --json --root "<Java saves directory>" --output "<Java world path>/CinterForge/Worlds.json"
 CinterForgeCraftMaster players --json --root "<Java saves directory>" --output "<Java world path>/CinterForge/Players.json"
 CinterForgeCraftMaster export-name --world-folder "Candlewood (Candlewood)"  # prints Candlewood
-CinterForgeCraftMaster convert --world "<Java world path>" --data-dir data --dimensions all [--open|--no-open]
+CinterForgeCraftMaster convert --world "<Java world path>" --data-dir "<Java saves directory>/CinterForge/ReferenceData/Runtime/<target>/data" --dimensions all [--open|--no-open]
 ```
 
-The CLI preserves the original Java world and recognizes both legacy `region/`, `DIM-1/region`, `DIM1/region` and the namespaced `dimensions/minecraft/{overworld,the_nether,the_end}/region` layouts. It skips absent dimensions, never silently substitutes a different world, and exports all present dimensions into one Bedrock LevelDB world. It loads `Resources.json`, `Contours.json` and `MCTemplate.mcworld` from the provided `--data-dir`. The renderer writes a full Zoomify pyramid of 512×512 PNG tiles; it does not assemble a full-world PNG. The separate thumbnail is small and is used as a Bedrock world icon. The exporter uses the supplied Minecraft-compatible LevelDB fork.
+Use the staged distribution data directory or the verified Build resource directory, not the stripped source data directory. The CLI preserves the original Java world and recognizes both legacy `region/`, `DIM-1/region`, `DIM1/region` and the namespaced `dimensions/minecraft/{overworld,the_nether,the_end}/region` layouts. It skips absent dimensions, never silently substitutes a different world, and exports all present dimensions into one Bedrock LevelDB world. It loads `Resources.json`, `Contours.json` and `MCTemplate.mcworld` from the provided `--data-dir`. The renderer writes a full Zoomify pyramid of 512×512 PNG tiles; it does not assemble a full-world PNG. The separate thumbnail is small and is used as a Bedrock world icon. The exporter uses the supplied Minecraft-compatible LevelDB fork.
 
 Normal conversion logs show dimension, region/tile progress, elapsed time and warnings/errors, rather than every block mapping or successful chunk write. Set `CINTER_CRAFTMASTER_TRACE_EXPORT=1` only when detailed native palette and chunk diagnostics are needed.
 

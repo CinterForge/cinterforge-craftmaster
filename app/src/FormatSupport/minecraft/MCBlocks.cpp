@@ -1735,6 +1735,20 @@ int CraftMasterBlocks::ReadBlocksJSON()
     // ------------------------------------------------------------
     if (hasOverride)
     {
+        // Bedrock aliases can share a name with a different genuine Java
+        // block. Do not let the recovered aliases replace authored visuals.
+        const auto javaBlocks = fBlockMinecraftIDMap;
+        const auto javaNames = fBlockNameMap;
+        auto addBedrockAlias = [&](const std::string& alias, MCBlock* block)
+        {
+            if (alias.empty()) return;
+            auto exact = javaBlocks.find(NormalizeMinecraftID(alias));
+            if (exact != javaBlocks.end() && exact->second != block) return;
+            const auto colon = alias.find(':');
+            auto name = javaNames.find(colon == std::string::npos ? alias : alias.substr(colon + 1));
+            if (name != javaNames.end() && name->second != block) return;
+            RegisterBlockAlias(alias, block);
+        };
         const rapidjson::Value& overrideBlocks = overrideDocument["blocks"];
         for (rapidjson::SizeType i = 0; i < overrideBlocks.Size(); ++i)
         {
@@ -1747,7 +1761,8 @@ int CraftMasterBlocks::ReadBlocksJSON()
             }
 
             std::string minecraftID = blockObject["minecraft_id"].GetString();
-            MCBlock* block = GetBlockByMinecraftID(minecraftID);
+            auto exact = javaBlocks.find(minecraftID);
+            MCBlock* block = exact == javaBlocks.end() ? nullptr : exact->second;
             if (!block)
                 continue;
 
@@ -1757,7 +1772,7 @@ int CraftMasterBlocks::ReadBlocksJSON()
                 block->SetBedrockID(bedrockID);
 
                 if (!bedrockID.empty())
-                    RegisterBlockAlias(bedrockID, block);
+                    addBedrockAlias(bedrockID, block);
 
                 std::string bedrockShortName = bedrockID;
                 size_t bedrockColon = bedrockShortName.find(':');
@@ -1765,7 +1780,7 @@ int CraftMasterBlocks::ReadBlocksJSON()
                     bedrockShortName = bedrockShortName.substr(bedrockColon + 1);
 
                 if (!bedrockShortName.empty())
-                    RegisterBlockAlias(bedrockShortName, block);
+                    addBedrockAlias(bedrockShortName, block);
             }
 
             std::map<std::string, std::string> bedrockStates;
@@ -1807,7 +1822,7 @@ int CraftMasterBlocks::ReadBlocksJSON()
                     if (!bedrockAliases[a].IsString())
                         continue;
 
-                    RegisterBlockAlias(bedrockAliases[a].GetString(), block);
+                    addBedrockAlias(bedrockAliases[a].GetString(), block);
                 }
             }
         }

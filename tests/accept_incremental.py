@@ -390,7 +390,8 @@ def main() -> int:
     # a list of strings, compounds with unnamed block-name strings, and
     # compounds with id/properties. Test each through native Anvil -> Bedrock
     # and map rendering, not through a mock NBT parser.
-    def modern_palette_region(style: str, section_y: int = 0) -> bytes:
+    def modern_palette_region(style: str, section_y: int = 0,
+                              block_name: str = 'minecraft:oak_log', properties=None) -> bytes:
         def field(kind: int, name: str, value: bytes) -> bytes:
             b = name.encode('utf-8')
             return bytes([kind]) + struct.pack('>H', len(b)) + b + value
@@ -400,16 +401,17 @@ def main() -> int:
             return struct.pack('>H', len(b)) + b
 
         palette = bytearray()
-        for name in ('minecraft:oak_log', 'minecraft:air'):
+        for name in (block_name, 'minecraft:air'):
             if style == 'Strings':
                 palette += nbt_string(name)
             elif style == 'Unnamed':
                 palette += field(8, '', nbt_string(name)) + b'\x00'
             else:
                 compound = field(8, 'id', nbt_string(name))
-                if name == 'minecraft:oak_log':
-                    compound += field(10, 'properties',
-                                      field(8, 'axis', nbt_string('y')) + b'\x00')
+                if name == block_name:
+                    states = {'axis': 'y'} if properties is None else properties
+                    compound += field(10, 'properties', b''.join(
+                        field(8, key, nbt_string(value)) for key, value in states.items()) + b'\x00')
                 palette += compound + b'\x00'
         palette_type = 8 if style == 'Strings' else 10
         words = [0] * 256  # 4096 four-bit indices; every voxel is oak_log.
@@ -460,6 +462,12 @@ def main() -> int:
                 'Signed depth must match actual terrain and mark missing columns')
     require(len(set(modern_pngs)) == 1,
             'Candlewood modern palette variants rendered different terrain')
+    require(re.search(r'LoadBedrockReferenceFiles: aux blocks=[1-9]\d* intrinsic states=[1-9]\d* trait states=[1-9]\d*', native_log),
+            'Native converter did not load the recovered Bedrock reference tables')
+    require('Loaded Bedrock export overrides from' in native_log,
+            'Native converter did not load the recovered mapping overlay')
+    require(re.search(r'Bedrock export trace AFTER java=minecraft:oak_log[^\n]*pillar_axis=y', native_log),
+            'Recovered oak_log state default was lost during native export')
     print('[INCREMENTAL] PASS modern string, unnamed, and id/properties palettes', flush=True)
     # Reuse the same real modern-ID fixture at the two elevations that the old
     # unsigned depth image could not represent. No added standalone test suite.
@@ -472,6 +480,21 @@ def main() -> int:
         require(struct.unpack_from('<h', depth, 0)[0] == section_y*16+15,
                 'Depth layer clipped the actual signed world Y')
     print('[INCREMENTAL] PASS signed terrain elevations', flush=True)
+    # Exercise a recovered conditional block ID and non-default door properties
+    # through the actual native palette conversion, not just JSON inspection.
+    for block, props, expected, required_states in (
+            ('minecraft:oak_door', {'facing': 'west', 'half': 'upper', 'hinge': 'right', 'open': 'true'},
+             'minecraft:wooden_door', ('direction=2', 'upper_block_bit=true', 'door_hinge_bit=true', 'open_bit=true')),
+            ('minecraft:nether_portal', {'axis': 'z'}, 'minecraft:portal', ())):
+        modern_region.write_bytes(modern_palette_region('ID', 0, block, props))
+        trace = run_native(args.cli, modern_world, modern_world / 'CinterForge', args.data_dir,
+                           'recovered-' + block.split(':')[1], trace_export=True)
+        after = next((line for line in trace.splitlines() if
+                      'Bedrock export trace AFTER java=' + block + ' ' in line), '')
+        require('bedrock=' + expected + ' states=' in after and all(state in after for state in required_states),
+                'Recovered mapping failed native export: ' + block + ': ' + after)
+    print('[INCREMENTAL] PASS recovered door properties and portal identity', flush=True)
+
     require(digest(world / 'level.dat')[0] == input_hashes['level.dat'] and
             digest(region / REGIONS[0])[0] == input_hashes[REGIONS[0]],
             'Converter modified original Java region inputs')

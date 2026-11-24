@@ -24,6 +24,8 @@ import urllib.request
 import uuid
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from lifecycle import minecraft_data
+
 REPO = Path(__file__).resolve().parents[1]
 BUILDS = Path(os.environ.get('CINTER_BUILDS_ROOT', str(REPO.parent / 'Builds'))).resolve()
 ROOT = BUILDS / 'CinterForgeCraftMaster'
@@ -63,6 +65,11 @@ def build_source_sha256() -> str:
     inputs.extend(path for path in (REPO / 'app').rglob('*')
                   if path.suffix.lower() in ('.c', '.cc', '.cpp', '.h', '.hpp', '.mm'))
     inputs.extend(REPO / 'data' / name for name in DATA)
+    inputs.append(REPO / 'lifecycle/minecraft_data.py')
+    inputs.extend((REPO / 'lifecycle/mappings').glob('*.py'))
+    inputs.extend(p for p in (REPO / 'data/mappings').iterdir() if p.is_file())
+    if (REPO / 'data/ResourcesNew.json').exists():
+        inputs.append(REPO / 'data/ResourcesNew.json')
     digest = hashlib.sha256()
     for path in sorted(inputs, key=lambda item: item.relative_to(REPO).as_posix()):
         if not path.is_file() or path.is_symlink():
@@ -191,7 +198,7 @@ def command_output(command: list[str]) -> str:
     return completed.stdout.strip().splitlines()[0]
 
 
-def run_command(command: list[str], *, stage: str | None = None) -> None:
+def run_command(command: list[str], *, stage: str | None = None, cwd: Path | None = None) -> None:
     """Mirror each child stdout/stderr byte stream into console + lifecycle log.
 
     Never use subprocess.run(capture_output=True) for long-running native work.
@@ -205,7 +212,7 @@ def run_command(command: list[str], *, stage: str | None = None) -> None:
     label = stage or Path(command[0]).name
     say('START ' + label + ': ' + ' '.join(map(str, command)))
     started = time.monotonic()
-    proc = subprocess.Popen(command, cwd=REPO, stdout=subprocess.PIPE,
+    proc = subprocess.Popen(command, cwd=cwd or REPO, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, bufsize=0)
     assert proc.stdout is not None
     chunks: queue.Queue[bytes | BaseException | None] = queue.Queue()
@@ -271,6 +278,8 @@ def run_command(command: list[str], *, stage: str | None = None) -> None:
 
 def setup(target: str) -> None:
     asset_check(REPO / 'data')
+    reference_data = minecraft_data.setup_data(BUILDS, say, run_command,
+        offline=os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1')
     leveldb = leveldb_source()
     cmake = shutil.which('cmake')
     if not cmake:
@@ -310,7 +319,8 @@ def setup(target: str) -> None:
              'version': VERSION, 'cmake': cmake, 'cmake_version': version,
              'compiler': compiler, 'cross_toolchain': str(tc) if tc else None,
              'leveldb_source': str(leveldb), 'libarchive': libarchive,
-             'assets': {name: sha(REPO / 'data' / name) for name in DATA}}
+             'assets': {name: sha(REPO / 'data' / name) for name in DATA},
+             'reference_data': reference_data}
     write_json(ROOT / 'Setup' / (target + '.json'), stamp)
     say('Setup PASS ' + target + ' (native compiler, resource data, and real LevelDB source verified)')
 
@@ -323,6 +333,9 @@ def validate_setup(target: str) -> dict:
     if doc.get('target') != target or doc.get('version') != VERSION:
         raise RuntimeError('Setup receipt does not match target/version: ' + str(path))
     asset_check(REPO / 'data')
+    reference_data = minecraft_data.setup_data(BUILDS, say, run_command, offline=True)
+    if doc.get('reference_data') != reference_data:
+        raise RuntimeError('Minecraft reference data changed since Setup; rerun Setup')
     if doc.get('leveldb_source') != str(leveldb_source()):
         raise RuntimeError('LevelDB source changed since Setup: rerun Setup')
     if doc.get('assets') != {name: sha(REPO / 'data' / name) for name in DATA}:
@@ -389,12 +402,7 @@ def run_native(executable: Path, data: Path) -> dict:
 
 
 def java_saves_root() -> Path:
-    system = platform.system()
-    if system == 'Darwin':
-        return Path.home() / 'Library/Application Support/minecraft/saves'
-    if system == 'Windows':
-        return Path(os.environ.get('APPDATA') or str(Path.home() / 'AppData/Roaming')) / '.minecraft/saves'
-    return Path.home() / '.minecraft/saves'
+    return minecraft_data.java_saves_root()
 
 
 def acceptance_root(target: str) -> Path:
@@ -516,6 +524,12 @@ def test_candlewood(target: str, binary: Path, data: Path) -> dict:
             'Players.json': sha(players_json)}, **result}
 
 
+def build_runtime_data(target: str) -> Path:
+    if target not in TARGETS:
+        raise ValueError('Unknown CraftMaster target: ' + target)
+    return minecraft_data.data_root() / 'Runtime' / target / 'data'
+
+
 def valid_build(target: str) -> tuple[Path, dict]:
     """Require a successful Build of the *current* source before Stage or Test."""
     build_dir = ROOT / 'Build' / target
@@ -539,6 +553,19 @@ def valid_build(target: str) -> tuple[Path, dict]:
     verify_magic(binary, target)
     if receipt.get('sha256') != sha(binary) or receipt.get('bytes') != binary.stat().st_size:
         raise RuntimeError('Build binary changed after receipt: ' + str(binary))
+    data = build_runtime_data(target)
+    resources = receipt.get('resources')
+    if not isinstance(resources, dict) or not set(DATA).issubset(resources):
+        raise RuntimeError('Build resource receipt missing; rebuild ' + target)
+    if resources != minecraft_data.runtime_resource_hashes(BUILDS, REPO / 'data', DATA):
+        raise RuntimeError('Runtime resources changed since Build; rebuild ' + target)
+    if not data.is_dir() or {p.name for p in data.iterdir()} != set(resources):
+        raise RuntimeError('Build resource inventory changed; rebuild ' + target)
+    for name, expected in resources.items():
+        path = data / name
+        if not path.is_file() or path.is_symlink() or sha(path) != expected:
+            raise RuntimeError('Build resource integrity failure: ' + name)
+    asset_check(data)
     return binary, receipt
 
 
@@ -549,6 +576,11 @@ def build(target: str) -> None:
     (output / 'receipt.json').unlink(missing_ok=True)
     setup_doc = validate_setup(target)
     source_hash = build_source_sha256()
+    # Produce the exact runtime resource closure in Build, not Stage.
+    build_data = build_runtime_data(target)
+    minecraft_data.build_data(BUILDS, REPO / 'data', say)
+    minecraft_data.stage_build_resources(BUILDS, REPO / 'data', build_data, DATA)
+    resource_hashes = {p.name: sha(p) for p in build_data.iterdir() if p.is_file()}
     source = ROOT / 'Intermediates' / target
     source.mkdir(parents=True, exist_ok=True)
     # Build explicitly configures CMake before every compile. On host-shared
@@ -558,6 +590,7 @@ def build(target: str) -> None:
     args = [setup_doc['cmake'], '-S', str(REPO), '-B', str(source),
             '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_SUPPRESS_REGENERATION=ON']
     args.append('-DCINTER_LEVELDB_SOURCE=' + setup_doc['leveldb_source'])
+    args.append('-DCINTER_CRAFTMASTER_BUILD_DATA=' + str(build_data))
     if setup_doc.get('libarchive'):
         # Use the Setup-verified keg-only Homebrew SDK rather than guessing
         # at Apple SDK headers (macOS CMake often finds only the dylib).
@@ -575,17 +608,19 @@ def build(target: str) -> None:
     if binary is None:
         raise RuntimeError('CMake succeeded but produced no target executable: ' + str(candidates))
     verify_magic(binary, target)
-    if build_source_sha256() != source_hash:
+    if (build_source_sha256() != source_hash or
+            resource_hashes != minecraft_data.runtime_resource_hashes(BUILDS, REPO / 'data', DATA)):
         raise RuntimeError('Native source/assets changed during Build; refusing receipt')
     output.mkdir(parents=True, exist_ok=True)
     destination = output / target_exe(target)
     shutil.copy2(binary, destination)
     if target != 'win':
         destination.chmod(destination.stat().st_mode | stat.S_IXUSR)
-    capabilities = run_native(destination, REPO / 'data') if target == native_target() else {}
+    capabilities = run_native(destination, build_data) if target == native_target() else {}
     write_json(output / 'receipt.json', {'schema': 'cinterforge.craftmaster.build.v2',
                  'version': VERSION, 'platform': target, 'filename': destination.name,
                  'source_sha256': source_hash,
+                 'resources': resource_hashes,
                  'sha256': sha(destination), 'bytes': destination.stat().st_size,
                  'converter_linked': bool(capabilities.get('java_to_bedrock')) if capabilities else True,
                  'world_discovery': True})
@@ -603,8 +638,8 @@ def stage(target: str) -> None:
         (staged / 'bin').mkdir(parents=True)
         (staged / 'data').mkdir(parents=True)
         shutil.copy2(binary, staged / 'bin' / binary.name)
-        for name in DATA:
-            shutil.copy2(REPO / 'data' / name, staged / 'data' / name)
+        for name in receipt['resources']:
+            shutil.copy2(build_runtime_data(target) / name, staged / 'data' / name)
         asset_check(staged / 'data')
         contents = {file.relative_to(staged).as_posix(): sha(file) for file in staged.rglob('*') if file.is_file()}
         write_json(staged / 'manifest.json', {'schema': 'cinterforge.craftmaster.stage.v1',
@@ -631,6 +666,9 @@ def validate_staged(target: str) -> tuple[Path, Path]:
                            '; run ./Cinter stage ' + target)
     if manifest.get('platform') != target or manifest.get('version') != VERSION:
         raise RuntimeError('Staged receipt wrong platform/version')
+    if {name.removeprefix('data/'): expected for name, expected in manifest['files'].items()
+            if name.startswith('data/')} != receipt['resources']:
+        raise RuntimeError('Staged data differs from current Build; run Stage')
     for name, expected in manifest['files'].items():
         p = staging / name
         if p.is_symlink() or not p.is_file() or sha(p) != expected:
@@ -679,7 +717,8 @@ def test(target: str, world_name: str | None = None) -> None:
     def finish():
         write_json(acceptance_root(target) / 'acceptance.json',
                    {'schema': 'cinterforge.craftmaster.acceptance.v1', 'target': target,
-                    'version': VERSION, 'binary_sha256': sha(binary), 'result': result})
+                    'version': VERSION, 'binary_sha256': sha(binary),
+                    'resources': {p.name: sha(p) for p in data.iterdir() if p.is_file()}, 'result': result})
         say('Test PASS ' + target + ' (real native Java -> Bedrock conversion)')
     if world_name is not None:
         world, dimensions, export_name = select_java_world(binary, world_name)
@@ -1206,12 +1245,13 @@ def diagnostics(args: list[str]) -> None:
 
 
 def package(target: str) -> dict:
-    binary, _ = validate_staged(target)
+    binary, data = validate_staged(target)
     acceptance_file = acceptance_root(target) / 'acceptance.json'
     if not acceptance_file.is_file():
         raise RuntimeError('Cannot publish ' + target + ': real native conversion acceptance has not passed')
     accepted = json.loads(acceptance_file.read_text(encoding='utf-8'))
-    if accepted.get('binary_sha256') != sha(binary) or accepted.get('version') != VERSION:
+    if (accepted.get('binary_sha256') != sha(binary) or accepted.get('version') != VERSION or
+            accepted.get('resources') != {p.name: sha(p) for p in data.iterdir() if p.is_file()}):
         raise RuntimeError('Cannot publish ' + target + ': conversion acceptance is stale')
     staging = ROOT / 'Stage' / target
     distribution = ROOT / 'Distribution'
@@ -1340,12 +1380,21 @@ def dispatch(args: list[str]) -> None:
     if not args or args[0] in ('--help', '-h', 'help'):
         print('Usage: ./Cinter setup|build|stage|test|all [mac|linux|win|all] [world name]\n'
               '       ./Cinter publish world ["<worldname>" <internal|beta|release|all>]\n'
+              '       ./Cinter setup data | build data | build mappings | build draft-mappings\n'
               '       ./Cinter setup worlds [internal|beta|release]\n'
               '       ./Cinter worlds [internal|beta|release]\n'
               '       ./Cinter diagnostics list | diagnostics get <case-id>\n'
               '       ./Cinter publish [craftmaster] [dryrun|internal|beta|release]')
         return
     action = args[0]
+    if args == ['setup', 'data']:
+        return minecraft_data.setup_data(BUILDS, say, run_command)
+    if args == ['build', 'data']:
+        return minecraft_data.build_data(BUILDS, REPO / 'data', say)
+    if args == ['build', 'mappings']:
+        return minecraft_data.build_reviewed_mappings(BUILDS, REPO, say, run_command)
+    if args == ['build', 'draft-mappings']:
+        return minecraft_data.build_draft_mappings(BUILDS, REPO, say, run_command)
     if action == 'setup' and len(args) >= 2 and args[1] == 'worlds':
         if len(args) > 3:
             raise ValueError('Usage: ./Cinter setup worlds [internal|beta|release]')

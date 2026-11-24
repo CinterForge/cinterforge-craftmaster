@@ -91,6 +91,10 @@ if(NOT MSVC)
   endif()
 endif()
 install(TARGETS CinterForgeCraftMaster RUNTIME DESTINATION bin)
-install(FILES data/Resources.json data/Contours.json data/MCTemplate.mcworld
-              data/world-template.htm data/zoomify-viewer.min.js data/CinterForgeAtlas.js data/TownNames.json
-              data/preview.py DESTINATION data)
+# Lifecycle Build prepares the content-verified runtime closure. Direct CMake
+# builds without that closure may compile for debugging, but cannot install a broken package.
+if(CINTER_CRAFTMASTER_BUILD_DATA)
+  install(DIRECTORY "${CINTER_CRAFTMASTER_BUILD_DATA}/" DESTINATION data)
+else()
+  install(CODE "message(FATAL_ERROR \"Missing verified CraftMaster data closure; run ./Cinter build and stage for the target.\")")
+endif()

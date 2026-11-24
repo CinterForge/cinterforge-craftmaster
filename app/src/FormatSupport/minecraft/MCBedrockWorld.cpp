@@ -1707,6 +1707,7 @@ static bool MCBedrockShouldTraceExportBlock(const std::string &javaName)
     const std::string shortName = StripMinecraftNamespace(javaName);
     return shortName == "oak_stairs" ||
            shortName == "oak_door" ||
+           shortName == "nether_portal" ||
            shortName == "torch" ||
            shortName == "wall_torch" ||
            shortName == "wheat" ||
@@ -2484,6 +2485,11 @@ bool MCBedrockWorld::GetBedrockBlockForPaletteEntry(const MCPaletteEntry &srcEnt
 {
     if (fResourceOverrides.empty() && fResourceOverridesByBlockIndex.empty())
         LoadResourceOverrides();
+
+    // Java palette identity is authoritative. Recovered Bedrock aliases and
+    // legacy index lookups must never override a known Java identifier.
+    if (GetBedrockBlockFromJava(srcEntry.fullName, outDef))
+        return true;
 
     int blockIndex = 0;
     if (srcEntry.hasCMBlockIndex)

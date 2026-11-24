@@ -1,0 +1,49 @@
+{
+  "source": "user-supplied Versions.zip",
+  "files": {
+    "RecoveredResources.json": {
+      "archive_path": "Versions/26.1/Resources.json",
+      "sha256": "f860faa162799509dcf8dc343dbf1159945c8f9edfe4d52dd6a787e1b025f7b9"
+    },
+    "AuxValueToBlockStateMap.md": {
+      "archive_path": "Versions/26.1/AuxValueToBlockStateMap.md",
+      "sha256": "96d2351299fac3e3f3869feac07fa779703b618b9abf07f050421aabbe0c7229"
+    },
+    "IntrinsicBlockStatesList.md": {
+      "archive_path": "Versions/26.1/IntrinsicBlockStatesList.md",
+      "sha256": "ef1f9cdf2408a788e840564a77906ba4c30626e29aeca60c6c07e70b4e6c83df"
+    },
+    "BlockStateAndTraitListings.md": {
+      "archive_path": "Versions/26.1/BlockStateAndTraitListings.md",
+      "sha256": "48d97d5e9e6934d325f8ac4fceed90be847d928654009b89c3103d3d0fa7abf2"
+    },
+    "Block states – Minecraft Wiki.html": {
+      "archive_path": "Versions/26.1/Block states ΓÇô Minecraft Wiki.html",
+      "sha256": "0e01cf69e58927db8bfdd60b591b46fc6b404b4f455a05a3566b7dc015f5ef1e"
+    },
+    "BedrockManualOverrides.csv": {
+      "archive_path": "Versions/26.1/BedrockIntermediates/BedrockManualOverrides.csv",
+      "sha256": "5b9478a61fcdbc1b2c918d9eb52aa6dd4e4158d2ed55772318589fefa3f73ebb"
+    },
+    "block_mappings.csv": {
+      "archive_path": "Versions/BlockMappings/wiki_xlsx_official_first_filtered/block_mappings.csv",
+      "sha256": "99db7f50e3e3ac7d54beb14b9a184279fae97b328c2c93353fdce53ae063bf52"
+    },
+    "minecraft_wiki_resolved_block_mappings.xlsx": {
+      "archive_path": "Versions/BlockMappings/wiki_xlsx_official_first_filtered/minecraft_wiki_resolved_block_mappings.xlsx",
+      "sha256": "8cc809b216c02d21dac27d461df0c5cc1b2d0ee640d0312e5c333b0198e50f4b"
+    },
+    "minecraft_wiki_block_states_flat.csv": {
+      "archive_path": "Versions/BlockMappings/wiki_xlsx_official_first_filtered/minecraft_wiki_block_states_flat.csv",
+      "sha256": "5e1ad6e335236b7124dacc9bfefd70548ca596a8ca22a5d4289b564dd0addaf8"
+    },
+    "block_mapping_rules.json": {
+      "archive_path": "Versions/BlockMappings/wiki_xlsx_official_first_filtered/block_mapping_rules.json",
+      "sha256": "2e33cbf87e863f508cf5058875cea8df909c5674d24103e79c47161653b25a96"
+    },
+    "minecraft_wiki_block_ids_flat.csv": {
+      "archive_path": "Versions/BlockMappings/wiki_xlsx_official_first_filtered/minecraft_wiki_block_ids_flat.csv",
+      "sha256": "1744bd4db3bd2e4b8e0259eb0e8e78d70953db667530f45cab686fa972590064"
+    }
+  }
+}
