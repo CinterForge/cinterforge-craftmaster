@@ -3,7 +3,9 @@
 Extracted from Plugins/RAG/craftmaster/build_minecraft_rag.py's Mojang
 acquisition and net.minecraft.data.Main path. No RAG indexing is required.
 Setup obtains pinned upstream inputs; Build validates and inventories them
-without network access. Generated reference data is stored in the shared Java saves/CinterForge workspace.
+without network access. On native hosts reference data lives under Java
+saves/CinterForge/ReferenceData. Offline compiler guests receive only that
+reference directory, independently of their native Java world discovery.
 """
 from __future__ import annotations
 
@@ -59,23 +61,48 @@ def json_write(path: Path, value):
         pending.unlink(missing_ok=True)
 
 
+def _outside_builds(path: Path) -> Path:
+    """Reject paths resolving into the software build tree, including aliases."""
+    root = Path(os.environ.get('CINTER_BUILDS_ROOT') or
+                Path(__file__).resolve().parents[2] / 'Builds').resolve()
+    resolved = path.resolve()
+    if resolved == root or root in resolved.parents:
+        raise RuntimeError('CraftMaster data must not be inside Builds: ' + str(resolved))
+    return resolved
+
+
 def java_saves_root() -> Path:
-    # The managed compiler guest receives only the shared CinterForge workspace.
+    """Resolve the executing platform's saves, never the compiler reference mount.
+
+    The explicit saves override is for native lifecycle callers or test
+    fixtures. Cross-compilation must use the independent reference root.
+    """
     override = os.environ.get('CINTER_CRAFTMASTER_SAVES_ROOT')
+    home = Path.home()
     if override:
-        return Path(override).resolve()
-    if platform.system() == 'Darwin':
-        return Path.home() / 'Library/Application Support/minecraft/saves'
-    if platform.system() == 'Windows':
-        return Path(os.environ.get('APPDATA') or str(Path.home() / 'AppData/Roaming')) / '.minecraft/saves'
-    return Path.home() / '.minecraft/saves'
+        root = Path(override).expanduser()
+    elif platform.system() == 'Darwin':
+        root = home / 'Library/Application Support/minecraft/saves'
+    elif platform.system() == 'Windows':
+        root = Path(os.environ.get('APPDATA') or str(home / 'AppData/Roaming')) / '.minecraft/saves'
+    else:
+        root = home / '.minecraft/saves'
+    return _outside_builds(root)
 
 
 def data_root() -> Path:
+    override = os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT')
+    if override:
+        if os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') != '1':
+            raise RuntimeError('Compiler reference mount requires offline lifecycle mode')
+        root = Path(override)
+        if not root.is_absolute() or root.is_symlink() or not root.is_dir():
+            raise RuntimeError('Invalid CraftMaster compiler reference mount: ' + str(root))
+        return _outside_builds(root)
     root = java_saves_root() / 'CinterForge' / 'ReferenceData'
     if root.is_symlink() or root.parent.is_symlink() or (root.parent / 'level.dat').exists():
         raise RuntimeError('Unsafe CraftMaster reference workspace: ' + str(root))
-    return root
+    return _outside_builds(root)
 
 
 def java_root(builds: Path) -> Path:

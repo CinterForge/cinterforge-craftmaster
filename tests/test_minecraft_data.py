@@ -18,6 +18,59 @@ class ReferenceDataTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_native_saves_paths_are_platform_specific(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp) / 'home'
+            roaming = Path(temp) / 'roaming'
+            with patch.dict(os.environ, {'APPDATA': str(roaming)}, clear=True), patch.object(Path, 'home', return_value=home):
+                for system, expected in (
+                        ('Darwin', home / 'Library/Application Support/minecraft/saves'),
+                        ('Windows', roaming / '.minecraft/saves'),
+                        ('Linux', home / '.minecraft/saves')):
+                    with patch.object(m.platform, 'system', return_value=system):
+                        self.assertEqual(m.java_saves_root(), expected.resolve())
+                        self.assertEqual(m.data_root(), expected.resolve() / 'CinterForge/ReferenceData')
+
+    def test_compiler_reference_mount_does_not_replace_native_saves(self):
+        with tempfile.TemporaryDirectory() as temp:
+            shared = Path(temp) / 'reference'
+            shared.mkdir()
+            guest_home = Path(temp) / 'guest'
+            with patch.dict(os.environ, {
+                'CINTER_CRAFTMASTER_REFERENCE_ROOT': str(shared),
+                'CINTER_CRAFTMASTER_DATA_OFFLINE': '1',
+            }, clear=True), patch.object(Path, 'home', return_value=guest_home), patch.object(m.platform, 'system', return_value='Linux'):
+                self.assertEqual(m.data_root(), shared.resolve())
+                self.assertEqual(m.java_saves_root(), guest_home / '.minecraft/saves')
+                self.assertEqual(driver.build_runtime_data('win'), shared / 'Runtime/win/data')
+                self.assertEqual(driver.acceptance_root('linux'),
+                                 guest_home / '.minecraft/saves/CinterForge/Acceptance/linux')
+                for args in (['setup', 'worlds'], ['worlds'], ['publish', 'world'],
+                             ['test', 'linux'], ['preview', 'Candlewood']):
+                    with self.assertRaisesRegex(RuntimeError, 'native Minecraft host'):
+                        driver.dispatch(args)
+                os.environ.pop('CINTER_CRAFTMASTER_DATA_OFFLINE')
+                with self.assertRaisesRegex(RuntimeError, 'offline'):
+                    m.data_root()
+
+    def test_no_saves_or_reference_data_under_builds(self):
+        with tempfile.TemporaryDirectory() as temp:
+            builds = Path(temp) / 'Builds'
+            synthetic = builds / 'CFTVM/U/home/.minecraft/saves'
+            synthetic.mkdir(parents=True)
+            with patch.dict(os.environ, {
+                'CINTER_BUILDS_ROOT': str(builds),
+                'CINTER_CRAFTMASTER_SAVES_ROOT': str(synthetic),
+            }, clear=True):
+                with self.assertRaisesRegex(RuntimeError, 'inside Builds'):
+                    m.java_saves_root()
+                with self.assertRaisesRegex(RuntimeError, 'inside Builds'):
+                    m.data_root()
+                os.environ['CINTER_CRAFTMASTER_REFERENCE_ROOT'] = str(synthetic)
+                os.environ['CINTER_CRAFTMASTER_DATA_OFFLINE'] = '1'
+                with self.assertRaisesRegex(RuntimeError, 'inside Builds'):
+                    m.data_root()
+
     def test_full_registry_validation_and_corrupt_state_rejection(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

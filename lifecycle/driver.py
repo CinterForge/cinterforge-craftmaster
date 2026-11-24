@@ -325,21 +325,42 @@ def setup(target: str) -> None:
     say('Setup PASS ' + target + ' (native compiler, resource data, and real LevelDB source verified)')
 
 
-def validate_setup(target: str) -> dict:
+def read_setup_receipt(target: str) -> dict:
     path = ROOT / 'Setup' / (target + '.json')
     if not path.is_file():
         raise RuntimeError('Setup was not run for ' + target + ': ./Cinter setup ' + target)
     doc = json.loads(path.read_text())
     if doc.get('target') != target or doc.get('version') != VERSION:
         raise RuntimeError('Setup receipt does not match target/version: ' + str(path))
+    if doc.get('schema') != 'cinterforge.craftmaster.setup.v1':
+        raise RuntimeError('Invalid Setup receipt: ' + str(path))
+    return doc
+
+
+def validate_setup_data_receipts(targets: tuple[str, ...]) -> dict:
+    """Check shared data inputs on the host or guest, without provisioning.
+
+    Guest compiler and LevelDB paths are deliberately validated only in
+    their actual compiler environment by validate_setup().
+    """
     asset_check(REPO / 'data')
     reference_data = minecraft_data.setup_data(BUILDS, say, run_command, offline=True)
-    if doc.get('reference_data') != reference_data:
-        raise RuntimeError('Minecraft reference data changed since Setup; rerun Setup')
+    assets = {name: sha(REPO / 'data' / name) for name in DATA}
+    receipts = {}
+    for target in targets:
+        doc = read_setup_receipt(target)
+        if doc.get('reference_data') != reference_data:
+            raise RuntimeError(f'{target}: Minecraft reference data changed since Setup; rerun Setup')
+        if doc.get('assets') != assets:
+            raise RuntimeError(f'{target}: CraftMaster data changed since Setup: rerun Setup')
+        receipts[target] = doc
+    return receipts
+
+
+def validate_setup(target: str) -> dict:
+    doc = validate_setup_data_receipts((target,))[target]
     if doc.get('leveldb_source') != str(leveldb_source()):
         raise RuntimeError('LevelDB source changed since Setup: rerun Setup')
-    if doc.get('assets') != {name: sha(REPO / 'data' / name) for name in DATA}:
-        raise RuntimeError('CraftMaster data changed since Setup: rerun Setup')
     if target == 'mac' and native_target() == 'mac':
         libarchive = doc.get('libarchive')
         if (not isinstance(libarchive, dict) or
@@ -1380,15 +1401,31 @@ def dispatch(args: list[str]) -> None:
     if not args or args[0] in ('--help', '-h', 'help'):
         print('Usage: ./Cinter setup|build|stage|test|all [mac|linux|win|all] [world name]\n'
               '       ./Cinter publish world ["<worldname>" <internal|beta|release|all>]\n'
-              '       ./Cinter setup data | build data | build mappings | build draft-mappings\n'
+              '       ./Cinter setup data | setup status mac|linux|win | build data | build mappings | build draft-mappings\n'
               '       ./Cinter setup worlds [internal|beta|release]\n'
               '       ./Cinter worlds [internal|beta|release]\n'
               '       ./Cinter diagnostics list | diagnostics get <case-id>\n'
               '       ./Cinter publish [craftmaster] [dryrun|internal|beta|release]')
         return
     action = args[0]
+    # A compiler guest is an offline software producer, not a Minecraft
+    # installation. Do not run world commands (or selected-world acceptance)
+    # using its reference mount or its disposable local home.
+    if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
+        if action not in ('setup', 'build', 'stage') or (
+                action == 'setup' and len(args) > 1 and args[1] == 'worlds'):
+            raise RuntimeError('World and Test/Publish commands require a native Minecraft host')
     if args == ['setup', 'data']:
-        return minecraft_data.setup_data(BUILDS, say, run_command)
+        return minecraft_data.setup_data(BUILDS, say, run_command,
+            offline=os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1')
+    if args[:2] == ['setup', 'status']:
+        # Host-side, read-only dirty gate for Terminal's per-target Setup.
+        # Do not attempt to resolve guest-specific compiler paths on the host.
+        selected = tuple(args[2:])
+        if not selected or any(target not in TARGETS for target in selected):
+            raise ValueError('Usage: ./Cinter setup status mac|linux|win [more targets]')
+        validate_setup_data_receipts(selected)
+        return
     if args == ['build', 'data']:
         return minecraft_data.build_data(BUILDS, REPO / 'data', say)
     if args == ['build', 'mappings']:
@@ -1437,7 +1474,9 @@ def dispatch(args: list[str]) -> None:
     world = args[2] if len(args) == 3 else None
     if world is not None and action not in ('test', 'all'):
         raise ValueError('Only test/all accept an optional Java world name')
-    if action in ('setup', 'all') and os.environ.get('CINTER_CRAFTMASTER_SKIP_WORLD_SETUP') != '1':
+    if (action in ('setup', 'all') and
+            not os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT') and
+            os.environ.get('CINTER_CRAFTMASTER_SKIP_WORLD_SETUP') != '1'):
         if native_target() in targets_for(target):
             setup_worlds(os.environ.get('CINTER_CRAFTMASTER_WORLD_CHANNEL', 'release'), optional=True)
     for selected in targets_for(target):
