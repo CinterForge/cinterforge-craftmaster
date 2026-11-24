@@ -55,7 +55,16 @@ host-acquired and host-generated data; it never downloads Minecraft data.
   verified resources beside the executable in the software distribution so installed
   apps work offline. The staged resource copies are software deliverables, not save caches. All world artifacts, test fixtures,
   reports, generated tables and scratch remain in Java saves. The networkless
-  compiler guest mounts only the shared saves/CinterForge workspace, not user worlds.
+  compiler guest mounts only the host's `CinterForge/ReferenceData` at
+  `/craftmaster-reference`, via the offline-only `CINTER_CRAFTMASTER_REFERENCE_ROOT`
+  setting. This is a compiler input/output workspace, not a saves directory.
+  Guest smoke fixtures use its disposable Linux home; real world discovery,
+  conversion, installation, Test and Publish run on native hosts. Native saves
+  resolve to macOS `~/Library/Application Support/minecraft/saves`, Windows
+  `%APPDATA%/.minecraft/saves`, or Linux `~/.minecraft/saves`. Terminal passes
+  the native host saves path only to host lifecycle subprocesses to avoid its
+  synthetic toolchain HOME. Neither the compiler mount nor the host override
+  is embedded in the staged application. Paths under Builds are rejected.
 * Test runs the actual native exporter and verifies that it loaded the recovered
   tables and overlay. Software Publish requires acceptance for both binary and
   runtime resource hashes. World Publish still packages only existing save data.
@@ -187,7 +196,7 @@ Quit Minecraft Java and stop any conversion first. Publish needs no staged nativ
 
 Setup uses the selected channel catalog and exact archive/member hashes, verifies portable safe paths, and installs the full save directly in the standard Minecraft Java saves directory. Run Setup with Minecraft and Bedrock stopped. Ordinary Setup refreshes release by default, even when toolchain Setup is already current; set `CINTER_CRAFTMASTER_WORLD_CHANNEL=internal` or `beta` to select a different channel. Internal requires the existing private bucket credentials. An unavailable catalog before first publication is reported by ordinary Setup; explicit `setup worlds` fails if it cannot fetch the catalog. Existing untracked or locally changed Java saves are preserved; explicit Setup reports conflicts rather than overwriting them. Unmodified installed saves can receive newer published revisions; identical installed revisions are not reinstalled. Generated conversion data is replaced only as part of such an update; local packs/serving caches/diagnostics are preserved. No real world data is written into Builds.
 
-Terminal automatically discovers the installed Java worlds. `craftmaster Candlewood` updates the local conversion, `bedrock world Candlewood` selects it, and `bedrock start` serves the latest valid local archive without requiring freshness or reconversion. Terminal's writable running server copy remains in its designated Bedrock runtime tree. The old direct public `.mcworld` fallback is retired; use Setup to install the full Java world. Previous on-disk legacy caches are not automatically deleted.
+Terminal automatically discovers the installed Java worlds. `bedrock Candlewood` in the installed app checks the public beta catalog, installs or updates only the named Java save using the same CraftMaster-owned `world_artifacts.py` installer as Setup, updates missing/stale conversion output, and starts Bedrock. Build includes the canonical Python module in the runtime data closure; Stage and Terminal verify its SHA-256. No source checkout, credential file, or developer paths are needed. Local Java edits and independently edited map annotations are preserved. `craftmaster Candlewood` updates the local conversion; `bedrock world Candlewood` selects it and `bedrock start` retains the existing local launch behavior. Terminal's writable running server copy remains in its designated Bedrock runtime tree. The old direct public `.mcworld` fallback is retired. Previous on-disk legacy caches are not automatically deleted.
 
 
 ### World map annotations

@@ -504,6 +504,12 @@ def build_draft_mappings(builds: Path, repo: Path, log, run):
     log('Draft mapping output: ' + str(root) + ' (not installed in the native converter)')
 
 
+def authored_runtime_sources(authored: Path, names):
+    """One canonical publication implementation, copied into the runtime data closure."""
+    return {**{name: authored / name for name in names},
+            'world_artifacts.py': authored.parent / 'lifecycle/world_artifacts.py'}
+
+
 def stage_build_resources(builds: Path, authored: Path, destination: Path, names):
     """Assemble a Build-owned closure. Stage only copies this exact closure."""
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -511,8 +517,8 @@ def stage_build_resources(builds: Path, authored: Path, destination: Path, names
     with tempfile.TemporaryDirectory(prefix='Resources-', dir=destination.parent) as temp:
         pending = Path(temp) / 'data'
         pending.mkdir()
-        for name in names:
-            shutil.copy2(authored / name, pending / name)
+        for name, source in authored_runtime_sources(authored, names).items():
+            shutil.copy2(source, pending / name)
         for name in REFERENCE_NAMES:
             shutil.copy2(refs / name, pending / name)
         overlay = reviewed_overlay(builds, authored)
@@ -523,7 +529,7 @@ def stage_build_resources(builds: Path, authored: Path, destination: Path, names
 
 
 def runtime_resource_hashes(builds: Path, authored: Path, names):
-    result = {name: digest(authored / name) for name in names}
+    result = {name: digest(path) for name, path in authored_runtime_sources(authored, names).items()}
     refs = setup_references(builds, lambda _: None, offline=True)
     result.update(refs['files'])
     overlay = reviewed_overlay(builds, authored)

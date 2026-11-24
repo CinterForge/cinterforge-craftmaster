@@ -15,8 +15,8 @@ def fixture_resources(target):
     """Actual authored assets, plus test-only data closure hashes."""
     data = driver.build_runtime_data(target)
     data.mkdir(parents=True)
-    for name in driver.DATA:
-        shutil.copy2(driver.REPO / 'data' / name, data / name)
+    for name, source in driver.minecraft_data.authored_runtime_sources(driver.REPO / 'data', driver.DATA).items():
+        shutil.copy2(source, data / name)
     return {p.name: driver.sha(p) for p in data.iterdir()}
 
 

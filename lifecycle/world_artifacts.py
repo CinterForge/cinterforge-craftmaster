@@ -11,6 +11,8 @@ import os
 import shutil
 import stat
 import tempfile
+import time
+import urllib.request
 from html import escape
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
@@ -295,6 +297,71 @@ def catalog_entries(document: dict) -> dict:
     return entries
 
 
+PUBLIC_WORLD_ORIGIN = 'https://cinterforge.ucreg.io/'
+
+
+def public_world_prefix(channel: str) -> str:
+    if channel not in ('beta', 'release'):
+        raise ValueError('Public world channel must be beta or release')
+    return 'CinterForgeCraftMaster/Worlds' + ('/beta' if channel == 'beta' else '')
+
+
+def fetch_public_catalog(channel: str) -> dict:
+    """The same public catalog is used by Setup and installed Terminal."""
+    key = public_world_prefix(channel) + '/catalog.json'
+    request = urllib.request.Request(PUBLIC_WORLD_ORIGIN + key,
+        headers={'Cache-Control': 'no-cache'})
+    with urllib.request.urlopen(request, timeout=90) as stream:
+        raw = stream.read(4*1024**2+1)
+    if len(raw) > 4*1024**2:
+        raise RuntimeError('Oversized Java world catalog')
+    return catalog_entries(json.loads(raw))
+
+
+def download_public_package(channel: str, name: str, entry: dict, archive: Path, report) -> None:
+    catalog_entries({'schema':'cinterforge.craftmaster.java-catalog.v1', 'worlds':{name:entry}})
+    key = public_world_prefix(channel) + '/' + name + '/' + entry['archive']
+    url = PUBLIC_WORLD_ORIGIN + quote(key, safe='/')
+    total = 0
+    last_report = time.monotonic()
+    report(f'Downloading {channel} Java world {name}: {entry["bytes"]:,} bytes')
+    with urllib.request.urlopen(url, timeout=90) as stream, archive.open('xb') as out:
+        for chunk in iter(lambda: stream.read(1024*1024), b''):
+            total += len(chunk)
+            if total > entry['bytes']:
+                raise RuntimeError('Oversized published Java world: ' + name)
+            out.write(chunk)
+            if time.monotonic() - last_report >= 5:
+                report(f'Downloading {name}: {total:,}/{entry["bytes"]:,} bytes')
+                last_report = time.monotonic()
+    if total != entry['bytes']:
+        raise RuntimeError('Incomplete published Java world: ' + name)
+    report(f'Downloaded {name}: {total:,} bytes; verifying package')
+
+
+def install_catalog_world(saves: Path, name: str, entry: dict, channel: str, *, report, download=None) -> Path:
+    """Shared installer; runtime never imports the private publisher or lifecycle driver."""
+    catalog_entries({'schema':'cinterforge.craftmaster.java-catalog.v1', 'worlds':{name:entry}})
+    if saves.is_symlink() or any(p.name.casefold() == 'builds' for p in (saves.resolve(), *saves.resolve().parents)):
+        raise RuntimeError('Unsafe Java saves root: ' + str(saves))
+    destination = saves / entry['folder']
+    if installed_world_current(destination, entry):
+        report('Reusing installed ' + channel + ' Java world: ' + name)
+        return destination
+    if destination.exists():
+        require_closed_java_save(destination)
+    saves.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='CinterForge-Download-', dir=saves) as tmp:
+        archive = Path(tmp) / entry['archive']
+        if download is None:
+            download_public_package(channel, name, entry, archive, report)
+        else:
+            download(archive)
+        result = install_java_package(archive, saves, name, entry, channel, report=report)
+    report('Installed ' + channel + ' Java world: ' + str(result))
+    return result
+
+
 def java_content_hashes(source: Path) -> dict:
     """Compare authored Java data, not disposable generated data or session locks."""
     files = {}
@@ -337,7 +404,7 @@ def installed_world_current(destination: Path, entry: dict) -> bool:
     return False
 
 
-def install_java_package(archive: Path, saves: Path, name: str, entry: dict, channel: str) -> Path:
+def install_java_package(archive: Path, saves: Path, name: str, entry: dict, channel: str, *, report=None) -> Path:
     """Verify an exact package, then atomically install without losing authored saves."""
     catalog_entries({'schema':'cinterforge.craftmaster.java-catalog.v1', 'worlds':{name:entry}})
     destination = saves / entry['folder']
@@ -399,7 +466,11 @@ def install_java_package(archive: Path, saves: Path, name: str, entry: dict, cha
                     raise RuntimeError('Java member verification failed: ' + rel)
                 os.utime(target, ns=(record['mtime_ns'], record['mtime_ns']))
                 if index % 1000 == 0:
-                    print(f'[CraftMaster] Installing {index+1}/{len(records)} files', flush=True)
+                    message = f'Installing {name}: {index+1}/{len(records)} files'
+                    if report is None:
+                        print('[CraftMaster] ' + message, flush=True)
+                    else:
+                        report(message)
         if (pending / 'db').exists() or not any(p.endswith('.mca') and not p.startswith('CinterForge/') for p in records):
             raise RuntimeError('Package does not contain a Java world')
         # A published save may contain no conversion, or an older conversion.
@@ -438,6 +509,20 @@ def install_java_package(archive: Path, saves: Path, name: str, entry: dict, cha
                 if any(p.is_symlink() for p in existing.rglob('*')):
                     raise RuntimeError('Linked local CinterForge member: ' + str(existing))
                 shutil.copytree(existing, pending / 'CinterForge' / name)
+        if destination.exists():
+            rel = 'CinterForge/Maps/' + destination.name + '/MapAnnotations.json'
+            annotations = destination / rel
+            if any(p.is_symlink() for p in (annotations, annotations.parent, annotations.parent.parent)):
+                raise RuntimeError('Linked local map annotations')
+            if annotations.is_file():
+                previous = destination / PACKAGE_MANIFEST
+                old_hash = None
+                if previous.is_file() and not previous.is_symlink():
+                    old_hash = json.loads(previous.read_text('utf-8')).get('files', {}).get(rel, {}).get('sha256')
+                if old_hash != sha256(annotations):
+                    target = pending / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(annotations, target)
         import uuid
         backup_root = saves / ('CinterForge-Previous-' + uuid.uuid4().hex)
         backup = backup_root / destination.name

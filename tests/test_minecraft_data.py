@@ -102,7 +102,7 @@ class ReferenceDataTest(unittest.TestCase):
             m.stage_build_resources(builds, authored, destination, driver.DATA)
             self.assertTrue((destination / 'ResourcesNew.json').is_file())
             self.assertNotEqual(m.digest(draft), m.digest(destination / 'ResourcesNew.json'))
-            self.assertEqual(set(p.name for p in destination.iterdir()), set(driver.DATA) | set(m.REFERENCE_NAMES) | {'ResourcesNew.json'})
+            self.assertEqual(set(p.name for p in destination.iterdir()), set(driver.DATA) | set(m.REFERENCE_NAMES) | {'ResourcesNew.json', 'world_artifacts.py'})
             self.assertEqual({p.name: m.digest(p) for p in destination.iterdir()},
                              m.runtime_resource_hashes(builds, authored, driver.DATA))
             self.assertFalse(builds.exists())

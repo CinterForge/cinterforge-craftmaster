@@ -64,7 +64,7 @@ def build_source_sha256() -> str:
     inputs = [REPO / 'CMakeLists.txt']
     inputs.extend(path for path in (REPO / 'app').rglob('*')
                   if path.suffix.lower() in ('.c', '.cc', '.cpp', '.h', '.hpp', '.mm'))
-    inputs.extend(REPO / 'data' / name for name in DATA)
+    inputs.extend(minecraft_data.authored_runtime_sources(REPO / 'data', DATA).values())
     inputs.append(REPO / 'lifecycle/minecraft_data.py')
     inputs.extend((REPO / 'lifecycle/mappings').glob('*.py'))
     inputs.extend(p for p in (REPO / 'data/mappings').iterdir() if p.is_file())
@@ -319,7 +319,7 @@ def setup(target: str) -> None:
              'version': VERSION, 'cmake': cmake, 'cmake_version': version,
              'compiler': compiler, 'cross_toolchain': str(tc) if tc else None,
              'leveldb_source': str(leveldb), 'libarchive': libarchive,
-             'assets': {name: sha(REPO / 'data' / name) for name in DATA},
+             'assets': {name: sha(path) for name, path in minecraft_data.authored_runtime_sources(REPO / 'data', DATA).items()},
              'reference_data': reference_data}
     write_json(ROOT / 'Setup' / (target + '.json'), stamp)
     say('Setup PASS ' + target + ' (native compiler, resource data, and real LevelDB source verified)')
@@ -345,7 +345,7 @@ def validate_setup_data_receipts(targets: tuple[str, ...]) -> dict:
     """
     asset_check(REPO / 'data')
     reference_data = minecraft_data.setup_data(BUILDS, say, run_command, offline=True)
-    assets = {name: sha(REPO / 'data' / name) for name in DATA}
+    assets = {name: sha(path) for name, path in minecraft_data.authored_runtime_sources(REPO / 'data', DATA).items()}
     receipts = {}
     for target in targets:
         doc = read_setup_receipt(target)
@@ -576,7 +576,7 @@ def valid_build(target: str) -> tuple[Path, dict]:
         raise RuntimeError('Build binary changed after receipt: ' + str(binary))
     data = build_runtime_data(target)
     resources = receipt.get('resources')
-    if not isinstance(resources, dict) or not set(DATA).issubset(resources):
+    if not isinstance(resources, dict) or not set(minecraft_data.authored_runtime_sources(REPO / 'data', DATA)).issubset(resources):
         raise RuntimeError('Build resource receipt missing; rebuild ' + target)
     if resources != minecraft_data.runtime_resource_hashes(BUILDS, REPO / 'data', DATA):
         raise RuntimeError('Runtime resources changed since Build; rebuild ' + target)
@@ -1109,10 +1109,9 @@ def publish_world(name: str | None, channel: str | None) -> None:
 
 def setup_worlds(channel: str = 'release', *, list_only: bool = False, optional: bool = False) -> None:
     """Install the chosen channel's complete saves on the actual host, not a build guest."""
-    from lifecycle.world_artifacts import catalog_entries, installed_world_current, install_java_package
+    from lifecycle.world_artifacts import catalog_entries, fetch_public_catalog, install_catalog_world
     from lifecycle import r2_transport as r2
     from urllib.error import HTTPError
-    from urllib.parse import quote
     if channel not in CHANNELS:
         raise ValueError('World channel must be internal|beta|release')
     bucket, prefix = CHANNELS[channel]
@@ -1126,62 +1125,34 @@ def setup_worlds(channel: str = 'release', *, list_only: bool = False, optional:
                 return
             raise RuntimeError('No published Java world catalog in ' + channel)
         _, _, raw = r2._request(cfg, 'GET', key=key)
+        if len(raw) > 4*1024**2:
+            raise RuntimeError('Oversized Java world catalog')
+        entries = catalog_entries(json.loads(raw))
     else:
-        origin = 'https://cinterforge.ucreg.io/'
         try:
-            request = urllib.request.Request(origin + key, headers={'Cache-Control':'no-cache'})
-            with urllib.request.urlopen(request, timeout=90) as stream:
-                raw = stream.read(4*1024**2+1)
+            entries = fetch_public_catalog(channel)
         except HTTPError as error:
             if optional and error.code in (403, 404):
                 say('Published Java world catalog unavailable (HTTP ' + str(error.code) + ') in ' + channel + '; use explicit setup worlds to retry')
                 return
             raise
-    if len(raw) > 4*1024**2:
-        raise RuntimeError('Oversized Java world catalog')
-    entries = catalog_entries(json.loads(raw))
     saves = java_saves_root()
     conflicts = []
     for name, entry in sorted(entries.items()):
         say(f'{channel}: {name} — {entry["folder"]} ({entry["bytes"]:,} bytes)')
         if list_only:
             continue
-        # A locally authored or played world is never overwritten by Setup.
-        destination = saves / entry['folder']
+        def private_download(archive):
+            r2._get_file(cfg, prefix + '/' + name + '/' + entry['archive'], archive, expected_size=entry['bytes'])
         try:
-            if installed_world_current(destination, entry):
-                say('Already installed: ' + str(destination))
-                continue
+            install_catalog_world(saves, name, entry, channel, report=say,
+                                  download=private_download if cfg is not None else None)
         except RuntimeError as error:
             if str(error).startswith('Preserving '):
                 say(str(error))
                 conflicts.append(name)
                 continue
             raise
-        saves.mkdir(parents=True, exist_ok=True)
-        if saves.is_symlink():
-            raise RuntimeError('Linked Java saves root')
-        # Download scratch stays beside the intended save, never in Builds.
-        with tempfile.TemporaryDirectory(prefix='CinterForge-Download-', dir=saves) as tmp:
-            archive = Path(tmp) / entry['archive']
-            object_key = prefix + '/' + name + '/' + entry['archive']
-            if cfg is not None:
-                r2._get_file(cfg, object_key, archive, expected_size=entry['bytes'])
-            else:
-                url = origin + quote(object_key, safe='/')
-                total = 0
-                last_report = time.monotonic()
-                with urllib.request.urlopen(url, timeout=90) as stream, archive.open('xb') as out:
-                    for chunk in iter(lambda: stream.read(1024*1024), b''):
-                        total += len(chunk)
-                        if total > entry['bytes']:
-                            raise RuntimeError('Oversized published Java world: ' + name)
-                        out.write(chunk)
-                        if time.monotonic() - last_report >= 5:
-                            say(f'Downloading {name}: {total:,}/{entry["bytes"]:,} bytes')
-                            last_report = time.monotonic()
-            path = install_java_package(archive, saves, name, entry, channel)
-            say('Installed Java world: ' + str(path))
     if conflicts and not optional:
         raise RuntimeError('Local saves preserved; not updated: ' + ', '.join(conflicts))
 

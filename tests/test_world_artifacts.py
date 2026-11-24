@@ -255,6 +255,76 @@ class WorldArtifactsTest(unittest.TestCase):
                 self.assertEqual(json.loads(receipt.read_text())['files'], snapshot)
                 self.assertEqual((installed / 'CinterForge/Worlds/atest/atest.png').exists(), state == 'current')
 
+    def test_public_beta_named_install_update_and_local_protection(self):
+        """Real HTTP GETs, a real Java fixture, and the shared package installer."""
+        import functools
+        import threading
+        from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+        from accept_atest import extract_fixture
+        from lifecycle import world_artifacts as publications
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = extract_fixture(driver.REPO / 'tests/fixtures/atest.zip', root / 'publisher')
+            saves = root / 'receiver'
+            remote = root / 'cdn'
+            prefix = remote / publications.public_world_prefix('beta')
+            package_dir = prefix / 'Candlewood'
+            package_dir.mkdir(parents=True)
+            requests = []
+            class Handler(SimpleHTTPRequestHandler):
+                def do_GET(self):
+                    requests.append((self.path, self.headers.get('Cache-Control'), self.headers.get('Authorization')))
+                    super().do_GET()
+                def log_message(self, *args):
+                    pass
+            server = ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Handler, directory=str(remote)))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            def publish_revision():
+                archive = root / 'package.zip'
+                details = publications.package_java_world(source, 'Candlewood', archive)
+                entry = {**details, 'folder': source.name, 'archive': details['sha256'] + '.zip'}
+                archive.rename(package_dir / entry['archive'])
+                # Another catalog entry must never be fetched by a named launch.
+                other = {**entry, 'folder': 'Other'}
+                (prefix / 'catalog.json').write_text(json.dumps({
+                    'schema':'cinterforge.craftmaster.java-catalog.v1',
+                    'worlds':{'Candlewood':entry, 'Other':other}}))
+                return entry
+            def install():
+                entries = publications.fetch_public_catalog('beta')
+                return publications.install_catalog_world(saves, 'Candlewood', entries['Candlewood'], 'beta', report=lambda _:None)
+            with patch.object(publications, 'PUBLIC_WORLD_ORIGIN', f'http://127.0.0.1:{server.server_port}/'):
+                first = publish_revision()
+                destination = install()
+                self.assertEqual(publications.java_content_hashes(source), publications.java_content_hashes(destination))
+                self.assertEqual(destination, saves / source.name)
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(requests[0][1], 'no-cache')
+                self.assertTrue(all(auth is None for _, _, auth in requests))
+                self.assertEqual(install(), destination)
+                self.assertEqual(len(requests), 3)  # catalog only; no repeated download
+                annotations = destination / 'CinterForge/Maps' / destination.name / 'MapAnnotations.json'
+                annotations.parent.mkdir(parents=True, exist_ok=True)
+                annotations.write_text('{"village:overworld:16:32":{"name":"Local"}}')
+                (source / 'publication-revision.txt').write_text('second')
+                second = publish_revision()
+                self.assertNotEqual(first['sha256'], second['sha256'])
+                install()
+                self.assertEqual((destination / 'publication-revision.txt').read_text(), 'second')
+                self.assertIn('Local', annotations.read_text())
+                (source / 'publication-revision.txt').write_text('third')
+                publish_revision()
+                (destination / 'publication-revision.txt').write_text('local edit')
+                before = len(requests)
+                with self.assertRaisesRegex(RuntimeError, 'Preserving locally modified'):
+                    install()
+                self.assertEqual(len(requests), before+1)  # refuses before downloading
+                self.assertEqual((destination / 'publication-revision.txt').read_text(), 'local edit')
+                self.assertTrue(all('/Other/' not in path for path, _, _ in requests))
+
     def test_java_package_roundtrip_and_protect_local_changes(self):
         from accept_atest import extract_fixture
         from lifecycle.world_artifacts import package_java_world, install_java_package, java_content_hashes
