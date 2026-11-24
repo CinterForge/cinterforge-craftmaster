@@ -1,17 +1,22 @@
 """Validated, self-contained CraftMaster world deliverables for publication.
 
 Maps/ holds intermediate ZFY tiles and working LevelDB; Worlds/ is output-only.
-Publishing never traverses or uploads Maps/ or incomplete working directories.
+The explicit Java-world publisher includes the complete save and generated Maps/ tree.
 """
 from __future__ import annotations
 
 import hashlib
+import json
+import os
+import shutil
+import stat
+import tempfile
 from html import escape
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 import re
 import struct
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
 
 REQUIRED_SUFFIXES = ('.mcworld', '.pff', '.png', '.htm')
 VIEWER = 'zoomify-viewer.min.js'
@@ -19,11 +24,16 @@ PFF_HEADER = 1064
 TILE_SIZE = 512
 
 
-def viewer_html(name: str) -> str:
+def viewer_html(name: str, dimensions=("Overworld",)) -> str:
     # Native converter uses this exact packaged template to generate its HTML.
     template = (Path(__file__).resolve().parents[1] / 'data/world-template.htm').read_text(encoding='utf-8')
-    return (template.replace('@WORLD_URL@', escape(quote(name, safe=''), quote=True))
-                    .replace('@WORLD@', escape(name, quote=True)))
+    url = escape(quote(name, safe=''), quote=True)
+    nav = ''.join(f'<a href="?dimension={dim.lower()}" data-dimension="{dim.lower()}" '
+                  f'data-pff="{url}{"" if dim == "Overworld" else "%20" + dim}.pff">{dim}</a>'
+                  for dim in ('Overworld', 'Nether', 'End') if dim in dimensions)
+    return (template.replace('@WORLD_URL@', url)
+                    .replace('@WORLD@', escape(name, quote=True))
+                    .replace('@DIMENSIONS@', nav))
 
 
 def sha256(path: Path) -> str:
@@ -93,6 +103,12 @@ def validated_worlds(worlds_root: Path, *, only: str | None = None) -> dict[str,
             re.search(r'[\\/:*?"<>|\x00-\x1f]', name) or name[-1] in '. '):
             raise RuntimeError(f'Unsafe world folder name: {name!r}')
         expected = {name + suffix for suffix in REQUIRED_SUFFIXES} | {VIEWER}
+        dimensions = ['Overworld']
+        for dim in ('Nether', 'End'):
+            pair = {name + ' ' + dim + suffix for suffix in ('.pff', '.png')}
+            if any((folder / p).exists() for p in pair):
+                expected |= pair
+                dimensions.append(dim)
         contents = [p for p in folder.iterdir()
                     if not (p.is_file() and not p.is_symlink() and
                             (p.name == '.DS_Store' or p.name.startswith('._')))]
@@ -104,6 +120,11 @@ def validated_worlds(worlds_root: Path, *, only: str | None = None) -> dict[str,
             if png.read(8) != b'\x89PNG\r\n\x1a\n':
                 raise RuntimeError(f'Invalid PNG thumbnail: {folder}')
         pff = inspect_pff(folder / (name + '.pff'))
+        for dim in dimensions[1:]:
+            inspect_pff(folder / (name + ' ' + dim + '.pff'))
+            with (folder / (name + ' ' + dim + '.png')).open('rb') as png:
+                if png.read(8) != b'\x89PNG\r\n\x1a\n':
+                    raise RuntimeError(f'Invalid {dim} PNG thumbnail: {folder}')
         with ZipFile(folder / (name + '.mcworld')) as archive:
             members = {p.rstrip('/') for p in archive.namelist()}
             if not any(p.endswith('level.dat') for p in members) or not any(p.endswith('db/CURRENT') for p in members):
@@ -112,10 +133,344 @@ def validated_worlds(worlds_root: Path, *, only: str | None = None) -> dict[str,
             if bad:
                 raise RuntimeError(f'Corrupt Bedrock archive entry {bad} in {folder}')
         html = (folder / (name + '.htm')).read_text(encoding='utf-8')
-        if html != viewer_html(name):
+        if html != viewer_html(name, dimensions):
             raise RuntimeError(f'World HTML is stale or has incorrect download/map links: {folder}')
         files = {p.name: {'bytes': p.stat().st_size, 'sha256': sha256(p)} for p in contents}
         worlds[name] = {'files': files, 'map': pff, 'viewer': name + '.htm'}
     if not worlds:
         raise RuntimeError(f'No completed worlds to publish in {worlds_root}')
     return worlds
+
+
+def package_java_world(source: Path, export: str, archive: Path) -> dict:
+    """Snapshot the selected Java save, including all portable CraftMaster outputs.
+
+    The internal manifest preserves exact file times and content hashes across OSes.
+    Local session locks, host-path diagnostics and the Terminal serving cache are
+    not portable world content. Never package the package itself.
+    """
+    from zipfile import ZIP_DEFLATED
+    if source.is_symlink():
+        raise RuntimeError('Linked Java save')
+    source = source.resolve(strict=True)
+    local = source / 'CinterForge'
+    if local.is_symlink() or not (source / 'level.dat').is_file() or (source / 'db').is_dir():
+        raise RuntimeError('Not a safe Java save: ' + str(source))
+    require_closed_java_save(source)
+    manifest_name = 'CinterForge/PublishedPackage.json'
+    def inventory():
+        entries = {}
+        for parent, dirs, names in os.walk(source, followlinks=False):
+            folder = Path(parent)
+            for name in dirs + names:
+                if (folder / name).is_symlink():
+                    raise RuntimeError('Linked world member: ' + str(folder / name))
+            if folder == local:
+                dirs[:] = [n for n in dirs if not n.startswith('Publication-') and n not in ('Bedrock', 'Diagnostics', 'Packs')]
+            for name in names:
+                path = folder / name
+                rel = path.relative_to(source).as_posix()
+                if (rel in ('session.lock', manifest_name, 'CinterForge/JavaSourceFiles.json',
+                            'CinterForge/InstalledPublication.json', 'CinterForge/Worlds.json',
+                            'CinterForge/Players.json') or name == '.DS_Store' or
+                        name.startswith('._') or (rel.startswith('CinterForge/') and
+                        name.endswith(' Map State.txt'))):
+                    continue
+                st = path.stat()
+                if not stat.S_ISREG(st.st_mode):
+                    raise RuntimeError('Nonregular world member: ' + rel)
+                entries[rel] = (st.st_size, st.st_mtime_ns)
+        return entries
+    files = inventory()
+    check_portable_paths(files)
+    if sum(v[0] for v in files.values()) > 64 * 1024**3:
+        raise RuntimeError('Java world exceeds 64 GiB package limit')
+    if not any(n.endswith('.mca') and not n.startswith('CinterForge/') for n in files):
+        raise RuntimeError('Java world has no region data')
+    records = {}
+    with ZipFile(archive, 'w', compression=ZIP_DEFLATED, compresslevel=1, allowZip64=True) as bundle:
+        for i, (rel, (size, mtime)) in enumerate(sorted(files.items())):
+            path = source / rel
+            safe_member(rel)
+            # Hash the exact bytes written to the archive, not a second read.
+            digest = hashlib.sha256()
+            with path.open('rb') as inp, bundle.open(rel, 'w', force_zip64=True) as out:
+                for chunk in iter(lambda: inp.read(1024 * 1024), b''):
+                    digest.update(chunk)
+                    out.write(chunk)
+            records[rel] = {'bytes': size, 'mtime_ns': mtime, 'sha256': digest.hexdigest()}
+            if i % 1000 == 0:
+                print(f'[CraftMaster] Packaging {i+1}/{len(files)} files', flush=True)
+        if files != inventory():
+            raise RuntimeError('Java save or CraftMaster output changed during publication; quit Minecraft and retry')
+        manifest_info = ZipInfo(manifest_name)
+        manifest_info.compress_type = ZIP_DEFLATED
+        manifest = {'schema': 'cinterforge.craftmaster.java-package.v1',
+                    'folder': source.name, 'world': export, 'files': records}
+        # Transport the real conversion snapshot, not the current Java inventory.
+        # Omit the publisher's absolute path and never manufacture freshness.
+        receipt = local / 'JavaSourceFiles.json'
+        if receipt.is_file() and ('CinterForge/Worlds/' + export + '/' + export + '.mcworld') in records:
+            try:
+                stored = json.loads(receipt.read_text('utf-8'))
+                if (stored.get('schema') == 'cinterforge.craftmaster.java-source-files.v1' and
+                        stored.get('source') == str(source) and stored.get('archive') == export + '.mcworld'):
+                    snapshot = {k:v for k,v in stored['files'].items() if k != 'session.lock'}
+                    manifest['conversion_files'] = checked_conversion_files(snapshot)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                # A missing/invalid receipt does not prevent publishing the save.
+                pass
+        bundle.writestr(manifest_info, json.dumps(manifest, sort_keys=True))
+    if archive.stat().st_size > 32 * 1024**3:
+        raise RuntimeError('Java world exceeds 32 GiB compressed package limit')
+    return {'sha256': sha256(archive), 'bytes': archive.stat().st_size}
+
+
+PACKAGE_MANIFEST = 'CinterForge/PublishedPackage.json'
+INSTALL_RECEIPT = 'CinterForge/InstalledPublication.json'
+
+
+def safe_member(name: str) -> PurePosixPath:
+    """Portable relative file path, including Windows filesystem restrictions."""
+    if not isinstance(name, str) or not name or '\\' in name:
+        raise ValueError('Unsafe package path: ' + repr(name))
+    parts = name.split('/')
+    for part in parts:
+        if (not part or part in ('.', '..') or part[-1] in ' .' or
+                re.search(r'[\\/:*?"<>|\x00-\x1f]', part) or
+                part.split('.')[0].upper() in {'CON','PRN','AUX','NUL',
+                    *(f'COM{i}' for i in range(1,10)), *(f'LPT{i}' for i in range(1,10))}):
+            raise ValueError('Unsafe package path: ' + repr(name))
+    return PurePosixPath(name)
+
+
+def check_portable_paths(names) -> None:
+    seen = {}
+    for name in names:
+        parts = safe_member(name).parts
+        for end in range(1, len(parts)+1):
+            path = '/'.join(parts[:end])
+            key = path.casefold()
+            if key in seen and seen[key] != path:
+                raise ValueError('Case-colliding world members: ' + path)
+            seen[key] = path
+
+
+def checked_conversion_files(snapshot: dict) -> dict:
+    if not isinstance(snapshot, dict) or 'level.dat' not in snapshot:
+        raise ValueError('Invalid conversion source inventory')
+    for rel, record in snapshot.items():
+        safe_member(rel)
+        if (rel == 'session.lock' or rel.startswith('CinterForge/') or
+                not isinstance(record, dict) or set(record) != {'size', 'mtime_ns'} or
+                any(type(record[k]) is not int or record[k] < 0 for k in ('size', 'mtime_ns'))):
+            raise ValueError('Invalid conversion source record: ' + rel)
+    return snapshot
+
+
+def catalog_entries(document: dict) -> dict:
+    if (not isinstance(document, dict) or
+            document.get('schema') != 'cinterforge.craftmaster.java-catalog.v1' or
+            not isinstance(document.get('worlds'), dict)):
+        raise ValueError('Invalid Java world catalog')
+    entries = document['worlds']
+    folders = set()
+    names = set()
+    for name, entry in entries.items():
+        if not isinstance(entry, dict):
+            raise ValueError('Invalid Java world catalog entry')
+        folder = entry.get('folder')
+        if len(safe_member(name).parts) != 1 or len(safe_member(folder).parts) != 1:
+            raise ValueError('Expected simple world names')
+        digest = entry.get('sha256')
+        size = entry.get('bytes')
+        if (not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest) or
+                entry.get('archive') != digest + '.zip' or type(size) is not int or
+                not 0 < size <= 32 * 1024**3 or folder.casefold() in folders or name.casefold() in names):
+            raise ValueError('Invalid or duplicate Java world catalog entry: ' + name)
+        folders.add(folder.casefold())
+        names.add(name.casefold())
+    return entries
+
+
+def java_content_hashes(source: Path) -> dict:
+    """Compare authored Java data, not disposable generated data or session locks."""
+    files = {}
+    for parent, dirs, names in os.walk(source, followlinks=False):
+        root = Path(parent)
+        if root == source:
+            dirs[:] = [n for n in dirs if n != 'CinterForge']
+        for name in dirs + names:
+            if (root / name).is_symlink():
+                raise RuntimeError('Linked Java world member: ' + str(root / name))
+        for name in names:
+            path = root / name
+            rel = path.relative_to(source).as_posix()
+            if rel == 'session.lock' or name == '.DS_Store' or name.startswith('._'):
+                continue
+            if not path.is_file():
+                raise RuntimeError('Nonregular Java world member: ' + rel)
+            files[rel] = sha256(path)
+    return files
+
+
+def installed_world_current(destination: Path, entry: dict) -> bool:
+    receipt = destination / INSTALL_RECEIPT
+    if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
+        raise RuntimeError('Unsafe Java saves destination: ' + str(destination))
+    if not destination.exists():
+        return False
+    if (destination / 'CinterForge').is_symlink() or receipt.is_symlink():
+        raise RuntimeError('Linked Java publication receipt: ' + str(destination))
+    if not receipt.is_file():
+        raise RuntimeError('Preserving existing local Java save (not installed by publication): ' + str(destination))
+    prior = json.loads(receipt.read_text('utf-8'))
+    if (prior.get('schema') != 'cinterforge.craftmaster.java-install.v1' or
+            prior.get('folder') != destination.name or not isinstance(prior.get('java_files'), dict)):
+        raise RuntimeError('Unverified Java publication receipt: ' + str(destination))
+    if prior.get('sha256') == entry['sha256']:
+        return True  # Never reset a locally played copy merely because Setup is repeated.
+    if java_content_hashes(destination) != prior['java_files']:
+        raise RuntimeError('Preserving locally modified Java save: ' + str(destination))
+    return False
+
+
+def install_java_package(archive: Path, saves: Path, name: str, entry: dict, channel: str) -> Path:
+    """Verify an exact package, then atomically install without losing authored saves."""
+    catalog_entries({'schema':'cinterforge.craftmaster.java-catalog.v1', 'worlds':{name:entry}})
+    destination = saves / entry['folder']
+    if saves.is_dir() and any(p.name.casefold() == destination.name.casefold() and p.name != destination.name for p in saves.iterdir()):
+        raise RuntimeError('Preserving case-conflicting Java save: ' + str(destination))
+    if installed_world_current(destination, entry):
+        return destination
+    if archive.stat().st_size != entry['bytes'] or sha256(archive) != entry['sha256']:
+        raise RuntimeError('Java package checksum or length mismatch: ' + name)
+    saves.mkdir(parents=True, exist_ok=True)
+    if saves.is_symlink():
+        raise RuntimeError('Linked Java saves root')
+    with tempfile.TemporaryDirectory(prefix='CinterForge-Install-', dir=saves) as temp:
+        pending = Path(temp) / 'save'
+        pending.mkdir()
+        with ZipFile(archive) as bundle:
+            infos = bundle.infolist()
+            members = {}
+            folded = set()
+            total = 0
+            for info in infos:
+                rel = info.filename
+                safe_member(rel)
+                if rel.startswith(('CinterForge/Packs/', 'CinterForge/Diagnostics/', 'CinterForge/Bedrock/', 'CinterForge/Publication-')):
+                    raise RuntimeError('Nonportable local CinterForge member: ' + rel)
+                kind = stat.S_IFMT(info.external_attr >> 16)
+                if info.is_dir() or kind not in (0, stat.S_IFREG) or rel.casefold() in folded:
+                    raise RuntimeError('Unsafe or duplicate Java package member: ' + rel)
+                folded.add(rel.casefold())
+                members[rel] = info
+                total += info.file_size
+                if total > 64 * 1024**3:
+                    raise RuntimeError('Java package exceeds extraction limit')
+            check_portable_paths(members)
+            if PACKAGE_MANIFEST not in members or members[PACKAGE_MANIFEST].file_size > 128 * 1024**2:
+                raise RuntimeError('Missing or oversized Java package manifest')
+            manifest = json.loads(bundle.read(PACKAGE_MANIFEST))
+            records = manifest.get('files')
+            if (manifest.get('schema') != 'cinterforge.craftmaster.java-package.v1' or
+                    manifest.get('folder') != destination.name or manifest.get('world') != name or
+                    not isinstance(records, dict) or set(records) != set(members) - {PACKAGE_MANIFEST} or
+                    'level.dat' not in records or 'session.lock' in records or INSTALL_RECEIPT in records):
+                raise RuntimeError('Java package manifest mismatch')
+            for index, (rel, record) in enumerate(records.items()):
+                info = members[rel]
+                if (not isinstance(record, dict) or record.get('bytes') != info.file_size or
+                        not isinstance(record.get('sha256'), str) or
+                        not re.fullmatch(r'[0-9a-f]{64}', record['sha256']) or
+                        type(record.get('mtime_ns')) is not int or record['mtime_ns'] < 0):
+                    raise RuntimeError('Invalid Java package manifest record: ' + rel)
+                target = pending.joinpath(*safe_member(rel).parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                digest = hashlib.sha256()
+                with bundle.open(info) as inp, target.open('xb') as out:
+                    for chunk in iter(lambda: inp.read(1024*1024), b''):
+                        digest.update(chunk)
+                        out.write(chunk)
+                if digest.hexdigest() != record['sha256'] or target.stat().st_size != record['bytes']:
+                    raise RuntimeError('Java member verification failed: ' + rel)
+                os.utime(target, ns=(record['mtime_ns'], record['mtime_ns']))
+                if index % 1000 == 0:
+                    print(f'[CraftMaster] Installing {index+1}/{len(records)} files', flush=True)
+        if (pending / 'db').exists() or not any(p.endswith('.mca') and not p.startswith('CinterForge/') for p in records):
+            raise RuntimeError('Package does not contain a Java world')
+        # A published save may contain no conversion, or an older conversion.
+        # Rebase only the actual conversion snapshot, adjusting filesystem time
+        # precision for files whose published metadata still matches that snapshot.
+        (pending / 'CinterForge').mkdir(exist_ok=True)
+        snapshot = manifest.get('conversion_files')
+        archive_name = name + '.mcworld'
+        if snapshot is not None:
+            files = checked_conversion_files(snapshot)
+            if ('CinterForge/Worlds/' + name + '/' + archive_name) not in records:
+                raise RuntimeError('Conversion receipt has no corresponding Bedrock archive')
+            for rel, old in files.items():
+                record = records.get(rel)
+                if record and old == {'size': record['bytes'], 'mtime_ns': record['mtime_ns']}:
+                    st = (pending / rel).stat()
+                    files[rel] = {'size': st.st_size, 'mtime_ns': st.st_mtime_ns}
+            (pending / 'CinterForge/JavaSourceFiles.json').write_text(json.dumps({
+                'schema':'cinterforge.craftmaster.java-source-files.v1',
+                'source':str(destination.resolve()), 'archive':archive_name, 'files':files
+            }, sort_keys=True), encoding='utf-8')
+        (pending / PACKAGE_MANIFEST).write_text(json.dumps(manifest, sort_keys=True), encoding='utf-8')
+        (pending / INSTALL_RECEIPT).write_text(json.dumps({'schema':'cinterforge.craftmaster.java-install.v1',
+            'folder':destination.name, 'world':name, 'channel':channel, 'sha256':entry['sha256'],
+            'java_files':{p:r['sha256'] for p,r in records.items() if not p.startswith('CinterForge/')}}, sort_keys=True), encoding='utf-8')
+        # Recheck immediately before swapping: a save may have changed during download/extraction.
+        if installed_world_current(destination, entry):
+            return destination
+        # Terminal's local pack selection/downloads, diagnostics and serving cache
+        # are not publisher-owned data. Preserve them during an offline update.
+        for name in ('Packs', 'Diagnostics', 'Bedrock'):
+            existing = destination / 'CinterForge' / name
+            if existing.is_symlink():
+                raise RuntimeError('Linked local CinterForge data: ' + str(existing))
+            if existing.is_dir():
+                if any(p.is_symlink() for p in existing.rglob('*')):
+                    raise RuntimeError('Linked local CinterForge member: ' + str(existing))
+                shutil.copytree(existing, pending / 'CinterForge' / name)
+        import uuid
+        backup_root = saves / ('CinterForge-Previous-' + uuid.uuid4().hex)
+        backup = backup_root / destination.name
+        if destination.exists():
+            require_closed_java_save(destination)
+            if installed_world_current(destination, entry):
+                return destination
+            backup_root.mkdir()
+            destination.rename(backup)
+        try:
+            pending.rename(destination)
+        except BaseException:
+            if backup.exists():
+                backup.rename(destination)
+                backup_root.rmdir()
+            raise
+        if backup.exists():
+            shutil.rmtree(backup_root)
+    return destination
+
+
+def require_closed_java_save(source: Path) -> None:
+    """Check Java's OS session lock without changing the save."""
+    lock = source / 'session.lock'
+    if lock.is_symlink():
+        raise RuntimeError('Linked Minecraft session lock')
+    if not lock.exists():
+        return
+    with lock.open('r+b') as handle:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise RuntimeError('Quit Minecraft before updating ' + source.name) from error

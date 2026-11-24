@@ -83,7 +83,7 @@ static std::string MCRegionKeyLocal(int x, int z)
 
 static bool MCCollectRegionSourceStatesLocal(const std::string& worldName,
                                              MCDimension dimension,
-                                             std::vector<MCRegionSourceStateLocal>& states)
+                                             std::vector<MCRegionSourceStateLocal>& states, bool allowEmpty = false)
 {
     states.clear();
     std::string regionFolder;
@@ -170,7 +170,7 @@ static bool MCCollectRegionSourceStatesLocal(const std::string& worldName,
             std::cerr << "Duplicate Java region coordinates in " << regionFolder << std::endl;
             return false;
         }
-    return !states.empty();
+    return allowEmpty || !states.empty();
 }
 
 static int MCCountDirtyRegionsLocal(const std::string& mapStateJSONPath,
@@ -687,7 +687,7 @@ static bool MCBuildZoomifyAndPFFLocal(const MCImageBuffer& worldImage,
 namespace
 {
 namespace fs = std::filesystem;
-static const char* kMCStreamVersion = "craftmaster-streaming-gaussian-512-v2";
+static const char* kMCStreamVersion = "craftmaster-streaming-color-contours-gaussian-512-v3";
 using MCTileCoord = std::pair<int, int>;
 
 static uint64_t MCHashFileStream(const std::string& path, bool& ok)
@@ -750,6 +750,59 @@ static std::string MCStreamHashText(const std::string& value)
     return MCHexStream(hash);
 }
 
+// A local metadata receipt is only a shortcut to the already-computed content
+// hash. Use nanosecond modification AND change timestamps, device and inode;
+// copying/installing a world or editing with a restored mtime misses this cache.
+// Windows uses content hashes because the portable stat lacks reliable change time.
+static std::string MCStreamFileIdentity(const std::string& path)
+{
+#if defined(_WIN32)
+    (void)path;
+    return {};
+#else
+    struct stat st;
+    if (stat(path.c_str(),&st)!=0 || !S_ISREG(st.st_mode)) return {};
+#if defined(__APPLE__)
+    const auto m = st.st_mtimespec, c = st.st_ctimespec;
+#else
+    const auto m = st.st_mtim, c = st.st_ctim;
+#endif
+    std::ostringstream out;
+    out << st.st_dev << ':' << st.st_ino << ':' << st.st_size << ':'
+        << m.tv_sec << ':' << m.tv_nsec << ':' << c.tv_sec << ':' << c.tv_nsec;
+    return out.str();
+#endif
+}
+
+static bool MCStreamRegionContentHash(const std::string& path,const fs::path& receipt,
+                                      std::string& hash, bool& reused)
+{
+    reused=false;
+    const std::string identity=MCStreamFileIdentity(path);
+    if (!identity.empty())
+    {
+        std::ifstream in(receipt,std::ios::binary);
+        std::string token, previous, extra;
+        if (std::getline(in,token) && std::getline(in,previous) && !std::getline(in,extra) &&
+            token==identity && previous.size()==16 &&
+            previous.find_first_not_of("0123456789abcdef")==std::string::npos)
+        {
+            hash=previous;
+            reused=true;
+            return MCStreamFileIdentity(path)==identity;
+        }
+    }
+    bool valid=false;
+    hash=MCHexStream(MCHashFileStream(path,valid));
+    if (!valid || (!identity.empty() && MCStreamFileIdentity(path)!=identity)) return false;
+    if (!identity.empty())
+    {
+        bool changed=false;
+        if (!MCWriteTextAtomicLocal(receipt.string(),identity+"\n"+hash+"\n",changed)) return false;
+    }
+    return true;
+}
+
 static bool MCStreamCurrentBedrockSnapshot(MCBedrockSnapshotLocal& state)
 {
     const char* path=std::getenv("CINTER_CRAFTMASTER_JAVA_WORLD");
@@ -759,7 +812,7 @@ static bool MCStreamCurrentBedrockSnapshot(MCBedrockSnapshotLocal& state)
     const fs::path source=fs::weakly_canonical(path,ec);
     if (ec) return false;
     bool valid=false;
-    state.sourceID=MCStreamHashText(source.generic_string());
+    state.sourceID=MCStreamHashText(source.filename().generic_string());
     state.levelHash=MCHexStream(MCHashFileStream((source/"level.dat").string(),valid));
     if (!valid) return false;
     state.signature="craftmaster-bedrock-incremental-v1";
@@ -773,20 +826,32 @@ static bool MCStreamCurrentBedrockSnapshot(MCBedrockSnapshotLocal& state)
     }
     state.signature=MCStreamHashText(state.signature);
     state.regions.clear();
+    const fs::path receipts=source/"CinterForge"/"Maps"/source.filename()/"Working"/"SourceFingerprints";
+    fs::create_directories(receipts,ec);
+    if (ec) return false;
+    size_t reused=0, hashed=0;
     for (int dim : {kDimensionOverworld,kDimensionNether,kDimensionEnd})
     {
+        std::string folder;
+        GetJavaMapRegionPath(source.filename().string(),dim,folder);
+        ec.clear();
+        const bool exists=fs::exists(folder,ec);
+        if (ec) return false;
+        if (!exists) continue;
         std::vector<MCRegionSourceStateLocal> regions;
-        if (!MCCollectRegionSourceStatesLocal(source.filename().string(),dim,regions)) continue;
+        if (!MCCollectRegionSourceStatesLocal(source.filename().string(),dim,regions,true)) return false;
         for (const auto& region : regions)
         {
-            bool read=false;
-            const uint64_t hash=MCHashFileStream(region.path,read);
-            if (!read) return false;
-            if (!state.regions.emplace(MCBedrockRegionKey(dim,region.x,region.z),
-                                       MCHexStream(hash)).second)
+            std::string hash;
+            bool cached=false;
+            const fs::path receipt=receipts/(std::to_string(dim)+"."+std::to_string(region.x)+"."+std::to_string(region.z)+".txt");
+            if (!MCStreamRegionContentHash(region.path,receipt,hash,cached)) return false;
+            if (cached) ++reused; else ++hashed;
+            if (!state.regions.emplace(MCBedrockRegionKey(dim,region.x,region.z),hash).second)
                 return false;
         }
     }
+    MCLog("SOURCE fingerprints: metadata_reused="+std::to_string(reused)+" content_hashed="+std::to_string(hashed));
     return !state.regions.empty();
 }
 
@@ -844,9 +909,15 @@ static bool MCStreamWriteBedrockSnapshot(const fs::path& file,
 static bool MCStreamArchiveMatches(const std::string& path,const std::string& expected)
 {
     if (expected.empty()) return false;
+    static std::string lastPath,lastIdentity,lastHash;
+    const std::string identity=MCStreamFileIdentity(path);
+    if (!identity.empty() && path==lastPath && identity==lastIdentity)
+        return lastHash==expected;
     bool valid=false;
     const uint64_t hash=MCHashFileStream(path,valid);
-    return valid && MCHexStream(hash)==expected;
+    if (!valid || (!identity.empty() && identity!=MCStreamFileIdentity(path))) return false;
+    lastPath=path; lastIdentity=identity; lastHash=MCHexStream(hash);
+    return lastHash==expected;
 }
 
 static bool MCStreamImageHeaderValid(const std::string& path, int width, int height)
@@ -1211,16 +1282,17 @@ static bool MCStreamPrepareLiveViewer(const std::string& zoomifyRoot,
          << "html,body{margin:0;height:100%;background:#101927;color:#f0f4fb;font:14px system-ui,sans-serif}"
          << "main{height:100%;display:flex;flex-direction:column}header{display:flex;align-items:center;"
          << "gap:12px;padding:10px 16px;background:#172337;flex-wrap:wrap}"
-         << "button{color:#fff;background:#29435f;border:1px solid #54708b;border-radius:6px;padding:7px 10px;cursor:pointer}"
+         << "button,nav a{color:#fff;background:#29435f;border:1px solid #54708b;border-radius:6px;padding:7px 10px;cursor:pointer;text-decoration:none}nav{display:flex;gap:6px}nav a[aria-current=page]{background:#52769b}nav span{color:#afc2d6;padding:7px}"
          << "canvas{display:block;touch-action:none;flex:1;width:100%;min-height:120px}"
          << "#status{padding:8px 14px;color:#afc2d6}</style></head>"
          << "<body><main><header><strong>CraftMaster — Live Zoomify</strong>"
          << "<button id=\"zoom-in\" type=\"button\">+</button>"
          << "<button id=\"zoom-out\" type=\"button\">−</button>"
          << "<button id=\"zoom-fit\" type=\"button\">Fit</button>"
-         << "<span>Refresh every 5 seconds (set ?refresh=N)</span></header>"
+         << "<nav id=\"dimensions\" aria-label=\"Map dimensions\"></nav>"
+         << "<span>Live region progress</span></header>"
          << "<canvas id=\"map\" data-zfy=\"" << urlName
-         << "\" data-status=\"LiveMap.status\" aria-label=\"Live Zoomify map\"></canvas>"
+         << "\" data-status=\"LiveMap.status\" data-pois=\"LiveMap%20POIs.json\" data-dimensions=\"../LiveMap.json\" aria-label=\"Live Zoomify map\"></canvas>"
          << "<div id=\"status\" role=\"status\">Preparing tiles…</div></main>"
          << "<script src=\"zoomify-viewer.min.js\" defer></script></body></html>";
     if (!MCWriteTextAtomicLocal(MCPathJoinLocal(folder,"Live Map.htm"),html.str(),changed))
@@ -1893,13 +1965,14 @@ void MCMapRenderJob::WorkerMain()
 
 void MCMapRenderJob::WorkerMainStreaming()
 {
-    fs::path liveStatus;
-    auto fail = [this,&liveStatus](const std::string& why)
+    fs::path liveStatus, livePOIs;
+    auto fail = [this,&liveStatus,&livePOIs](const std::string& why)
     {
         if (!liveStatus.empty())
         {
             bool changed=false;
             MCWriteTextAtomicLocal(liveStatus.string(),"failed\n",changed);
+            std::error_code ec; fs::remove(livePOIs,ec);
         }
         MCLog("STREAM FAIL: " + why, fStatePath);
         fPhase = kRenderPhaseFailed;
@@ -1940,6 +2013,20 @@ void MCMapRenderJob::WorkerMainStreaming()
     GetMapZoomifyPath(fWorldFolderName, fDimension, zoomifyRoot);
     const std::string mapFolder=fs::path(fMapPathPartial).parent_path().string();
     liveStatus=fs::path(mapFolder)/"LiveMap.status";
+    livePOIs=fs::path(mapFolder)/"LiveMap POIs.json";
+    // Same world-coordinate volume POI format as MCWorld::WritePOIsJSON.
+    // The live-only document is separate from the authored permanent POIs.
+    auto activeRegion = [&](bool active,int rx=0,int rz=0) -> bool {
+        std::ostringstream out;
+        out << "{\"originX\":" << int64_t(minRX)*512 << ",\"originZ\":" << int64_t(minRZ)*512
+            << ",\"volumes\":[";
+        if (active) out << "{\"name\":\"Processing region " << rx << ", " << rz
+                        << "\",\"x\":" << int64_t(rx)*512 << ",\"y\":0,\"z\":" << int64_t(rz)*512
+                        << ",\"sizeX\":512,\"sizeY\":0,\"sizeZ\":512}";
+        out << "]}\n";
+        bool changed=false;
+        return MCWriteTextAtomicLocal(livePOIs.string(),out.str(),changed);
+    };
     // The old composite preview is obsolete: live viewers read ZFY tiles.
     std::error_code oldPreviewError;
     fs::remove(fs::path(mapFolder)/"Progress.png",oldPreviewError);
@@ -2004,6 +2091,7 @@ void MCMapRenderJob::WorkerMainStreaming()
     if (!MCStreamPrepareLiveViewer(zoomifyRoot,mapFolder,levels))
     { fail("Cannot prepare live ZFY viewer under " + mapFolder); return; }
     bool statusChanged=false;
+    if (!activeRegion(false)) { fail("Cannot initialize live region POIs."); return; }
     if (!MCWriteTextAtomicLocal(liveStatus.string(),"rendering\n",statusChanged))
     { fail("Cannot write live ZFY status."); return; }
     MCLog("MAP ZFY tiles: " + zoomifyRoot + " (black placeholders=" +
@@ -2063,8 +2151,10 @@ void MCMapRenderJob::WorkerMainStreaming()
     const bool receiptFound = MCStreamReadBedrockSnapshot(snapshotPath,previousBedrock);
     const bool configMatches = receiptFound &&
         previousBedrock.signature==currentBedrock.signature &&
-        previousBedrock.sourceID==currentBedrock.sourceID &&
-        previousBedrock.levelHash==currentBedrock.levelHash;
+        previousBedrock.sourceID==currentBedrock.sourceID;
+    // Java updates level.dat on every play session. This exporter initializes
+    // Bedrock metadata from the template and actual terrain, not that Java NBT.
+    // A level.dat-only change therefore must not invalidate every chunk.
     const bool archiveMatches = configMatches &&
         MCStreamArchiveMatches(bedrockArchive,previousBedrock.archiveHash);
     const bool snapshotValid = configMatches && archiveMatches;
@@ -2088,8 +2178,18 @@ void MCMapRenderJob::WorkerMainStreaming()
                         fDimension==kDimensionOverworld ||
                         !fs::exists(fs::path(bedrockWorking)/"level.dat");
     const bool last = !lastDim || std::atoi(lastDim)==fDimension;
-    bool initialized = false;
-    if (first)
+    // Native dimensions execute serially within one conversion process. Reject
+    // a source change between dimensions rather than seal a mixed snapshot.
+    static MCBedrockSnapshotLocal initialSource;
+    if (first) initialSource=currentBedrock;
+    else if (initialSource.regions!=currentBedrock.regions ||
+             initialSource.levelHash!=currentBedrock.levelHash ||
+             initialSource.sourceID!=currentBedrock.sourceID ||
+             initialSource.signature!=currentBedrock.signature)
+    { fail("Java world changed between dimensions; close Minecraft and retry."); return; }
+
+    bool initialized = !bedrockNeedsExport;
+    if (bedrockNeedsExport && first)
     {
         // Never let an interrupted update leave a dirty/locked working DB
         // that is reused next time. The published archive is immutable here.
@@ -2104,7 +2204,7 @@ void MCMapRenderJob::WorkerMainStreaming()
         }
         else initialized = bedrock.InitFromTemplate(templatePath,bedrockWorking,exportName,fStatePath);
     }
-    else initialized = bedrock.OpenExistingExportWorld(bedrockWorking,exportName,fDimension,fStatePath);
+    else if (bedrockNeedsExport) initialized = bedrock.OpenExistingExportWorld(bedrockWorking,exportName,fDimension,fStatePath);
     if (!initialized) { fail("Cannot initialize Bedrock working database."); return; }
     // Print the *number of regions* before any decoding, not a boolean.
     // The old dirty_regions=1 log concealed the distinction between one
@@ -2122,7 +2222,7 @@ void MCMapRenderJob::WorkerMainStreaming()
 
     fPhase = kRenderPhaseRenderingChunks;
     std::set<MCTileCoord> changedBase = initialDirtyBase;
-    std::set<MCTileCoord> liveDirtyBase;
+    std::set<MCTileCoord> liveDirtyBase=initialDirtyBase;
     auto lastLiveRefresh=std::chrono::steady_clock::now();
     auto refreshLive = [&](bool force) -> bool
     {
@@ -2137,6 +2237,29 @@ void MCMapRenderJob::WorkerMainStreaming()
         MCLog("MAP live ZFY pyramid refreshed: " + zoomifyRoot,fStatePath);
         return true;
     };
+    const fs::path poiRoot=fs::path(zoomifyRoot)/"POIState";
+    fs::create_directories(poiRoot,ec);
+    if (ec) { fail("Cannot create region POI cache."); return; }
+    // Match the original POI collector's lexicographic region order, including
+    // its cross-region bell clustering; never aggregate in tile traversal order.
+    struct POIReceipt { fs::path cache; std::string fingerprint, source; };
+    std::map<std::string,POIReceipt> poiReceipts;
+    size_t poiDecoded=0,poiReused=0;
+    auto entityHash = [&](const std::string& source,std::string& result)->bool
+    {
+        const fs::path terrain(source);
+        const fs::path entity=terrain.parent_path().parent_path()/"entities"/terrain.filename();
+        std::error_code error;
+        const bool exists=fs::exists(entity,error);
+        if (error) return false;
+        if (!exists) { result="none"; return true; }
+        const auto size=fs::file_size(entity,error);
+        if (error) return false;
+        if (size==0) { result="none"; return true; }
+        if (size<8192) return false;
+        bool cached=false;
+        return MCStreamRegionContentHash(entity.string(),poiRoot/(terrain.filename().string()+".entity.txt"),result,cached);
+    };
     size_t rerendered = 0, reused = 0, replacedBedrock=0, reusedBedrock=0;
     const MCZoomifyLevelInfo& base = levels.back();
     // One transparent tile can be reused for empty gaps, but it must never be
@@ -2147,6 +2270,7 @@ void MCMapRenderJob::WorkerMainStreaming()
             if (fCancelRequested)
             {
                 bool statusChanged=false;
+                activeRegion(false);
                 MCWriteTextAtomicLocal(liveStatus.string(),"cancelled\n",statusChanged);
                 fPhase = kRenderPhaseCancelled;
                 fRunning = false;
@@ -2172,11 +2296,13 @@ void MCMapRenderJob::WorkerMainStreaming()
                 continue;
             }
             const MCRegionSourceStateLocal& source = found->second;
-            bool readable = false;
-            const uint64_t hash = MCHashFileStream(source.path,readable);
-            if (!readable) { fail("Could not fingerprint source region: " + source.path); return; }
+            const MCBedrockRegionKey bedrockKey(fDimension,source.x,source.z);
+            const auto currentBedrockRegion=currentBedrock.regions.find(bedrockKey);
+            if (currentBedrockRegion==currentBedrock.regions.end())
+            { fail("Missing current Bedrock source fingerprint: " + source.path); return; }
+            const std::string hash=currentBedrockRegion->second;
             const std::string receipt = MCStreamRegionReceipt(zoomifyRoot,source);
-            const std::string expectedPrefix = signature + ":" + MCHexStream(hash) + ":";
+            const std::string expectedPrefix = signature + ":" + hash + ":";
             std::string previous;
             bool tileReadable = false;
             const uint64_t oldTileHash = MCHashFileStream(tilePath,tileReadable);
@@ -2184,15 +2310,24 @@ void MCMapRenderJob::WorkerMainStreaming()
                  !MCStreamReadText(receipt,previous) ||
                  previous != expectedPrefix + MCHexStream(oldTileHash) + "\n" ||
                  !MCStreamImageHeaderValid(tilePath,512,512);
-            const MCBedrockRegionKey bedrockKey(fDimension,source.x,source.z);
             const auto oldBedrockRegion=previousBedrock.regions.find(bedrockKey);
-            const auto currentBedrockRegion=currentBedrock.regions.find(bedrockKey);
-            if (currentBedrockRegion==currentBedrock.regions.end())
-            { fail("Missing current Bedrock source fingerprint: " + source.path); return; }
             const bool bedrockDirty = !snapshotValid ||
                 oldBedrockRegion==previousBedrock.regions.end() ||
                 oldBedrockRegion->second!=currentBedrockRegion->second;
-            if (!mapDirty && !bedrockDirty)
+            std::string entities;
+            if (!entityHash(source.path,entities))
+            { fail("Cannot fingerprint Java entity region for "+source.path); return; }
+            const std::string poiFingerprint=hash+":"+entities;
+            std::string fileName=fs::path(source.path).filename().string();
+            const fs::path poiFile=poiRoot/(fileName+".poi");
+            std::string cachedPOI;
+            const bool poiRead=MCStreamReadText(poiFile.string(),cachedPOI);
+            // Check the complete header (including newline) and terminal marker.
+            const std::string poiHeader="CraftMasterPOI/1 "+poiFingerprint+"\n";
+            const bool poiNeedsDecode=!poiRead || cachedPOI.compare(0,poiHeader.size(),poiHeader)!=0 ||
+                cachedPOI.size()<4 || cachedPOI.compare(cachedPOI.size()-4,4,"END\n")!=0;
+            poiReceipts.emplace(fileName,POIReceipt{poiFile,poiFingerprint,source.path});
+            if (!mapDirty && !bedrockDirty && !poiNeedsDecode)
             {
                 // No decode, map rendering or LevelDB writing for a clean
                 // region. Count its source chunks for accurate progress.
@@ -2202,10 +2337,10 @@ void MCMapRenderJob::WorkerMainStreaming()
                 { fail("Could not count reused source chunks: " + source.path); return; }
                 for (int i=0;i<1024;++i)
                     if (table[4*i] || table[4*i+1] || table[4*i+2]) ++fChunksCompleted;
-                ++reused; ++reusedBedrock;
+                ++reused; ++reusedBedrock; ++poiReused;
                 continue;
             }
-            std::string fileName = fs::path(source.path).filename().string();
+            if (!activeRegion(true,source.x,source.z)) { fail("Cannot publish active region POI."); return; }
             std::string sourcePath = source.path;
             std::unique_ptr<MCRegion> region(MCRegion::LoadRegion(sourcePath,fileName));
             if (!region) { fail("Region decoder failed: " + source.path); return; }
@@ -2228,6 +2363,18 @@ void MCMapRenderJob::WorkerMainStreaming()
                      " decoded chunks: " + source.path);
                 return;
             }
+            if (poiNeedsDecode)
+            {
+                const std::string encoded=MCWorld::EncodeRegionPOIs(*region,poiFingerprint);
+                std::string finalEntities;
+                if (!entityHash(source.path,finalEntities) || finalEntities!=entities)
+                { fail("Java entity region changed during conversion: "+source.path); return; }
+                bool wrote=false;
+                if (!MCWriteTextAtomicLocal(poiFile.string(),encoded,wrote))
+                { fail("Cannot commit region POI cache: "+source.path); return; }
+                ++poiDecoded;
+            }
+            else ++poiReused;
             if (bedrockDirty && snapshotValid)
             {
                 size_t removedRecords=0;
@@ -2288,7 +2435,7 @@ void MCMapRenderJob::WorkerMainStreaming()
             // precisely the bytes used to produce this cached region tile.
             bool stillReadable = false;
             const uint64_t finalHash = MCHashFileStream(source.path,stillReadable);
-            if (!stillReadable || finalHash != hash)
+            if (!stillReadable || MCHexStream(finalHash) != hash)
             {
                 fail("Java region changed during conversion: " + source.path);
                 return;
@@ -2319,7 +2466,7 @@ void MCMapRenderJob::WorkerMainStreaming()
                     fail("Unable to persist a region supporting map layer.");
                     return;
                 }
-                if (!MCStreamPNGAtomic(tilePath,*color))
+                if (!MCStreamPNGAtomic(tilePath,*colorContours))
                 {
                     fail("Unable to persist finished 512x512 tile: " + tilePath);
                     return;
@@ -2347,6 +2494,7 @@ void MCMapRenderJob::WorkerMainStreaming()
             // to the OS periodically; multi-million-section worlds must not
             // grow RSS for each completed region.
             region.reset();
+            if (!activeRegion(false)) { fail("Cannot clear active region POI."); return; }
 #if defined(__GLIBC__)
             if ((reused + rerendered) % 8 == 0)
                 malloc_trim(0);
@@ -2370,6 +2518,7 @@ void MCMapRenderJob::WorkerMainStreaming()
                 fail("Could not invalidate a deleted region tile."); return;
             }
             changedBase.insert(MCTileCoord(tx,ty));
+            liveDirtyBase.insert(MCTileCoord(tx,ty));
         }
         fs::remove(it->path(),ec);
         if (ec) { fail("Failed to remove deleted-region receipt."); return; }
@@ -2382,10 +2531,6 @@ void MCMapRenderJob::WorkerMainStreaming()
           " Bedrock reused=" + std::to_string(reusedBedrock),fStatePath);
 
     bool changed = !changedBase.empty();
-    if (!MCStreamPyramid(zoomifyRoot,levels,changedBase,changed,fStatePath))
-    {
-        fail("Gaussian pyramid generation failed."); return;
-    }
     bool propertyChanged = false;
     if (!MCStreamWriteProperties(zoomifyRoot,levels,propertyChanged))
     {
@@ -2412,26 +2557,58 @@ void MCMapRenderJob::WorkerMainStreaming()
             }
         }
     }
-    // Keep the original village/chest/sign/structure JSON output. Its
-    // collector already traverses source regions one by one, so this step
-    // does not require the full decoded Java world to remain resident.
+    // POI metadata is assembled from compact raw per-region summaries. Only
+    // a dirty/missing region is decoded; preserve the original global merge.
     const std::string poiPath=fMapPathPartial+" POIs.json";
-    if (changed || !fs::is_regular_file(poiPath))
+    std::ostringstream poiIndex;
+    for (const auto& entry:poiReceipts)
+        poiIndex << entry.first << ' ' << entry.second.fingerprint << '\n';
+    const fs::path poiIndexPath=poiRoot/"Index.txt";
+    std::string oldPOIIndex;
+    if (poiDecoded || !fs::is_regular_file(poiPath) ||
+        !MCStreamReadText(poiIndexPath.string(),oldPOIIndex) || oldPOIIndex!=poiIndex.str())
     {
-        // The full source POI pass decodes its own bounded set of Java regions.
-        // Close the completed Bedrock writer first: retaining its LevelDB
-        // buffers during that second pass can exhaust RAM on large worlds.
-        // Reopen lazily if a subsequent operation needs to modify LevelDB.
-        bedrock.CloseDatabase();
-#if defined(__GLIBC__)
-        malloc_trim(0);
-#endif
-        if (!fWorld->WritePOIsOnly(fMapPathPartial,fDimension) ||
-            !fs::is_regular_file(poiPath))
+        fWorld->ResetPOICollections();
+        std::vector<MCVillageEntityPoint> villagers,golems;
+        for (const auto& entry:poiReceipts)
         {
-            fail("Streaming POI export failed."); return;
+            const auto& receipt=entry.second;
+            std::string encoded;
+            if (!MCStreamReadText(receipt.cache.string(),encoded) ||
+                !fWorld->AppendRegionPOIs(encoded,receipt.fingerprint,villagers,golems))
+            {
+                // Damaged derived cache: repair this region only.
+                std::string path=receipt.source,name=entry.first;
+                int rx=0,rz=0;
+                if (sscanf(name.c_str(),"r.%d.%d.mca",&rx,&rz)!=2 || !activeRegion(true,rx,rz))
+                { fail("Cannot publish active POI recovery region: "+path); return; }
+                std::unique_ptr<MCRegion> region(MCRegion::LoadRegion(path,name));
+                if (!region) { fail("Cannot recover region POI cache: "+path); return; }
+                encoded=MCWorld::EncodeRegionPOIs(*region,receipt.fingerprint);
+                std::string finalEntities;
+                bool terrainOK=false;
+                const std::string finalTerrain=MCHexStream(MCHashFileStream(path,terrainOK));
+                if (!terrainOK || !entityHash(path,finalEntities) ||
+                    finalTerrain+":"+finalEntities!=receipt.fingerprint)
+                { fail("Java region changed during POI recovery: "+path); return; }
+                ++poiDecoded;
+                if (poiReused) --poiReused;
+
+                bool wrote=false;
+                if (!fWorld->AppendRegionPOIs(encoded,receipt.fingerprint,villagers,golems) ||
+                    !MCWriteTextAtomicLocal(receipt.cache.string(),encoded,wrote))
+                { fail("Cannot recover region POI records: "+path); return; }
+                if (!activeRegion(false)) { fail("Cannot clear active region POI."); return; }
+            }
         }
+        fWorld->FinalizePOICollections(villagers,golems);
+        if (!fWorld->WriteCollectedPOIs(fMapPathPartial))
+        { fail("Streaming POI export failed."); return; }
+        bool indexChanged=false;
+        if (!MCWriteTextAtomicLocal(poiIndexPath.string(),poiIndex.str(),indexChanged))
+        { fail("Cannot commit POI index."); return; }
     }
+    MCLog("POI regions: decoded="+std::to_string(poiDecoded)+" reused="+std::to_string(poiReused),fStatePath);
     // Clear the journal only after the complete pyramid and packed PFF have
     // both passed validation. A crash at any earlier point is restart-safe.
     for (fs::directory_iterator it(pendingRoot,ec),end; !ec && it!=end; it.increment(ec))
@@ -2473,6 +2650,10 @@ void MCMapRenderJob::WorkerMainStreaming()
     fPhase = kRenderPhaseWritingFinalImages;
     if (last)
     {
+        MCBedrockSnapshotLocal finalSource;
+        if (!MCStreamCurrentBedrockSnapshot(finalSource) || finalSource.regions!=currentBedrock.regions ||
+            finalSource.levelHash!=currentBedrock.levelHash || finalSource.signature!=currentBedrock.signature)
+        { fail("Java world changed during conversion; close Minecraft and retry."); return; }
         if (snapshotValid)
         {
             // Removed Java regions must delete their old LevelDB chunks,
@@ -2500,7 +2681,13 @@ void MCMapRenderJob::WorkerMainStreaming()
             if (!archiveHashOK || !MCStreamWriteBedrockSnapshot(snapshotPath,currentBedrock))
             { fail("Could not commit verified Bedrock archive cache manifest."); return; }
         }
-        else MCLog("BEDROCK unchanged: retained verified .mcworld without repackaging.",fStatePath);
+        else
+        {
+            currentBedrock.archiveHash=previousBedrock.archiveHash;
+            if (!MCStreamWriteBedrockSnapshot(snapshotPath,currentBedrock))
+            { fail("Could not refresh Bedrock source provenance."); return; }
+            MCLog("BEDROCK unchanged: retained verified .mcworld without repackaging.",fStatePath);
+        }
     }
     // The public thumbnail comes from the Overworld. Promote it only after
     // the final dimension and archive packaging succeeded, so a later-dimension
@@ -2530,6 +2717,7 @@ void MCMapRenderJob::WorkerMainStreaming()
             if (ec) { fail("Cannot publish world thumbnail."); return; }
         }
     }
+    if (!activeRegion(false)) { fail("Cannot finalize live region POIs."); return; }
     if (!MCWriteTextAtomicLocal(liveStatus.string(),"complete\n",statusChanged))
     { fail("Cannot finalize live ZFY status."); return; }
     MCLog("STREAM done: regions=" + std::to_string(regions.size()) +

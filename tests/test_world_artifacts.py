@@ -48,6 +48,22 @@ class WorldArtifactsTest(unittest.TestCase):
             self.assertEqual(output['Candlewood']['map'], {'width': 1, 'height': 1, 'tiles': 1})
             self.assertEqual(inspect_pff(world / 'Candlewood.pff')['tiles'], 1)
 
+    def test_dimension_pairs_and_navigation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            world = make_world(root)
+            for dimension in ('Nether', 'End'):
+                for suffix in ('.pff', '.png'):
+                    (world / ('Candlewood ' + dimension + suffix)).write_bytes(
+                        (world / ('Candlewood' + suffix)).read_bytes())
+            (world / 'Candlewood.htm').write_text(viewer_html('Candlewood', ('Overworld', 'Nether', 'End')))
+            result = validated_worlds(root)['Candlewood']['files']
+            self.assertIn('Candlewood Nether.pff', result)
+            self.assertIn('Candlewood End.png', result)
+            (world / 'Candlewood End.png').unlink()
+            with self.assertRaises(RuntimeError):
+                validated_worlds(root)
+
     def test_reject_corrupt_pff_and_missing_viewer(self):
         with tempfile.TemporaryDirectory() as temp:
             world = make_world(Path(temp))
@@ -110,7 +126,7 @@ class WorldArtifactsTest(unittest.TestCase):
             (Path(temp) / 'Candlewood.mcworld').write_bytes(b'old')
             self.assertEqual(list(validated_worlds(Path(temp))), ['Candlewood'])
 
-    def test_publish_uploads_binary_and_all_world_assets(self):
+    def test_publish_native_build_does_not_publish_unlisted_worlds(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             worlds_root = root / 'CraftMaster/Worlds'
@@ -142,15 +158,124 @@ class WorldArtifactsTest(unittest.TestCase):
                   patch('lifecycle.r2_transport._get_file', side_effect=get),
                   patch('lifecycle.r2_transport._request', side_effect=request)):
                 driver.publish('internal', targets=('mac',))
-            expected_worlds = {'Candlewood' + suffix for suffix in ('.mcworld', '.pff', '.png', '.htm')}
-            expected_worlds.add(VIEWER)
-            prefix = 'CinterForgeCraftMaster/Worlds/Candlewood/'
-            self.assertEqual({k.removeprefix(prefix) for k in remote if k.startswith(prefix)}, expected_worlds)
-            self.assertFalse(any('/Maps/' in k for k in remote))
+            self.assertFalse(any('/Worlds/' in k for k in remote))
             self.assertIn('CinterForgeCraftMaster/Distribution/CinterForgeCraftMaster-mac.zip', remote)
             manifest = json.loads(remote['CinterForgeCraftMaster/Distribution/manifest.json'])
-            self.assertEqual(set(manifest['worlds']), {'Candlewood'})
+            self.assertEqual(manifest['worlds'], {})
             self.assertEqual(set(manifest['artifacts']), {'mac'})
+
+    def test_publish_existing_java_save_without_native_cli_or_conversion(self):
+        from accept_atest import extract_fixture
+        from lifecycle.world_artifacts import install_java_package, java_content_hashes
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            saves = root / 'saves'
+            source = extract_fixture(driver.REPO / 'tests/fixtures/atest.zip', saves / 'source')
+            source.rename(saves / 'Approved')
+            source = saves / 'Approved'
+            # No CraftMaster output exists. Publication must not create any.
+            self.assertFalse((source / 'CinterForge').exists())
+            original = java_content_hashes(source)
+            inventory = {'approved': {'name': 'Approved', 'folder': 'Approved', 'channels': ['internal']}}
+            remote = {}
+            def put(_cfg, key, path):
+                remote[key] = path.read_bytes()
+            def get(_cfg, key, path, expected_size=None):
+                path.write_bytes(remote[key])
+                self.assertEqual(path.stat().st_size, expected_size)
+            with (patch.object(driver, 'java_saves_root', return_value=saves),
+                  patch.object(driver, 'published_world_inventory', return_value=inventory),
+                  patch.object(driver, 'validate_staged', side_effect=AssertionError('Native CLI not required')),
+                  patch.object(driver, 'convert_selected_world', side_effect=AssertionError('Publish must not convert')),
+                  patch.object(driver, 'cloudflare_config', return_value={}),
+                  patch('lifecycle.r2_transport._list_remote', return_value=[]),
+                  patch('lifecycle.r2_transport._put_file', side_effect=put),
+                  patch('lifecycle.r2_transport._get_file', side_effect=get),
+                  patch('lifecycle.r2_transport._request', side_effect=lambda _cfg, method, *, key: (200, {}, remote[key]))):
+                driver.dispatch(['publish', 'world', 'Approved', 'internal'])
+            self.assertEqual(java_content_hashes(source), original)
+            self.assertFalse((source / 'CinterForge').exists())
+            catalog = json.loads(next(v for k,v in remote.items() if k.endswith('/catalog.json')))
+            entry = catalog['worlds']['Approved']
+            archive = root / 'received.zip'
+            archive.write_bytes(next(v for k,v in remote.items() if k.endswith('.zip')))
+            installed = install_java_package(archive, root / 'receiver', 'Approved', entry, 'internal')
+            self.assertEqual(java_content_hashes(installed), original)
+            self.assertFalse((installed / 'CinterForge/JavaSourceFiles.json').exists())
+
+    def test_publication_preserves_existing_conversion_snapshot(self):
+        from accept_atest import extract_fixture
+        from lifecycle.world_artifacts import package_java_world, install_java_package
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = extract_fixture(driver.REPO / 'tests/fixtures/atest.zip', root / 'source')
+            local = source / 'CinterForge'
+            output = make_world(local / 'Worlds', 'atest')
+            def metadata(path):
+                st = path.stat()
+                return {'size': st.st_size, 'mtime_ns': st.st_mtime_ns}
+            def java_inventory(save):
+                return {p.relative_to(save).as_posix(): metadata(p) for p in save.rglob('*')
+                        if p.is_file() and not p.is_relative_to(save / 'CinterForge')
+                        and p.name != 'session.lock' and p.name != '.DS_Store' and not p.name.startswith('._')}
+            snapshot = java_inventory(source)
+            receipt = local / 'JavaSourceFiles.json'
+            receipt.write_text(json.dumps({'schema':'cinterforge.craftmaster.java-source-files.v1',
+                'source':str(source.resolve()), 'archive':'atest.mcworld', 'files':snapshot}))
+            original_archive = (output / 'atest.mcworld').read_bytes()
+            for state in ('current', 'stale'):
+                if state == 'stale':
+                    (source / 'new-java-edit.txt').write_text('not in the Bedrock conversion')
+                    # A partial map output must not block Java world publication.
+                    (output / 'atest.png').unlink()
+                archive = root / (state + '.zip')
+                details = package_java_world(source, 'atest', archive)
+                entry = {**details, 'folder':source.name, 'archive':details['sha256']+'.zip'}
+                installed = install_java_package(archive, root / state, 'atest', entry, 'internal')
+                result = json.loads((installed / 'CinterForge/JavaSourceFiles.json').read_text())
+                self.assertEqual(result['source'], str(installed.resolve()))
+                self.assertEqual(result['files'] == java_inventory(installed), state == 'current')
+                self.assertEqual((installed / 'CinterForge/Worlds/atest/atest.mcworld').read_bytes(), original_archive)
+                self.assertEqual(json.loads(receipt.read_text())['files'], snapshot)
+                self.assertEqual((installed / 'CinterForge/Worlds/atest/atest.png').exists(), state == 'current')
+
+    def test_java_package_roundtrip_and_protect_local_changes(self):
+        from accept_atest import extract_fixture
+        from lifecycle.world_artifacts import package_java_world, install_java_package, java_content_hashes
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = extract_fixture(driver.REPO / 'tests/fixtures/atest.zip', root / 'source')
+            generated = source / 'CinterForge'
+            # Existing small publication-format fixture; real native conversion is
+            # covered separately by accept_atest.py. This tests actual archive I/O.
+            make_world(generated / 'Worlds', 'atest')
+            maps = generated / 'Maps/atest/Overworld'
+            maps.mkdir(parents=True)
+            (maps / 'Progress.json').write_text('{"complete":true}')
+            saves = root / 'saves'
+            archive = root / 'package.zip'
+            first = package_java_world(source, 'atest', archive)
+            entry = {**first, 'folder': 'atest', 'archive': first['sha256'] + '.zip'}
+            installed = install_java_package(archive, saves, 'atest', entry, 'internal')
+            self.assertEqual(java_content_hashes(source), java_content_hashes(installed))
+            self.assertEqual((installed / 'CinterForge/Maps/atest/Overworld/Progress.json').read_bytes(),
+                             (maps / 'Progress.json').read_bytes())
+            self.assertEqual(install_java_package(archive, saves, 'atest', entry, 'internal'), installed)
+            # New source revision reaches unmodified installed saves.
+            (source / 'publication-test.txt').write_text('revision two')
+            second = package_java_world(source, 'atest', archive)
+            next_entry = {**second, 'folder': 'atest', 'archive': second['sha256'] + '.zip'}
+            install_java_package(archive, saves, 'atest', next_entry, 'internal')
+            self.assertEqual((installed / 'publication-test.txt').read_text(), 'revision two')
+            # Locally authored changes survive subsequent Setup.
+            (installed / 'publication-test.txt').write_text('local play')
+            (source / 'publication-test.txt').write_text('revision three')
+            third = package_java_world(source, 'atest', archive)
+            third_entry = {**third, 'folder': 'atest', 'archive': third['sha256'] + '.zip'}
+            with self.assertRaisesRegex(RuntimeError, 'Preserving locally modified'):
+                install_java_package(archive, saves, 'atest', third_entry, 'internal')
+            self.assertEqual((installed / 'publication-test.txt').read_text(), 'local play')
+
 
 
 if __name__ == '__main__':
@@ -191,6 +316,55 @@ class LocalPreviewRangeTest(unittest.TestCase):
                 finally:
                     server.shutdown()
                     thread.join(timeout=5)
+
+    def test_selected_world_preview_live_to_final_and_scope(self):
+        import http.client
+        from data.preview import TestPreview
+        from urllib.parse import quote
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            world = 'Candlewood (Candlewood)'
+            export = 'Candlewood'
+            final = make_world(root / 'Worlds', export)
+            maps = root / 'Maps' / world
+            for dim in ('Overworld', 'Nether', 'End'):
+                folder = maps / dim
+                folder.mkdir(parents=True)
+                (folder / 'Live Map.htm').write_text('<canvas data-zfy="map"></canvas>')
+                (folder / 'LiveMap.status').write_text('rendering\n')
+                (folder / 'LiveMap POIs.json').write_text('{"originX":-512,"originZ":0,"volumes":[]}')
+            manifest = maps / 'LiveMap.json'
+            manifest.write_text('{"phase":"complete","dimensions":[{"name":"Overworld","state":"complete"}]}')
+            with TestPreview(root, world, export, browser=False) as preview:
+                conn = http.client.HTTPConnection('127.0.0.1', preview.server.server_port, timeout=5)
+                def get(path, expected=200, headers=None):
+                    conn.request('GET', path, headers=headers or {})
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, expected, path)
+                    self.assertEqual(response.getheader('Cache-Control'), 'no-store')
+                    return response.read()
+                self.assertIn(b'location.replace', get('/'))
+                self.assertEqual(json.loads(get('/test-state'))['phase'], 'waiting')
+                get('/Worlds/Candlewood/Candlewood.htm', 404)
+                manifest.write_text(json.dumps({'phase':'rendering','active':'Nether','dimensions':[
+                    {'name':'Overworld','state':'complete'}, {'name':'Nether','state':'rendering'},
+                    {'name':'End','state':'waiting'}]}))
+                live = json.loads(get('/test-state'))
+                self.assertEqual(live['phase'], 'live')
+                self.assertIn(b'data-zfy', get(live['url']))
+                prefix = '/Maps/' + quote(world, safe='')
+                self.assertIn(b'Nether', get(prefix + '/LiveMap.json'))
+                self.assertIn(b'data-zfy', get(prefix + '/Nether/Live%20Map.htm'))
+                self.assertEqual(json.loads(get(prefix + '/Nether/LiveMap%20POIs.json'))['originX'], -512)
+                get(prefix + '/Nether/../LiveMap.json', 404)
+                get(prefix + '/Nether/RegionState/private', 404)
+                preview.complete()
+                complete = json.loads(get('/test-state'))
+                self.assertEqual(complete['phase'], 'complete')
+                self.assertIn(b'<canvas', get(complete['url']))
+                self.assertEqual(get('/Worlds/Candlewood/Candlewood.pff', 206,
+                                     {'Range':'bytes=1052-1059'}), struct.pack('>II', 1, 1))
+                conn.close()
 
     def test_range_handler_serves_only_requested_slice(self):
         import http.client

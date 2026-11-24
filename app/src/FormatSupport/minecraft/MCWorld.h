@@ -97,7 +97,7 @@ private:
     
     void                        GetColorContourImage(MCDimension dim, MCImageBuffer &contourImage);
 
-    void                        WritePOIsJSON(std::string partialPath);
+    bool                        WritePOIsJSON(std::string partialPath);
     void                        SortSigns();
     void                        SortStructures();
     
@@ -186,6 +186,11 @@ public:
         std::vector<MCVillageEntityPoint>& villagerPoints,
         std::vector<MCVillageEntityPoint>& ironGolemPoints);
     bool                        WritePOIsOnly(std::string partialPath, MCDimension dim);
+    static std::string          EncodeRegionPOIs(MCRegion& region, const std::string& fingerprint);
+    bool                        AppendRegionPOIs(const std::string& encoded, const std::string& fingerprint,
+                                                std::vector<MCVillageEntityPoint>& villagers,
+                                                std::vector<MCVillageEntityPoint>& golems);
+    bool                        WriteCollectedPOIs(const std::string& partialPath);
     
 };
 

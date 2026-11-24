@@ -57,11 +57,11 @@ def main() -> int:
     p=argparse.ArgumentParser()
     p.add_argument('--cli',required=True,type=Path)
     p.add_argument('--fixture',required=True,type=Path)
-    p.add_argument('--builds-root',required=True,type=Path)
+    p.add_argument('--acceptance-root',required=True,type=Path)
     p.add_argument('--data-dir',required=True,type=Path)
     a=p.parse_args()
     if not a.cli.is_file() or not a.fixture.is_file():raise RuntimeError('Missing CLI or fixture')
-    root=a.builds_root/'CraftMaster'
+    root=a.acceptance_root
     root.mkdir(parents=True,exist_ok=True)
     # Run on a fresh dedicated fixture root to avoid touching the user's saves.
     temp=root/'TestInputs'
@@ -69,22 +69,24 @@ def main() -> int:
     temp.mkdir(parents=True)
     world=extract_fixture(a.fixture,temp)
     before={str(path.relative_to(world)):sha(path) for path in world.rglob('*') if path.is_file()}
-    run(a.cli,'worlds','--json','--root',temp,'--output',root/'Worlds.json')
-    run(a.cli,'players','--json','--root',temp,'--output',root/'Players.json')
-    worlds=json.loads((root/'Worlds.json').read_text())['worlds']
+    local=world/'CinterForge'
+    local.mkdir()
+    run(a.cli,'worlds','--json','--root',temp,'--output',local/'Worlds.json')
+    run(a.cli,'players','--json','--root',temp,'--output',local/'Players.json')
+    worlds=json.loads((local/'Worlds.json').read_text())['worlds']
     if not (len(worlds)==1 and worlds[0]['folder_name']=='atest'):
         raise RuntimeError('Worlds.json must discover the atest Java world')
     dims=list(worlds[0]['dimensions'])
     if not dims:raise RuntimeError('No Java terrain found in atest')
-    players=json.loads((root/'Players.json').read_text())['players']
+    players=json.loads((local/'Players.json').read_text())['players']
     if not players:raise RuntimeError('Players.json ignored the legacy players/ folder')
-    world_output=root/'Worlds'/'atest'
+    world_output=local/'Worlds'/'atest'
     output=world_output/'atest.mcworld'
     thumbnail=world_output/'atest.png'
     # Do not allow an old release or placeholder file to satisfy acceptance.
     if world_output.exists():shutil.rmtree(world_output)
     run(a.cli,'convert','--world',world,'--data-dir',a.data_dir,
-        '--output-root',root,'--dimensions','all','--no-open')
+        '--dimensions','all','--no-open')
     if not output.is_file() or output.stat().st_size<16384:
         raise RuntimeError('Converter returned success without a nontrivial atest.mcworld')
     with zipfile.ZipFile(output) as z:
@@ -103,7 +105,7 @@ def main() -> int:
     # The output must be a complete publishable world folder, not just a ZIP.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from lifecycle.world_artifacts import validated_worlds
-    published=validated_worlds(root/'Worlds', only='atest')
+    published=validated_worlds(local/'Worlds', only='atest')
     if 'atest' not in published:raise RuntimeError('Missing validated atest PFF and viewer')
     # Regression: ZFY tiles are named coarsest-to-finest (0, 1, ...), but
     # CraftMaster's established PFF packs finest-to-coarsest. A former viewer
@@ -120,7 +122,7 @@ def main() -> int:
             if width <= 512 and height <= 512:break
             width, height = (width + 1)//2, (height + 1)//2
         levels.reverse()
-        root_tiles = root/'Maps'/'atest'/'Overworld'/'atest Zoomify'
+        root_tiles = local/'Maps'/'atest'/'Overworld'/'atest Zoomify'
         expected = []
         for level in range(len(levels)-1, -1, -1):
             w, h = levels[level]
@@ -145,14 +147,29 @@ def main() -> int:
     artifacts={}
     for dim in dims:
         folder={'overworld':'Overworld','nether':'Nether','end':'End'}[dim]
-        map_dir=root/'Maps'/'atest'/folder
+        map_dir=local/'Maps'/'atest'/folder
         if (map_dir/'atest World Map.png').exists():
             raise RuntimeError('Legacy full-world map PNG must not be generated: Zoomify only')
         paths={kind:map_dir/f'atest {suffix}.png' for kind,suffix in
             [('zoomify_thumbnail','Thumbnail'),('depth','Depth'),('contour','Contour'),('color_contours','Color Contours')]}
         artifacts[dim]={kind:check_png(path) for kind,path in paths.items()}
-    after={str(path.relative_to(world)):sha(path) for path in world.rglob('*') if path.is_file()}
+    after={str(path.relative_to(world)):sha(path) for path in world.rglob('*')
+           if path.is_file() and not path.is_relative_to(local)}
     if before!=after:raise RuntimeError('Java source world was modified by conversion')
+    # Test the actual native outputs, not a mock world package. The receiving
+    # save is disposable test data, never the user's Java saves directory.
+    from lifecycle.world_artifacts import package_java_world, install_java_package, java_content_hashes
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='Publication-',dir=local) as scratch:
+        package=Path(scratch)/'atest.zip'
+        details=package_java_world(world,'atest',package)
+        entry={**details,'folder':'atest','archive':details['sha256']+'.zip'}
+        receiving=Path(scratch)/'receiving-saves'
+        installed=install_java_package(package,receiving,'atest',entry,'internal')
+        if java_content_hashes(installed)!=java_content_hashes(world):
+            raise RuntimeError('Published Java save did not round trip')
+        if sha(installed/'CinterForge/Worlds/atest/atest.mcworld')!=sha(output):
+            raise RuntimeError('Published native Bedrock archive changed')
     result={'status':'PASS','world':'atest','dimensions':dims,'players':len(players),
             'mcworld_sha256':sha(output),'thumbnail':str(thumbnail),
             'pff':str(world_output/'atest.pff'),'viewer':str(world_output/'atest.htm'),

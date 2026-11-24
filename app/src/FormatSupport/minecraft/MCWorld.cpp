@@ -20,6 +20,12 @@
 
 #include <vector>
 #include <algorithm>
+#include <sstream>
+#include <iomanip>
+#include <limits>
+#include <memory>
+#include <locale>
+#include <filesystem>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -172,17 +178,7 @@ MCWorld::~MCWorld()
         delete fLevel;
     fLevel = NULL;
 
-    for (size_t i = 0; i < fSigns.size(); i++)
-        delete fSigns[i];
-    fSigns.clear();
-
-    for (size_t i = 0; i < fChests.size(); i++)
-        delete fChests[i];
-    fChests.clear();
-
-    for (size_t i = 0; i < fStructures.size(); i++)
-        delete fStructures[i];
-    fStructures.clear();
+    ResetPOICollections();
 }
 
 void MCWorld::UnloadRegions()
@@ -2280,8 +2276,7 @@ bool MCWorld::DumpMaps(std::string filePath, MCDimension dim)
 bool MCWorld::WritePOIsOnly(std::string partialPath, MCDimension dim)
 {
     GatherPOIsFromAllRegionsOnDisk(dim);
-    WritePOIsJSON(partialPath);
-    return true;
+    return WritePOIsJSON(partialPath);
 }
 std::string MCWorld::GetChestString(int x, int y, int z, std::vector<MCChest *> &chests, std::string chestName)
 {
@@ -2412,7 +2407,7 @@ void MCWorld::GetVillageList(std::vector<MCVillageInfo *> &villages, MCDimension
     }
 }
 
-void MCWorld::WritePOIsJSON(std::string partialPath)
+bool MCWorld::WritePOIsJSON(std::string partialPath)
 {
     SortSigns();
     SortStructures();
@@ -2424,7 +2419,7 @@ void MCWorld::WritePOIsJSON(std::string partialPath)
     if (!f)
     {
         MCLog("WritePOIsJSON failed fopen " + filePath);
-        return;
+        return false;
     }
 
     fprintf(f, "{\n");
@@ -2646,10 +2641,11 @@ void MCWorld::WritePOIsJSON(std::string partialPath)
     fprintf(f, "\n  ]\n");
 
     fprintf(f, "}\n");
-    fflush(f);
-    fclose(f);
-
+    const bool ok=fflush(f)==0 && !ferror(f);
+    const bool closed=fclose(f)==0;
+    if (!ok || !closed) return false;
     MCLog("WritePOIsJSON wrote " + filePath);
+    return true;
 }
 
 bool ExtractSignText(MCSign *signObject, int key, std::string &signText)
@@ -3366,4 +3362,136 @@ void MCWorld::FinalizePOICollections(
 {
     AssignVillageEntitiesToVillages(fVillages, villagerPoints, ironGolemPoints);
     AssignPOIsToVillages(fVillages, fSigns, fChests);
+}
+
+// Compact raw POI records, before cross-region village assignment. This is a
+// derived cache, not a new public format. Quoted strings preserve full sign
+// JSON, item IDs and structure metadata; source fingerprints gate reuse.
+std::string MCWorld::EncodeRegionPOIs(MCRegion& region,const std::string& fingerprint)
+{
+    MCWorld raw;
+    std::vector<MCVillageEntityPoint> villagers,golems;
+    region.GetSignsList(raw.fSigns);
+    region.GetChestList(raw.fChests);
+    region.GetStructureList(raw.fStructures);
+    region.GetVillageSeeds(raw.fVillages);
+    region.GetVillageEntityPoints(villagers,golems);
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::setprecision(std::numeric_limits<float>::max_digits10);
+    out << "CraftMasterPOI/1 " << fingerprint << '\n';
+    auto pos=[&](char kind,const MCTileEntity* p) {
+        out << kind << ' ' << p->x << ' ' << p->y << ' ' << p->z;
+    };
+    for (const auto* p : raw.fSigns) {
+        pos('S',p);
+        for (const auto& line:p->text) out << ' ' << std::quoted(line);
+        out << '\n';
+    }
+    for (const auto* p : raw.fChests) {
+        pos('C',p); out << ' ' << p->contents.size();
+        for (const auto& slot:p->contents)
+            out << ' ' << slot.fSlot << ' ' << slot.fCount << ' ' << std::quoted(slot.fBlockName);
+        out << '\n';
+    }
+    for (const auto* p : raw.fStructures) {
+        pos('T',p);
+        out << ' ' << std::quoted(p->name) << ' ' << std::quoted(p->author) << ' ' << std::quoted(p->metadata)
+            << ' ' << p->posX << ' ' << p->posY << ' ' << p->posZ
+            << ' ' << p->sizeX << ' ' << p->sizeY << ' ' << p->sizeZ
+            << ' ' << std::quoted(p->rotation) << ' ' << std::quoted(p->mirror) << ' ' << std::quoted(p->mode)
+            << ' ' << int(p->ignoreEntities) << ' ' << p->integrity << ' ' << int(p->powered)
+            << ' ' << int(p->showair) << ' ' << int(p->showboundingbox) << ' ' << p->seed << '\n';
+    }
+    for (const auto* p : raw.fVillages)
+        out << "B " << p->bellX << ' ' << p->bellY << ' ' << p->bellZ
+            << ' ' << p->minX << ' ' << p->minZ << ' ' << p->maxX << ' ' << p->maxZ
+            << ' ' << p->bellCount << ' ' << std::quoted(p->nameForSorting) << '\n';
+    auto points=[&](char kind,const std::vector<MCVillageEntityPoint>& list) {
+        for (const auto& p:list) out << kind << ' ' << p.x << ' ' << p.z << ' ' << std::quoted(p.extra) << '\n';
+    };
+    points('V',villagers); points('G',golems);
+    out << "END\n";
+    return out.str();
+}
+
+bool MCWorld::AppendRegionPOIs(const std::string& encoded,const std::string& fingerprint,
+                                std::vector<MCVillageEntityPoint>& villagers,
+                                std::vector<MCVillageEntityPoint>& golems)
+{
+    // Parse into a temporary owner so a malformed cache cannot partially
+    // mutate the accumulated world records. Only transfer after END and EOF.
+    MCWorld raw;
+    std::vector<MCVillageEntityPoint> localVillagers,localGolems;
+    std::istringstream in(encoded);
+    in.imbue(std::locale::classic());
+    std::string header,kind;
+    if (!std::getline(in,header) || header!="CraftMasterPOI/1 "+fingerprint) return false;
+    auto pos=[&](MCTileEntity* p) { return bool(in >> p->x >> p->y >> p->z); };
+    size_t records=0;
+    while (in >> kind) {
+        if (kind=="END") {
+            std::string extra;
+            if (in >> extra) return false;
+            fSigns.insert(fSigns.end(),raw.fSigns.begin(),raw.fSigns.end()); raw.fSigns.clear();
+            fChests.insert(fChests.end(),raw.fChests.begin(),raw.fChests.end()); raw.fChests.clear();
+            fStructures.insert(fStructures.end(),raw.fStructures.begin(),raw.fStructures.end()); raw.fStructures.clear();
+            MCRegion::MergeVillageSeeds(fVillages,raw.fVillages); raw.fVillages.clear();
+            villagers.insert(villagers.end(),localVillagers.begin(),localVillagers.end());
+            golems.insert(golems.end(),localGolems.begin(),localGolems.end());
+            return true;
+        }
+        if (++records>1000000) return false;
+        if (kind=="S") {
+            auto p=std::make_unique<MCSign>();
+            if (!pos(p.get())) return false;
+            for (auto& line:p->text) if (!(in >> std::quoted(line))) return false;
+            raw.fSigns.push_back(p.release());
+        } else if (kind=="C") {
+            auto p=std::make_unique<MCChest>();
+            size_t count=0;
+            if (!pos(p.get()) || !(in >> count) || count>100000) return false;
+            for (size_t i=0;i<count;++i) {
+                int slot=0,n=0; std::string item;
+                if (!(in >> slot >> n >> std::quoted(item))) return false;
+                p->contents.emplace_back(item,slot,n);
+            }
+            raw.fChests.push_back(p.release());
+        } else if (kind=="T") {
+            auto p=std::make_unique<MCStructure>();
+            int ignore,powered,air,box;
+            if (!pos(p.get()) || !(in >> std::quoted(p->name) >> std::quoted(p->author) >> std::quoted(p->metadata)
+                >> p->posX >> p->posY >> p->posZ >> p->sizeX >> p->sizeY >> p->sizeZ
+                >> std::quoted(p->rotation) >> std::quoted(p->mirror) >> std::quoted(p->mode)
+                >> ignore >> p->integrity >> powered >> air >> box >> p->seed)) return false;
+            p->ignoreEntities=(char)ignore; p->powered=(char)powered;
+            p->showair=(char)air; p->showboundingbox=(char)box;
+            raw.fStructures.push_back(p.release());
+        } else if (kind=="B") {
+            auto p=std::make_unique<MCVillageInfo>();
+            if (!(in >> p->bellX >> p->bellY >> p->bellZ >> p->minX >> p->minZ >> p->maxX >> p->maxZ
+                >> p->bellCount >> std::quoted(p->nameForSorting)) || p->bellCount!=1) return false;
+            raw.fVillages.push_back(p.release());
+        } else if (kind=="V" || kind=="G") {
+            MCVillageEntityPoint p;
+            if (!(in >> p.x >> p.z >> std::quoted(p.extra))) return false;
+            (kind=="V"?localVillagers:localGolems).push_back(p);
+        } else return false;
+    }
+    return false;
+}
+
+bool MCWorld::WriteCollectedPOIs(const std::string& partialPath)
+{
+    namespace fs=std::filesystem;
+    const std::string pending=partialPath+".part";
+    if (!WritePOIsJSON(pending)) return false;
+    const fs::path temp=pending+" POIs.json",target=partialPath+" POIs.json";
+    std::error_code ec;
+#ifdef _WIN32
+    fs::remove(target,ec);
+    if (ec) return false;
+#endif
+    fs::rename(temp,target,ec);
+    return !ec;
 }

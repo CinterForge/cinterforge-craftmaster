@@ -71,7 +71,7 @@ void GetJavaRegionPath(MCDimension dim,std::string& out){
  fs::path old=dim==kDimensionNether?fs::path("DIM-1/region"):dim==kDimensionEnd?fs::path("DIM1/region"):fs::path("region");
  fs::path modern=dim==kDimensionNether?fs::path("dimensions/minecraft/the_nether/region"):dim==kDimensionEnd?fs::path("dimensions/minecraft/the_end/region"):fs::path("dimensions/minecraft/overworld/region");
  auto hasRegions=[](const fs::path& dir){std::error_code ec;if(!fs::is_directory(dir,ec))return false;
-   for(fs::directory_iterator it(dir,ec),end;!ec&&it!=end;it.increment(ec))if(it->is_regular_file(ec)&&it->path().extension()==".mca")return true;
+   for(fs::directory_iterator it(dir,ec),end;!ec&&it!=end;it.increment(ec))if(it->is_regular_file(ec)&&it->path().extension()==".mca"&&it->file_size(ec)>0&&!ec)return true;
    return false;};
  out=(!javaWorld().empty()&&hasRegions(javaWorld()/old)?old:modern).generic_string();
 }

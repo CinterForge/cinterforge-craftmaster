@@ -45,6 +45,8 @@ public:
     void    GetChestList(std::vector<MCChest *> &chests);
     void    GetStructureList(std::vector<MCStructure *> &structures);
     void    GetVillageList(std::vector<MCVillageInfo *> &villages);
+    void    GetVillageSeeds(std::vector<MCVillageInfo *> &seeds);
+    static void MergeVillageSeeds(std::vector<MCVillageInfo *> &villages, std::vector<MCVillageInfo *> &seeds);
 
     void    FindMinMaxY(MCRect &extractBounds, long &minY, long &maxY);
     void    FillSchematic(MCRect &extractBounds, MCRect &worldBounds, long minY, long maxY, MCSchematic &schematic);

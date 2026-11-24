@@ -14,8 +14,6 @@
       <CommandLineArgument argument="convert" isEnabled="YES" />
       <CommandLineArgument argument="--world" isEnabled="YES" />
       <CommandLineArgument argument="&quot;/Users/petefalco/Library/Application Support/minecraft/saves/Candlewood (Candlewood)&quot;" isEnabled="YES" />
-      <CommandLineArgument argument="--output-root" isEnabled="YES" />
-      <CommandLineArgument argument="/Users/petefalco/Source/Builds/CraftMaster" isEnabled="YES" />
       <CommandLineArgument argument="--dimensions" isEnabled="YES" />
       <CommandLineArgument argument="all" isEnabled="YES" />
       <CommandLineArgument argument="--data-dir" isEnabled="YES" />

@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <filesystem>
 #include "MCNBT.h"
 #include "MCNBTWriter.h"
 #include "MCNBTReader.h"
@@ -592,7 +593,12 @@ void MCRegion::GetVillageEntityPoints(std::vector<MCVillageEntityPoint> &village
 void MCRegion::GetVillageList(std::vector<MCVillageInfo *> &villages)
 {
     std::vector<MCVillageInfo *> bellSeeds;
+    GetVillageSeeds(bellSeeds);
+    MergeVillageSeeds(villages,bellSeeds);
+}
 
+void MCRegion::GetVillageSeeds(std::vector<MCVillageInfo *> &bellSeeds)
+{
     for (int z = 0; z < Z_CHUNKS_PER_REGION; z++)
     {
         for (int x = 0; x < X_CHUNKS_PER_REGION; x++)
@@ -604,6 +610,11 @@ void MCRegion::GetVillageList(std::vector<MCVillageInfo *> &villages)
         }
     }
 
+}
+
+void MCRegion::MergeVillageSeeds(std::vector<MCVillageInfo *> &villages,
+                                 std::vector<MCVillageInfo *> &bellSeeds)
+{
     const int bellMergeDistance = 64;
     const int bellMergeDistanceSq = bellMergeDistance * bellMergeDistance;
 
@@ -661,11 +672,9 @@ void MCRegion::GetVillageList(std::vector<MCVillageInfo *> &villages)
 
 void MCRegion::LoadEntityRegionIfExists(const std::string &regionPath)
 {
-    std::string entityPath = regionPath;
-
-    size_t pos = entityPath.find("/region/");
-    if (pos != std::string::npos)
-        entityPath.replace(pos, 8, "/entities/");
+    const std::filesystem::path terrain(regionPath);
+    if (terrain.parent_path().filename()!="region") return;
+    std::string entityPath=(terrain.parent_path().parent_path()/"entities"/terrain.filename()).string();
 
     // The Java-world fixture (and older editors) may leave zero-byte
     // entity-region placeholders.  They contain no NBT to merge and should

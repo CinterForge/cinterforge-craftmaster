@@ -105,6 +105,9 @@ def asset_check(root: Path) -> None:
         path = root / name
         if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
             raise RuntimeError('Missing required CraftMaster resource: ' + str(path))
+    preview = root / 'preview.py'
+    # Validate with the actual lifecycle interpreter, including Python 3.11.
+    compile(preview.read_bytes(), str(preview), 'exec')
     for name in DATA[:2]:
         payload = json.loads((root / name).read_text(encoding='utf-8'))
         if not isinstance(payload, (dict, list)):
@@ -351,7 +354,9 @@ def run_native(executable: Path, data: Path) -> dict:
     capabilities = json.loads(out)
     if capabilities.get('world_discovery') is not True:
         raise RuntimeError('Native CLI does not advertise Java-world discovery')
-    with tempfile.TemporaryDirectory(prefix='craftmaster-world-scan-') as temp:
+    scan_root = acceptance_root(native_target())
+    scan_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='craftmaster-world-scan-', dir=scan_root) as temp:
         root = Path(temp)
         world = root / 'SampleWorld'
         (world / 'region').mkdir(parents=True)
@@ -386,16 +391,29 @@ def java_saves_root() -> Path:
     return Path.home() / '.minecraft/saves'
 
 
+def acceptance_root(target: str) -> Path:
+    root = java_saves_root() / 'CinterForge' / 'Acceptance' / target
+    # This is an owned, non-playable test workspace, not an authored save.
+    for path in (root.parent.parent, root.parent, root):
+        if path.is_symlink():
+            raise RuntimeError('Linked CraftMaster acceptance path: ' + str(path))
+    if (root.parent.parent / 'level.dat').exists():
+        raise RuntimeError('CraftMaster acceptance path conflicts with a Java world')
+    return root
+
+
 def verify_converted_world(maps_root: Path, worlds_root: Path, world_name: str,
                            export_name: str, expected_dimensions: list[str]) -> dict:
     """Accept the completed Zoomify pyramid and Bedrock archive, never a giant PNG.
 
     Maps are tiled working data. Only the small world-icon thumbnail is a PNG
-    deliverable; publishing refuses incomplete Worlds/<export_name> content.
+    deliverable; conversion acceptance requires complete Worlds/<export_name> content.
     """
     from lifecycle.world_artifacts import validated_worlds
     dimension_dirs = {'overworld': 'Overworld', 'nether': 'Nether', 'end': 'End'}
     maps = {}
+    world_output = worlds_root / export_name
+    from lifecycle.world_artifacts import inspect_pff
     for dimension in expected_dimensions:
         if dimension not in dimension_dirs:
             raise RuntimeError('Unknown Java dimension: ' + dimension)
@@ -407,6 +425,11 @@ def verify_converted_world(maps_root: Path, worlds_root: Path, world_name: str,
             raise RuntimeError('Missing Zoomify terrain tiles: ' + str(tiles))
         if not (dim_root / (world_name + ' Zoomify.pff')).is_file():
             raise RuntimeError('Missing packed Zoomify pyramid: ' + str(dim_root))
+        suffix = '' if dimension == 'overworld' else ' ' + dimension_dirs[dimension]
+        inspect_pff(world_output / (export_name + suffix + '.pff'))
+        with (world_output / (export_name + suffix + '.png')).open('rb') as thumbnail:
+            if thumbnail.read(8) != b'\x89PNG\r\n\x1a\n':
+                raise RuntimeError('Missing or invalid dimension thumbnail: ' + dimension)
         maps[dimension] = str(tiles)
     world_output = worlds_root / export_name
     deliverables = validated_worlds(worlds_root, only=export_name)[export_name]
@@ -421,7 +444,9 @@ def test_candlewood(target: str, binary: Path, data: Path) -> dict:
     """Acceptance: inventories then real combined all-dimension conversion."""
     root = java_saves_root()
     candlewood = root / ACCEPTANCE_WORLD
-    craft_data = BUILDS / 'CraftMaster'
+    craft_data = candlewood / 'CinterForge'
+    if not (candlewood / 'level.dat').is_file():
+        raise RuntimeError('Required Java save missing: ' + str(candlewood))
     maps_root = craft_data / 'Maps'
     worlds_root = craft_data / 'Worlds'
     craft_data.mkdir(parents=True, exist_ok=True)
@@ -586,7 +611,7 @@ def stage(target: str) -> None:
             shutil.rmtree(staging)
         os.replace(staged, staging)
     validate_staged(target)
-    (ROOT / 'Test' / target / 'acceptance.json').unlink(missing_ok=True)
+    (acceptance_root(target) / 'acceptance.json').unlink(missing_ok=True)
     say('Stage PASS ' + target + ': ' + str(staging))
 
 
@@ -614,7 +639,7 @@ def validate_staged(target: str) -> tuple[Path, Path]:
 
 def test(target: str, world_name: str | None = None) -> None:
     binary, data = validate_staged(target)
-    (ROOT / 'Test' / target / 'acceptance.json').unlink(missing_ok=True)
+    (acceptance_root(target) / 'acceptance.json').unlink(missing_ok=True)
     if target != native_target():
         say('Test SKIPPED ' + target + ' (cross-target integrity only; native conversion not run)')
         return
@@ -627,9 +652,9 @@ def test(target: str, world_name: str | None = None) -> None:
         raise RuntimeError('Native conversion fixture missing: ' + str(fixture))
     run_command([sys.executable, str(REPO / 'tests/accept_atest.py'),
                  '--cli', str(binary), '--fixture', str(fixture),
-                 '--data-dir', str(data), '--builds-root', str(BUILDS)],
+                 '--data-dir', str(data), '--acceptance-root', str(acceptance_root(target))],
                 stage='atest real native conversion')
-    result = json.loads((BUILDS / 'CraftMaster/TestResult.json').read_text())
+    result = json.loads((acceptance_root(target) / 'TestResult.json').read_text())
     if result.get('status') != 'PASS':
         raise RuntimeError('Real atest conversion acceptance failed')
     # A separate two-region fixture must prove clean runs do zero native
@@ -637,25 +662,49 @@ def test(target: str, world_name: str | None = None) -> None:
     # removes old records, and corrupt input preserves the published output.
     run_command([sys.executable, str(REPO / 'tests/accept_incremental.py'),
                  '--cli', str(binary), '--fixture', str(fixture),
-                 '--data-dir', str(data), '--builds-root', str(BUILDS)],
+                 '--data-dir', str(data), '--acceptance-root', str(acceptance_root(target))],
                 stage='atest incremental Bedrock/Zoomify regression')
-    incremental = json.loads((BUILDS / 'CraftMaster/IncrementalResult.json').read_text())
+    incremental = json.loads((acceptance_root(target) / 'IncrementalResult.json').read_text())
     if incremental.get('status') != 'PASS':
         raise RuntimeError('Incremental Bedrock/Zoomify acceptance failed')
     result['incremental'] = incremental
     # Large user worlds are optional, selected explicitly by their owner.
     # All native hosts MUST pass atest and incremental regression first.
+    def finish():
+        write_json(acceptance_root(target) / 'acceptance.json',
+                   {'schema': 'cinterforge.craftmaster.acceptance.v1', 'target': target,
+                    'version': VERSION, 'binary_sha256': sha(binary), 'result': result})
+        say('Test PASS ' + target + ' (real native Java -> Bedrock conversion)')
     if world_name is not None:
         world, dimensions, export_name = select_java_world(binary, world_name)
-        result['selected_world'] = convert_selected_world(binary, data, world, dimensions, export_name)
+        root = world / 'CinterForge'
+        if root.is_symlink():
+            raise RuntimeError('Refusing linked world output: ' + str(root))
+        if os.environ.get('CINTER_CRAFTMASTER_TEST_PREVIEW') == '0':
+            result['selected_world'] = convert_selected_world(binary, data, world, dimensions, export_name)
+            finish()
+        else:
+            from data.preview import TestPreview
+            with TestPreview(root, world.name, export_name) as preview:
+                result['selected_world'] = convert_selected_world(binary, data, world, dimensions, export_name)
+                finish()
+                preview.complete()
+                # Keep the final PFF available to the browser, but never leave
+                # a detached listener. The acceptance receipt is already final.
+                if sys.stdin.isatty():
+                    say('Final map is available. Press Enter or Ctrl-C to close the preview and exit Test.')
+                    try:
+                        input()
+                    except (EOFError, KeyboardInterrupt):
+                        pass
+                else:
+                    # Noninteractive lifecycle invocations must not hang.
+                    say('Noninteractive Test: closing the owned preview server.')
     else:
         discovered = discover_java_worlds(binary)
         say('Optional real-world test candidates: ' + ', '.join(w['name'] for w in discovered)
             if discovered else 'none (self-contained acceptance remains PASS)')
-    write_json(ROOT / 'Test' / target / 'acceptance.json',
-               {'schema': 'cinterforge.craftmaster.acceptance.v1', 'target': target,
-                'version': VERSION, 'binary_sha256': sha(binary), 'result': result})
-    say('Test PASS ' + target + ' (real native Java -> Bedrock conversion)')
+        finish()
 
 
 def discover_java_worlds(binary: Path) -> list[dict]:
@@ -663,11 +712,8 @@ def discover_java_worlds(binary: Path) -> list[dict]:
     saves = java_saves_root()
     if not saves.is_dir():
         return []
-    inventory = BUILDS / 'CraftMaster' / 'Worlds.json'
-    inventory.parent.mkdir(parents=True, exist_ok=True)
-    run_command([str(binary), 'worlds', '--json', '--root', str(saves), '--output', str(inventory)],
-                stage='Java world discovery')
-    payload = json.loads(inventory.read_text(encoding='utf-8'))
+    payload = json.loads(subprocess.check_output(
+        [str(binary), 'worlds', '--json', '--root', str(saves)], text=True, timeout=90))
     found = payload.get('worlds')
     if not isinstance(found, list):
         raise RuntimeError('CraftMaster Java world inventory is malformed')
@@ -709,21 +755,15 @@ def install_converted_bedrock_world(archive: Path, name: str, *,
 
     Terminal owns its world's discovery and server; this CraftMaster producer
     writes only a complete Bedrock source folder under that existing contract.
-    Development uses sibling Builds/Servers/Bedrock/CuratedWorlds. An explicit
-    CINTER_STEAMAPPS chooses the actual installed Terminal library instead.
+    Default destination is the Java save CinterForge/Bedrock cache.
     """
     if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 _().-]{0,120}', name) or
             name.endswith((' ', '.'))):
         raise ValueError('Unsafe converted Bedrock world name: ' + repr(name))
     if destination_root is None:
-        steamapps = os.environ.get('CINTER_STEAMAPPS') or os.environ.get('CFOS_STEAMAPPS')
-        if steamapps:
-            library = Path(steamapps).expanduser().resolve()
-            if library.name.lower() != 'steamapps' or not library.is_dir():
-                raise RuntimeError('CINTER_STEAMAPPS must be an existing steamapps directory')
-            destination_root = library / 'common/CinterForge/Servers/Bedrock/CuratedWorlds'
-        else:
-            destination_root = BUILDS / 'Servers/Bedrock/CuratedWorlds'
+        if (archive.parent.parent.name != 'Worlds' or archive.parent.parent.parent.name != 'CinterForge'):
+            raise ValueError('Expected a world-local CraftMaster archive or explicit destination')
+        destination_root = archive.parent.parent.parent / 'Bedrock'
     if not archive.is_file() or archive.is_symlink():
         raise RuntimeError('Converted Bedrock .mcworld is unavailable: ' + str(archive))
     digest = sha(archive)
@@ -816,16 +856,38 @@ def install_converted_bedrock_world(archive: Path, name: str, *,
 
 def convert_selected_world(binary: Path, data: Path, world: Path,
                            dimensions: list[str], export_name: str) -> dict:
-    root = BUILDS / 'CraftMaster'
+    root = world / 'CinterForge'
+    if root.is_symlink():
+        raise RuntimeError('Refusing linked world output: ' + str(root))
+    from lifecycle.world_artifacts import require_closed_java_save
+    require_closed_java_save(world)
+    def inventory():
+        files = {}
+        for base, dirs, names in os.walk(world, followlinks=False):
+            parent = Path(base)
+            if parent == world:
+                dirs[:] = [n for n in dirs if n != 'CinterForge']
+            for name in names:
+                path = parent / name
+                if path.is_symlink():
+                    raise RuntimeError('Linked Java save member: ' + str(path))
+                rel = path.relative_to(world).as_posix()
+                if rel == 'session.lock' or name == '.DS_Store' or name.startswith('._'):
+                    continue
+                st = path.stat()
+                files[rel] = {'size': st.st_size, 'mtime_ns': st.st_mtime_ns}
+        return files
+    before = inventory()
     run_command([str(binary), 'convert', '--world', str(world), '--output-root', str(root),
                  '--dimensions', 'all', '--data-dir', str(data), '--no-open'],
                 stage='Java world conversion: ' + world.name)
     result = verify_converted_world(root / 'Maps', root / 'Worlds', world.name,
                                     export_name, dimensions)
-    # Only explicitly selected user worlds enter Terminal's Bedrock list.
-    # atest/self-contained acceptance never changes the Bedrock catalog.
-    result['bedrock_install'] = str(install_converted_bedrock_world(
-        Path(result['mcworld']), export_name))
+    if before != inventory():
+        raise RuntimeError('Java save changed during conversion')
+    write_json(root / 'JavaSourceFiles.json', {'schema':'cinterforge.craftmaster.java-source-files.v1',
+        'source':str(world.resolve()), 'archive':export_name+'.mcworld', 'files':before})
+    # Terminal imports the local verified archive when it is selected for hosting.
     say('World conversion PASS ' + world.name + ' -> ' + result['mcworld'])
     return result
 
@@ -838,65 +900,214 @@ def cloudflare_config(bucket: str) -> dict:
     return r2._load_config(path, 'auto', required_bucket=bucket)
 
 
+def published_world_inventory() -> dict[str, dict]:
+    """Explicit publication authority; local discovery never grants permission."""
+    path = REPO / 'data/PublishedWorlds.json'
+    entries = json.loads(path.read_text(encoding='utf-8')).get('worlds')
+    if not isinstance(entries, list):
+        raise ValueError('PublishedWorlds.json must contain a worlds array')
+    inventory = {}
+    folders = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {'name', 'folder', 'channels'}:
+            raise ValueError('Invalid published world inventory entry')
+        name, folder, channels = (entry[k] for k in ('name', 'folder', 'channels'))
+        for value in (name, folder):
+            if (not isinstance(value, str) or not value or value in ('.', '..') or
+                    value.endswith((' ', '.')) or re.search(r'[\\/:*?"<>|\x00-\x1f]', value)):
+                raise ValueError('Unsafe published world name or folder: ' + repr(value))
+        if (not isinstance(channels, list) or not channels or
+                any(not isinstance(c, str) or c not in CHANNELS for c in channels) or
+                len(set(channels)) != len(channels)):
+            raise ValueError('Invalid publication channels for ' + name)
+        if name.casefold() in inventory or folder.casefold() in folders:
+            raise ValueError('Duplicate published world name or folder: ' + name)
+        inventory[name.casefold()] = entry
+        folders.add(folder.casefold())
+    return inventory
+
+
 def publish_world(name: str | None, channel: str | None) -> None:
-    """Convert and publish exactly one selected world, never its Java source."""
-    binary, data = validate_staged(native_target())
-    # A source scan always lists candidates, even when no world is specified.
+    """Publish one approved Java save exactly as it exists, without conversion."""
+    inventory = published_world_inventory()
     if name is None:
-        worlds = discover_java_worlds(binary)
-        say('Java worlds available for conversion/publication:')
-        for item in worlds:
-            say('  ' + item['name'] + ' [' + ', '.join(item.get('dimensions', {})) + ']')
-        if not worlds:
-            say('  No local Java saves found in ' + str(java_saves_root()))
+        say('Approved published Java worlds (data/PublishedWorlds.json):')
+        for item in inventory.values():
+            say('  ' + item['name'] + ' [' + ', '.join(item['channels']) + '] — ' + item['folder'])
         say('Select with: ./Cinter publish world "<worldname>" <internal|beta|release|all>')
         return
     if channel not in (*CHANNELS, 'all'):
         raise ValueError('Specify a publication channel: internal|beta|release|all')
-    source, dimensions, export_name = select_java_world(binary, name)
-    try:
-        convert_selected_world(binary, data, source, dimensions, export_name)
-    except (RuntimeError, OSError, subprocess.CalledProcessError) as failure:
-        say('World conversion FAILED: ' + str(failure))
-        offer_private_diagnostic_upload(source, str(failure))
-        raise
-    from lifecycle.world_artifacts import validated_worlds
-    world_root = BUILDS / 'CraftMaster' / 'Worlds'
-    files = validated_worlds(world_root, only=export_name)[export_name]
+    matches = [entry for entry in inventory.values()
+               if name.casefold() in (entry['name'].casefold(), entry['folder'].casefold())]
+    if len(matches) != 1:
+        raise ValueError('World not uniquely approved for publication: ' + repr(name))
+    entry = matches[0]
+    selected_channels = tuple(c for c in CHANNELS if c in entry['channels']) if channel == 'all' else (channel,)
+    if any(c not in entry['channels'] for c in selected_channels):
+        raise ValueError('World not approved for channel ' + str(channel) + ': ' + entry['name'])
+    if os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS') == '1':
+        raise RuntimeError('Cloudflare uploads explicitly disabled')
+    saves = java_saves_root()
+    source = saves / entry['folder']
+    export_name = entry['name']
+    if (saves.is_symlink() or source.is_symlink() or not source.is_dir() or
+            not (source / 'level.dat').is_file()):
+        raise RuntimeError('Approved Java save is unavailable: ' + str(source))
+    from lifecycle.world_artifacts import java_content_hashes, require_closed_java_save
+    require_closed_java_save(source)
+    java_before = java_content_hashes(source)
+    from lifecycle.world_artifacts import package_java_world, catalog_entries
     from lifecycle import r2_transport as r2
-    for selected in (CHANNELS if channel == 'all' else (channel,)):
-        bucket, dist_prefix = CHANNELS[selected]
-        world_prefix = dist_prefix.replace('/Distribution', '/Worlds', 1)
-        prefix = world_prefix + '/' + export_name
-        manifest = {'schema': 'cinterforge.craftmaster.world.v1',
-                    'world': export_name, 'source_world_name': source.name,
-                    'channel': selected, 'version': VERSION, 'files': files['files'],
-                    'map': files['map'], 'viewer': files['viewer']}
-        receipt = ROOT / 'Distribution' / 'Worlds' / selected / export_name / 'manifest.json'
-        write_json(receipt, manifest)
-        if os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS') == '1':
-            raise RuntimeError('Cloudflare uploads explicitly disabled')
-        cfg = cloudflare_config(bucket)
-        with tempfile.TemporaryDirectory(prefix='world-verify-', dir=BUILDS / 'CraftMaster') as scratch:
-            for filename, details in sorted(files['files'].items()):
-                artifact = world_root / export_name / filename
-                if sha(artifact) != details['sha256'] or artifact.stat().st_size != details['bytes']:
-                    raise RuntimeError('World changed during publish: ' + str(artifact))
-                key = prefix + '/' + filename
-                r2._put_file(cfg, key, artifact)
-                check = Path(scratch) / filename
-                r2._get_file(cfg, key, check, expected_size=details['bytes'])
-                if sha(check) != details['sha256']:
-                    raise RuntimeError('Cloudflare verification failed for ' + key)
-                check.unlink()
-                say('Verified ' + key)
-            r2._put_file(cfg, prefix + '/manifest.json', receipt)
-            _, _, returned = r2._request(cfg, 'GET', key=prefix + '/manifest.json')
+    # Publication scratch is owned by this world, never by Builds. The package
+    # contains the complete Java save and CraftMaster output, not this scratch.
+    local = source / 'CinterForge'
+    if local.is_symlink() or (local.exists() and not local.is_dir()):
+        raise RuntimeError('Unsafe CraftMaster data folder: ' + str(local))
+    # A never-converted world has no CinterForge folder. Do not create one just
+    # to publish it; use temporary sibling scratch in the Java saves root.
+    with tempfile.TemporaryDirectory(prefix='Publication-', dir=local if local.is_dir() else saves) as scratch:
+        scratch = Path(scratch)
+        archive = scratch / (export_name + '.zip')
+        details = package_java_world(source, export_name, archive)
+        if java_before != java_content_hashes(source):
+            raise RuntimeError('Java save changed during publication; quit Minecraft and retry')
+        for selected in selected_channels:
+            bucket, dist_prefix = CHANNELS[selected]
+            world_prefix = dist_prefix.replace('/Distribution', '/Worlds', 1)
+            if os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS') == '1':
+                raise RuntimeError('Cloudflare uploads explicitly disabled')
+            cfg = cloudflare_config(bucket)
+            catalog_key = world_prefix + '/catalog.json'
+            remote = r2._list_remote(cfg, world_prefix)
+            if 'catalog.json' in remote:
+                _, _, raw = r2._request(cfg, 'GET', key=catalog_key)
+                catalog = json.loads(raw)
+                if (catalog.get('schema') != 'cinterforge.craftmaster.java-catalog.v1' or
+                        not isinstance(catalog.get('worlds'), dict)):
+                    raise RuntimeError('Unexpected existing world catalog')
+            else:
+                catalog = {'schema': 'cinterforge.craftmaster.java-catalog.v1', 'worlds': {}}
+            # Content-addressed package keeps old catalogs valid if publishing fails.
+            key = world_prefix + '/' + export_name + '/' + details['sha256'] + '.zip'
+            r2._put_file(cfg, key, archive)
+            check = scratch / 'verify.zip'
+            r2._get_file(cfg, key, check, expected_size=details['bytes'])
+            if sha(check) != details['sha256']:
+                raise RuntimeError('Cloudflare Java package verification failed')
+            check.unlink()
+            if selected != 'internal':
+                from urllib.parse import quote
+                digest = hashlib.sha256()
+                size = 0
+                with urllib.request.urlopen('https://cinterforge.ucreg.io/' + quote(key, safe='/'), timeout=90) as response:
+                    for chunk in iter(lambda: response.read(1024*1024), b''):
+                        size += len(chunk)
+                        digest.update(chunk)
+                        if size > details['bytes']:
+                            raise RuntimeError('Unexpected public package length')
+                if size != details['bytes'] or digest.hexdigest() != details['sha256']:
+                    raise RuntimeError('Public Java package verification failed')
+            catalog_entries(catalog)
+            # The approved inventory is authoritative for catalog visibility.
+            approved = {item['name'] for item in inventory.values() if selected in item['channels']}
+            catalog['worlds'] = {n:e for n,e in catalog['worlds'].items() if n in approved}
+            catalog['worlds'][export_name] = {**details, 'folder': source.name,
+                                             'archive': details['sha256'] + '.zip'}
+            catalog_entries(catalog)
+            receipt = scratch / 'catalog.json'
+            write_json(receipt, catalog)
+            r2._put_file(cfg, catalog_key, receipt)
+            _, _, returned = r2._request(cfg, 'GET', key=catalog_key)
             if hashlib.sha256(returned).hexdigest() != sha(receipt):
-                raise RuntimeError('Cloudflare world manifest verification failed')
-        if selected != 'internal':
-            say('World URL: https://cinterforge.ucreg.io/' + prefix + '/manifest.json')
-        say('World publish PASS ' + source.name + ' -> ' + bucket + '/' + prefix)
+                raise RuntimeError('Cloudflare world catalog verification failed')
+            if selected != 'internal':
+                request = urllib.request.Request('https://cinterforge.ucreg.io/' + catalog_key, headers={'Cache-Control':'no-cache'})
+                with urllib.request.urlopen(request, timeout=90) as response:
+                    public_catalog = response.read(4*1024**2+1)
+                if hashlib.sha256(public_catalog).hexdigest() != sha(receipt):
+                    raise RuntimeError('Public Java catalog not yet verifiable')
+                say('World catalog: https://cinterforge.ucreg.io/' + catalog_key)
+            say('World publish PASS ' + source.name + ' -> ' + bucket + '/' + key)
+
+
+def setup_worlds(channel: str = 'release', *, list_only: bool = False, optional: bool = False) -> None:
+    """Install the chosen channel's complete saves on the actual host, not a build guest."""
+    from lifecycle.world_artifacts import catalog_entries, installed_world_current, install_java_package
+    from lifecycle import r2_transport as r2
+    from urllib.error import HTTPError
+    from urllib.parse import quote
+    if channel not in CHANNELS:
+        raise ValueError('World channel must be internal|beta|release')
+    bucket, prefix = CHANNELS[channel]
+    prefix = prefix.replace('/Distribution', '/Worlds', 1)
+    key = prefix + '/catalog.json'
+    cfg = cloudflare_config(bucket) if channel == 'internal' else None
+    if cfg is not None:
+        if 'catalog.json' not in r2._list_remote(cfg, prefix):
+            if optional:
+                say('No published Java world catalog in ' + channel + '; publish first')
+                return
+            raise RuntimeError('No published Java world catalog in ' + channel)
+        _, _, raw = r2._request(cfg, 'GET', key=key)
+    else:
+        origin = 'https://cinterforge.ucreg.io/'
+        try:
+            request = urllib.request.Request(origin + key, headers={'Cache-Control':'no-cache'})
+            with urllib.request.urlopen(request, timeout=90) as stream:
+                raw = stream.read(4*1024**2+1)
+        except HTTPError as error:
+            if optional and error.code in (403, 404):
+                say('Published Java world catalog unavailable (HTTP ' + str(error.code) + ') in ' + channel + '; use explicit setup worlds to retry')
+                return
+            raise
+    if len(raw) > 4*1024**2:
+        raise RuntimeError('Oversized Java world catalog')
+    entries = catalog_entries(json.loads(raw))
+    saves = java_saves_root()
+    conflicts = []
+    for name, entry in sorted(entries.items()):
+        say(f'{channel}: {name} — {entry["folder"]} ({entry["bytes"]:,} bytes)')
+        if list_only:
+            continue
+        # A locally authored or played world is never overwritten by Setup.
+        destination = saves / entry['folder']
+        try:
+            if installed_world_current(destination, entry):
+                say('Already installed: ' + str(destination))
+                continue
+        except RuntimeError as error:
+            if str(error).startswith('Preserving '):
+                say(str(error))
+                conflicts.append(name)
+                continue
+            raise
+        saves.mkdir(parents=True, exist_ok=True)
+        if saves.is_symlink():
+            raise RuntimeError('Linked Java saves root')
+        # Download scratch stays beside the intended save, never in Builds.
+        with tempfile.TemporaryDirectory(prefix='CinterForge-Download-', dir=saves) as tmp:
+            archive = Path(tmp) / entry['archive']
+            object_key = prefix + '/' + name + '/' + entry['archive']
+            if cfg is not None:
+                r2._get_file(cfg, object_key, archive, expected_size=entry['bytes'])
+            else:
+                url = origin + quote(object_key, safe='/')
+                total = 0
+                last_report = time.monotonic()
+                with urllib.request.urlopen(url, timeout=90) as stream, archive.open('xb') as out:
+                    for chunk in iter(lambda: stream.read(1024*1024), b''):
+                        total += len(chunk)
+                        if total > entry['bytes']:
+                            raise RuntimeError('Oversized published Java world: ' + name)
+                        out.write(chunk)
+                        if time.monotonic() - last_report >= 5:
+                            say(f'Downloading {name}: {total:,}/{entry["bytes"]:,} bytes')
+                            last_report = time.monotonic()
+            path = install_java_package(archive, saves, name, entry, channel)
+            say('Installed Java world: ' + str(path))
+    if conflicts and not optional:
+        raise RuntimeError('Local saves preserved; not updated: ' + ', '.join(conflicts))
 
 
 def offer_private_diagnostic_upload(world: Path, failure: str) -> None:
@@ -914,11 +1125,13 @@ def offer_private_diagnostic_upload(world: Path, failure: str) -> None:
         return
     case_id = uuid.uuid4().hex
     prefix = 'CinterForgeCraftMaster/Diagnostics/Worlds/' + case_id
-    directory = BUILDS / 'CraftMaster' / 'Diagnostics' / case_id
+    directory = world / 'CinterForge' / 'Diagnostics' / case_id
     directory.mkdir(parents=True, exist_ok=True)
     archive = directory / 'java-source.zip'
     with ZipFile(archive, 'w', ZIP_DEFLATED, compresslevel=6, allowZip64=True) as zipout:
         for path in sorted(world.rglob('*')):
+            if path.is_relative_to(world / 'CinterForge') or path.name == 'session.lock':
+                continue
             if path.is_symlink():
                 raise RuntimeError('Refusing to upload Java save with symlink: ' + str(path))
             if path.is_file():
@@ -965,7 +1178,7 @@ def diagnostics(args: list[str]) -> None:
     if doc.get('schema') != 'cinterforge.craftmaster.diagnostic.v1' or doc.get('case_id') != case_id:
         raise RuntimeError('Invalid private diagnostic case receipt')
     details = doc['archive']
-    dest = BUILDS / 'CraftMaster' / 'Diagnostics' / case_id
+    dest = java_saves_root() / 'CinterForge-Diagnostics' / case_id
     dest.mkdir(parents=True, exist_ok=True)
     archive = dest / 'java-source.zip'
     r2._get_file(cfg, base + '/java-source.zip', archive, expected_size=details['bytes'])
@@ -978,7 +1191,7 @@ def diagnostics(args: list[str]) -> None:
 
 def package(target: str) -> dict:
     binary, _ = validate_staged(target)
-    acceptance_file = ROOT / 'Test' / target / 'acceptance.json'
+    acceptance_file = acceptance_root(target) / 'acceptance.json'
     if not acceptance_file.is_file():
         raise RuntimeError('Cannot publish ' + target + ': real native conversion acceptance has not passed')
     accepted = json.loads(acceptance_file.read_text(encoding='utf-8'))
@@ -1014,19 +1227,16 @@ def package(target: str) -> dict:
 
 
 def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
-    """Publish validated native builds AND complete Worlds trees, never Maps.
+    """Publish validated native builds; world packages use explicit publish world.
 
     The standalone CraftMaster lifecycle publishes only its native platform
     (Mac on the development machine). Terminal owns three-platform builds.
     """
     if channel not in ('dryrun', *CHANNELS):
         raise ValueError('Publish channel must be dryrun|internal|beta|release')
-    from lifecycle.world_artifacts import validated_worlds
-
     targets = targets if targets is not None else (native_target(),)
     artifacts = {target: package(target) for target in targets}
-    worlds_root = BUILDS / 'CraftMaster' / 'Worlds'
-    worlds = validated_worlds(worlds_root)
+    worlds = {}  # World publication is explicit: ./Cinter publish world.
     root = ROOT / 'Distribution'
     bucket_prefix = CHANNELS.get(channel, CHANNELS['release'])[1]
     # World assets are siblings of Distribution, separated by channel just like
@@ -1047,9 +1257,6 @@ def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
     jobs: list[tuple[Path, str, dict]] = []
     for target, details in artifacts.items():
         jobs.append((root / details['filename'], bucket_prefix + '/' + details['filename'], details))
-    for name, entry in worlds.items():
-        for filename, details in sorted(entry['files'].items()):
-            jobs.append((worlds_root / name / filename, world_prefix + '/' + name + '/' + filename, details))
     say('Publish validated ' + str(len(artifacts)) + ' native build(s) and ' +
         str(len(worlds)) + ' world(s); ' + str(len(jobs)) + ' files total')
     if channel == 'dryrun':
@@ -1117,15 +1324,26 @@ def dispatch(args: list[str]) -> None:
     if not args or args[0] in ('--help', '-h', 'help'):
         print('Usage: ./Cinter setup|build|stage|test|all [mac|linux|win|all] [world name]\n'
               '       ./Cinter publish world ["<worldname>" <internal|beta|release|all>]\n'
+              '       ./Cinter setup worlds [internal|beta|release]\n'
+              '       ./Cinter worlds [internal|beta|release]\n'
               '       ./Cinter diagnostics list | diagnostics get <case-id>\n'
               '       ./Cinter publish [craftmaster] [dryrun|internal|beta|release]')
         return
     action = args[0]
+    if action == 'setup' and len(args) >= 2 and args[1] == 'worlds':
+        if len(args) > 3:
+            raise ValueError('Usage: ./Cinter setup worlds [internal|beta|release]')
+        return setup_worlds(args[2] if len(args) == 3 else 'release',
+                            optional=os.environ.get('CINTER_CRAFTMASTER_OPTIONAL_WORLD_SETUP') == '1')
+    if action == 'worlds' and len(args) in (1, 2):
+        return setup_worlds(args[1] if len(args) == 2 else 'release', list_only=True)
     if action == 'preview':
         if len(args) != 2:
             raise ValueError('Usage: ./Cinter preview <world-name>')
         from lifecycle.preview import serve
-        return serve(BUILDS / 'CraftMaster' / 'Worlds' / args[1])
+        binary, _ = validate_staged(native_target())
+        world, _, export = select_java_world(binary, args[1])
+        return serve(world / 'CinterForge' / 'Worlds' / export)
     if action == 'diagnostics':
         return diagnostics(args[1:])
     if action == 'publish' and len(args) > 1 and args[1] == 'world':
@@ -1154,6 +1372,9 @@ def dispatch(args: list[str]) -> None:
     world = args[2] if len(args) == 3 else None
     if world is not None and action not in ('test', 'all'):
         raise ValueError('Only test/all accept an optional Java world name')
+    if action in ('setup', 'all') and os.environ.get('CINTER_CRAFTMASTER_SKIP_WORLD_SETUP') != '1':
+        if native_target() in targets_for(target):
+            setup_worlds(os.environ.get('CINTER_CRAFTMASTER_WORLD_CHANNEL', 'release'), optional=True)
     for selected in targets_for(target):
         if action in ('setup', 'all'):
             setup(selected)
@@ -1174,7 +1395,7 @@ def main(argv: list[str]) -> int:
     result = LOGS / (basename + '.json')
     # Stream stderr/stdout live while teeing persistent output, including CMake.
     # Native children are captured by run_command and mirrored to this tee.
-    code = 0
+    code = 1
     with log.open('w', encoding='utf-8') as handle:
         class Tee:
             def __init__(self, original): self.original = original
@@ -1189,7 +1410,9 @@ def main(argv: list[str]) -> int:
         try:
             say('START ' + ' '.join(argv))
             dispatch(argv)
-        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, __import__('zipfile').BadZipFile) as exc:
+            code = 0
+        except (OSError, ValueError, RuntimeError, SyntaxError, ImportError,
+                subprocess.CalledProcessError, __import__('zipfile').BadZipFile) as exc:
             code = 1
             say('FAIL: ' + str(exc))
         finally:

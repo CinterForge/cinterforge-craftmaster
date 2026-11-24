@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 #include <cstring>
+#include <algorithm>
 #include "CraftMaster/FormatSupport/minecraft/MCWorldExportNaming.h"
 
 namespace {
@@ -70,7 +71,45 @@ bool CopyCompletedFile(const fs::path& source, const fs::path& destination)
     return true;
 }
 
-bool FinishWorldDeliverables(const std::string& folderName)
+// A world-level run receipt coordinates the single live viewer across dimensions.
+// It contains only canonical dimension labels, never paths supplied by a browser.
+struct LiveMapRun {
+    fs::path folder;
+    std::vector<MCDimension> dimensions;
+    std::vector<MCDimension> completed;
+    std::string active;
+    bool finished=false;
+    bool Write(const char* phase) const {
+        std::error_code ec;
+        fs::create_directories(folder,ec);
+        if (ec) return false;
+        const fs::path dest=folder/"LiveMap.json", pending=folder/"LiveMap.json.part";
+        {
+            std::ofstream out(pending,std::ios::binary|std::ios::trunc);
+            out << "{\"phase\":\"" << phase << "\",\"active\":\"" << active << "\",\"dimensions\":[";
+            bool first=true;
+            for (MCDimension dim : dimensions) {
+                std::string label; GetDimensionName(dim,label);
+                if (!first) out << ',';
+                first=false;
+                out << "{\"name\":\"" << label << "\",\"state\":\""
+                    << (std::find(completed.begin(),completed.end(),dim)!=completed.end() ? "complete" :
+                        label==active ? "rendering" : "waiting") << "\"}";
+            }
+            out << "]}\n";
+            out.close();
+            if (!out) return false;
+        }
+        fs::rename(pending,dest,ec);
+#ifdef _WIN32
+        if (ec && fs::exists(dest)) { fs::remove(dest,ec); if (!ec) fs::rename(pending,dest,ec); }
+#endif
+        return !ec;
+    }
+    ~LiveMapRun() { if (!finished) { active.clear(); Write("failed"); } }
+};
+
+bool FinishWorldDeliverables(const std::string& folderName, const std::vector<MCDimension>& dimensions)
 {
     const char* rootValue = std::getenv("CINTER_CRAFTMASTER_OUTPUT_ROOT");
     const char* dataValue = std::getenv("CINTER_CRAFTMASTER_DATA_DIR");
@@ -78,12 +117,10 @@ bool FinishWorldDeliverables(const std::string& folderName)
     const fs::path root(rootValue), data(dataValue);
     const std::string name = MCWorldExportBaseName(folderName);
     const fs::path result = root / "Worlds" / name;
-    const fs::path sourcePFF = root / "Maps" / folderName / "Overworld" / (folderName + " Zoomify.pff");
     std::error_code ec;
     fs::create_directories(result, ec);
     if (ec || !fs::is_regular_file(result / (name + ".mcworld")) ||
         !fs::is_regular_file(result / (name + ".png")) ||
-        !CopyCompletedFile(sourcePFF, result / (name + ".pff")) ||
         !CopyCompletedFile(data / "zoomify-viewer.min.js", result / "zoomify-viewer.min.js"))
         return false;
     std::ifstream input(data / "world-template.htm", std::ios::binary);
@@ -104,6 +141,32 @@ bool FinishWorldDeliverables(const std::string& folderName)
             urlName += '%'; urlName += hex[ch >> 4]; urlName += hex[ch & 15];
         }
     }
+    std::string dimensionLinks;
+    for (MCDimension dim : {kDimensionOverworld,kDimensionNether,kDimensionEnd}) {
+        std::string label;
+        GetDimensionName(dim,label);
+        const bool overworld = dim == kDimensionOverworld;
+        const std::string suffix = overworld ? "" : " " + label;
+        const std::string key = overworld ? "overworld" : (dim == kDimensionNether ? "nether" : "end");
+        const fs::path map = root / "Maps" / folderName / label;
+        if (std::find(dimensions.begin(),dimensions.end(),dim)==dimensions.end()) {
+            // Only remove our known obsolete dimension deliverables.
+            if (!overworld) {
+                fs::remove(result / (name+suffix+".pff"),ec); if (ec) return false;
+                fs::remove(result / (name+suffix+".png"),ec); if (ec) return false;
+            }
+            continue;
+        }
+        if (!CopyCompletedFile(map / (folderName + " Zoomify.pff"), result / (name+suffix+".pff")) ||
+            !CopyCompletedFile(map / (folderName + " Thumbnail.png"), result / (name+suffix+".png")))
+            return false;
+        dimensionLinks += "<a href=\"?dimension=" + key + "\" data-dimension=\"" + key +
+                          "\" data-pff=\"" + urlName + (overworld ? "" : "%20" + label) +
+                          ".pff\">" + label + "</a>";
+    }
+    const size_t nav = html.find("@DIMENSIONS@");
+    if (nav == std::string::npos) return false;
+    html.replace(nav,12,dimensionLinks);
     size_t offset = 0;
     while ((offset = html.find("@WORLD_URL@", offset)) != std::string::npos) {
         html.replace(offset, 11, urlName);
@@ -142,9 +205,8 @@ bool FinishWorldDeliverables(const std::string& folderName)
 }
 }
 
-// Preview is opt-in so lifecycle Test and Terminal-managed subprocess jobs do
-// not accidentally open a browser or create a listener. The Python process
-// is foreground-owned and terminates when the user interrupts conversion.
+// Native CLI preview is opt-in. Lifecycle Test owns its separate Python preview
+// for an explicitly selected real world; Terminal uses its existing HTTP server.
 int CraftMasterOpenPreview(const std::string& dataDir, const std::string& root, const std::string& folderName)
 {
     namespace fs = std::filesystem;
@@ -205,7 +267,7 @@ int CraftMasterConvertNative(const std::string& javaPath)
         if (!fs::is_directory(folder,ec)) continue;
         for (fs::directory_iterator it(folder,fs::directory_options::skip_permission_denied,ec),end;
              !ec && it!=end;it.increment(ec)) {
-            if (it->is_regular_file(ec) && it->path().extension()==".mca") {
+            if (it->is_regular_file(ec) && it->path().extension()==".mca" && it->file_size(ec)>0 && !ec) {
                 presentDimensions.push_back(dim);
                 break;
             }
@@ -220,26 +282,24 @@ int CraftMasterConvertNative(const std::string& javaPath)
     setenv("CINTER_CRAFTMASTER_FIRST_DIMENSION",std::to_string(presentDimensions.front()).c_str(),1);
     setenv("CINTER_CRAFTMASTER_FINAL_DIMENSION",std::to_string(presentDimensions.back()).c_str(),1);
 #endif
+    const char* output=std::getenv("CINTER_CRAFTMASTER_OUTPUT_ROOT");
+    if (!output) return 1;
+    LiveMapRun live{fs::path(output)/"Maps"/name,presentDimensions};
+    // Reset only transient status; never invalidate tiles or conversion receipts.
+    for (MCDimension dim : presentDimensions) {
+        std::string label; GetDimensionName(dim,label);
+        const fs::path dir=live.folder/label;
+        std::error_code ec;
+        fs::remove(dir/"LiveMap.status",ec);
+        if (ec) return 1;
+        fs::remove(dir/"LiveMap POIs.json",ec);
+        if (ec) return 1;
+    }
+    if (!live.Write("rendering")) return 1;
     bool rendered = false;
-    for (MCDimension dim : {kDimensionOverworld, kDimensionNether, kDimensionEnd}) {
-        std::string regionSuffix;
-        GetJavaRegionPath(dim, regionSuffix);
-        const fs::path regionDir = source / regionSuffix;
-        std::error_code listingError;
-        bool hasTerrain = false;
-        if (fs::is_directory(regionDir, listingError)) {
-            for (fs::directory_iterator it(regionDir, fs::directory_options::skip_permission_denied, listingError), end;
-                 !listingError && it != end; it.increment(listingError)) {
-                if (it->is_regular_file(listingError) && it->path().extension() == ".mca") {
-                    hasTerrain = true;
-                    break;
-                }
-            }
-        }
-        if (!hasTerrain) {
-            std::cout << "CRAFTMASTER dimension " << int(dim) << " absent; skipping" << std::endl;
-            continue;
-        }
+    for (MCDimension dim : presentDimensions) {
+        GetDimensionName(dim,live.active);
+        if (!live.Write("rendering")) return 1;
         std::cout << "CRAFTMASTER dimension: " << int(dim) << std::endl;
         MCWorld world;
         std::string worldPath = source.string();
@@ -255,11 +315,12 @@ int CraftMasterConvertNative(const std::string& javaPath)
         auto last_report = began;
         int last_chunks = -1;
         while (!job.IsFinished()) {
-            std::this_thread::sleep_for(std::chrono::seconds(2));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
             const auto now = std::chrono::steady_clock::now();
             const int completed = job.GetChunksCompleted();
             const int total = job.GetChunkCount();
-            if (completed != last_chunks || now - last_report >= std::chrono::seconds(10)) {
+            if (now - last_report >= std::chrono::seconds(2) &&
+                (completed != last_chunks || now - last_report >= std::chrono::seconds(10))) {
                 const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - began).count();
                 std::cout << "[CraftMaster] CONVERT dimension=" << int(dim)
                           << " phase=" << int(job.GetPhase())
@@ -276,14 +337,19 @@ int CraftMasterConvertNative(const std::string& javaPath)
             return 1;
         }
         rendered = true;
+        live.completed.push_back(dim);
+        live.active.clear();
+        if (!live.Write("rendering")) return 1;
         std::cout << "CRAFTMASTER completed dimension " << int(dim)
                   << " chunks=" << job.GetChunksCompleted() << std::endl;
     }
     if (!rendered) return 1;
-    if (!FinishWorldDeliverables(name)) {
+    if (!FinishWorldDeliverables(name,presentDimensions)) {
         std::cerr << "Failed to finalize world PFF and viewer deliverables" << std::endl;
         return 1;
     }
+    if (!live.Write("complete")) return 1;
+    live.finished=true;
     return 0;
 }
 

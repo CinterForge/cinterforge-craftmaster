@@ -86,7 +86,7 @@ static bool hasRegionFiles(const fs::path& directory) {
     for (fs::directory_iterator it(directory, fs::directory_options::skip_permission_denied, ec), end;
          !ec && it != end; it.increment(ec)) {
         if (it->is_regular_file(ec) && !it->is_symlink(ec) &&
-            it->path().extension() == ".mca") return true;
+            it->path().extension() == ".mca" && it->file_size(ec)>0 && !ec) return true;
     }
     return false;
 }
@@ -296,8 +296,8 @@ int main(int argc, char** argv) {
             else if (option == "--no-open") openPreview = false;
             else { std::cerr << "Unknown conversion argument: " << option << '\n';return 2; }
         }
-        if (world.empty() || data.empty() || outputRoot.empty() || dimensions != "all") {
-            std::cerr << "Usage: convert --world JAVA_PATH --data-dir ASSET_DIR --output-root BUILDS_CRAFTMASTER --dimensions all\n";
+        if (world.empty() || data.empty() || dimensions != "all") {
+            std::cerr << "Usage: convert --world JAVA_PATH --data-dir ASSET_DIR [--output-root JAVA_PATH/CinterForge] --dimensions all\n";
             return 2;
         }
         if (!fs::is_regular_file(data / "Resources.json") ||
@@ -307,7 +307,11 @@ int main(int argc, char** argv) {
         }
         try {
             world = fs::canonical(world);
-            outputRoot = fs::absolute(outputRoot);
+            if (outputRoot.empty()) outputRoot = world / "CinterForge";
+            outputRoot = fs::absolute(outputRoot).lexically_normal();
+            if (outputRoot != world / "CinterForge")
+                throw std::runtime_error("CraftMaster output must be inside the Java save: " + (world / "CinterForge").string());
+            if (fs::is_symlink(outputRoot)) throw std::runtime_error("linked CraftMaster output root");
             fs::create_directories(outputRoot);
             setEnv("CINTER_CRAFTMASTER_DATA_DIR",fs::absolute(data).string());
             setEnv("CINTER_CRAFTMASTER_OUTPUT_ROOT",outputRoot.string());

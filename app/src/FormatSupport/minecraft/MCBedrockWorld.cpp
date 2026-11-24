@@ -1107,6 +1107,10 @@ bool MCBedrockWorld::WriteChunkFromJavaChunk(MCChunk *chunk, MCDimension dim)
     if (!fFolderName.empty())
         statePath = GetStateLogPath(dim);
 
+    // Keep the normal console focused on region and conversion progress.
+    // Detailed palette/chunk diagnostics are opt-in for troubleshooting.
+    const char* traceSetting = std::getenv("CINTER_CRAFTMASTER_TRACE_EXPORT");
+    const bool traceExport = traceSetting && std::strcmp(traceSetting, "1") == 0;
     const int bx = chunk->xPos;
     const int bz = chunk->zPos;
 
@@ -1190,8 +1194,9 @@ bool MCBedrockWorld::WriteChunkFromJavaChunk(MCChunk *chunk, MCDimension dim)
         // failure used to stop Candlewood at an ungenerated Java chunk.
         minSectionY=-4;
         maxSectionY=20;
-        MCLog("WriteChunkFromJavaChunk: empty Java terrain for chunk (" +
-              std::to_string(bx) + "," + std::to_string(bz) + "); writing air.",statePath);
+        if (traceExport)
+            MCLog("WriteChunkFromJavaChunk: empty Java terrain for chunk (" +
+                  std::to_string(bx) + "," + std::to_string(bz) + "); writing air.",statePath);
     }
 
     // Force a continuous vertical stack so Bedrock does not see missing
@@ -1269,7 +1274,7 @@ bool MCBedrockWorld::WriteChunkFromJavaChunk(MCChunk *chunk, MCDimension dim)
             if (b != std::string::npos)
                 javaLookupName = javaLookupName.substr(0, b);
             const bool hasOverrideDef = GetBedrockBlockForPaletteEntry(srcEntry, overrideDef);
-            const bool shouldTrace = MCBedrockShouldTraceExportBlock(javaLookupName);
+            const bool shouldTrace = traceExport && MCBedrockShouldTraceExportBlock(javaLookupName);
 
             if (ResolveBedrockExportBlock(srcEntry, blockInfo))
             {
@@ -1536,15 +1541,18 @@ bool MCBedrockWorld::WriteChunkFromJavaChunk(MCChunk *chunk, MCDimension dim)
         }
     }
 
-    char msg[256];
-    sprintf(msg,
-            "WriteChunkFromJavaChunk: javaChunk=(%d,%d) -> bedrockChunk=(%d,%d) wrote %d subchunks.",
-            chunk->xPos,
-            chunk->zPos,
-            bx,
-            bz,
-            writtenSubchunks);
-    MCLog(msg, statePath);
+    if (traceExport)
+    {
+        char msg[256];
+        sprintf(msg,
+                "WriteChunkFromJavaChunk: javaChunk=(%d,%d) -> bedrockChunk=(%d,%d) wrote %d subchunks.",
+                chunk->xPos,
+                chunk->zPos,
+                bx,
+                bz,
+                writtenSubchunks);
+        MCLog(msg, statePath);
+    }
 
     return (writtenSubchunks > 0);
 }

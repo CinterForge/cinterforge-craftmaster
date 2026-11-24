@@ -22,45 +22,43 @@ The source and dependency were compiled and tested here on **Linux x86-64**. No 
 ```sh
 CinterForgeCraftMaster --version
 CinterForgeCraftMaster capabilities --json
-CinterForgeCraftMaster worlds --json --root "<Java saves directory>" --output "<Builds>/CraftMaster/Worlds.json"
-CinterForgeCraftMaster players --json --root "<Java saves directory>" --output "<Builds>/CraftMaster/Players.json"
+CinterForgeCraftMaster worlds --json --root "<Java saves directory>" --output "<Java world path>/CinterForge/Worlds.json"
+CinterForgeCraftMaster players --json --root "<Java saves directory>" --output "<Java world path>/CinterForge/Players.json"
 CinterForgeCraftMaster export-name --world-folder "Candlewood (Candlewood)"  # prints Candlewood
-CinterForgeCraftMaster convert --world "<Java world path>" --data-dir data --output-root "<Builds>/CraftMaster" --dimensions all [--open|--no-open]
+CinterForgeCraftMaster convert --world "<Java world path>" --data-dir data --dimensions all [--open|--no-open]
 ```
 
 The CLI preserves the original Java world and recognizes both legacy `region/`, `DIM-1/region`, `DIM1/region` and the namespaced `dimensions/minecraft/{overworld,the_nether,the_end}/region` layouts. It skips absent dimensions, never silently substitutes a different world, and exports all present dimensions into one Bedrock LevelDB world. It loads `Resources.json`, `Contours.json` and `MCTemplate.mcworld` from the provided `--data-dir`. The renderer writes a full Zoomify pyramid of 512×512 PNG tiles; it does not assemble a full-world PNG. The separate thumbnail is small and is used as a Bedrock world icon. The exporter uses the supplied Minecraft-compatible LevelDB fork.
 
+Normal conversion logs show dimension, region/tile progress, elapsed time and warnings/errors, rather than every block mapping or successful chunk write. Set `CINTER_CRAFTMASTER_TRACE_EXPORT=1` only when detailed native palette and chunk diagnostics are needed.
+
 ## Output structure
 
-```
-Builds/CraftMaster/
-  Worlds.json
-  Players.json
-  Worlds/
-    Candlewood/
-      Candlewood.mcworld        # converted Bedrock world
-      Candlewood.pff            # packed Zoomify map from cached ZFY tiles
-      Candlewood.png            # world thumbnail
-      Candlewood.htm            # browser map with world download link
-      zoomify-viewer.min.js     # original small PFF/Range viewer
-    atest/
-      atest.mcworld
-      atest.pff
-      atest.png
-      atest.htm
-      zoomify-viewer.min.js
-  Maps/
-    atest/
-      Overworld/
-        atest Zoomify/...       # progressive 512×512 tiles with black placeholders
-        atest Bedrock Export Overworld/  # staged LevelDB export
-      Nether/                   # only if terrain exists
-      End/                      # only if terrain exists
+```text
+.minecraft/saves/
+  Candlewood (Candlewood)/
+    level.dat
+    region/                     # original Java terrain
+    CinterForge/
+      Worlds/
+        Candlewood/
+          Candlewood.mcworld
+          Candlewood.pff
+          Candlewood.png
+          Candlewood.htm
+          zoomify-viewer.min.js
+      Maps/
+        Candlewood (Candlewood)/
+          Overworld/            # ZFY tiles, working LevelDB, progress/state
+          Nether/
+          End/
+      JavaSourceFiles.json      # local source fingerprint
+      Bedrock/                  # Terminal's derived serving source cache
 ```
 
 For `Worlds/<name>/<name>.mcworld`, `.pff`, `.png` and `.htm`, `<name>` is the final nonempty parenthesized suffix of the Java save folder, or its whole folder name when there is no suffix. `Candlewood (Candlewood)` becomes `Worlds/Candlewood/Candlewood.mcworld`. Maps still use the original Java world folder name. Persistent unpacked Zoomify ZFY tiles, region metadata, intermediate images, and the working LevelDB remain under `Maps`, never under `Worlds`.
 
-The generated HTML references the adjacent PFF via HTTP byte-range reads; it does not require Zoomify's legacy PFF servlet or copy the vendor JavaScript. Interactive native `convert` commands open a foreground map preview automatically when stdout is an interactive terminal; `--open` forces this, and `--no-open` suppresses it during automated jobs. `./Cinter preview Candlewood` opens the same locally hosted preview later. Its HTTP server listens only on localhost and stops when the owning command ends (Ctrl-C). The published `.htm` page works as a static CDN site provided HTTP 206 byte ranges are supported. When opened using `file://`, select the adjacent PFF file in the viewer to grant the browser file access.
+The generated HTML references the adjacent PFF via HTTP byte-range reads; it does not require Zoomify's legacy PFF servlet or copy the vendor JavaScript. Interactive native `convert` commands open a foreground map preview automatically when stdout is an interactive terminal; `--open` forces this, and `--no-open` suppresses it during automated jobs. `./Cinter preview Candlewood` opens the same locally hosted preview later. Its HTTP server listens only on localhost and stops when the owning command ends (Ctrl-C). The `.htm` page travels inside the Java save package and is served locally by the existing preview server. When opened using `file://`, select the adjacent PFF file in the viewer to grant the browser file access.
 
 ## Lifecycle
 
@@ -77,7 +75,7 @@ The generated HTML references the adjacent PFF via HTTP byte-range reads; it doe
 # Windows uses Cinter.cmd
 ```
 
-`setup` verifies the real LevelDB source, native compiler/toolchain, Minecraft conversion assets, and the bundled viewer/preview assets. `build` compiles the actual exporter and tests CLI/world inventory. `stage` *only* copies the compiled executable and assets, and rejects a placeholder converter. `test mac` (like the other targets) runs the mandatory `atest` and incremental conversion tests. An additional local Java save is converted only when explicitly specified, e.g., `./Cinter test mac "Candlewood (Candlewood)"`. Missing optional Candlewood content does not fail the standalone tests or silently select another world. Cross-target Stage can verify an artifact, but Test correctly reports SKIPPED unless the actual executable runs natively. All lifecycle stages stream subprocess stdout and stderr to the console **as they run** while teeing the same output into the persistent `Builds/Logs/CinterForgeCraftMaster/Lifecycle/` log. Long builds and conversions print a heartbeat every 15 seconds; the native renderer also reports dimension, phase, chunk counts, percent, and elapsed time. Persistent logs and generated outputs go under the sibling `Builds/` tree. No dependency downloads occur in Build, Stage, or Test.
+`setup` verifies the real LevelDB source, native compiler/toolchain, Minecraft conversion assets, and the bundled viewer/preview assets. `build` compiles the actual exporter and tests CLI/world inventory. `stage` *only* copies the compiled executable and assets, and rejects a placeholder converter. `test mac` (like the other targets) runs the mandatory `atest` and incremental conversion tests. An additional local Java save is converted only when explicitly specified, e.g., `./Cinter test mac "Candlewood (Candlewood)"`. Missing optional Candlewood content does not fail the standalone tests or silently select another world. Cross-target Stage can verify an artifact, but Test correctly reports SKIPPED unless the actual executable runs natively. All lifecycle stages stream subprocess stdout and stderr to the console **as they run** while teeing the same output into the persistent `Builds/Logs/CinterForgeCraftMaster/Lifecycle/` log. Long builds and conversions print a heartbeat every 15 seconds; the native renderer also reports dimension, phase, chunk counts, percent, and elapsed time. Compiled binaries, toolchains and lifecycle logs go under sibling `Builds/`. ALL world conversion data, including acceptance fixtures and their receipts, stays under Minecraft Java saves: fixtures in `saves/CinterForge/Acceptance/<platform>/`, each conversion in its save’s `CinterForge/`. The native CLI rejects other conversion output roots. No dependency downloads occur in Build, Stage, or Test.
 
 ### Standalone real fixture acceptance
 
@@ -86,38 +84,45 @@ python3 tests/accept_atest.py \
   --cli ../Builds/CinterForgeCraftMaster/Stage/linux/bin/CinterForgeCraftMaster \
   --fixture tests/fixtures/atest.zip \
   --data-dir data \
-  --builds-root ../Builds
+  --acceptance-root "$HOME/.minecraft/saves/CinterForge/Acceptance/linux"
 ```
 
 This extracts `atest` into a disposable test input, generates both inventory JSONs, clears stale output for that fixture, invokes the original **native C++** combined render/export, validates `.mcworld`, `.pff`, `.png`, `.htm`, and the viewer asset, checks map/depth/contour PNGs, rejects a template-only export, and hashes every Java input file before and after.
 
 **Recorded actual Linux test:** 9,645 Overworld chunks written to Bedrock LevelDB, generated `atest.mcworld` and `atest.png`, and all requested Overworld maps. It passed `tests/accept_atest.py` and native `./Cinter test linux` after Setup, Build and Stage. `atest` has no populated Nether/End terrain directories; those dimension conversions have not been exercised by this test. A Bedrock server import/run test, full state/entity fidelity and native macOS/Windows executions are still outstanding. These limitations are not hidden by the passing fixture test.
 
-## CDN publishing
+## Incremental maps and completed dimensions
 
-`./Cinter publish craftmaster [dryrun|internal|beta|release]` publishes **the accepted native build plus every complete world folder**. The native ZIP goes to `CinterForgeCraftMaster/Distribution/` and world files go to `CinterForgeCraftMaster/Worlds/<name>/` (beta uses a `/beta/` channel partition). Internal uses `cdn-assets-dev`, beta and release use the public `cinterforge` bucket. The standalone repo publishes only its native platform (macOS on the development Mac); Terminal will own the three-platform build lifecycle. World upload includes `.mcworld`, `.pff`, `.png`, `.htm`, and `zoomify-viewer.min.js`, but **never any file from Maps/**. The publisher validates each world, roundtrip-verifies uploads, checks public CDN bytes for public channels, then commits the manifest last. Dryrun validates everything and probes both buckets read-only but never uploads. No remote publish was performed here.
+The 512×512 Zoomify base tiles use the existing colored-contour image layer, and all coarser levels are generated from those tiles. Existing non-contour map caches are regenerated once on upgrade. Every present dimension receives a packed PFF and a small thumbnail: `<name>.pff`/`.png`, `<name> Nether.pff`/`.png`, and `<name> End.pff`/`.png`. The completed HTTP viewer has dimension navigation without a PFF-download or local-file chooser.
 
-**Important pending work:** Native world conversion still currently retains entire decoded regions and full-world buffers. The bounded-memory region renderer, persistent source fingerprints, incremental Bedrock LevelDB writer, and image-only PNG/JPG conversion remain to be implemented and tested before claiming large-world acceptance. The current package/viewer work does not imply these are fixed.
+Unchanged Java regions reuse their native map tiles, Bedrock records and POI summaries. On macOS/Linux the content fingerprint cache checks file identity, length, and modification/change times at nanosecond resolution; on Windows it reads the region content to verify the hash. Changed regions are decoded once for the work they need. Deleted regions are removed from Bedrock. A change in Java `level.dat` alone does not invalidate all terrain; this does not implement new Java metadata or player conversion. A changed PFF or Bedrock world still requires archive packaging; a clean verified Bedrock archive is retained. Quit Minecraft before converting.
 
-### Converted Bedrock worlds in Terminal
+## Live conversion preview
 
-When `./Cinter test mac "<Java world>"` or
-`./Cinter publish world "<Java world>" <channel>` successfully converts and
-validates an explicitly selected Java save, CraftMaster also installs the
-converted `.mcworld` as a normal Bedrock save into Terminal's existing
-`CuratedWorlds` directory. This does **not** run or install a Bedrock server.
+Run `./Cinter test mac "Candlewood (Candlewood)"` (or the corresponding native target). After the small native acceptance fixtures pass, Test opens one localhost Python HTTP preview in your browser before converting the selected world. The live viewer switches to each active Overworld, Nether or End map as it becomes available; clicking a dimension holds that view. A highlighted 512×512 region uses the existing world-coordinate volume POI format, in the separate live-only `LiveMap POIs.json` file. Cached regions are not falsely highlighted as converted. Tile refresh continues while converting; the region outline clears when the region finishes. On successful conversion and output verification, the same browser tab navigates to the final `<world>.htm`, with PFF byte-range support. Press Enter or Ctrl-C in the interactive Test console when finished viewing; the owned server then closes. Noninteractive tests do not wait for the browser; set `CINTER_CRAFTMASTER_TEST_PREVIEW=0` for headless test execution. No preview server is spawned by Terminal-managed conversions: they use Terminal's existing restricted HTTP route.
 
-For repository development, the default destination is
-`<workspace>/Builds/Servers/Bedrock/CuratedWorlds/`. To target an installed
-Terminal, explicitly set `CINTER_STEAMAPPS` to the actual `steamapps` directory;
-CraftMaster then installs to
-`steamapps/common/CinterForge/Servers/Bedrock/CuratedWorlds/`. An existing world
-not owned by CraftMaster is never overwritten. Repeated conversions of the same
-world update their own installed copy atomically. The mandatory `atest` and
-incremental regression tests never install worlds into Terminal.
+## Java world publication and installation
 
-Terminal's `bedrock` command lists **Bedrock worlds only**. It does not scan
-Java saves or convert them. `bedrock <world>` launches the selected Bedrock
-world, retaining the existing published-world download fallback for names
-not yet installed.
+`data/PublishedWorlds.json` is the explicit publication allowlist. Each entry specifies the native export `name`, exact Java save `folder`, and authorized `channels`. Candlewood is authorized for internal, beta and release. Unlisted worlds are never uploaded; an internal-only world cannot be published to beta or release. The public inventory contains only published entries for its own channel. Removing an entry from a catalog is not revocation of an already downloaded or publicly accessible historical object.
 
+From either the CraftMaster repository or the Terminal repository (which delegates to CraftMaster's host CLI):
+
+```sh
+./Cinter publish world                            # local approved inventory
+./Cinter publish world Candlewood all             # all authorized channels
+./Cinter publish world Candlewood internal
+./Cinter publish world Candlewood beta
+./Cinter publish world Candlewood release
+./Cinter worlds internal                          # remote channel catalog
+./Cinter worlds beta
+./Cinter worlds release
+./Cinter setup worlds internal                    # install channel saves only
+./Cinter setup worlds beta
+./Cinter setup worlds release
+```
+
+Quit Minecraft Java and stop any conversion first. Publish needs no staged native CLI and never converts, updates, or requires a Bedrock conversion. It snapshots the approved Java save and whatever portable CraftMaster data already exists (maps, state/progress, working LevelDB, `.mcworld`, PFF, thumbnail and viewer), and uploads a content-addressed ZIP. Missing or outdated conversions are allowed; convert explicitly before publication if desired. Existing conversion provenance is retained without falsely marking a stale conversion as current. The catalog is committed only after SHA-256/length verification of the upload. Internal uses authenticated `cdn-assets-dev`; beta and release use public `cinterforge` with separate channel paths. Do not include private player information in a world approved for a public channel. Local session locks, logs containing machine paths, host-local inventory/receipts, local pack selection/downloads, serving caches, and diagnostic archives are not portable CraftMaster data and are not published. `./Cinter publish craftmaster` publishes native software only.
+
+Setup uses the selected channel catalog and exact archive/member hashes, verifies portable safe paths, and installs the full save directly in the standard Minecraft Java saves directory. Run Setup with Minecraft and Bedrock stopped. Ordinary Setup refreshes release by default, even when toolchain Setup is already current; set `CINTER_CRAFTMASTER_WORLD_CHANNEL=internal` or `beta` to select a different channel. Internal requires the existing private bucket credentials. An unavailable catalog before first publication is reported by ordinary Setup; explicit `setup worlds` fails if it cannot fetch the catalog. Existing untracked or locally changed Java saves are preserved; explicit Setup reports conflicts rather than overwriting them. Unmodified installed saves can receive newer published revisions; identical installed revisions are not reinstalled. Generated conversion data is replaced only as part of such an update; local packs/serving caches/diagnostics are preserved. No real world data is written into Builds.
+
+Terminal automatically discovers the installed Java worlds. `craftmaster Candlewood` updates the local conversion, `bedrock world Candlewood` selects it, and `bedrock start` serves the latest valid local archive without requiring freshness or reconversion. Terminal's writable running server copy remains in its designated Bedrock runtime tree. The old direct public `.mcworld` fallback is retired; use Setup to install the full Java world. Previous on-disk legacy caches are not automatically deleted.

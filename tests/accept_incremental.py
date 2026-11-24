@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import struct
@@ -35,16 +36,18 @@ def require(condition: bool, explanation: str) -> None:
         raise RuntimeError(explanation)
 
 
-def run_native(cli: Path, world: Path, output: Path, data: Path, stage: str) -> str:
+def run_native(cli: Path, world: Path, output: Path, data: Path, stage: str,
+               *, trace_export: bool = False) -> str:
     command = [str(cli), 'convert', '--world', str(world), '--data-dir', str(data),
                '--output-root', str(output), '--dimensions', 'all', '--no-open']
     print('[INCREMENTAL] START ' + stage + ': ' + ' '.join(command), flush=True)
     log_file = output / 'Test' / ('incremental-' + stage + '.log')
     log_file.parent.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
+    env = dict(os.environ, CINTER_CRAFTMASTER_TRACE_EXPORT="1" if trace_export else "0")
     with log_file.open('w', encoding='utf-8') as log:
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, bufsize=1) as proc:
+                              text=True, bufsize=1, env=env) as proc:
             assert proc.stdout is not None
             for line in proc.stdout:
                 lines.append(line)
@@ -79,17 +82,18 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--cli', required=True, type=Path)
     ap.add_argument('--fixture', required=True, type=Path)
-    ap.add_argument('--builds-root', required=True, type=Path)
+    ap.add_argument('--acceptance-root', required=True, type=Path)
     ap.add_argument('--data-dir', required=True, type=Path)
     args = ap.parse_args()
     require(args.cli.is_file() and args.fixture.is_file(), 'Missing native executable or real fixture')
-    root = args.builds_root / 'CraftMaster'
-    output = root / 'IncrementalAcceptance'
+    root = args.acceptance_root
+    case = root / 'IncrementalAcceptance'
     # The test owns this entire output tree; no persistent user data lives here.
-    if output.exists():
-        shutil.rmtree(output)
-    output.mkdir(parents=True)
-    world = output / 'Inputs' / 'atest'
+    if case.exists():
+        shutil.rmtree(case)
+    case.mkdir(parents=True)
+    world = case / 'Inputs' / 'atest'
+    output = world / 'CinterForge'
     region = world / 'region'
     region.mkdir(parents=True)
     with zipfile.ZipFile(args.fixture) as z:
@@ -104,6 +108,9 @@ def main() -> int:
     placeholder.touch()
 
     baseline = run_native(args.cli, world, output, args.data_dir, 'baseline')
+    require('Bedrock export trace' not in baseline and
+            'WriteChunkFromJavaChunk:' not in baseline,
+            'Normal conversion emitted verbose palette or chunk diagnostics')
     require('STREAM regions=2' in baseline and 'Skipped 1 zero-byte Java region placeholders' in baseline,
             'Zero-byte placeholder incorrectly extended the source world or failed discovery')
     require('STREAM base tiles: dirty=2 clean=0' in baseline, 'Expected 2 real source regions')
@@ -116,6 +123,12 @@ def main() -> int:
             'Live Zoomify page or shared viewer asset was not created in Maps')
     require((map_folder / 'LiveMap.status').read_text().strip() == 'complete',
             'Live Zoomify viewer did not receive final completion status')
+    manifest = json.loads((map_folder.parent / 'LiveMap.json').read_text())
+    require(manifest['phase'] == 'complete' and not manifest['active'] and
+            manifest['dimensions'] == [{'name': 'Overworld', 'state': 'complete'}],
+            'Live dimension inventory did not complete')
+    active_pois = json.loads((map_folder / 'LiveMap POIs.json').read_text())
+    require(active_pois['volumes'] == [], 'Active region POI survived conversion completion')
     require(not (map_folder / 'Progress.png').exists(),
             'Obsolete composite Progress.png should not be generated')
     require('MAP ZFY tiles:' in baseline and 'MAP live viewer:' in baseline,
@@ -130,10 +143,14 @@ def main() -> int:
         require(tile.is_file() and tile.read_bytes()[:8] == b'\x89PNG\r\n\x1a\n',
                 'Full live Zoomify tree is missing tile ' + str(tile))
     zoomify = zoomify_root / 'TileGroup0'
+    for i, region_name in enumerate(REGIONS):
+        contour = zoomify_root / 'Layers' / 'ColorContours' / (Path(region_name).stem + '.png')
+        require(contour.read_bytes() == (zoomify / ('1-0-' + str(i) + '.png')).read_bytes(),
+                'Zoomify base tile must use the colored contour image')
     original_tiles = {p.name: digest(p) for p in zoomify.glob('1-*.png')}
     require(len(original_tiles) == 2, 'Missing 2 region-aligned 512x512 base tiles')
 
-    clean = run_native(args.cli, world, output, args.data_dir, 'clean')
+    clean = run_native(args.cli, world, output, args.data_dir, 'clean', trace_export=True)
     require('STREAM base tiles: dirty=0 clean=2' in clean, 'Clean run re-rendered source regions')
     require('Bedrock replaced=0 Bedrock reused=2' in clean, 'Clean run rewrote Bedrock chunks')
     require('WriteChunkFromJavaChunk:' not in clean,
@@ -146,16 +163,39 @@ def main() -> int:
     require({p.name: digest(p) for p in zoomify.glob('1-*.png')} == original_tiles,
             'Clean run rewrote cached base tiles')
 
+    require('POI regions: decoded=0 reused=2' in clean,
+            'Clean run decoded terrain again for POI metadata')
+    if sys.platform != 'win32':
+        require('SOURCE fingerprints: metadata_reused=2 content_hashed=0' in clean,
+                'Clean run reread unchanged region content')
+    # Change the gzip timestamp without changing the decompressed Java NBT.
+    level = world / 'level.dat'
+    level_bytes = level.read_bytes()
+    require(level_bytes[:2] == b'\x1f\x8b', 'Expected gzipped Java level.dat')
+    try:
+        level.write_bytes(level_bytes[:4] + bytes([level_bytes[4] ^ 1]) + level_bytes[5:])
+        metadata_only = run_native(args.cli, world, output, args.data_dir, 'metadata-only')
+        require('Bedrock replaced=0 Bedrock reused=2' in metadata_only and
+                'POI regions: decoded=0 reused=2' in metadata_only,
+                'Java metadata-only update invalidated terrain')
+        require(check_artifacts(output) == original_artifacts,
+                'Java metadata-only update rewrote completed products')
+    finally:
+        level.write_bytes(level_bytes)
     # A Java .mca's second 4-KiB header sector contains per-chunk timestamps.
     # Change one header byte: real file content changes but all NBT is still valid.
     changed = region / REGIONS[1]
+    prior_stat = changed.stat()
     with changed.open('r+b') as stream:
         stream.seek(4096)
         before = stream.read(1)
         require(len(before) == 1, 'Source region missing timestamp table')
         stream.seek(4096)
         stream.write(bytes([before[0] ^ 1]))
+    import os
+    os.utime(changed, ns=(prior_stat.st_atime_ns, prior_stat.st_mtime_ns))
     dirty = run_native(args.cli, world, output, args.data_dir, 'changed-region')
+    require('POI regions: decoded=1 reused=1' in dirty, 'POI update was not region-local')
     require('STREAM base tiles: dirty=1 clean=1' in dirty, 'Dirty update did not isolate one source region')
     require('Bedrock replaced=1 Bedrock reused=1' in dirty, 'Dirty Bedrock update was not selective')
     require(re.search(r'BEDROCK replaced region -2,2 removed_records=[1-9]\d*', dirty),
@@ -223,11 +263,12 @@ def main() -> int:
         header[0:4] = bytes([0, 0, 2, sectors])
         return bytes(header) + chunk + bytes(4096 * sectors - len(chunk))
     empty_region.write_bytes(make_region(False))
-    empty_log = run_native(args.cli, empty_world, empty_root, args.data_dir, 'empty-terrain')
+    empty_output_root = empty_world / 'CinterForge'
+    empty_log = run_native(args.cli, empty_world, empty_output_root, args.data_dir, 'empty-terrain', trace_export=True)
     require('empty Java terrain for chunk (0,0); writing air' in empty_log and
             'javaChunk=(0,0) -> bedrockChunk=(0,0) wrote 25 subchunks' in empty_log,
             'Empty Java chunk was not converted through the production Bedrock writer')
-    empty_output = empty_root / 'Worlds' / 'EmptySections' / 'EmptySections.mcworld'
+    empty_output = empty_output_root / 'Worlds' / 'EmptySections' / 'EmptySections.mcworld'
     require(empty_output.is_file(), 'Missing Bedrock world for empty terrain')
     with zipfile.ZipFile(empty_output) as packed:
         require(packed.testzip() is None and 'db/CURRENT' in packed.namelist(),
@@ -235,7 +276,7 @@ def main() -> int:
     empty_snapshot = digest(empty_output)
     empty_region.write_bytes(make_region(True))
     command = [str(args.cli), 'convert', '--world', str(empty_world), '--data-dir',
-               str(args.data_dir), '--output-root', str(empty_root),
+               str(args.data_dir), '--output-root', str(empty_output_root),
                '--dimensions', 'all', '--no-open']
     invalid = subprocess.run(command, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True, check=False)
@@ -244,6 +285,38 @@ def main() -> int:
     require(digest(empty_output) == empty_snapshot,
             'Malformed Java chunk replaced the last validated Bedrock world')
     print('[INCREMENTAL] PASS empty terrain and malformed-sections rollback', flush=True)
+    empty_region.write_bytes(make_region(False))
+    for folder in ('DIM-1', 'DIM1'):
+        extra = empty_world / folder / 'region' / 'r.0.0.mca'
+        extra.parent.mkdir(parents=True)
+        extra.write_bytes(make_region(False))
+    run_native(args.cli, empty_world, empty_output_root, args.data_dir, 'all-dimensions')
+    live_root = empty_output_root / 'Maps' / empty_world.name
+    live_run = json.loads((live_root / 'LiveMap.json').read_text())
+    require(live_run['phase'] == 'complete' and live_run['dimensions'] ==
+            [{'name': dim, 'state': 'complete'} for dim in ('Overworld', 'Nether', 'End')],
+            'Live view did not advertise all converted dimensions')
+    for dim in ('Overworld', 'Nether', 'End'):
+        require(json.loads((live_root / dim / 'LiveMap POIs.json').read_text())['volumes'] == [],
+                'Completed dimension retained its active region')
+    from lifecycle.world_artifacts import validated_worlds
+    files = validated_worlds(empty_output.parent.parent, only='EmptySections')['EmptySections']['files']
+    for dim in ('Nether', 'End'):
+        for suffix in ('.png', '.pff'):
+            require('EmptySections ' + dim + suffix in files, 'Missing dimension output: ' + dim)
+    (empty_world / 'DIM1' / 'region' / 'r.0.0.mca').write_bytes(b'')
+    run_native(args.cli, empty_world, empty_output_root, args.data_dir, 'removed-dimension')
+    files = validated_worlds(empty_output.parent.parent, only='EmptySections')['EmptySections']['files']
+    require([d['name'] for d in json.loads((live_root / 'LiveMap.json').read_text())['dimensions']] == ['Overworld', 'Nether'],
+            'Removed dimension remains in live inventory')
+    require('EmptySections End.pff' not in files and 'EmptySections End.png' not in files and
+            'EmptySections Nether.pff' in files, 'Deleted dimension still published')
+    rejected_root = empty_root / 'RejectedOutput'
+    rejected = subprocess.run([str(args.cli), 'convert', '--world', str(empty_world),
+                               '--data-dir', str(args.data_dir), '--output-root', str(rejected_root),
+                               '--no-open'], capture_output=True, text=True)
+    require(rejected.returncode != 0 and not rejected_root.exists(),
+            'Converter allowed output outside the Java save')
     # Java 1.13-1.17 puts Palette and BlockStates directly in each section.
     # Test both 1.13-1.15 contiguous words and 1.16-1.17 word-aligned data
     # through the production Anvil decoder, renderer and Bedrock writer.
@@ -299,11 +372,11 @@ def main() -> int:
         legacy_region_path.parent.mkdir(parents=True)
         shutil.copyfile(world / 'level.dat', legacy_world / 'level.dat')
         legacy_region_path.write_bytes(legacy_region(continuous))
-        native_log = run_native(args.cli, legacy_world, legacy_root / mode,
-                                args.data_dir, 'legacy-' + mode.lower())
+        native_log = run_native(args.cli, legacy_world, legacy_world / 'CinterForge',
+                                args.data_dir, 'legacy-' + mode.lower(), trace_export=True)
         require('javaChunk=(0,0) -> bedrockChunk=(0,0) wrote 25 subchunks' in native_log,
                 'Java 1.13-1.17 direct Palette/BlockStates layout did not export')
-        output_png = legacy_root / mode / 'Worlds' / ('Legacy' + mode) / ('Legacy' + mode + '.png')
+        output_png = legacy_world / 'CinterForge' / 'Worlds' / ('Legacy' + mode) / ('Legacy' + mode + '.png')
         require(output_png.is_file() and output_png.stat().st_size > 0,
                 'Legacy Java chunk map was not generated')
         legacy_pngs.append(digest(output_png)[0])
@@ -364,11 +437,11 @@ def main() -> int:
         shutil.copyfile(world / 'level.dat', modern_world / 'level.dat')
         modern_region.write_bytes(modern_palette_region(style))
         native_log = run_native(args.cli, modern_world,
-                                legacy_root / 'Modern' / style,
-                                args.data_dir, 'modern-' + style.lower())
+                                modern_world / 'CinterForge',
+                                args.data_dir, 'modern-' + style.lower(), trace_export=True)
         require('javaChunk=(0,0) -> bedrockChunk=(0,0) wrote 25 subchunks' in native_log,
                 'Modern Candlewood ' + style + ' palette did not export')
-        generated = legacy_root / 'Modern' / style / 'Worlds' / ('Modern' + style)
+        generated = modern_world / 'CinterForge' / 'Worlds' / ('Modern' + style)
         png = generated / ('Modern' + style + '.png')
         archive = generated / ('Modern' + style + '.mcworld')
         require(png.is_file() and png.stat().st_size > 0 and archive.is_file(),
