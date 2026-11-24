@@ -363,8 +363,12 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             if (issued)
                 headers['X-Cinter-Map-Write'] = issued[1];
             const r = await fetch(endpoint, { method: 'POST', mode: 'same-origin', headers, body: JSON.stringify({ key, ...change }) });
-            if (!r.ok)
-                throw Error(`Unable to save map annotation (HTTP ${r.status})`);
+            if (!r.ok) {
+                // Preserve the draft and show the server's specific rejection.
+                let detail = '';
+                try { detail = (await r.json()).error || ''; } catch (_) { /* non-JSON error */ }
+                throw Error(`Unable to save map annotation (HTTP ${r.status})${detail ? ': ' + detail : ''}`);
+            }
             annotations = await r.json();
             annotationRevision++;
             metadataKey = '';
