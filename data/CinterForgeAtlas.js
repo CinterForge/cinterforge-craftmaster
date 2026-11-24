@@ -96,6 +96,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     const palette = ['#f97316', '#38bdf8', '#a3e635', '#f472b6', '#a78bfa', '#facc15', '#2dd4bf', '#fb7185'];
     let worldOrigin = null, places = [], people = [], annotations = {}, metadataBusy = false, metadataKey = '', mapRoot = '';
     const profiles = new Map();
+    let activePlaceEditor = null, annotationRevision = 0;
     const sidebar = document.createElement('aside'), body = document.createElement('div'), coords = document.createElement('span');
     body.style.cssText = 'display:flex;flex:1;min-height:0;min-width:0';
     sidebar.style.cssText = 'width:280px;max-width:38%;flex-shrink:0;overflow:auto;background:linear-gradient(115deg,#e9d7ac,#f4e7c6 48%,#e6d1a0);padding:12px;box-sizing:border-box;border-right:1px solid #b69b6a';
@@ -349,19 +350,31 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     }
     // Persist only user-owned overrides; generated POIs remain read-only.
     async function saveAnnotation(key, change) {
-        if (!mapRoot)
-            return;
+        if (!mapRoot) {
+            msg('Map annotation service is not ready');
+            return false;
+        }
         try {
-            const r = await fetch(new URL('MapAnnotations.json', mapRoot), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key, ...change }) });
+            const endpoint = new URL('MapAnnotations.json', mapRoot);
+            const headers = { 'Content-Type': 'application/json' };
+            // Terminal map IDs are issued by the same-origin server. This
+            // non-simple header proves the map context when WebKit omits Origin.
+            const issued = endpoint.pathname.match(/^\/craftmaster-map\/([0-9a-f]{32})\/MapAnnotations\.json$/);
+            if (issued)
+                headers['X-Cinter-Map-Write'] = issued[1];
+            const r = await fetch(endpoint, { method: 'POST', mode: 'same-origin', headers, body: JSON.stringify({ key, ...change }) });
             if (!r.ok)
-                throw Error('Unable to save map annotation');
+                throw Error(`Unable to save map annotation (HTTP ${r.status})`);
             annotations = await r.json();
+            annotationRevision++;
             metadataKey = '';
             refreshLists();
             draw();
+            return true;
         }
         catch (e) {
             msg(e.message);
+            return false;
         }
     }
     function inputColor(key, i) {
@@ -387,11 +400,71 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         e.addEventListener('click', click);
         return e;
     }
+    // Use an ordinary inline form, not window.prompt(): embedded WebViews may
+    // suppress native JavaScript dialogs. A failed write keeps the draft open.
+    function editPlaceName(v, placeRow) {
+        if (activePlaceEditor) {
+            activePlaceEditor.input.focus();
+            return;
+        }
+        const form = document.createElement('form');
+        form.style.cssText = 'display:flex;flex-direction:column;gap:4px;padding:4px 2px 8px';
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.maxLength = 120;
+        input.value = townName(v);
+        input.placeholder = 'Blank = automatic name';
+        input.setAttribute('aria-label', 'Village name');
+        input.style.cssText = 'width:100%;box-sizing:border-box;font:inherit;color:inherit;background:#fff4d7;border:1px solid #b59a6c;border-radius:3px;padding:4px';
+        const actions = document.createElement('div');
+        actions.style.cssText = 'display:flex;gap:4px;justify-content:flex-end';
+        const save = document.createElement('button'), cancel = document.createElement('button');
+        save.type = 'submit'; save.textContent = 'Save';
+        cancel.type = 'button'; cancel.textContent = 'Cancel';
+        const status = document.createElement('span');
+        status.setAttribute('role', 'status');
+        status.style.cssText = 'font-size:12px;color:#8c3024';
+        actions.append(save, cancel);
+        form.append(input, actions, status);
+        placeRow.after(form);
+        activePlaceEditor = { input, form };
+        const close = () => {
+            form.remove();
+            activePlaceEditor = null;
+            metadataKey = '';
+            refreshLists();
+        };
+        cancel.addEventListener('click', close);
+        form.addEventListener('keydown', event => {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                event.stopPropagation();
+                if (!save.disabled) close();
+            }
+        });
+        form.addEventListener('submit', async event => {
+            event.preventDefault();
+            if (save.disabled) return;
+            const name = input.value.trim();
+            save.disabled = cancel.disabled = input.disabled = true;
+            status.textContent = 'Saving…';
+            if (await saveAnnotation(placeKey(v), { name })) {
+                close();
+            } else {
+                save.disabled = cancel.disabled = input.disabled = false;
+                status.textContent = 'Could not save. Retry or cancel.';
+                input.focus();
+            }
+        });
+        input.focus();
+        input.select();
+    }
     function refreshLists() {
         const key = JSON.stringify([places, people, annotations]);
         if (key === metadataKey)
             return;
-        if (sidebar.contains(document.activeElement) && ['INPUT'].includes(document.activeElement.tagName))
+        // Metadata polling must never replace an open editor or discard a draft.
+        if (activePlaceEditor || (sidebar.contains(document.activeElement) && document.activeElement.tagName === 'INPUT'))
             return;
         metadataKey = key;
         placesSection.list.replaceChildren();
@@ -407,11 +480,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             const edit = document.createElement('button');
             edit.type = 'button';
             edit.textContent = 'Edit';
-            edit.addEventListener('click', () => {
-                const n = prompt('Village name (blank restores automatic name)', townName(v));
-                if (n !== null)
-                    saveAnnotation(k, { name: n.trim().slice(0, 120) });
-            });
+            edit.addEventListener('click', () => editPlaceName(v, r));
             r.append(edit);
         });
         people.forEach((p, i) => {
@@ -450,6 +519,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         if (metadataBusy || !mapBase)
             return;
         metadataBusy = true;
+        const revision = annotationRevision;
         try {
             try {
                 await loadTownNames();
@@ -498,7 +568,10 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
                     });
                 }
             }
-            annotations = edits && typeof edits === 'object' ? edits : {};
+            // A poll that began before a successful write must not overwrite it.
+            // A transient failed GET must not erase saved edits either.
+            if (revision === annotationRevision && edits && typeof edits === 'object')
+                annotations = edits;
             refreshLists();
             draw();
         }
@@ -525,7 +598,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         const rx = Math.floor(x / 512), rz = Math.floor(z / 512), folder = live ? decodeURIComponent(root).replace(/ Zoomify$/, '') : decodeURIComponent(new URL(mapRoot).pathname.split('/').slice(-2, -1)[0]);
         const base = new URL(mapBase, location.href), url = new URL(encodeURIComponent(folder + ' Zoomify') + '/Layers/DepthY/r.' + rx + '.' + rz + '.bin', base).href, key = url + (live ? '@' + generation : '');
         let record = depths.get(key);
-        if (record?.missing && Date.now() - record.missing > 5000) {
+        if (live && record?.missing && Date.now() - record.missing > 5000) {
             depths.delete(key);
             record = null;
         }
