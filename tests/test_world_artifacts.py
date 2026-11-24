@@ -12,7 +12,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from lifecycle import driver
-from lifecycle.world_artifacts import VIEWER, inspect_pff, validated_worlds, viewer_html
+from lifecycle.world_artifacts import ATLAS_ASSETS, VIEWER, inspect_pff, validated_worlds, viewer_html
 
 # Valid tiny PNG, used only for offline publisher/format tests.
 PNG = bytes.fromhex('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000b49444154789c636000020000050001a5f645400000000049454e44ae426082')
@@ -35,7 +35,8 @@ def make_world(root: Path, name='Candlewood') -> Path:
         f.write(struct.pack('>Q', 1064 + 8 + len(PNG)))
         f.write(PNG)
     (directory / (name + '.htm')).write_text(viewer_html(name), encoding='utf-8')
-    (directory / VIEWER).write_bytes((Path(driver.REPO) / 'data' / VIEWER).read_bytes())
+    for asset in (VIEWER, *ATLAS_ASSETS):
+        (directory / asset).write_bytes((Path(driver.REPO) / 'data' / asset).read_bytes())
     return directory
 
 
@@ -47,6 +48,21 @@ class WorldArtifactsTest(unittest.TestCase):
             self.assertEqual(set(output), {'Candlewood'})
             self.assertEqual(output['Candlewood']['map'], {'width': 1, 'height': 1, 'tiles': 1})
             self.assertEqual(inspect_pff(world / 'Candlewood.pff')['tiles'], 1)
+
+    def test_town_vocabulary_is_validated_and_required(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for asset in driver.DATA:
+                (root / asset).write_bytes((driver.REPO / 'data' / asset).read_bytes())
+            driver.asset_check(root)
+            (root / 'TownNames.json').write_text('{"prefixes":[],"suffixes":["wood"]}')
+            with self.assertRaisesRegex(RuntimeError, 'TownNames.json'):
+                driver.asset_check(root)
+        with tempfile.TemporaryDirectory() as temp:
+            world = make_world(Path(temp))
+            (world / 'TownNames.json').unlink()
+            with self.assertRaisesRegex(RuntimeError, 'TownNames.json'):
+                validated_worlds(Path(temp))
 
     def test_dimension_pairs_and_navigation(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -87,7 +103,7 @@ class WorldArtifactsTest(unittest.TestCase):
             self.assertEqual(list(result), ['Candlewood'])
             self.assertEqual(set(result['Candlewood']['files']),
                              {'Candlewood.mcworld', 'Candlewood.pff',
-                              'Candlewood.png', 'Candlewood.htm', VIEWER})
+                              'Candlewood.png', 'Candlewood.htm', VIEWER, *ATLAS_ASSETS})
 
     def test_reject_unexpected_world_files_and_metadata_symlinks(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -332,7 +348,14 @@ class LocalPreviewRangeTest(unittest.TestCase):
                 folder.mkdir(parents=True)
                 (folder / 'Live Map.htm').write_text('<canvas data-zfy="map"></canvas>')
                 (folder / 'LiveMap.status').write_text('rendering\n')
+                for asset in (VIEWER, *ATLAS_ASSETS):
+                    (folder / asset).write_bytes((driver.REPO / 'data' / asset).read_bytes())
                 (folder / 'LiveMap POIs.json').write_text('{"originX":-512,"originZ":0,"volumes":[]}')
+            depth_dir = maps / 'Nether' / (world + ' Zoomify') / 'Layers' / 'DepthY'
+            depth_dir.mkdir(parents=True)
+            depth_bytes = struct.pack('<hhh', -64, 319, -32768) + bytes(512*512*2-6)
+            (depth_dir / 'r.-1.0.bin').write_bytes(depth_bytes)
+            (depth_dir / 'private.bin').write_bytes(b'private')
             manifest = maps / 'LiveMap.json'
             manifest.write_text('{"phase":"complete","dimensions":[{"name":"Overworld","state":"complete"}]}')
             with TestPreview(root, world, export, browser=False) as preview:
@@ -356,12 +379,21 @@ class LocalPreviewRangeTest(unittest.TestCase):
                 self.assertIn(b'Nether', get(prefix + '/LiveMap.json'))
                 self.assertIn(b'data-zfy', get(prefix + '/Nether/Live%20Map.htm'))
                 self.assertEqual(json.loads(get(prefix + '/Nether/LiveMap%20POIs.json'))['originX'], -512)
+                for asset in (VIEWER, *ATLAS_ASSETS):
+                    self.assertEqual(get(prefix + '/Nether/' + asset), (driver.REPO / 'data' / asset).read_bytes())
+                get(prefix + '/Nether/TownNames.json.part', 404)
                 get(prefix + '/Nether/../LiveMap.json', 404)
                 get(prefix + '/Nether/RegionState/private', 404)
+                depth_prefix = prefix + '/Nether/' + quote(world + ' Zoomify', safe='') + '/Layers/DepthY/'
+                self.assertEqual(get(depth_prefix + 'r.-1.0.bin'), depth_bytes)
+                get(depth_prefix + 'private.bin', 404)
+                get(depth_prefix + '../private.bin', 404)
                 preview.complete()
                 complete = json.loads(get('/test-state'))
                 self.assertEqual(complete['phase'], 'complete')
                 self.assertIn(b'<canvas', get(complete['url']))
+                for asset in (VIEWER, *ATLAS_ASSETS):
+                    self.assertEqual(get('/Worlds/Candlewood/' + asset), (driver.REPO / 'data' / asset).read_bytes())
                 self.assertEqual(get('/Worlds/Candlewood/Candlewood.pff', 206,
                                      {'Range':'bytes=1052-1059'}), struct.pack('>II', 1, 1))
                 conn.close()
@@ -442,3 +474,70 @@ class BedrockCatalogHandoffTest(unittest.TestCase):
             self.assertEqual((target / 'level.dat').read_bytes(), b'updated')
             self.assertFalse((target / 'db/MANIFEST-000001').exists())
             self.assertTrue((target / 'db/MANIFEST-000002').is_file())
+
+
+class MapAnnotationAndRetryTest(unittest.TestCase):
+    def test_map_annotations_http_and_stable_numbers(self):
+        import http.client
+        from data.preview import TestPreview, map_players
+        from urllib.parse import quote
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            name = 'Candlewood (Candlewood)'
+            folder = root / 'Maps' / name
+            folder.mkdir(parents=True)
+            first = '00000000-0000-0000-0000-000000000002'
+            second = '00000000-0000-0000-0000-000000000001'
+            source = folder / 'MapPlayers.json'
+            source.write_text(json.dumps({'players':[{'uuid':first,'x':1,'y':64,'z':2}]}))
+            self.assertEqual(map_players(folder)['players'][0]['number'], 1)
+            source.write_text(json.dumps({'players':[{'uuid':second},{'uuid':first}]}))
+            self.assertEqual([p['number'] for p in map_players(folder)['players']], [2,1])
+            with TestPreview(root, name, 'Candlewood', browser=False) as preview:
+                conn = http.client.HTTPConnection('127.0.0.1', preview.server.server_port, timeout=5)
+                target = '/Maps/' + quote(name, safe='') + '/MapAnnotations.json'
+                edit = json.dumps({'key':'village:overworld:16:-32','name':'Everwake','color':'#123abc'})
+                for origin, expected in (('http://wrong.example',403),(preview.url.rstrip('/'),200)):
+                    conn.request('POST',target,edit,{'Origin':origin,'Content-Type':'application/json'})
+                    response=conn.getresponse();self.assertEqual(response.status,expected);response.read()
+                conn.request('GET',target)
+                response=conn.getresponse();self.assertEqual(response.status,200)
+                self.assertEqual(json.loads(response.read())['village:overworld:16:-32']['name'],'Everwake')
+                conn.close()
+            self.assertEqual(json.loads((folder/'MapAnnotations.json').read_text())['player:'+first]['number'],1)
+
+    def test_public_403_retry_reuses_package_and_preserves_catalog_gate(self):
+        import io
+        from urllib.error import HTTPError
+        from urllib.parse import unquote
+        with tempfile.TemporaryDirectory() as temp:
+            saves=Path(temp)/'saves'; source=saves/'Approved'; source.mkdir(parents=True)
+            (source/'level.dat').write_bytes(b'publication fixture')
+            (source/'region').mkdir();(source/'region/r.0.0.mca').write_bytes(b'fixture')
+            inventory={'approved':{'name':'Approved','folder':'Approved','channels':['beta']}}
+            remote={}; uploads=[]; deny=True
+            def put(_cfg,key,path):
+                uploads.append(key);remote[key]=path.read_bytes()
+            def get(_cfg,key,path,expected_size=None):
+                path.write_bytes(remote[key]);self.assertEqual(path.stat().st_size,expected_size)
+            def listing(_cfg,prefix):
+                return {k[len(prefix)+1:]:{'size':len(v)} for k,v in remote.items() if k.startswith(prefix+'/')}
+            def public(req,timeout):
+                url=req if isinstance(req,str) else req.full_url
+                if deny: raise HTTPError(url,403,'Forbidden',{},None)
+                return io.BytesIO(remote[unquote(url.split('ucreg.io/',1)[1])])
+            with (patch.object(driver,'java_saves_root',return_value=saves),
+                  patch.object(driver,'published_world_inventory',return_value=inventory),
+                  patch.object(driver,'cloudflare_config',return_value={}),
+                  patch('lifecycle.r2_transport._list_remote',side_effect=listing),
+                  patch('lifecycle.r2_transport._put_file',side_effect=put),
+                  patch('lifecycle.r2_transport._get_file',side_effect=get),
+                  patch('lifecycle.r2_transport._request',side_effect=lambda _cfg,method,*,key:(200,{},remote[key])),
+                  patch('urllib.request.urlopen',side_effect=public)):
+                with self.assertRaisesRegex(RuntimeError,'HTTP 403'):
+                    driver.publish_world('Approved','beta')
+                self.assertEqual(len(uploads),1);self.assertTrue(uploads[0].endswith('.zip'))
+                self.assertFalse(any(k.endswith('catalog.json') for k in remote))
+                deny=False
+                driver.publish_world('Approved','beta')
+                self.assertEqual(len(uploads),2);self.assertTrue(uploads[1].endswith('catalog.json'))

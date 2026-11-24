@@ -63,7 +63,7 @@ def run_native(cli: Path, world: Path, output: Path, data: Path, stage: str,
 def check_artifacts(output: Path) -> dict[str, tuple[str, int]]:
     world = output / 'Worlds' / 'atest'
     required = [world / ('atest' + ext) for ext in ('.mcworld', '.pff', '.png', '.htm')]
-    required.append(world / 'zoomify-viewer.min.js')
+    required.extend(world / asset for asset in ('zoomify-viewer.min.js', 'CinterForgeAtlas.js', 'TownNames.json'))
     for path in required:
         require(path.is_file() and path.stat().st_size > 0, 'Missing final artifact: ' + str(path))
     with zipfile.ZipFile(world / 'atest.mcworld') as z:
@@ -119,7 +119,7 @@ def main() -> int:
     map_folder = output / 'Maps' / 'atest' / 'Overworld'
     zoomify_root = map_folder / 'atest Zoomify'
     require((map_folder / 'Live Map.htm').is_file() and
-            (map_folder / 'zoomify-viewer.min.js').is_file(),
+            all((map_folder / asset).is_file() for asset in ('zoomify-viewer.min.js', 'CinterForgeAtlas.js', 'TownNames.json')),
             'Live Zoomify page or shared viewer asset was not created in Maps')
     require((map_folder / 'LiveMap.status').read_text().strip() == 'complete',
             'Live Zoomify viewer did not receive final completion status')
@@ -273,6 +273,9 @@ def main() -> int:
     with zipfile.ZipFile(empty_output) as packed:
         require(packed.testzip() is None and 'db/CURRENT' in packed.namelist(),
                 'Empty Java terrain did not produce a valid Bedrock LevelDB archive')
+    depth_path = empty_output_root / 'Maps' / empty_world.name / 'Overworld' / (empty_world.name + ' Zoomify') / 'Layers' / 'DepthY' / 'r.0.0.bin'
+    require(depth_path.read_bytes() == struct.pack('<h', -32768) * (512*512),
+            'Empty terrain should not manufacture a depth value')
     empty_snapshot = digest(empty_output)
     empty_region.write_bytes(make_region(True))
     command = [str(args.cli), 'convert', '--world', str(empty_world), '--data-dir',
@@ -387,7 +390,7 @@ def main() -> int:
     # a list of strings, compounds with unnamed block-name strings, and
     # compounds with id/properties. Test each through native Anvil -> Bedrock
     # and map rendering, not through a mock NBT parser.
-    def modern_palette_region(style: str) -> bytes:
+    def modern_palette_region(style: str, section_y: int = 0) -> bytes:
         def field(kind: int, name: str, value: bytes) -> bytes:
             b = name.encode('utf-8')
             return bytes([kind]) + struct.pack('>H', len(b)) + b + value
@@ -414,7 +417,7 @@ def main() -> int:
         states = (field(9, 'palette', bytes([palette_type]) +
                         struct.pack('>i', 2) + bytes(palette)) +
                   field(12, 'data', packed) + b'\x00')
-        section = (field(1, 'Y', b'\x00') +
+        section = (field(1, 'Y', struct.pack('b', section_y)) +
                    field(10, 'block_states', states) + b'\x00')
         nbt = (b'\x0a\x00\x00' +
                field(3, 'DataVersion', struct.pack('>i', 5023)) +
@@ -450,9 +453,25 @@ def main() -> int:
             require(packed.testzip() is None and 'db/CURRENT' in packed.namelist(),
                     'Modern ' + style + ' failed Bedrock ZIP verification')
         modern_pngs.append(digest(png)[0])
+        depth = (modern_world / 'CinterForge' / 'Maps' / modern_world.name / 'Overworld' /
+                 (modern_world.name + ' Zoomify') / 'Layers' / 'DepthY' / 'r.0.0.bin').read_bytes()
+        require(len(depth) == 512*512*2 and struct.unpack_from('<h', depth, 0)[0] == 15 and
+                struct.unpack_from('<h', depth, 2*16)[0] == -32768,
+                'Signed depth must match actual terrain and mark missing columns')
     require(len(set(modern_pngs)) == 1,
             'Candlewood modern palette variants rendered different terrain')
     print('[INCREMENTAL] PASS modern string, unnamed, and id/properties palettes', flush=True)
+    # Reuse the same real modern-ID fixture at the two elevations that the old
+    # unsigned depth image could not represent. No added standalone test suite.
+    for section_y in (-4, 19):
+        modern_region.write_bytes(modern_palette_region('ID', section_y))
+        run_native(args.cli, modern_world, modern_world / 'CinterForge', args.data_dir,
+                   'depth-' + str(section_y))
+        depth = (modern_world / 'CinterForge' / 'Maps' / modern_world.name / 'Overworld' /
+                 (modern_world.name + ' Zoomify') / 'Layers' / 'DepthY' / 'r.0.0.bin').read_bytes()
+        require(struct.unpack_from('<h', depth, 0)[0] == section_y*16+15,
+                'Depth layer clipped the actual signed world Y')
+    print('[INCREMENTAL] PASS signed terrain elevations', flush=True)
     require(digest(world / 'level.dat')[0] == input_hashes['level.dat'] and
             digest(region / REGIONS[0])[0] == input_hashes[REGIONS[0]],
             'Converter modified original Java region inputs')

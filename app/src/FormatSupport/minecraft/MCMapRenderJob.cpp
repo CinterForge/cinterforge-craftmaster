@@ -1261,12 +1261,12 @@ static bool MCStreamPrepareLiveViewer(const std::string& zoomifyRoot,
 {
     const char* data=std::getenv("CINTER_CRAFTMASTER_DATA_DIR");
     if (!data) return false;
-    std::vector<unsigned char> viewer;
-    if (!MCReadFileBytesLocal(MCPathJoinLocal(data,"zoomify-viewer.min.js"),viewer) || viewer.empty())
-        return false;
     bool changed=false;
-    if (!MCWriteBytesAtomicLocal(MCPathJoinLocal(folder,"zoomify-viewer.min.js"),
-                                 viewer.data(),viewer.size(),changed)) return false;
+    for (const char* asset : {"zoomify-viewer.min.js", "CinterForgeAtlas.js", "TownNames.json"}) {
+        std::vector<unsigned char> bytes;
+        if (!MCReadFileBytesLocal(MCPathJoinLocal(data,asset),bytes) || bytes.empty() ||
+            !MCWriteBytesAtomicLocal(MCPathJoinLocal(folder,asset),bytes.data(),bytes.size(),changed)) return false;
+    }
     const std::string name=fs::path(zoomifyRoot).filename().string();
     const char* hex="0123456789ABCDEF";
     std::string urlName;
@@ -1279,22 +1279,19 @@ static bool MCStreamPrepareLiveViewer(const std::string& zoomifyRoot,
     html << "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
          << "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
          << "<title>CraftMaster Live Zoomify Map</title><style>"
-         << "html,body{margin:0;height:100%;background:#101927;color:#f0f4fb;font:14px system-ui,sans-serif}"
+         << "html,body{margin:0;height:100%;background:#e8d6a9;color:#47321f;font:14px Georgia,serif}"
          << "main{height:100%;display:flex;flex-direction:column}header{display:flex;align-items:center;"
-         << "gap:12px;padding:10px 16px;background:#172337;flex-wrap:wrap}"
-         << "button,nav a{color:#fff;background:#29435f;border:1px solid #54708b;border-radius:6px;padding:7px 10px;cursor:pointer;text-decoration:none}nav{display:flex;gap:6px}nav a[aria-current=page]{background:#52769b}nav span{color:#afc2d6;padding:7px}"
+         << "gap:12px;padding:10px 16px;background:#efe0b9;flex-wrap:wrap}"
+         << "button,nav a{color:#523b25;background:#e9d6ac;border:1px solid #b59a6c;border-radius:6px;padding:7px 10px;cursor:pointer;text-decoration:none}nav{display:flex;gap:6px}nav a[aria-current=page]{background:#cbb180}nav span{color:#614a30;padding:7px}"
          << "canvas{display:block;touch-action:none;flex:1;width:100%;min-height:120px}"
-         << "#status{padding:8px 14px;color:#afc2d6}</style></head>"
+         << "#status{padding:8px 14px;color:#614a30}</style></head>"
          << "<body><main><header><strong>CraftMaster — Live Zoomify</strong>"
-         << "<button id=\"zoom-in\" type=\"button\">+</button>"
-         << "<button id=\"zoom-out\" type=\"button\">−</button>"
-         << "<button id=\"zoom-fit\" type=\"button\">Fit</button>"
          << "<nav id=\"dimensions\" aria-label=\"Map dimensions\"></nav>"
          << "<span>Live region progress</span></header>"
          << "<canvas id=\"map\" data-zfy=\"" << urlName
-         << "\" data-status=\"LiveMap.status\" data-pois=\"LiveMap%20POIs.json\" data-dimensions=\"../LiveMap.json\" aria-label=\"Live Zoomify map\"></canvas>"
+         << "\" data-status=\"LiveMap.status\" data-pois=\"LiveMap%20POIs.json\" data-map-base=\"./\" data-dimensions=\"../LiveMap.json\" aria-label=\"Live Zoomify map\"></canvas>"
          << "<div id=\"status\" role=\"status\">Preparing tiles…</div></main>"
-         << "<script src=\"zoomify-viewer.min.js\" defer></script></body></html>";
+         << "<script src=\"zoomify-viewer.min.js\" defer></script><script src=\"CinterForgeAtlas.js\" defer></script></body></html>";
     if (!MCWriteTextAtomicLocal(MCPathJoinLocal(folder,"Live Map.htm"),html.str(),changed))
         return false;
     return MCStreamWriteProperties(zoomifyRoot,levels,changed);
@@ -1316,6 +1313,27 @@ static bool MCStreamWriteLayer(const std::string& root, const std::string& layer
     std::error_code ec;
     fs::create_directories(folder, ec);
     return !ec && MCStreamPNGAtomic(MCStreamLayerPath(root,layer,regionX,regionZ),image);
+}
+
+// Exact, signed depth samples (little-endian int16, INT16_MIN means no terrain).
+static std::string MCStreamDepthYPath(const std::string& root, int x, int z)
+{
+    return (fs::path(root)/"Layers"/"DepthY"/("r."+std::to_string(x)+"."+std::to_string(z)+".bin")).string();
+}
+static bool MCStreamWriteDepthY(const std::string& path, const std::vector<int16_t>& depths)
+{
+    if (depths.size()!=512*512) return false;
+    std::error_code ec;
+    fs::create_directories(fs::path(path).parent_path(),ec);
+    if (ec) return false;
+    std::vector<unsigned char> bytes(depths.size()*2);
+    for (size_t i=0;i<depths.size();++i) {
+        const uint16_t value=static_cast<uint16_t>(depths[i]);
+        bytes[2*i]=static_cast<unsigned char>(value & 255);
+        bytes[2*i+1]=static_cast<unsigned char>(value >> 8);
+    }
+    bool changed=false;
+    return MCWriteBytesAtomicLocal(path,bytes.data(),bytes.size(),changed);
 }
 
 // A bounded preview for depth, block identifiers and both contour layers.
@@ -2306,9 +2324,14 @@ void MCMapRenderJob::WorkerMainStreaming()
             std::string previous;
             bool tileReadable = false;
             const uint64_t oldTileHash = MCHashFileStream(tilePath,tileReadable);
-            const bool mapDirty = geometryChanged || !tileReadable ||
+            const std::string depthYPath = MCStreamDepthYPath(zoomifyRoot,source.x,source.z);
+            bool depthReadable = false;
+            const uint64_t oldDepthHash = MCHashFileStream(depthYPath,depthReadable);
+            std::error_code depthError;
+            const bool depthValid = depthReadable && fs::file_size(depthYPath,depthError)==512*512*2 && !depthError;
+            const bool mapDirty = geometryChanged || !tileReadable || !depthValid ||
                  !MCStreamReadText(receipt,previous) ||
-                 previous != expectedPrefix + MCHexStream(oldTileHash) + "\n" ||
+                 previous != expectedPrefix + MCHexStream(oldTileHash) + ":" + MCHexStream(oldDepthHash) + "\n" ||
                  !MCStreamImageHeaderValid(tilePath,512,512);
             const auto oldBedrockRegion=previousBedrock.regions.find(bedrockKey);
             const bool bedrockDirty = !snapshotValid ||
@@ -2391,8 +2414,10 @@ void MCMapRenderJob::WorkerMainStreaming()
             // not the conventional (left, top, right, bottom) order.
             MCRect tileBounds(source.z * 512, (source.z+1) * 512,
                               source.x * 512, (source.x+1) * 512);
+            std::vector<int16_t> exactDepth;
             if (mapDirty)
             {
+                exactDepth.assign(512*512,INT16_MIN);
                 if (!fWorld->PrepareEmptyMapBuffers(fDimension,tileBounds))
                 {
                     fail("Unable to allocate one 512x512 region map buffer.");
@@ -2415,7 +2440,7 @@ void MCMapRenderJob::WorkerMainStreaming()
                                      chunk->zPos * 16 + 16 - tileBounds.top,
                                      chunk->xPos * 16 - tileBounds.left,
                                      chunk->xPos * 16 + 16 - tileBounds.left);
-                        chunk->FillBlockIDs(*blocks,*depth,tileBounds,fDimension);
+                        chunk->FillBlockIDsWithDepth(*blocks,*depth,tileBounds,fDimension,exactDepth.data());
                         if (!fWorld->GenerateMapFromBlockIDBufferRect(fDimension,local))
                         {
                             fail("Block-color conversion failed for chunk " + std::to_string(chunk->xPos) +
@@ -2459,6 +2484,7 @@ void MCMapRenderJob::WorkerMainStreaming()
                 fWorld->GetWorkingContourBuffers(fDimension,contours,colorContours);
                 if (!contours || !colorContours || !contours->pixels || !colorContours->pixels ||
                     !MCStreamWriteLayer(zoomifyRoot,"Depth",source.x,source.z,*depth) ||
+                    !MCStreamWriteDepthY(depthYPath,exactDepth) ||
                     !MCStreamWriteLayer(zoomifyRoot,"BlockIDs",source.x,source.z,*blocks) ||
                     !MCStreamWriteLayer(zoomifyRoot,"Contour",source.x,source.z,*contours) ||
                     !MCStreamWriteLayer(zoomifyRoot,"ColorContours",source.x,source.z,*colorContours))
@@ -2473,10 +2499,12 @@ void MCMapRenderJob::WorkerMainStreaming()
                 }
                 bool tileHashOK = false;
                 const uint64_t savedTileHash = MCHashFileStream(tilePath,tileHashOK);
-                if (!tileHashOK) { fail("Cannot validate completed cached base tile."); return; }
+                bool depthHashOK=false;
+                const uint64_t savedDepthHash=MCHashFileStream(depthYPath,depthHashOK);
+                if (!tileHashOK || !depthHashOK) { fail("Cannot validate completed cached base/depth tile."); return; }
                 bool receiptChanged = false;
                 if (!MCWriteTextAtomicLocal(receipt,
-                        expectedPrefix + MCHexStream(savedTileHash) + "\n",receiptChanged))
+                        expectedPrefix + MCHexStream(savedTileHash) + ":" + MCHexStream(savedDepthHash) + "\n",receiptChanged))
                 {
                     fail("Unable to commit per-region cache receipt."); return;
                 }
@@ -2520,6 +2548,8 @@ void MCMapRenderJob::WorkerMainStreaming()
             changedBase.insert(MCTileCoord(tx,ty));
             liveDirtyBase.insert(MCTileCoord(tx,ty));
         }
+        fs::remove(MCStreamDepthYPath(zoomifyRoot,x,z),ec);
+        if (ec) { fail("Failed to remove deleted-region signed depth."); return; }
         fs::remove(it->path(),ec);
         if (ec) { fail("Failed to remove deleted-region receipt."); return; }
     }

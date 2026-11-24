@@ -20,16 +20,18 @@ from zipfile import ZipFile, ZipInfo
 
 REQUIRED_SUFFIXES = ('.mcworld', '.pff', '.png', '.htm')
 VIEWER = 'zoomify-viewer.min.js'
+ATLAS_ASSETS = ('CinterForgeAtlas.js', 'TownNames.json')
 PFF_HEADER = 1064
 TILE_SIZE = 512
 
 
-def viewer_html(name: str, dimensions=("Overworld",)) -> str:
+def viewer_html(name: str, dimensions=("Overworld",), folder=None) -> str:
     # Native converter uses this exact packaged template to generate its HTML.
     template = (Path(__file__).resolve().parents[1] / 'data/world-template.htm').read_text(encoding='utf-8')
     url = escape(quote(name, safe=''), quote=True)
+    base = '../../Maps/' + escape(quote(folder or name, safe=''), quote=True)
     nav = ''.join(f'<a href="?dimension={dim.lower()}" data-dimension="{dim.lower()}" '
-                  f'data-pff="{url}{"" if dim == "Overworld" else "%20" + dim}.pff">{dim}</a>'
+                  f'data-pff="{url}{"" if dim == "Overworld" else "%20" + dim}.pff" data-map-base="{base}/{dim}/">{dim}</a>'
                   for dim in ('Overworld', 'Nether', 'End') if dim in dimensions)
     return (template.replace('@WORLD_URL@', url)
                     .replace('@WORLD@', escape(name, quote=True))
@@ -102,7 +104,7 @@ def validated_worlds(worlds_root: Path, *, only: str | None = None) -> dict[str,
         if (name in ('.', '..') or not name or
             re.search(r'[\\/:*?"<>|\x00-\x1f]', name) or name[-1] in '. '):
             raise RuntimeError(f'Unsafe world folder name: {name!r}')
-        expected = {name + suffix for suffix in REQUIRED_SUFFIXES} | {VIEWER}
+        expected = {name + suffix for suffix in REQUIRED_SUFFIXES} | {VIEWER, *ATLAS_ASSETS}
         dimensions = ['Overworld']
         for dim in ('Nether', 'End'):
             pair = {name + ' ' + dim + suffix for suffix in ('.pff', '.png')}
@@ -133,7 +135,7 @@ def validated_worlds(worlds_root: Path, *, only: str | None = None) -> dict[str,
             if bad:
                 raise RuntimeError(f'Corrupt Bedrock archive entry {bad} in {folder}')
         html = (folder / (name + '.htm')).read_text(encoding='utf-8')
-        if html != viewer_html(name, dimensions):
+        if html != viewer_html(name, dimensions, worlds_root.parent.parent.name if worlds_root.parent.name == "CinterForge" else name):
             raise RuntimeError(f'World HTML is stale or has incorrect download/map links: {folder}')
         files = {p.name: {'bytes': p.stat().st_size, 'sha256': sha256(p)} for p in contents}
         worlds[name] = {'files': files, 'map': pff, 'viewer': name + '.htm'}

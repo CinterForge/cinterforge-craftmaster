@@ -1916,6 +1916,11 @@ bool MCChunk::GetDecodedSections(std::vector<MCDecodedSection>& outSections)
 
 void MCChunk::FillBlockIDs(MCImageBuffer &blockIDImage, MCImageBuffer &depthImage, MCRect &worldBounds, MCDimension dim)
 {
+    FillBlockIDsWithDepth(blockIDImage, depthImage, worldBounds, dim, nullptr);
+}
+
+void MCChunk::FillBlockIDsWithDepth(MCImageBuffer &blockIDImage, MCImageBuffer &depthImage, MCRect &worldBounds, MCDimension dim, int16_t *worldDepth)
+{
     bool hitAir[16][16];
     bool hitRoof[16][16];
     bool hitWater[16][16];
@@ -2110,6 +2115,9 @@ void MCChunk::FillBlockIDs(MCImageBuffer &blockIDImage, MCImageBuffer &depthImag
                 continue;
 
             unsigned char* depthPtr = depthImage.pixels + 2 * worldX + worldZ * depthImage.rowBytes;
+            // Preserve the exact pre-clamp depth; the legacy contour image remains unchanged.
+            if (worldDepth && sectionIndexWater[x][z] >= 0 && maxWaterY[x][z] > INT16_MIN && maxWaterY[x][z] <= INT16_MAX)
+                worldDepth[worldZ * depthImage.imageSize.h + worldX] = static_cast<int16_t>(maxWaterY[x][z]);
             depthPtr[0] = (unsigned char)std::max(0, std::min(255, maxWaterY[x][z]));
             depthPtr[1] = 255;
         }

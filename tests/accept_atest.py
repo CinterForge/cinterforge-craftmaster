@@ -140,9 +140,11 @@ def main() -> int:
             if blob != tile.read_bytes():
                 raise RuntimeError(f'PFF tile index {i} is not {tile.name}')
     viewer = (world_output/'zoomify-viewer.min.js').read_text(encoding='utf-8')
-    if ('for(let i=levels.length-1;i>=0;i--)' not in viewer or
-        'levels[li].pffFirst+y*levels[li].cols+x' not in viewer or
-        'l.first+y*l.cols+x' not in viewer):
+    # Keep the PFF/ZFY order assertion independent of source formatting.
+    compact_viewer = ''.join(viewer.split())
+    if ('for(leti=levels.length-1;i>=0;i--)' not in compact_viewer or
+        'levels[levelIndex].pffFirst+y*levels[levelIndex].cols+x' not in compact_viewer or
+        'level.first+y*level.cols+x' not in compact_viewer):
         raise RuntimeError('Viewer PFF lookup does not match finest-to-coarsest packed tiles')
     artifacts={}
     for dim in dims:

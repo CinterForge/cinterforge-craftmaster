@@ -1,5 +1,12 @@
 // CLI integration with the original CraftMaster renderer/exporter.
 #include "CraftMaster/FormatSupport/minecraft/MCWorld.h"
+#include "CraftMaster/FormatSupport/cnbt/nbt.h"
+#include "CraftMaster/FormatSupport/rapidjson/include/rapidjson/document.h"
+#include <cmath>
+#include <iomanip>
+#include <memory>
+#include <map>
+#include <regex>
 #include "CraftMaster/FormatSupport/minecraft/MCMapRenderJob.h"
 #include "CraftMaster/Assets/CraftMasterDirectory.h"
 #include <filesystem>
@@ -14,6 +21,7 @@
 #include <vector>
 #include <cstring>
 #include <algorithm>
+#include <cctype>
 #include "CraftMaster/FormatSupport/minecraft/MCWorldExportNaming.h"
 
 namespace {
@@ -109,6 +117,112 @@ struct LiveMapRun {
     ~LiveMapRun() { if (!finished) { active.clear(); Write("failed"); } }
 };
 
+// The legacy GUI player collector requires a desktop-only bridge. The CLI
+// uses the same linked cnbt reader, scoped to the selected Java save only.
+const nbt_node* Child(const nbt_node* tree,const char* name) {
+    if(!tree || tree->type!=TAG_COMPOUND || !tree->payload.tag_compound)return nullptr;
+    const auto* list=tree->payload.tag_compound;
+    for(const list_head* pos=list->entry.flink;pos!=&list->entry;pos=pos->flink) {
+        const auto* item=reinterpret_cast<const nbt_list*>(reinterpret_cast<const char*>(pos)-offsetof(nbt_list,entry));
+        if(item->data && item->data->name && !std::strcmp(item->data->name,name))return item->data;
+    }
+    return nullptr;
+}
+std::string UUID(std::string value) {
+    value.erase(std::remove(value.begin(),value.end(),'-'),value.end());
+    if(value.size()!=32 || !std::all_of(value.begin(),value.end(),[](unsigned char c){return std::isxdigit(c)!=0;}))return {};
+    std::transform(value.begin(),value.end(),value.begin(),[](unsigned char c){return char(std::tolower(c));});
+    return value.substr(0,8)+"-"+value.substr(8,4)+"-"+value.substr(12,4)+"-"+value.substr(16,4)+"-"+value.substr(20);
+}
+std::string PlayerUUID(const nbt_node* player) {
+    auto* id=Child(player,"UUID");
+    std::ostringstream hex;hex<<std::hex<<std::setfill('0');
+    if(id && id->type==TAG_INT_ARRAY && id->payload.tag_int_array.length==4) {
+        for(int i=0;i<4;i++)hex<<std::setw(8)<<uint32_t(id->payload.tag_int_array.data[i]);
+        return UUID(hex.str());
+    }
+    if(id && id->type==TAG_STRING && id->payload.tag_string)return UUID(id->payload.tag_string);
+    auto* a=Child(player,"UUIDMost"),*b=Child(player,"UUIDLeast");
+    if(a&&b&&a->type==TAG_LONG&&b->type==TAG_LONG) {
+        hex<<std::setw(16)<<uint64_t(a->payload.tag_long)<<std::setw(16)<<uint64_t(b->payload.tag_long);return UUID(hex.str());
+    }
+    return {};
+}
+struct MapPlayer {std::string name,dimension;bool hasPosition=false;double pos[3]={};fs::file_time_type stamp{};};
+void Position(MapPlayer& player,const nbt_node* tree,fs::file_time_type stamp) {
+    if(!tree || (player.hasPosition && stamp<=player.stamp))return;
+    auto* pos=Child(tree,"Pos"),*dim=Child(tree,"Dimension");
+    if(!pos||pos->type!=TAG_LIST||!pos->payload.tag_list||!dim)return;
+    double values[3]={};int count=0;
+    const auto* list=pos->payload.tag_list;
+    for(const list_head* p=list->entry.flink;p!=&list->entry&&count<3;p=p->flink) {
+        const auto* item=reinterpret_cast<const nbt_list*>(reinterpret_cast<const char*>(p)-offsetof(nbt_list,entry));
+        if(!item->data||item->data->type!=TAG_DOUBLE)return;
+        values[count++]=item->data->payload.tag_double;
+    }
+    if(count!=3||!std::all_of(values,values+3,[](double n){return std::isfinite(n);}))return;
+    std::string d;
+    if(dim->type==TAG_STRING&&dim->payload.tag_string)d=dim->payload.tag_string;
+    else if(dim->type==TAG_INT)d=std::to_string(dim->payload.tag_int);
+    else if(dim->type==TAG_BYTE)d=std::to_string(dim->payload.tag_byte);
+    if(d=="minecraft:overworld"||d=="0")d="overworld";
+    else if(d=="minecraft:the_nether"||d=="-1")d="nether";
+    else if(d=="minecraft:the_end"||d=="1")d="end";
+    if(d!="overworld"&&d!="nether"&&d!="end")return;
+    player.hasPosition=true;player.stamp=stamp;player.dimension=d;std::copy(values,values+3,player.pos);
+}
+bool WriteMapPlayers(const fs::path& source,const fs::path& target) {
+    std::map<std::string,MapPlayer> players;
+    std::map<std::string,std::string> names;
+    std::error_code ec;
+    for(const fs::path& cache:{source/"usercache.json",source.parent_path().parent_path()/"usercache.json"}) {
+        if(!fs::is_regular_file(cache,ec)||fs::is_symlink(cache,ec)||fs::file_size(cache,ec)>16*1024*1024||ec)continue;
+        std::ifstream in(cache);std::ostringstream text;text<<in.rdbuf();rapidjson::Document d;d.Parse(text.str().c_str());
+        if(!d.IsArray())continue;
+        for(const auto& row:d.GetArray())if(row.IsObject()&&row.HasMember("uuid")&&row["uuid"].IsString()&&row.HasMember("name")&&row["name"].IsString()) {
+            std::string id=UUID(row["uuid"].GetString()),name=row["name"].GetString();
+            if(!id.empty()&&std::regex_match(name,std::regex("[A-Za-z0-9_]{1,32}")))names.emplace(id,name);
+        }
+    }
+    auto read=[&](const fs::path& file){return std::unique_ptr<nbt_node,decltype(&nbt_free)>(nbt_parse_path(file.string().c_str()),nbt_free);};
+    for(const std::string dir:{"playerdata","players","players/data","stats","advancements","players/stats","players/advancements"}) {
+        const fs::path folder=source/dir;
+        if(!fs::is_directory(folder,ec)||fs::is_symlink(folder,ec)||fs::is_symlink(folder.parent_path(),ec))continue;
+        const bool data=dir=="playerdata"||dir=="players"||dir=="players/data";
+        for(fs::directory_iterator it(folder,fs::directory_options::skip_permission_denied,ec),end;!ec&&it!=end;it.increment(ec)) {
+            if(!it->is_regular_file(ec)||it->is_symlink(ec))continue;
+            auto file=it->path();if(file.extension()!=(data?".dat":".json"))continue;
+            auto id=UUID(file.stem().string());if(id.empty())continue;
+            auto& player=players[id];
+            if(data&&it->file_size(ec)<=16*1024*1024&&!ec) {
+                auto time=it->last_write_time(ec);if(ec||(player.hasPosition&&player.stamp>=time))continue;
+                auto tree=read(file);Position(player,tree.get(),time);
+            }
+        }
+    }
+    const auto level=source/"level.dat";
+    if(fs::is_regular_file(level,ec)&&!fs::is_symlink(level,ec)&&fs::file_size(level,ec)<=16*1024*1024&&!ec) {
+        auto tree=read(level);auto* local=Child(Child(tree.get(),"Data"),"Player");auto id=PlayerUUID(local);
+        auto stamp=fs::last_write_time(level,ec);if(!id.empty()&&!ec)Position(players[id],local,stamp);
+    }
+    std::ostringstream json;json.imbue(std::locale::classic());json<<"{\"players\":[";bool first=true;
+    for(auto& row:players) {
+        if(!first)json<<',';first=false;auto& p=row.second;
+        json<<"{\"uuid\":\""<<row.first<<"\",\"playerName\":\""<<names[row.first]<<"\",\"dimension\":\""<<p.dimension<<"\",\"hasPosition\":"<<(p.hasPosition?"true":"false");
+        if(p.hasPosition)json<<std::setprecision(17)<<",\"posX\":"<<p.pos[0]<<",\"posY\":"<<p.pos[1]<<",\"posZ\":"<<p.pos[2];json<<'}';
+    }
+    json<<"]}\n";const auto value=json.str();
+    fs::create_directories(target.parent_path(),ec);if(ec||fs::is_symlink(target,ec))return false;
+    {std::ifstream in(target,std::ios::binary);if(in&&std::string(std::istreambuf_iterator<char>(in),{})==value)return true;}
+    const auto pending=fs::path(target.string()+".part");
+    {std::ofstream out(pending,std::ios::binary|std::ios::trunc);out<<value;out.close();if(!out)return false;}
+    fs::rename(pending,target,ec);
+#ifdef _WIN32
+    if(ec&&fs::exists(target)){fs::remove(target,ec);if(!ec)fs::rename(pending,target,ec);}
+#endif
+    return !ec;
+}
+
 bool FinishWorldDeliverables(const std::string& folderName, const std::vector<MCDimension>& dimensions)
 {
     const char* rootValue = std::getenv("CINTER_CRAFTMASTER_OUTPUT_ROOT");
@@ -121,7 +235,9 @@ bool FinishWorldDeliverables(const std::string& folderName, const std::vector<MC
     fs::create_directories(result, ec);
     if (ec || !fs::is_regular_file(result / (name + ".mcworld")) ||
         !fs::is_regular_file(result / (name + ".png")) ||
-        !CopyCompletedFile(data / "zoomify-viewer.min.js", result / "zoomify-viewer.min.js"))
+        !CopyCompletedFile(data / "zoomify-viewer.min.js", result / "zoomify-viewer.min.js") ||
+        !CopyCompletedFile(data / "CinterForgeAtlas.js", result / "CinterForgeAtlas.js") ||
+        !CopyCompletedFile(data / "TownNames.json", result / "TownNames.json"))
         return false;
     std::ifstream input(data / "world-template.htm", std::ios::binary);
     if (!input) return false;
@@ -142,6 +258,7 @@ bool FinishWorldDeliverables(const std::string& folderName, const std::vector<MC
         }
     }
     std::string dimensionLinks;
+    const std::string mapBase = "../../Maps/" + EscapeHTML([&](){std::string v; for(unsigned char c: folderName) { if ((std::isalnum(c) && c<128) || c=='-' || c=='_' || c=='.' || c=='~') v+=char(c); else { v+='%'; v+=hex[c>>4]; v+=hex[c&15]; }} return v;}());
     for (MCDimension dim : {kDimensionOverworld,kDimensionNether,kDimensionEnd}) {
         std::string label;
         GetDimensionName(dim,label);
@@ -162,7 +279,7 @@ bool FinishWorldDeliverables(const std::string& folderName, const std::vector<MC
             return false;
         dimensionLinks += "<a href=\"?dimension=" + key + "\" data-dimension=\"" + key +
                           "\" data-pff=\"" + urlName + (overworld ? "" : "%20" + label) +
-                          ".pff\">" + label + "</a>";
+                          ".pff\" data-map-base=\"" + mapBase + "/" + label + "/\">" + label + "</a>";
     }
     const size_t nav = html.find("@DIMENSIONS@");
     if (nav == std::string::npos) return false;
@@ -296,6 +413,9 @@ int CraftMasterConvertNative(const std::string& javaPath)
         if (ec) return 1;
     }
     if (!live.Write("rendering")) return 1;
+    if (!WriteMapPlayers(source,live.folder/"MapPlayers.json")) {
+        std::cerr << "Could not write Java map player inventory" << std::endl; return 1;
+    }
     bool rendered = false;
     for (MCDimension dim : presentDimensions) {
         GetDimensionName(dim,live.active);

@@ -1,6 +1,7 @@
 #ifndef __MCChunk__
 #define __MCChunk__
 
+#include <cstdint>
 #include "CraftMaster/Core/CraftMasterTypes.h"
 #include "CraftMaster/FormatSupport/minecraft/MCNBT.h"
 
@@ -96,6 +97,8 @@ public:
     int     GetHeaderIndex();
 
     virtual void FillBlockIDs(MCImageBuffer &blockIDImage, MCImageBuffer &depthImage, MCRect &worldBounds, MCDimension dim);
+    // Optional signed world-Y layer (one sample per depth pixel; INT16_MIN = no surface).
+    void FillBlockIDsWithDepth(MCImageBuffer &blockIDImage, MCImageBuffer &depthImage, MCRect &worldBounds, MCDimension dim, int16_t *worldDepth);
     void GetSignsList(std::vector<MCSign *> &signs);
     void GetChestList(std::vector<MCChest *> &chests);
     void GetStructureList(std::vector<MCStructure *> &structures);

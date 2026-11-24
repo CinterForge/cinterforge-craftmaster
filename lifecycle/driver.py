@@ -32,7 +32,7 @@ TARGETS = ('mac', 'linux', 'win')
 VERSION = '0.2.0'
 SCHEMA = 'cinterforge.craftmaster.distribution.v1'
 DATA = ('Resources.json', 'Contours.json', 'MCTemplate.mcworld',
-        'world-template.htm', 'zoomify-viewer.min.js', 'preview.py')
+        'world-template.htm', 'zoomify-viewer.min.js', 'CinterForgeAtlas.js', 'TownNames.json', 'preview.py')
 # Acceptance world is deliberately fixed: never substitute the newest save.
 ACCEPTANCE_WORLD = 'Candlewood (Candlewood)'
 PREFIX = 'CinterForgeCraftMaster/Distribution'
@@ -112,6 +112,12 @@ def asset_check(root: Path) -> None:
         payload = json.loads((root / name).read_text(encoding='utf-8'))
         if not isinstance(payload, (dict, list)):
             raise RuntimeError('Invalid CraftMaster JSON asset: ' + name)
+    names = json.loads((root / 'TownNames.json').read_text(encoding='utf-8'))
+    if not isinstance(names, dict) or any(
+        not isinstance(names.get(key), list) or not names[key] or
+        any(not isinstance(value, str) or not value.strip() for value in names[key])
+        for key in ('prefixes', 'suffixes')):
+        raise RuntimeError('TownNames.json requires nonempty prefixes and suffixes arrays of strings')
     with ZipFile(root / DATA[2]) as archive:
         if archive.testzip() is not None:
             raise RuntimeError('Template contains corrupt ZIP entries')
@@ -990,22 +996,32 @@ def publish_world(name: str | None, channel: str | None) -> None:
                 catalog = {'schema': 'cinterforge.craftmaster.java-catalog.v1', 'worlds': {}}
             # Content-addressed package keeps old catalogs valid if publishing fails.
             key = world_prefix + '/' + export_name + '/' + details['sha256'] + '.zip'
-            r2._put_file(cfg, key, archive)
+            existing = remote.get(export_name + '/' + details['sha256'] + '.zip') if isinstance(remote, dict) else None
+            if existing and existing.get('size') == details['bytes']:
+                say('Reusing existing content-addressed R2 package: ' + key)
+            else:
+                r2._put_file(cfg, key, archive)
             check = scratch / 'verify.zip'
             r2._get_file(cfg, key, check, expected_size=details['bytes'])
             if sha(check) != details['sha256']:
                 raise RuntimeError('Cloudflare Java package verification failed')
             check.unlink()
+            say('Authenticated R2 SHA-256 verification PASS: ' + key)
             if selected != 'internal':
                 from urllib.parse import quote
                 digest = hashlib.sha256()
                 size = 0
-                with urllib.request.urlopen('https://cinterforge.ucreg.io/' + quote(key, safe='/'), timeout=90) as response:
-                    for chunk in iter(lambda: response.read(1024*1024), b''):
-                        size += len(chunk)
-                        digest.update(chunk)
-                        if size > details['bytes']:
-                            raise RuntimeError('Unexpected public package length')
+                url = 'https://cinterforge.ucreg.io/' + quote(key, safe='/')
+                say('Verifying public CDN package: ' + url)
+                try:
+                    with urllib.request.urlopen(url, timeout=90) as response:
+                        for chunk in iter(lambda: response.read(1024*1024), b''):
+                            size += len(chunk)
+                            digest.update(chunk)
+                            if size > details['bytes']:
+                                raise RuntimeError('Unexpected public package length')
+                except urllib.error.HTTPError as error:
+                    raise RuntimeError(f'Public CDN package GET failed HTTP {error.code}: {url}; authenticated R2 verification passed. Catalog not updated. Check the cinterforge bucket custom domain and access rules. Retry reuses the same verified object if the save is unchanged.') from error
                 if size != details['bytes'] or digest.hexdigest() != details['sha256']:
                     raise RuntimeError('Public Java package verification failed')
             catalog_entries(catalog)
