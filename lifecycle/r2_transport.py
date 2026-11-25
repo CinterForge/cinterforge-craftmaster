@@ -578,13 +578,13 @@ _MULTIPART_THRESHOLD_BYTES = 100 * 1024 * 1024
 _MULTIPART_PART_BYTES = 32 * 1024 * 1024
 
 
-def _multipart_create(cfg: dict, key: str, content_type: str) -> str:
+def _multipart_create(cfg: dict, key: str, content_type: str, cache_control: str | None = None) -> str:
     _status, _headers, body = _request(
         cfg,
         "POST",
         key=key,
         query_params={"uploads": ""},
-        headers={"content-type": content_type},
+        headers={"content-type": content_type, **({"cache-control": cache_control} if cache_control else {})},
     )
     root = ET.fromstring(body)
     upload_id = root.findtext("{*}UploadId") or root.findtext("UploadId")
@@ -621,6 +621,7 @@ def _put_file(
     *,
     uploaded_before: int = 0,
     upload_total: int = 0,
+    cache_control: str | None = None,
 ) -> None:
     content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     size = path.stat().st_size
@@ -629,7 +630,7 @@ def _put_file(
         body = path.read_bytes()
         _with_heartbeat(
             f"PUT {key} size={_fmt_bytes(size)}",
-            lambda: _request(cfg, "PUT", key=key, body=body, headers={"content-type": content_type}),
+            lambda: _request(cfg, "PUT", key=key, body=body, headers={"content-type": content_type, **({"cache-control": cache_control} if cache_control else {})}),
         )
         if upload_total:
             _log(f"upload-progress bytes={uploaded_before + size} total_bytes={upload_total} file={path.name}")
@@ -641,7 +642,7 @@ def _put_file(
         f"multipart start {path.name} size={_fmt_bytes(size)} parts={total_parts} "
         f"part_size={_fmt_bytes(part_size)} -> {key}"
     )
-    upload_id = _multipart_create(cfg, key, content_type)
+    upload_id = _multipart_create(cfg, key, content_type, cache_control) if cache_control else _multipart_create(cfg, key, content_type)
     parts: list[tuple[int, str]] = []
     sent = 0
     try:

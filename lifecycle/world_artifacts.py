@@ -146,6 +146,127 @@ def validated_worlds(worlds_root: Path, *, only: str | None = None) -> dict[str,
     return worlds
 
 
+def prepare_web_output(source: Path, name: str, scratch: Path) -> Path | None:
+    """Export the existing packed map and its read-only viewer, never ZFY tiles."""
+    local = source / 'CinterForge'
+    result = local / 'Worlds' / name
+    maps = local / 'Maps' / source.name
+    if not result.exists():
+        return None  # Preserve publication of a Java save that has no map yet.
+    if not result.is_dir() or not maps.is_dir():
+        raise RuntimeError('Completed map unavailable; update the world before publishing')
+    staged = scratch / 'WebOutput'
+    staged.mkdir()
+    def copy(path: Path, relative: Path | str):
+        if any(p.is_symlink() for p in (path, *path.parents)) or not path.is_file():
+            raise RuntimeError('Missing or linked web map asset: ' + str(path))
+        target = staged / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+    def write_json(path: Path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True), encoding='utf-8')
+    dimensions = ['Overworld']
+    for dim in ('Nether', 'End'):
+        if any((result / (name + ' ' + dim + suffix)).exists() for suffix in ('.pff', '.png')):
+            dimensions.append(dim)
+    for dim in dimensions:
+        stem = name if dim == 'Overworld' else name + ' ' + dim
+        packed = result / (stem + '.pff')
+        inspect_pff(packed)
+        for suffix in ('.pff', '.png'):
+            copy(result / (stem + suffix), stem + suffix)
+        base = Path('Maps') / source.name / dim
+        # The final geometry and POIs are required for coordinates, searches and PiPs.
+        for asset in ('LiveMap POIs.json', source.name + ' POIs.json'):
+            copy(maps / dim / asset, base / asset)
+        depth = maps / dim / (source.name + ' Zoomify') / 'Layers' / 'DepthY'
+        if depth.is_dir():
+            for path in sorted(depth.iterdir()):
+                if re.fullmatch(r'r\.-?\d+\.-?\d+\.bin', path.name):
+                    copy(path, base / 'DepthY' / path.name)
+    # The current authored viewer is also used by Terminal; keep the original
+    # Bedrock download control working without modifying the Java package.
+    assets = Path(__file__).resolve().parents[1] / 'data'
+    for asset in (VIEWER, *ATLAS_ASSETS):
+        copy(assets / asset, asset)
+    copy(result / (name + '.mcworld'), name + '.mcworld')
+    html = viewer_html(name, dimensions, source.name)
+    html = html.replace('data-map-base="../../Maps/', 'data-map-base="Maps/').replace(
+        '<canvas id="map"', '<canvas id="map" data-read-only="true"')
+    (staged / (name + '.htm')).write_text(html, encoding='utf-8')
+    base = Path('Maps') / source.name
+    # Snapshot existing data without calling the mutable local player/profile APIs.
+    players_file = maps / 'MapPlayers.json'
+    copy(players_file, base / 'MapPlayers.json')
+    players = json.loads(players_file.read_text('utf-8'))['players']
+    annotations = maps / 'MapAnnotations.json'
+    if annotations.exists():
+        copy(annotations, base / 'MapAnnotations.json')
+    else:
+        write_json(staged / base / 'MapAnnotations.json', {})
+    write_json(staged / base / 'MapCapabilities.json', {'editable': False})
+    for player in players:
+        uuid = player['uuid']
+        if not isinstance(uuid, str) or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', uuid):
+            raise ValueError('Invalid player UUID in map inventory')
+        profile = maps / 'Profiles' / (uuid + '.json')
+        skin = maps / 'Profiles' / (uuid + '.png')
+        record = {}
+        if profile.is_file():
+            if any(p.is_symlink() for p in (profile, *profile.parents)):
+                raise RuntimeError('Linked map profile')
+            record = json.loads(profile.read_text('utf-8'))
+        skin_url = None
+        if record.get('skin') and skin.is_file():
+            copy(skin, base / 'Profiles' / skin.name)
+            skin_url = 'Profiles/' + skin.name
+        write_json(staged / base / 'Profiles' / profile.name,
+                   {'name': record.get('name'), 'skin': skin_url})
+    files = {p.relative_to(staged).as_posix(): {'bytes': p.stat().st_size, 'sha256': sha256(p)}
+             for p in sorted(staged.rglob('*')) if p.is_file()}
+    check_portable_paths(files)
+    write_json(staged / 'AtlasManifest.json', {'schema': 'cinterforge.craftmaster.atlas.v1', 'files': files})
+    output = local / 'Output'
+    if output.is_symlink() or (output.exists() and not output.is_dir()):
+        raise RuntimeError('Unsafe web Output directory')
+    previous = scratch / 'PreviousOutput'
+    if output.exists():
+        output.rename(previous)
+    try:
+        staged.rename(output)
+    except OSError:
+        if previous.exists(): previous.rename(output)
+        raise
+    return output
+
+
+def upload_web_output(cfg: dict, prefix: str, output: Path) -> None:
+    """Publish this separate static site using the existing R2 transport."""
+    from lifecycle import r2_transport as r2
+    manifest = output / 'AtlasManifest.json'
+    document = json.loads(manifest.read_text('utf-8'))
+    remote = r2._list_remote(cfg, prefix)
+    previous = {}
+    if 'AtlasManifest.json' in remote:
+        _, _, raw = r2._request(cfg, 'GET', key=prefix + '/AtlasManifest.json')
+        old = json.loads(raw)
+        if old.get('schema') == document['schema'] and isinstance(old.get('files'), dict):
+            previous = old['files']
+    for rel, entry in sorted(document['files'].items(), key=lambda pair: pair[0].endswith('.htm')):
+        path = output / rel
+        if previous.get(rel) == entry and remote.get(rel, {}).get('size') == entry['bytes']:
+            continue
+        r2._put_file(cfg, prefix + '/' + rel, path)
+    r2._put_file(cfg, prefix + '/AtlasManifest.json', manifest)
+    _, _, raw = r2._request(cfg, 'GET', key=prefix + '/AtlasManifest.json')
+    if hashlib.sha256(raw).hexdigest() != sha256(manifest):
+        raise RuntimeError('Atlas publication manifest verification failed')
+    remote = r2._list_remote(cfg, prefix)
+    if any(remote.get(rel, {}).get('size') != entry['bytes'] for rel, entry in document['files'].items()):
+        raise RuntimeError('Atlas publication missing or incomplete web assets')
+
+
 def package_java_world(source: Path, export: str, archive: Path) -> dict:
     """Snapshot the selected Java save, including all portable CraftMaster outputs.
 
@@ -170,7 +291,7 @@ def package_java_world(source: Path, export: str, archive: Path) -> dict:
                 if (folder / name).is_symlink():
                     raise RuntimeError('Linked world member: ' + str(folder / name))
             if folder == local:
-                dirs[:] = [n for n in dirs if not n.startswith('Publication-') and n not in ('Bedrock', 'Diagnostics', 'Packs')]
+                dirs[:] = [n for n in dirs if not n.startswith('Publication-') and n not in ('Bedrock', 'Diagnostics', 'Packs', 'Output')]
             for name in names:
                 path = folder / name
                 rel = path.relative_to(source).as_posix()

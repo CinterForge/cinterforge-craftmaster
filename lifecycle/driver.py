@@ -1023,7 +1023,7 @@ def publish_world(name: str | None, channel: str | None) -> None:
     from lifecycle.world_artifacts import java_content_hashes, require_closed_java_save
     require_closed_java_save(source)
     java_before = java_content_hashes(source)
-    from lifecycle.world_artifacts import package_java_world, catalog_entries
+    from lifecycle.world_artifacts import package_java_world, catalog_entries, prepare_web_output, upload_web_output
     from lifecycle import r2_transport as r2
     # Publication scratch is owned by this world, never by Builds. The package
     # contains the complete Java save and CraftMaster output, not this scratch.
@@ -1036,6 +1036,9 @@ def publish_world(name: str | None, channel: str | None) -> None:
         scratch = Path(scratch)
         archive = scratch / (export_name + '.zip')
         details = package_java_world(source, export_name, archive)
+        output = prepare_web_output(source, export_name, scratch)
+        if output is None:
+            say('No completed map to publish; publishing the Java package only.')
         if java_before != java_content_hashes(source):
             raise RuntimeError('Java save changed during publication; quit Minecraft and retry')
         for selected in selected_channels:
@@ -1104,6 +1107,12 @@ def publish_world(name: str | None, channel: str | None) -> None:
                 if hashlib.sha256(public_catalog).hexdigest() != sha(receipt):
                     raise RuntimeError('Public Java catalog not yet verifiable')
                 say('World catalog: https://cinterforge.ucreg.io/' + catalog_key)
+            if output is not None:
+                web_prefix = world_prefix + '/' + export_name + '/Output'
+                upload_web_output(cfg, web_prefix, output)
+                from urllib.parse import quote
+                host = 'https://cdn-dev.ucreg.io/' if selected == 'internal' else 'https://cinterforge.ucreg.io/'
+                say('Atlas website: ' + host + quote(web_prefix + '/' + export_name + '.htm', safe='/'))
             say('World publish PASS ' + source.name + ' -> ' + bucket + '/' + key)
 
 

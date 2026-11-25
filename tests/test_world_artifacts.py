@@ -40,7 +40,145 @@ def make_world(root: Path, name='Candlewood') -> Path:
     return directory
 
 
+def make_web_map(source: Path, name='Sample') -> Path:
+    local = source / 'CinterForge'
+    result = make_world(local / 'Worlds', name)
+    maps = local / 'Maps' / source.name
+    maps.mkdir(parents=True)
+    uuid = '00000000-0000-0000-0000-000000000001'
+    (maps / 'MapPlayers.json').write_text(json.dumps({'players':[
+        {'uuid':uuid,'playerName':'Player','dimension':'overworld','hasPosition':True,
+         'posX':0,'posY':64,'posZ':0}]}))
+    (maps / 'MapAnnotations.json').write_text(json.dumps({
+        'village:overworld:120:120':{'hidden':True}, 'player:'+uuid:{'number':1}}))
+    profiles = maps / 'Profiles'; profiles.mkdir()
+    (profiles / (uuid+'.json')).write_text(json.dumps({'name':'RealPlayer','skin':True}))
+    (profiles / (uuid+'.png')).write_bytes(PNG)
+    for dimension in ('Overworld', 'Nether', 'End'):
+        if dimension != 'Overworld':
+            for suffix in ('.pff','.png'):
+                (result / (name+' '+dimension+suffix)).write_bytes((result / (name+suffix)).read_bytes())
+        base = maps / dimension
+        depth = base / (source.name+' Zoomify') / 'Layers' / 'DepthY'
+        depth.mkdir(parents=True)
+        (depth / 'r.0.0.bin').write_bytes(struct.pack('<h',64)*512*512)
+        progress = depth.parents[1] / 'TileGroup0'; progress.mkdir()
+        (progress / '0-0-0.png').write_bytes(PNG)
+        (base / 'LiveMap POIs.json').write_text(json.dumps({'originX':0,'originZ':0,'volumes':[]}))
+        villages = [{'bellX':x,'bellZ':x,'minX':x-4,'minZ':x-4,'maxX':x+4,'maxZ':x+4,'villagerCount':3} for x in (0,120)] if dimension == 'Overworld' else []
+        (base / (source.name+' POIs.json')).write_text(json.dumps({'villages':villages,
+            'chests':[{'x':0,'y':64,'z':0,'contents':[{'item':'minecraft:diamond','count':2}]},
+                      {'x':120,'y':64,'z':120,'contents':[{'item':'minecraft:emerald','count':3}]}] if dimension=='Overworld' else [],
+            'signs':[{'x':0,'y':64,'z':0,'lines':['Welcome','','','']}],
+            'books':[{'x':0,'y':64,'z':0,'title':'Journal','pages':['Hello world']}]}))
+    return result
+
+
 class WorldArtifactsTest(unittest.TestCase):
+    def test_standalone_pff_output_preserves_java_package(self):
+        from lifecycle.world_artifacts import package_java_world, prepare_web_output, sha256
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); source = root / 'Sample # (Sample)'
+            source.mkdir(); (source/'level.dat').write_bytes(b'fixture')
+            (source/'region').mkdir(); (source/'region/r.0.0.mca').write_bytes(b'fixture')
+            result = make_web_map(source)
+            scratch = source/'CinterForge/Publication-test'; scratch.mkdir()
+            before = package_java_world(source, 'Sample', scratch/'before.zip')
+            output = prepare_web_output(source, 'Sample', scratch)
+            self.assertEqual(output,source/'CinterForge/Output')
+            for pff in result.glob('*.pff'):
+                self.assertEqual(sha256(pff),sha256(output/pff.name))
+            self.assertEqual(len(list(output.glob('*.pff'))),3)
+            self.assertFalse(any('Zoomify' in p.name or 'TileGroup' in p.name for p in output.rglob('*')))
+            html = (output/'Sample.htm').read_text()
+            self.assertIn('data-read-only="true"',html)
+            self.assertIn('data-map-base="Maps/Sample%20%23%20%28Sample%29/Overworld/"',html)
+            self.assertNotIn('../../Maps/',html)
+            maps = output/'Maps'/source.name
+            self.assertTrue((maps/'Overworld/DepthY/r.0.0.bin').is_file())
+            self.assertEqual(json.loads((maps/'MapCapabilities.json').read_text()),{'editable':False})
+            uid = '00000000-0000-0000-0000-000000000001'
+            self.assertEqual(json.loads((maps/'Profiles'/ (uid+'.json')).read_text())['skin'],'Profiles/'+uid+'.png')
+            after = package_java_world(source,'Sample',scratch/'after.zip')
+            self.assertEqual(before,after)
+            with ZipFile(scratch/'after.zip') as z:
+                self.assertFalse(any(n.startswith('CinterForge/Output/') for n in z.namelist()))
+                self.assertTrue(any('TileGroup0/' in n for n in z.namelist()))
+
+    def test_standalone_http_relative_paths_and_pff_ranges(self):
+        from functools import partial
+        from http.server import ThreadingHTTPServer
+        from html.parser import HTMLParser
+        from threading import Thread
+        from urllib.parse import quote, urljoin
+        from urllib.request import Request, urlopen
+        from data.preview import RangeHandler
+        from lifecycle.world_artifacts import prepare_web_output
+        class QuietHandler(RangeHandler):
+            def log_message(self, *args): pass
+        class Links(HTMLParser):
+            def __init__(self): super().__init__(); self.urls=[]; self.bases=[]
+            def handle_starttag(self, tag, attrs):
+                attrs = dict(attrs)
+                self.urls.extend(attrs[key] for key in ('src','data-pff') if key in attrs)
+                if 'data-map-base' in attrs: self.bases.append(attrs['data-map-base'])
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); source=root/'nested/beta/Sample # (Sample)'; source.mkdir(parents=True)
+            result=make_web_map(source); scratch=source/'CinterForge/Publication-test'; scratch.mkdir()
+            output=prepare_web_output(source,'Sample',scratch)
+            server=ThreadingHTTPServer(('127.0.0.1',0),partial(QuietHandler,directory=str(root)))
+            thread=Thread(target=server.serve_forever,daemon=True); thread.start()
+            try:
+                url=f'http://127.0.0.1:{server.server_port}/'+quote((output/'Sample.htm').relative_to(root).as_posix(),safe='/')
+                with urlopen(url,timeout=5) as response: html=response.read().decode()
+                links=Links(); links.feed(html)
+                for rel in links.urls:
+                    target=urljoin(url,rel)
+                    self.assertTrue(target.startswith(url.rsplit('/',1)[0]+'/'))
+                    if rel.endswith('.pff'):
+                        with urlopen(Request(target,headers={'Range':'bytes=0-1063'}),timeout=5) as response:
+                            self.assertEqual(response.status,206)
+                            self.assertEqual(len(response.read()),1064)
+                        with urlopen(Request(target,headers={'Range':'bytes=1064-1071'}),timeout=5) as response:
+                            self.assertEqual(response.status,206)
+                            end=struct.unpack('>Q',response.read())[0]
+                        with urlopen(Request(target,headers={'Range':f'bytes=1072-{end-1}'}),timeout=5) as response:
+                            self.assertEqual(response.status,206); self.assertEqual(response.read(),PNG)
+                    else:
+                        with urlopen(target,timeout=5) as response:
+                            self.assertEqual(response.status,200); response.read()
+                for base in links.bases:
+                    for rel in ('LiveMap%20POIs.json',quote(source.name+' POIs.json',safe=''),'DepthY/r.0.0.bin','../MapPlayers.json','../MapAnnotations.json'):
+                        with urlopen(urljoin(urljoin(url,base),rel),timeout=5) as response:
+                            self.assertEqual(response.status,200); self.assertTrue(response.read())
+            finally:
+                server.shutdown(); server.server_close(); thread.join()
+
+    def test_web_output_upload_is_separate_and_incremental(self):
+        from lifecycle.world_artifacts import prepare_web_output, upload_web_output
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp)/'Sample'; source.mkdir(); make_web_map(source)
+            scratch = source/'CinterForge/Publication-test'; scratch.mkdir()
+            output = prepare_web_output(source,'Sample',scratch)
+            prefix='CinterForgeCraftMaster/Worlds/beta/Sample/Output'
+            remote={}; uploads=[]
+            def listing(cfg,prefix):
+                return {k[len(prefix)+1:]:{'size':len(v)} for k,v in remote.items() if k.startswith(prefix+'/')}
+            def put(cfg,key,path):
+                uploads.append(key);remote[key]=path.read_bytes()
+            with (patch('lifecycle.r2_transport._list_remote',side_effect=listing),
+                  patch('lifecycle.r2_transport._put_file',side_effect=put),
+                  patch('lifecycle.r2_transport._request',side_effect=lambda cfg,method,*,key:(200,{},remote[key]))):
+                upload_web_output({},prefix,output)
+                self.assertTrue(all(k.startswith(prefix+'/') for k in uploads))
+                self.assertEqual(len([k for k in uploads if k.endswith('.pff')]),3)
+                uploads.clear(); upload_web_output({},prefix,output)
+                self.assertEqual(uploads,[prefix+'/AtlasManifest.json'])
+                # A missing remote PFF is repaired rather than skipped.
+                del remote[prefix+'/Sample.pff']; uploads.clear()
+                upload_web_output({},prefix,output)
+                self.assertIn(prefix+'/Sample.pff',uploads)
+
     def test_validate_complete_world_and_pff_index(self):
         with tempfile.TemporaryDirectory() as temp:
             world = make_world(Path(temp))

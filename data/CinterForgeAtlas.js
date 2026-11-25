@@ -7,6 +7,7 @@
     if (!window.CinterForgeMap)
         throw Error('CinterForge map renderer missing');
     const live = !!cv.dataset.zfy;
+    const standalone = cv.dataset.readOnly === "true";
     const dim = new URLSearchParams(location.search).get('dimension') || 'overworld';
     const links = [...document.querySelectorAll('[data-dimension]')];
     const selected = links.find(link => link.dataset.dimension === dim) || links[0];
@@ -64,7 +65,12 @@
         logo.width = 36;
         logo.height = 48;
         logo.style.cssText = 'object-fit:contain;flex-shrink:0';
-        brand.append(logo, title);
+        const logoLink = document.createElement('a');
+        logoLink.href = 'https://cinterforge.com/downloads';
+        logoLink.setAttribute('aria-label', 'CinterForge downloads');
+        logoLink.style.cssText = 'display:flex;padding:0;border:0!important;background:transparent!important;box-shadow:none';
+        logoLink.append(logo);
+        brand.append(logoLink, title);
         if (old)
             old.replaceWith(brand);
         else
@@ -126,7 +132,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     let editable = false, editing = false, selectedVillage = '', worldPOIs = [], searchKey = '';
     const editButton = document.createElement('button');
     editButton.textContent = 'Edit'; editButton.hidden = true;
-    document.querySelector('header')?.append(editButton);
+    if (!standalone) document.querySelector('header')?.append(editButton);
     editButton.addEventListener('click', () => {
         if (!editable || activePlaceEditor || placeDrag || orderSaving || annotationWrites) return;
         editing = !editing; editButton.textContent = editing ? 'Done' : 'Edit';
@@ -787,8 +793,8 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
                     return null;
                 }
             };
-            const [geometry, po, players, edits, capability] = await Promise.all([json(new URL('LiveMap%20POIs.json', base)), json(new URL(encodeURIComponent(folder + ' POIs.json'), base)), json(new URL('MapPlayers.json', mapRoot)), json(new URL('MapAnnotations.json', mapRoot)), json(new URL('MapCapabilities.json', mapRoot))]);
-            editable = capability?.editable === true;
+            const [geometry, po, players, edits, capability] = await Promise.all([json(new URL('LiveMap%20POIs.json', base)), json(new URL(encodeURIComponent(folder + ' POIs.json'), base)), json(new URL('MapPlayers.json', mapRoot)), json(new URL('MapAnnotations.json', mapRoot)), standalone ? null : json(new URL('MapCapabilities.json', mapRoot))]);
+            editable = !standalone && capability?.editable === true;
             editButton.hidden = !editable;
             if (!editable && editing) { editing = false; editButton.textContent = 'Edit'; metadataKey = ''; }
             const dimensions = ['Overworld','Nether','End'];
@@ -974,7 +980,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         if (!mapBase || !mapRoot)
             return Promise.resolve(null);
         const rx = Math.floor(x / 512), rz = Math.floor(z / 512), folder = live ? decodeURIComponent(root).replace(/ Zoomify$/, '') : decodeURIComponent(new URL(mapRoot).pathname.split('/').slice(-2, -1)[0]);
-        const base = new URL(mapBase, location.href), url = new URL(encodeURIComponent(folder + ' Zoomify') + '/Layers/DepthY/r.' + rx + '.' + rz + '.bin', base).href, key = url + (live ? '@' + generation : '');
+        const base = new URL(mapBase, location.href), url = new URL((standalone ? 'DepthY/' : encodeURIComponent(folder + ' Zoomify') + '/Layers/DepthY/') + 'r.' + rx + '.' + rz + '.bin', base).href, key = url + (live ? '@' + generation : '');
         let record = depths.get(key);
         if (live && record?.missing && Date.now() - record.missing > 5000) {
             depths.delete(key);
@@ -1063,7 +1069,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         }
     });
     void refreshMetadata();
-    setInterval(refreshMetadata, 5000);
+    if (!standalone) setInterval(refreshMetadata, 5000);
     // Follow the conversion’s dimension/status and refresh live tiles without resetting pan/zoom.
     async function initializeLive() {
         await map.initialize();
