@@ -74,6 +74,31 @@ def make_web_map(source: Path, name='Sample') -> Path:
     return result
 
 
+class CachePurgeTest(unittest.TestCase):
+    def test_full_bucket_host_purge_and_failure(self):
+        import io
+        from lifecycle import r2_transport as r2
+        for bucket, host in [('cinterforge', 'cinterforge.ucreg.io'),
+                             ('cdn-assets-dev', 'cdn-dev.ucreg.io')]:
+            cfg = {'bucket': bucket, 'cache_zone_id': 'a' * 32, 'cache_api_token': 'fixture-token'}
+            with patch.dict('os.environ', {'CINTERFORGE_SETUP_DISABLE_UPLOADS': '0'}), patch(
+                    'urllib.request.urlopen', return_value=io.BytesIO(b'{"success":true}')) as send:
+                r2.purge_bucket_cache(cfg)
+                req = send.call_args.args[0]
+                self.assertEqual(req.get_method(), 'POST')
+                self.assertEqual(req.full_url, 'https://api.cloudflare.com/client/v4/zones/' + 'a' * 32 + '/purge_cache')
+                self.assertEqual(json.loads(req.data), {'hosts': [host]})
+                self.assertEqual(req.get_header('Authorization'), 'Bearer fixture-token')
+            with patch.dict('os.environ', {'CINTERFORGE_SETUP_DISABLE_UPLOADS': '0'}), patch(
+                    'urllib.request.urlopen', return_value=io.BytesIO(b'{"success":false}')):
+                with self.assertRaisesRegex(RuntimeError, 'rejected cache purge'):
+                    r2.purge_bucket_cache(cfg)
+        with patch.dict('os.environ', {}, clear=True), patch('urllib.request.urlopen') as send:
+            with self.assertRaisesRegex(RuntimeError, 'requires cache_zone_id'):
+                r2.purge_bucket_cache({'bucket': 'cinterforge'})
+            send.assert_not_called()
+
+
 class WorldArtifactsTest(unittest.TestCase):
     def test_standalone_pff_output_preserves_java_package(self):
         from lifecycle.world_artifacts import package_java_world, prepare_web_output, sha256
@@ -167,6 +192,8 @@ class WorldArtifactsTest(unittest.TestCase):
             def put(cfg,key,path):
                 uploads.append(key);remote[key]=path.read_bytes()
             with (patch('lifecycle.r2_transport._list_remote',side_effect=listing),
+                  patch('lifecycle.r2_transport._cache_purge_settings'),
+                  patch('lifecycle.r2_transport.purge_bucket_cache'),
                   patch('lifecycle.r2_transport._put_file',side_effect=put),
                   patch('lifecycle.r2_transport._request',side_effect=lambda cfg,method,*,key:(200,{},remote[key]))):
                 upload_web_output({},prefix,output)
@@ -308,6 +335,8 @@ class WorldArtifactsTest(unittest.TestCase):
                   patch.object(driver, 'package', return_value=details),
                   patch('lifecycle.r2_transport._load_config', return_value={}),
                   patch('lifecycle.r2_transport._list_remote', return_value=[]),
+                  patch('lifecycle.r2_transport._cache_purge_settings'),
+                  patch('lifecycle.r2_transport.purge_bucket_cache'),
                   patch('lifecycle.r2_transport._put_file', side_effect=put),
                   patch('lifecycle.r2_transport._get_file', side_effect=get),
                   patch('lifecycle.r2_transport._request', side_effect=request)):
@@ -343,6 +372,8 @@ class WorldArtifactsTest(unittest.TestCase):
                   patch.object(driver, 'convert_selected_world', side_effect=AssertionError('Publish must not convert')),
                   patch.object(driver, 'cloudflare_config', return_value={}),
                   patch('lifecycle.r2_transport._list_remote', return_value=[]),
+                  patch('lifecycle.r2_transport._cache_purge_settings'),
+                  patch('lifecycle.r2_transport.purge_bucket_cache'),
                   patch('lifecycle.r2_transport._put_file', side_effect=put),
                   patch('lifecycle.r2_transport._get_file', side_effect=get),
                   patch('lifecycle.r2_transport._request', side_effect=lambda _cfg, method, *, key: (200, {}, remote[key]))):
@@ -751,6 +782,8 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
                   patch.object(driver,'published_world_inventory',return_value=inventory),
                   patch.object(driver,'cloudflare_config',return_value={}),
                   patch('lifecycle.r2_transport._list_remote',side_effect=listing),
+                  patch('lifecycle.r2_transport._cache_purge_settings'),
+                  patch('lifecycle.r2_transport.purge_bucket_cache'),
                   patch('lifecycle.r2_transport._put_file',side_effect=put),
                   patch('lifecycle.r2_transport._get_file',side_effect=get),
                   patch('lifecycle.r2_transport._request',side_effect=lambda _cfg,method,*,key:(200,{},remote[key])),

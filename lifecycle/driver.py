@@ -1047,6 +1047,7 @@ def publish_world(name: str | None, channel: str | None) -> None:
             if os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS') == '1':
                 raise RuntimeError('Cloudflare uploads explicitly disabled')
             cfg = cloudflare_config(bucket)
+            r2._cache_purge_settings(cfg)
             catalog_key = world_prefix + '/catalog.json'
             remote = r2._list_remote(cfg, world_prefix)
             if 'catalog.json' in remote:
@@ -1071,6 +1072,7 @@ def publish_world(name: str | None, channel: str | None) -> None:
             check.unlink()
             say('Authenticated R2 SHA-256 verification PASS: ' + key)
             if selected != 'internal':
+                r2.purge_bucket_cache(cfg)
                 from urllib.parse import quote
                 digest = hashlib.sha256()
                 size = 0
@@ -1100,6 +1102,7 @@ def publish_world(name: str | None, channel: str | None) -> None:
             _, _, returned = r2._request(cfg, 'GET', key=catalog_key)
             if hashlib.sha256(returned).hexdigest() != sha(receipt):
                 raise RuntimeError('Cloudflare world catalog verification failed')
+            r2.purge_bucket_cache(cfg)
             if selected != 'internal':
                 request = urllib.request.Request('https://cinterforge.ucreg.io/' + catalog_key, headers={'Cache-Control':'no-cache'})
                 with urllib.request.urlopen(request, timeout=90) as response:
@@ -1110,6 +1113,7 @@ def publish_world(name: str | None, channel: str | None) -> None:
             if output is not None:
                 web_prefix = world_prefix + '/' + export_name + '/Output'
                 upload_web_output(cfg, web_prefix, output)
+                r2.purge_bucket_cache(cfg)
                 from urllib.parse import quote
                 host = 'https://cdn-dev.ucreg.io/' if selected == 'internal' else 'https://cinterforge.ucreg.io/'
                 say('Atlas website: ' + host + quote(web_prefix + '/' + export_name + '.htm', safe='/'))
@@ -1201,11 +1205,13 @@ def offer_private_diagnostic_upload(world: Path, failure: str) -> None:
     write_json(receipt, record)
     from lifecycle import r2_transport as r2
     cfg = cloudflare_config('cdn-assets-dev')
+    r2._cache_purge_settings(cfg)
     r2._put_file(cfg, prefix + '/java-source.zip', archive)
     r2._put_file(cfg, prefix + '/case.json', receipt)
     _, _, remote = r2._request(cfg, 'GET', key=prefix + '/case.json')
     if hashlib.sha256(remote).hexdigest() != sha(receipt):
         raise RuntimeError('Private diagnostic receipt verification failed')
+    r2.purge_bucket_cache(cfg)
     say('PRIVATE diagnostic uploaded. Case ID: ' + case_id)
     say('Retrieve with: ./Cinter diagnostics get ' + case_id)
 
@@ -1328,6 +1334,7 @@ def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
         raise RuntimeError('Publishing explicitly disabled on this setup/test machine')
     bucket, prefix = CHANNELS[channel]
     cfg = config(bucket)
+    r2._cache_purge_settings(cfg)
     previous = r2._list_remote(cfg, prefix)
     with tempfile.TemporaryDirectory(prefix='craftmaster-publish-', dir=root) as temp:
         for index, (source, key, details) in enumerate(jobs):
@@ -1343,6 +1350,7 @@ def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
             received.unlink()
             say('Publish R2 roundtrip PASS ' + key)
         if channel in ('beta', 'release'):
+            r2.purge_bucket_cache(cfg)
             for source, key, details in jobs:
                 url = 'https://cinterforge.ucreg.io/' + key
                 say('Public verification ' + url)
@@ -1361,6 +1369,7 @@ def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
         _, _, remote_manifest = r2._request(cfg, 'GET', key=prefix + '/manifest.json')
         if hashlib.sha256(remote_manifest).hexdigest() != sha(manifest_path):
             raise RuntimeError('R2 manifest roundtrip mismatch')
+    r2.purge_bucket_cache(cfg)
     if channel in ('beta', 'release'):
         url = 'https://cinterforge.ucreg.io/' + prefix + '/manifest.json'
         with urllib.request.urlopen(url, timeout=90) as stream:

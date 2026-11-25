@@ -245,6 +245,9 @@ def _provider_from_config(data: dict, provider: str) -> dict | None:
 
 def _extract_canonical_fields(cfg: dict) -> dict[str, str]:
     aliases = {
+        "cache_zone_id": ["cache_zone_id", "zone_id", "CLOUDFLARE_ZONE_ID"],
+        "cache_api_token": ["cache_api_token", "CLOUDFLARE_API_TOKEN"],
+        "cache_hostnames": ["cache_hostnames"],
         "endpoint_url": [
             "endpoint_url", "endpointUrl", "endpoint",
             "CINTERFORGE_CLOUDFLARE_R2_JSON_ENDPOINT_URL",
@@ -441,6 +444,42 @@ def _load_config(path: Path, provider: str, *, required_bucket: str = "") -> dic
     )
     return out
 
+def _cache_purge_settings(cfg: dict) -> tuple[str, str, list[str]]:
+    """Resolve the full CDN hostname(s) for the selected R2 bucket."""
+    zone = (cfg.get("cache_zone_id") or os.environ.get("CLOUDFLARE_ZONE_ID") or "").strip()
+    token = (cfg.get("cache_api_token") or os.environ.get("CLOUDFLARE_API_TOKEN") or "").strip()
+    bucket = cfg.get("bucket", "")
+    default_hosts = {"cinterforge": "cinterforge.ucreg.io", "cdn-assets-dev": "cdn-dev.ucreg.io"}
+    hosts = [h.strip().lower() for h in (cfg.get("cache_hostnames") or default_hosts.get(bucket, "")).split(",") if h.strip()]
+    if len(zone) != 32 or any(ch not in "0123456789abcdefABCDEF" for ch in zone) or not token:
+        raise RuntimeError("Cloudflare cache purge requires cache_zone_id and cache_api_token in the R2 provider, or CLOUDFLARE_ZONE_ID and CLOUDFLARE_API_TOKEN (Cache Purge permission)")
+    if not hosts or any("." not in h or any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789-." for ch in h) for h in hosts):
+        raise RuntimeError("Cloudflare cache purge requires valid cache_hostnames for bucket " + bucket)
+    return zone, token, hosts
+
+
+def purge_bucket_cache(cfg: dict) -> None:
+    """Purge ALL cached content for the bucket's CDN hostname(s), not R2 objects."""
+    zone, token, hosts = _cache_purge_settings(cfg)
+    if os.environ.get("CINTERFORGE_SETUP_DISABLE_UPLOADS") == "1":
+        raise RuntimeError("Cloudflare cache purge disabled on Setup/test machine")
+    url = "https://api.cloudflare.com/client/v4/zones/" + zone + "/purge_cache"
+    payload = json.dumps({"hosts": hosts}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, method="POST", headers={
+        "Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    _log("cache purge START bucket=" + cfg["bucket"] + " hosts=" + ",".join(hosts))
+    try:
+        with urllib.request.urlopen(req, timeout=60) as response:
+            result = json.load(response)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Cloudflare cache purge failed HTTP {exc.code}; uploads may already be committed. Check Cache Purge permission and retry Publish.") from None
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("Cloudflare cache purge failed (" + type(exc).__name__ + "); uploads may already be committed. Retry Publish.") from None
+    if not isinstance(result, dict) or result.get("success") is not True:
+        raise RuntimeError("Cloudflare rejected cache purge; uploads may already be committed. Retry Publish.")
+    _log("cache purge PASS bucket=" + cfg["bucket"] + " hosts=" + ",".join(hosts))
+
+
 def _sign(key: bytes, msg: str) -> bytes:
     return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
 
@@ -578,13 +617,13 @@ _MULTIPART_THRESHOLD_BYTES = 100 * 1024 * 1024
 _MULTIPART_PART_BYTES = 32 * 1024 * 1024
 
 
-def _multipart_create(cfg: dict, key: str, content_type: str, cache_control: str | None = None) -> str:
+def _multipart_create(cfg: dict, key: str, content_type: str) -> str:
     _status, _headers, body = _request(
         cfg,
         "POST",
         key=key,
         query_params={"uploads": ""},
-        headers={"content-type": content_type, **({"cache-control": cache_control} if cache_control else {})},
+        headers={"content-type": content_type},
     )
     root = ET.fromstring(body)
     upload_id = root.findtext("{*}UploadId") or root.findtext("UploadId")
@@ -621,7 +660,6 @@ def _put_file(
     *,
     uploaded_before: int = 0,
     upload_total: int = 0,
-    cache_control: str | None = None,
 ) -> None:
     content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     size = path.stat().st_size
@@ -630,7 +668,7 @@ def _put_file(
         body = path.read_bytes()
         _with_heartbeat(
             f"PUT {key} size={_fmt_bytes(size)}",
-            lambda: _request(cfg, "PUT", key=key, body=body, headers={"content-type": content_type, **({"cache-control": cache_control} if cache_control else {})}),
+            lambda: _request(cfg, "PUT", key=key, body=body, headers={"content-type": content_type}),
         )
         if upload_total:
             _log(f"upload-progress bytes={uploaded_before + size} total_bytes={upload_total} file={path.name}")
@@ -642,7 +680,7 @@ def _put_file(
         f"multipart start {path.name} size={_fmt_bytes(size)} parts={total_parts} "
         f"part_size={_fmt_bytes(part_size)} -> {key}"
     )
-    upload_id = _multipart_create(cfg, key, content_type, cache_control) if cache_control else _multipart_create(cfg, key, content_type)
+    upload_id = _multipart_create(cfg, key, content_type)
     parts: list[tuple[int, str]] = []
     sent = 0
     try:
