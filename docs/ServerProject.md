@@ -108,3 +108,29 @@ Publish now uses the approved stable public name for Output, its HTML/PFF/PNG/mc
 For this publisher-only update, explicit world Publish can reuse the previous staged, tested publisher resource hash, but all other native inputs, runtime resources, staged binary, test receipts, source-save hashes and output hashes must still match. Build/Stage/Test continue requiring current source. Retry `./Cinter publish world "CinterForge TestGrounds" beta` before rebuilding or regenerating. The existing successful smoke receipt remains authoritative.
 
 48 offline tests passed, including stable numbered-save publication and exact conversion installation, simulated public HTTP 403 refusal and retry, and narrowly scoped publisher-only provenance. No live Cloudflare upload or native Mac run was performed for this drop. Bedrock still exports Creative mode and a terrain-derived spawn (latest log: 8,66,8); this requires a separate converter fix and new native conversion acceptance, not a publication-time mutation of the tested artifact. No Terminal files changed.
+
+
+## Drop 07 — publication receipt recovery
+
+The developer reported HTTP 403 followed by a separate missing `Acceptance/mac/acceptance.json` on retry. Source inspection shows Stage unconditionally removed the aggregate receipt even when its binary and resources were identical. Publish itself did not delete that aggregate; the exact action which removed it on the developer host is not established. Stage now retains valid acceptance when target, version, binary and resource hashes match, and still invalidates it for a changed stage.
+
+World Publish can recover from the earlier deletion using the existing current `JavaSmoke.json` and a matching native per-run `JavaSmoke/<run-id>/JavaSmoke.json`, plus passing `TestResult.json` and `IncrementalResult.json`. The exact staged binary and resources, approved save path, closed save, dimensions, Java file hashes and conversion artifact hashes must still match. No receipt is synthesized, no arbitrary historical save is selected, and no application distribution acceptance is granted by recovery. An existing conflicting aggregate receipt remains a hard failure. A failed publication retry no longer deletes an earlier successful publication receipt.
+
+Retry `./Cinter publish world "CinterForge TestGrounds" beta` without Setup/Build/Stage/Test or regeneration. The existing stable destination and Output-first order remain unchanged. Public Atlas, package and catalog GET verification remains mandatory. The catalog GET now also logs the URL and Cloudflare response diagnostics on HTTP errors. External HTTP checks were unavailable from this environment (DNS failure and web fetch inaccessible); the CDN 403 root cause remains unknown and requires a live retry and, if necessary, inspection of the relevant Cloudflare Security Event by Ray ID. No remote permissions were changed.
+
+48 offline regression tests passed, including receipt recovery and rejection for changed binaries, altered Java saves and converted artifacts, rejection without matching native evidence, rejection of conflicting aggregate receipt, and Stage preservation/invalidation. No native Mac retest or live publication performed. Bedrock spawn/Survival and Terminal milestones remain as recorded above.
+
+## Terminal TestGrounds native installation repair
+
+The public catalog name stays `CinterForge TestGrounds`, while the catalog
+folder and packaged conversion may retain the original numbered save name.
+The shared beta installer now permits exact-match adoption of the original
+publisher save at that catalog path: verify the downloaded package, compare
+its complete Java file inventory and all packaged CraftMaster artifact hashes
+to the existing local save, then install only the verified publication
+manifest and install receipt. A differing local save is refused and never
+overwritten. Ordinary world installation behavior is unchanged. Terminal's
+world-only `./Cinter setup testgrounds` uses this same installer; the special
+`bedrock testgrounds` command uses the native conversion export name and
+prepares the normal managed server save. No additional conversion or
+publication is required. Native Mac server acceptance remains pending.
