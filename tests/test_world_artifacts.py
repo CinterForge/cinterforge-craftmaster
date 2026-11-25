@@ -573,8 +573,21 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
                 conn.request('GET',target)
                 response=conn.getresponse();self.assertEqual(response.status,200)
                 self.assertEqual(json.loads(response.read())['village:overworld:16:-32']['name'],'Everwake')
+                key = 'place-order:overworld'
+                order = ['village:overworld:16:-32', 'village:overworld:0:0']
+                headers = {'Origin':preview.url.rstrip('/'),'Content-Type':'application/json'}
+                for value, expected in ((order,200), (order[::-1],200), (order + order,400), (['village:nether:0:0'],400), (['player:'+first],400)):
+                    conn.request('POST',target,json.dumps({'key':key,'order':value}),headers)
+                    response=conn.getresponse();self.assertEqual(response.status,expected);response.read()
+                conn.request('GET',target)
+                response=conn.getresponse();self.assertEqual(response.status,200)
+                persisted=json.loads(response.read())
+                self.assertEqual(persisted[key]['order'], order[::-1])
+                self.assertEqual(persisted[order[0]], {'name':'Everwake','color':'#123abc'})
                 conn.close()
-            self.assertEqual(json.loads((folder/'MapAnnotations.json').read_text())['player:'+first]['number'],1)
+            persisted=json.loads((folder/'MapAnnotations.json').read_text())
+            self.assertEqual(persisted['player:'+first]['number'],1)
+            self.assertEqual(persisted[key]['order'], order[::-1])
 
     def test_public_403_retry_reuses_package_and_preserves_catalog_gate(self):
         import io

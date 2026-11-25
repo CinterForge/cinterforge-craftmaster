@@ -97,6 +97,8 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     let worldOrigin = null, places = [], people = [], annotations = {}, metadataBusy = false, metadataKey = '', mapRoot = '';
     const profiles = new Map();
     let activePlaceEditor = null, annotationRevision = 0;
+    let placeDrag = null, orderSaving = false, annotationWrites = 0;
+    let annotationQueue = Promise.resolve();
     const sidebar = document.createElement('aside'), body = document.createElement('div'), coords = document.createElement('span');
     body.style.cssText = 'display:flex;flex:1;min-height:0;min-width:0';
     sidebar.style.cssText = 'width:280px;max-width:38%;flex-shrink:0;overflow:auto;background:linear-gradient(115deg,#e9d7ac,#f4e7c6 48%,#e6d1a0);padding:12px;box-sizing:border-box;border-right:1px solid #b69b6a';
@@ -127,6 +129,10 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         return { list, title, label };
     }
     const peopleSection = section('People'), placesSection = section('Places');
+    const orderStatus = document.createElement('div');
+    orderStatus.setAttribute('role', 'status');
+    orderStatus.style.cssText = 'font-size:12px;color:#614a30';
+    placesSection.title.after(orderStatus);
     // Project world coordinates onto the generic renderer’s image-space viewport.
     function point(x, z) {
         const { px, py, scale } = map.viewport();
@@ -203,6 +209,25 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     });
     function placeKey(v) {
         return `village:${dimName}:${v.bellX}:${v.bellZ}`;
+    }
+    function placeOrderKey() {
+        return `place-order:${dimName}`;
+    }
+    function savedPlaceOrder() {
+        const order = annotations[placeOrderKey()]?.order;
+        return Array.isArray(order) ? order : [];
+    }
+    function orderedPlaces() {
+        const ranks = new Map(savedPlaceOrder().map((key, index) => [key, index]));
+        // Retain the original POI index for marker colors; list order is independent.
+        const seen = new Set();
+        return places.map((v, i) => ({ v, i })).filter(({ v }) => {
+            const key = placeKey(v);
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+        }).sort((a, b) =>
+            (ranks.get(placeKey(a.v)) ?? Infinity) - (ranks.get(placeKey(b.v)) ?? Infinity) || a.i - b.i);
     }
     // Editable resource is copied beside both live and completed atlas pages.
     let townNames = null;
@@ -349,7 +374,16 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         ctx.restore();
     }
     // Persist only user-owned overrides; generated POIs remain read-only.
-    async function saveAnnotation(key, change) {
+    function saveAnnotation(key, change) {
+        annotationWrites++;
+        const job = annotationQueue.then(() => writeAnnotation(key, change)).finally(() => {
+            annotationWrites--;
+            annotationRevision++;
+        });
+        annotationQueue = job.catch(() => {});
+        return job;
+    }
+    async function writeAnnotation(key, change) {
         if (!mapRoot) {
             msg('Map annotation service is not ready');
             return false;
@@ -407,6 +441,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     // Use an ordinary inline form, not window.prompt(): embedded WebViews may
     // suppress native JavaScript dialogs. A failed write keeps the draft open.
     function editPlaceName(v, placeRow) {
+        if (orderSaving || placeDrag) return;
         if (activePlaceEditor) {
             activePlaceEditor.input.focus();
             return;
@@ -463,24 +498,120 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         input.focus();
         input.select();
     }
+    function visiblePlaceRows() {
+        return [...placesSection.list.querySelectorAll('.place-row')];
+    }
+    async function persistPlaceMove(key, destination, restoreFocus = false) {
+        if (orderSaving || activePlaceEditor) return;
+        const visible = visiblePlaceRows().map(r => r.dataset.placeKey);
+        const order = visible.filter(k => k !== key);
+        order.splice(destination, 0, key);
+        if (order.join('\n') === visible.join('\n')) {
+            refreshLists();
+            return;
+        }
+        // Keep temporarily absent villages in their old slots, rather than
+        // silently moving them to the bottom if a partial scan omits them.
+        const present = new Set(visible);
+        let cursor = 0;
+        const complete = savedPlaceOrder().map(k => present.has(k) ? order[cursor++] : k);
+        complete.push(...order.slice(cursor));
+        orderSaving = true;
+        orderStatus.textContent = 'Saving order…';
+        const ok = await saveAnnotation(placeOrderKey(), { order: complete });
+        orderSaving = false;
+        orderStatus.textContent = ok ? '' : 'Could not save place order. Try again.';
+        metadataKey = '';
+        refreshLists();
+        if (restoreFocus) visiblePlaceRows().find(r => r.dataset.placeKey === key)?.querySelector('.place-drag-handle')?.focus();
+    }
+    function placeDragHandle(v, r) {
+        const key = placeKey(v), handle = document.createElement('button');
+        handle.type = 'button';
+        handle.className = 'place-drag-handle';
+        handle.textContent = '⠿';
+        handle.title = 'Drag to reorder; use Up/Down arrow keys when focused';
+        handle.setAttribute('aria-label', `Reorder ${townName(v)}`);
+        handle.style.cssText = 'cursor:grab;touch-action:none;user-select:none;padding:2px 4px;flex-shrink:0';
+        let marked = null;
+        function clearMarker() {
+            if (marked) marked.style.boxShadow = '';
+            marked = null;
+        }
+        function updateTarget(y) {
+            const rows = visiblePlaceRows().filter(row => row !== r);
+            const bounds = sidebar.getBoundingClientRect();
+            if (y < bounds.top + 24) sidebar.scrollTop -= 20;
+            else if (y > bounds.bottom - 24) sidebar.scrollTop += 20;
+            let index = rows.findIndex(row => {
+                const rect = row.getBoundingClientRect();
+                return y < (rect.top + rect.bottom) / 2;
+            });
+            if (index < 0) index = rows.length;
+            clearMarker();
+            marked = rows[index] || rows[rows.length - 1];
+            if (marked) marked.style.boxShadow = index === rows.length ? '0 3px 0 #76522c' : '0 -3px 0 #76522c';
+            placeDrag.destination = index;
+        }
+        handle.addEventListener('pointerdown', event => {
+            if (event.button !== 0 || placeDrag || orderSaving || activePlaceEditor || visiblePlaceRows().length < 2) return;
+            event.preventDefault();
+            handle.focus({ preventScroll: true });
+            handle.setPointerCapture(event.pointerId);
+            placeDrag = { pointerId: event.pointerId, destination: visiblePlaceRows().indexOf(r), startY: event.clientY, moved: false };
+            r.style.opacity = '.55';
+            handle.style.cursor = 'grabbing';
+        });
+        handle.addEventListener('pointermove', event => {
+            if (placeDrag?.pointerId !== event.pointerId || !handle.hasPointerCapture(event.pointerId)) return;
+            if (Math.abs(event.clientY - placeDrag.startY) > 4) placeDrag.moved = true;
+            if (placeDrag.moved) updateTarget(event.clientY);
+        });
+        function finish(event, commit) {
+            if (placeDrag?.pointerId !== event.pointerId) return;
+            const { destination, moved } = placeDrag;
+            placeDrag = null;
+            clearMarker();
+            r.style.opacity = '';
+            handle.style.cursor = 'grab';
+            if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId);
+            if (commit && moved) void persistPlaceMove(key, destination);
+            else refreshLists();
+        }
+        handle.addEventListener('pointerup', event => finish(event, true));
+        handle.addEventListener('pointercancel', event => finish(event, false));
+        handle.addEventListener('lostpointercapture', event => finish(event, false));
+        handle.addEventListener('keydown', event => {
+            if (!['ArrowUp', 'ArrowDown'].includes(event.key) || activePlaceEditor || placeDrag || orderSaving) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const rows = visiblePlaceRows(), index = rows.indexOf(r);
+            const next = index + (event.key === 'ArrowUp' ? -1 : 1);
+            if (next >= 0 && next < rows.length) void persistPlaceMove(key, next, true);
+        });
+        return handle;
+    }
     function refreshLists() {
         const key = JSON.stringify([places, people, annotations]);
         if (key === metadataKey)
             return;
         // Metadata polling must never replace an open editor or discard a draft.
-        if (activePlaceEditor || (sidebar.contains(document.activeElement) && document.activeElement.tagName === 'INPUT'))
+        if (activePlaceEditor || placeDrag || orderSaving || (sidebar.contains(document.activeElement) && document.activeElement.tagName === 'INPUT'))
             return;
         metadataKey = key;
+        const scrollTop = sidebar.scrollTop;
         placesSection.list.replaceChildren();
         peopleSection.list.replaceChildren();
-        placesSection.title.textContent = `Places (${places.length})`;
+        const ordered = orderedPlaces();
+        placesSection.title.textContent = `Places (${ordered.length})`;
         peopleSection.title.textContent = `People (${people.length})`;
-        places.forEach((v, i) => {
+        ordered.forEach(({ v, i }) => {
             const k = placeKey(v), r = row(placesSection.list), name = townName(v);
             r.classList.add('place-row');
+            r.dataset.placeKey = k;
             const label = labelButton(`${name} (${v.villagerCount})`, () => frame(v.minX, v.minZ, v.maxX + 1, v.maxZ + 1));
             label.title = `${name} (${v.villagerCount}) · ${annotations[k]?.name ? 'Custom name' : v.nameSource}`;
-            r.append(inputColor(k, i), label);
+            r.append(placeDragHandle(v, r), inputColor(k, i), label);
             const edit = document.createElement('button');
             edit.type = 'button';
             edit.textContent = 'Edit';
@@ -517,6 +648,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             e.textContent = 'No player records available';
             peopleSection.list.append(e);
         }
+        sidebar.scrollTop = scrollTop;
     }
     // Fetch the current dimension’s POIs, players and persisted annotation overrides.
     async function refreshMetadata() {
@@ -574,7 +706,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             }
             // A poll that began before a successful write must not overwrite it.
             // A transient failed GET must not erase saved edits either.
-            if (revision === annotationRevision && edits && typeof edits === 'object')
+            if (!annotationWrites && revision === annotationRevision && edits && typeof edits === 'object')
                 annotations = edits;
             refreshLists();
             draw();

@@ -69,6 +69,7 @@ class RangeHandler(SimpleHTTPRequestHandler):
 
 
 _annotation_lock = threading.RLock()
+MAP_ANNOTATION_MAX_REQUEST = 256 * 1024
 
 
 def map_annotations(folder: Path, edit=None):
@@ -85,26 +86,38 @@ def map_annotations(folder: Path, edit=None):
             if not isinstance(data, dict):
                 raise ValueError('Invalid map annotations')
         if edit is not None:
-            if not isinstance(edit, dict) or set(edit) - {'key', 'name', 'color', 'number'}:
+            if not isinstance(edit, dict) or set(edit) - {'key', 'name', 'color', 'number', 'order'}:
                 raise ValueError('Invalid map annotation')
             key = edit.get('key')
-            if not isinstance(key, str) or not re.fullmatch(r'(?:village:[a-z]+:-?\d+:-?\d+|player:[0-9a-f-]{32,36})', key):
-                raise ValueError('Invalid POI key')
-            item = dict(data.get(key, {}))
-            if 'name' in edit:
-                if not isinstance(edit['name'], str) or len(edit['name']) > 120 or key.startswith('player:'):
-                    raise ValueError('Invalid village name')
-                item['name'] = edit['name']
-            if 'color' in edit:
-                if not isinstance(edit['color'], str) or not re.fullmatch(r'#[0-9a-fA-F]{6}', edit['color']):
-                    raise ValueError('Invalid POI color')
-                item['color'] = edit['color']
-            if 'number' in edit:
-                if (not key.startswith('player:') or type(edit['number']) is not int or not 1 <= edit['number'] <= 1000000 or
-                        any(k != key and isinstance(v,dict) and v.get('number') == edit['number'] for k,v in data.items())):
-                    raise ValueError('Invalid or duplicate player number')
-                item['number'] = edit['number']
-            data[key] = item
+            order_key = re.fullmatch(r'place-order:(overworld|nether|end)', key) if isinstance(key, str) else None
+            if order_key:
+                order = edit.get('order')
+                pattern = re.compile(r'village:' + order_key.group(1) + r':-?\d{1,10}:-?\d{1,10}')
+                if (set(edit) != {'key', 'order'} or not isinstance(order, list) or len(order) > 4096 or
+                        any(not isinstance(k, str) or not pattern.fullmatch(k) for k in order) or
+                        len(set(order)) != len(order)):
+                    raise ValueError('Invalid place order')
+                data[key] = {'order': order}
+            else:
+                if 'order' in edit:
+                    raise ValueError('Invalid place order key')
+                if not isinstance(key, str) or not re.fullmatch(r'(?:village:[a-z]+:-?\d+:-?\d+|player:[0-9a-f-]{32,36})', key):
+                    raise ValueError('Invalid POI key')
+                item = dict(data.get(key, {}))
+                if 'name' in edit:
+                    if not isinstance(edit['name'], str) or len(edit['name']) > 120 or key.startswith('player:'):
+                        raise ValueError('Invalid village name')
+                    item['name'] = edit['name']
+                if 'color' in edit:
+                    if not isinstance(edit['color'], str) or not re.fullmatch(r'#[0-9a-fA-F]{6}', edit['color']):
+                        raise ValueError('Invalid POI color')
+                    item['color'] = edit['color']
+                if 'number' in edit:
+                    if (not key.startswith('player:') or type(edit['number']) is not int or not 1 <= edit['number'] <= 1000000 or
+                            any(k != key and isinstance(v,dict) and v.get('number') == edit['number'] for k,v in data.items())):
+                        raise ValueError('Invalid or duplicate player number')
+                    item['number'] = edit['number']
+                data[key] = item
             raw = json.dumps(data, ensure_ascii=False, sort_keys=True).encode('utf-8')
             if len(raw) > 1024 * 1024:
                 raise ValueError('Map annotations exceed size limit')
@@ -300,7 +313,7 @@ class TestPreview:
                     self.send_error(403); return
                 try:
                     n = int(self.headers.get('Content-Length', '0'))
-                    if not 1 <= n <= 4096: raise ValueError('Invalid annotation length')
+                    if not 1 <= n <= MAP_ANNOTATION_MAX_REQUEST: raise ValueError('Invalid annotation length')
                     data = map_annotations(owner.maps, json.loads(self.rfile.read(n)))
                     body = json.dumps(data).encode('utf-8')
                     self.send_response(200); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
