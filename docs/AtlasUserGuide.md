@@ -1,4 +1,4 @@
-# CraftMaster Atlas — Your Minecraft World, Rediscovered
+# CinterForge CraftMaster — Your Minecraft World, Rediscovered
 
 Every Minecraft world has a story. The first village you found, the castle you spent a month building, the chest full of diamonds you could swear was *right here somewhere*. CraftMaster Atlas brings those stories together in one interactive, searchable map.
 
