@@ -4,6 +4,11 @@
       "name": "Candlewood",
       "folder": "Candlewood (Candlewood)",
       "channels": ["internal", "beta", "release"]
+    },
+    {
+      "name": "CinterForge TestGrounds",
+      "folder": "CinterForge TestGrounds",
+      "channels": ["beta"]
     }
   ]
 }

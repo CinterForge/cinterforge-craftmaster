@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -59,6 +60,57 @@ def json_write(path: Path, value):
         os.replace(pending, path)
     finally:
         pending.unlink(missing_ok=True)
+
+
+JAVA_EULA_URL = 'https://www.minecraft.net/en-us/eula'
+JAVA_PRIVACY_URL = 'https://www.minecraft.net/en-us/privacy'
+JAVA_DOWNLOAD_URL = 'https://www.minecraft.net/en-us/download/server'
+JAVA_ACCEPTANCE_SCHEMA = 'cinterforge.java.acceptance.v1'
+
+
+def java_eula_accepted(server_root: Path) -> bool:
+    """Installation-scoped consent, matching the Bedrock developer receipt pattern."""
+    root = Path(server_root)
+    receipt = root / 'eula-acceptance.json'
+    if receipt.is_symlink() or root.is_symlink() or any(p.is_symlink() for p in root.parents):
+        raise RuntimeError('Linked Java EULA receipt path')
+    try:
+        doc = json_read(receipt)
+        return (isinstance(doc, dict) and doc.get('schema') == JAVA_ACCEPTANCE_SCHEMA
+                and doc.get('accepted') is True and doc.get('eula') == JAVA_EULA_URL
+                and doc.get('privacy') == JAVA_PRIVACY_URL
+                and doc.get('application') == 'CinterForgeCraftMaster')
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def require_java_eula(server_root: Path, *, input_fn=None, interactive=None) -> None:
+    """Ask once in an interactive terminal; never manufacture acceptance in Test."""
+    root = Path(server_root).absolute()
+    if java_eula_accepted(root):
+        return
+    print('\n[CRAFTMASTER] Minecraft Java Dedicated Server license', flush=True)
+    print(f'Official EULA:            {JAVA_EULA_URL}', flush=True)
+    print(f'Official Privacy Policy:  {JAVA_PRIVACY_URL}', flush=True)
+    print(f'Official server download: {JAVA_DOWNLOAD_URL}', flush=True)
+    print('Review these terms before accepting. No server download or launch has started.', flush=True)
+    if interactive is None:
+        interactive = sys.stdin.isatty()
+    if not interactive:
+        raise RuntimeError('Java EULA acceptance is required. Run ./Cinter setup mac in an interactive terminal.')
+    try:
+        answer = (input_fn if input_fn is not None else input)(
+            "Type 'accept' to agree to the Minecraft Java EULA and Privacy Policy (anything else declines): ")
+    except (EOFError, KeyboardInterrupt) as exc:
+        raise RuntimeError('Java EULA not accepted; installation cancelled') from exc
+    if answer.strip().lower() != 'accept':
+        raise RuntimeError('Java EULA not accepted; no server download or launch is permitted')
+    json_write(root / 'eula-acceptance.json', {
+        'schema': JAVA_ACCEPTANCE_SCHEMA, 'accepted': True, 'eula': JAVA_EULA_URL,
+        'privacy': JAVA_PRIVACY_URL, 'timestamp_utc': time.time(),
+        'application': 'CinterForgeCraftMaster',
+    })
+    print('[CRAFTMASTER] Java EULA acceptance recorded under the managed server root.', flush=True)
 
 
 def _outside_builds(path: Path) -> Path:
@@ -225,19 +277,96 @@ def _download(url: str, path: Path, log, *, sha1=None, validator=None, force=Fal
             pending.unlink(missing_ok=True)
 
 
-def java_command() -> str:
+# Official Eclipse Temurin release archive SHA-256 values (macOS only).
+# https://github.com/adoptium/temurin25-binaries/releases/tag/jdk-25.0.5.1%2B2
+MAC_JDK_VERSION = '25.0.5.1+2'
+MAC_JDK_PINS = {
+    'arm64': ('aarch64', '248353ea41be39d5d2c1c67c7ce0ae4d1668966aacd0c5308464bc1be42f677b'),
+    'x86_64': ('x64', 'b4b96fb7b9babd1b4faab1238e1835d0d7dd77b0690d220643c749a9ac00db36'),
+}
+
+
+def java_command(explicit=None) -> str:
     java_home = os.environ.get('JAVA_HOME')
-    if java_home:
-        java = str(Path(java_home) / 'bin' / ('java.exe' if os.name == 'nt' else 'java'))
-    else:
-        java = shutil.which('java') or ''
+    java = explicit or os.environ.get('CINTER_CRAFTMASTER_JAVA')
     if not java:
-        raise RuntimeError('Java 25 JDK required for missing Minecraft datagen cache; set JAVA_HOME')
-    output = subprocess.check_output([java, '-version'], stderr=subprocess.STDOUT, text=True, timeout=20)
+        java = (str(Path(java_home) / 'bin' / ('java.exe' if os.name == 'nt' else 'java'))
+                if java_home else shutil.which('java') or '')
+    if not java:
+        raise RuntimeError('Java 25 JDK required; run ./Cinter setup mac or select JAVA_HOME')
+    output = subprocess.check_output([str(java), '-version'], stderr=subprocess.STDOUT, text=True, timeout=20)
     match = re.search(r'version\s+"(\d+)', output)
     if not match or int(match.group(1)) < 25:
-        raise RuntimeError('Minecraft Java 26.2 datagen requires Java 25+; set JAVA_HOME to that JDK')
-    return java
+        raise RuntimeError('Minecraft Java 26.2 requires Java 25+')
+    return str(java)
+
+
+def mac_jdk_paths(builds: Path):
+    if platform.system() != 'Darwin' or platform.machine() not in MAC_JDK_PINS:
+        raise RuntimeError('Standalone Java server provisioning requires a native macOS host')
+    architecture, pin = MAC_JDK_PINS[platform.machine()]
+    filename = f'OpenJDK25U-jdk_{architecture}_mac_hotspot_25.0.5.1_2.tar.gz'
+    root = builds / 'Toolchains/Java/mac' / architecture / MAC_JDK_VERSION
+    return root, filename, pin
+
+
+def verify_mac_jdk(builds: Path) -> dict:
+    root, filename, pin = mac_jdk_paths(builds)
+    receipt = json_read(root / 'Runtime.json')
+    archive = root / filename
+    if archive.is_symlink() or digest(archive) != pin:
+        raise RuntimeError('Pinned macOS JDK archive checksum mismatch; rerun Setup')
+    java = (root / 'Runtime' / receipt['java']).resolve(strict=True)
+    if not java.is_relative_to((root / 'Runtime').resolve()) or digest(java) != receipt['java_sha256']:
+        raise RuntimeError('Managed macOS JDK executable changed; rerun Setup')
+    version = subprocess.check_output([str(java), '-version'], stderr=subprocess.STDOUT, text=True, timeout=20)
+    if f'"{MAC_JDK_VERSION.split("+")[0]}"' not in version or MAC_JDK_VERSION not in version:
+        raise RuntimeError('Unexpected managed macOS Java version: ' + version.strip())
+    return {'java': str(java), 'java_sha256': digest(java), 'archive_sha256': pin,
+            'version': MAC_JDK_VERSION}
+
+
+def setup_mac_jdk(builds: Path, log, *, offline=False) -> dict:
+    root, filename, pin = mac_jdk_paths(builds)
+    try:
+        return verify_mac_jdk(builds)
+    except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError):
+        if offline:
+            raise
+    def validate(path):
+        if digest(path) != pin:
+            raise RuntimeError('Temurin archive checksum mismatch')
+    url = ('https://github.com/adoptium/temurin25-binaries/releases/download/'
+           'jdk-25.0.5.1%2B2/' + filename)
+    _download(url, root / filename, log, validator=validate)
+    with tempfile.TemporaryDirectory(prefix='Java-', dir=root) as temp:
+        pending = Path(temp) / 'Runtime'
+        pending.mkdir()
+        # The archive has already passed its pinned SHA-256 check. Use macOS's
+        # built-in bsdtar (default path/link protections, no -P) rather than a
+        # tarfile filter unavailable in early Python 3.11 patch releases.
+        # Extract in a fresh private directory; never preserve archive ownership
+        # or special permissions. Publish the runtime only after validation.
+        log('Extracting verified macOS JDK archive')
+        try:
+            subprocess.run(['/usr/bin/tar', '-xzf', str(root / filename),
+                            '-C', str(pending), '--no-same-owner',
+                            '--no-same-permissions'], check=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError('Verified macOS JDK archive extraction failed') from exc
+        candidates = list(pending.glob('*/Contents/Home/bin/java'))
+        if len(candidates) != 1:
+            raise RuntimeError('Unexpected Temurin macOS archive layout')
+        java = candidates[0]
+        java_command(java)
+        relative = java.relative_to(pending).as_posix()
+        receipt = {'java': relative, 'java_sha256': digest(java)}
+        destination = root / 'Runtime'
+        if destination.exists():
+            shutil.rmtree(destination)
+        os.replace(pending, destination)
+        json_write(root / 'Runtime.json', receipt)
+    return verify_mac_jdk(builds)
 
 
 def setup_java(builds: Path, log, run, *, offline=False) -> dict:
@@ -507,7 +636,8 @@ def build_draft_mappings(builds: Path, repo: Path, log, run):
 def authored_runtime_sources(authored: Path, names):
     """One canonical publication implementation, copied into the runtime data closure."""
     return {**{name: authored / name for name in names},
-            'world_artifacts.py': authored.parent / 'lifecycle/world_artifacts.py'}
+            'world_artifacts.py': authored.parent / 'lifecycle/world_artifacts.py',
+            'minecraft_data.py': authored.parent / 'lifecycle/minecraft_data.py'}
 
 
 def stage_build_resources(builds: Path, authored: Path, destination: Path, names):

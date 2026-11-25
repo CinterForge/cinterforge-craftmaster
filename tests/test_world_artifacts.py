@@ -766,6 +766,7 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
             saves=Path(temp)/'saves'; source=saves/'Approved'; source.mkdir(parents=True)
             (source/'level.dat').write_bytes(b'publication fixture')
             (source/'region').mkdir();(source/'region/r.0.0.mca').write_bytes(b'fixture')
+            make_web_map(source, 'Approved')
             inventory={'approved':{'name':'Approved','folder':'Approved','channels':['beta']}}
             remote={}; uploads=[]; deny=True
             def put(_cfg,key,path):
@@ -776,7 +777,7 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
                 return {k[len(prefix)+1:]:{'size':len(v)} for k,v in remote.items() if k.startswith(prefix+'/')}
             def public(req,timeout):
                 url=req if isinstance(req,str) else req.full_url
-                if deny: raise HTTPError(url,403,'Forbidden',{},None)
+                if deny and url.endswith('.zip'): raise HTTPError(url,403,'Forbidden',{},None)
                 return io.BytesIO(remote[unquote(url.split('ucreg.io/',1)[1])])
             with (patch.object(driver,'java_saves_root',return_value=saves),
                   patch.object(driver,'published_world_inventory',return_value=inventory),
@@ -790,8 +791,16 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
                   patch('urllib.request.urlopen',side_effect=public)):
                 with self.assertRaisesRegex(RuntimeError,'HTTP 403'):
                     driver.publish_world('Approved','beta')
-                self.assertEqual(len(uploads),1);self.assertTrue(uploads[0].endswith('.zip'))
+                self.assertTrue(uploads[-1].endswith('.zip'))
+                first_uploads = uploads[:]
+                self.assertTrue(all('/Output/' in k for k in first_uploads[:-1]))
+                self.assertTrue(any(k.endswith('/Output/Approved.htm') for k in remote))
+                self.assertEqual(len([k for k in remote if '/Output/' in k and k.endswith('.pff')]), 3)
+                self.assertFalse(any('/Output/' in k and 'TileGroup' in k for k in remote))
                 self.assertFalse(any(k.endswith('catalog.json') for k in remote))
                 deny=False
                 driver.publish_world('Approved','beta')
-                self.assertEqual(len(uploads),2);self.assertTrue(uploads[1].endswith('catalog.json'))
+                self.assertEqual(len(uploads),len(first_uploads)+2)
+                self.assertTrue(uploads[-2].endswith('/Output/AtlasManifest.json'))
+                self.assertTrue(uploads[-1].endswith('/catalog.json'))
+                self.assertEqual(len([k for k in uploads if k.endswith('.zip')]),1)

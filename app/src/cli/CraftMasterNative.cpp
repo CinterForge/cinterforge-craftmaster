@@ -387,6 +387,25 @@ void ResetPlayerSpawn(nbt_node* player,const nbt_node* worldData) {
     for(const char* key:{"SpawnX","SpawnY","SpawnZ","SpawnAngle","SpawnDimension","SpawnForced","respawn"}) RemoveChild(player,key);
 }
 }
+// Read-only smoke gate using the existing Java NBT reader. The real server
+// must have saved the title and initial spawn, not merely accepted stdin.
+int CraftMasterVerifyJavaSpawn(const std::string& levelPath,const std::string& name,int y) {
+    try {
+        NBTTree tree(nbt_parse_path(levelPath.c_str()),nbt_free);
+        const auto* data=tree?Child(tree.get(),"Data"):nullptr;
+        if(!data)throw std::runtime_error("Unreadable generated Java level.dat");
+        const auto* title=Child(data,"LevelName");
+        if(!title||title->type!=TAG_STRING||std::string(title->payload.tag_string)!=name)
+            throw std::runtime_error("Generated Java world title does not match save name");
+        double xyz[3];ReadInitialSpawn(data,xyz);
+        if(xyz[0]!=0||xyz[1]!=y||xyz[2]!=0)throw std::runtime_error("Generated Java world spawn does not match clearing center");
+        const auto* mode=Child(data,"GameType");
+        if(!mode||mode->type!=TAG_INT||mode->payload.tag_int!=0)
+            throw std::runtime_error("Generated Java world is not Survival");
+        std::cout<<"Verified persisted Java title, Survival and spawn (0,"<<y<<",0)\n";
+        return 0;
+    } catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+}
 int CraftMasterStagePlayerEdit(const std::string& levelPath,const std::string& inputPath,const std::string& outputPath,const std::string& uuid,const std::string& action) {
     try {
         if(UUID(uuid)!=uuid||(action!="delete"&&action!="reset-spawn"))throw std::runtime_error("Invalid player operation");

@@ -9,6 +9,7 @@
 #include <io.h>
 #else
 #include <unistd.h>
+#include <cerrno>
 #endif
 #include <iostream>
 #include <map>
@@ -21,6 +22,7 @@
 namespace fs = std::filesystem;
 int CraftMasterConvertNative(const std::string& javaPath);
 int CraftMasterStagePlayerEdit(const std::string&,const std::string&,const std::string&,const std::string&,const std::string&);
+int CraftMasterVerifyJavaSpawn(const std::string&,const std::string&,int);
 int CraftMasterRefreshMapPlayers(const std::string&,const std::string&);
 #ifdef _WIN32
 static void setEnv(const char* k, const std::string& v) { _putenv_s(k, v.c_str()); }
@@ -207,18 +209,56 @@ static void writeAtomic(const fs::path& output, const std::string& json) {
     if (ec) throw std::runtime_error("cannot commit " + output.string() + ": " + ec.message());
 }
 
+// The staged server controller owns Mojang process supervision. Pass argv
+// directly (not via a shell), exactly like a native command invocation.
+static int runJavaServer(int argc, char** argv) {
+#ifdef __APPLE__
+    fs::path data;
+    for (int i=2; i+1<argc; ++i) {
+        if (std::string(argv[i]) == "--data-dir") data=argv[i+1];
+    }
+    if (data.empty() || !fs::is_regular_file(data / "java_server.py")) {
+        std::cerr << "generate/serve require --data-dir containing the staged java_server.py\n";
+        return 2;
+    }
+    const char* configured=std::getenv("CINTER_CRAFTMASTER_PYTHON");
+    std::string python=configured && *configured ? configured : "python3";
+    std::vector<std::string> values{python,"-B",fs::absolute(data / "java_server.py").string()};
+    for (int i=1; i<argc; ++i) values.emplace_back(argv[i]);
+    values.emplace_back("--native-cli"); values.emplace_back(argv[0]);
+    std::vector<char*> args; for(auto& value:values) args.push_back(value.data()); args.push_back(nullptr);
+    // Replace this foreground process, so the existing lifecycle cancellation
+    // is delivered directly to the Python supervisor rather than orphaning it.
+    execvp(python.c_str(),args.data());
+    std::cerr<<"Cannot start Java server controller: "<<errno<<'\n';
+    return 1;
+#else
+    (void)argc; (void)argv;
+    std::cerr << "Java server runtime is currently supported on macOS only\n";
+    return 2;
+#endif
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cerr << "Usage: CinterForgeCraftMaster --version | capabilities --json | worlds|players --json [--root PATH] [--output FILE] | self-test --data-dir PATH | convert ...\n";
+        std::cerr << "Usage: CinterForgeCraftMaster --version | capabilities --json | worlds|players --json [--root PATH] [--output FILE] | self-test --data-dir PATH | convert ... | generate|serve --world PATH --data-dir PATH ...\n";
         return 2;
     }
     const std::string command = argv[1];
+    if (command == "generate" || command == "serve") return runJavaServer(argc, argv);
     if (command == "--version" || command == "version") {
         std::cout << "CinterForgeCraftMaster 0.2.0\n";
         return 0;
     }
     // Private provider commands: transform only a new staging file; the caller
     // holds the save lock and owns the transaction.
+    if (command == "verify-java-spawn" && argc == 5) {
+        try {
+            size_t end=0; const int y=std::stoi(argv[4],&end);
+            if (end!=std::string(argv[4]).size() || y < -60 || y > 317) return 2;
+            return CraftMasterVerifyJavaSpawn(argv[2],argv[3],y);
+        } catch (const std::exception&) { return 2; }
+    }
     if (command == "stage-player-edit" && argc == 7)
         return CraftMasterStagePlayerEdit(argv[2],argv[3],argv[4],argv[5],argv[6]);
     if (command == "refresh-map-players" && argc == 4)

@@ -34,9 +34,12 @@ TARGETS = ('mac', 'linux', 'win')
 VERSION = '0.2.0'
 SCHEMA = 'cinterforge.craftmaster.distribution.v1'
 DATA = ('Resources.json', 'Contours.json', 'MCTemplate.mcworld',
-        'world-template.htm', 'zoomify-viewer.min.js', 'CinterForgeAtlas.js', 'TownNames.json', 'preview.py')
+        'world-template.htm', 'zoomify-viewer.min.js', 'CinterForgeAtlas.js', 'TownNames.json', 'preview.py',
+        'java_server.py', 'JavaGenerate.mcfunction')
 # Acceptance world is deliberately fixed: never substitute the newest save.
 ACCEPTANCE_WORLD = 'Candlewood (Candlewood)'
+JAVA_SMOKE_NAME = 'CinterForge TestGrounds'
+JAVA_SMOKE_SIZE = 1024
 PREFIX = 'CinterForgeCraftMaster/Distribution'
 CHANNELS = {'internal': ('cdn-assets-dev', PREFIX),
             'beta': ('cinterforge', PREFIX + '/beta'),
@@ -115,6 +118,8 @@ def asset_check(root: Path) -> None:
     preview = root / 'preview.py'
     # Validate with the actual lifecycle interpreter, including Python 3.11.
     compile(preview.read_bytes(), str(preview), 'exec')
+    java_server = root / 'java_server.py'
+    compile(java_server.read_bytes(), str(java_server), 'exec')
     for name in DATA[:2]:
         payload = json.loads((root / name).read_text(encoding='utf-8'))
         if not isinstance(payload, (dict, list)):
@@ -278,8 +283,21 @@ def run_command(command: list[str], *, stage: str | None = None, cwd: Path | Non
 
 def setup(target: str) -> None:
     asset_check(REPO / 'data')
-    reference_data = minecraft_data.setup_data(BUILDS, say, run_command,
-        offline=os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1')
+    offline = os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1'
+    if target == 'mac' and native_target() == 'mac':
+        minecraft_data.require_java_eula(ROOT / 'Server' / 'Java')
+    mac_jdk = minecraft_data.setup_mac_jdk(BUILDS, say, offline=offline) if target == 'mac' and native_target() == 'mac' else None
+    previous_java = os.environ.get('CINTER_CRAFTMASTER_JAVA')
+    if mac_jdk:
+        say('Setup PASS mac Java ' + mac_jdk['version'] + ': ' + mac_jdk['java'])
+        os.environ['CINTER_CRAFTMASTER_JAVA'] = mac_jdk['java']
+    try:
+        reference_data = minecraft_data.setup_data(BUILDS, say, run_command, offline=offline)
+    finally:
+        if previous_java is None:
+            os.environ.pop('CINTER_CRAFTMASTER_JAVA', None)
+        else:
+            os.environ['CINTER_CRAFTMASTER_JAVA'] = previous_java
     leveldb = leveldb_source()
     cmake = shutil.which('cmake')
     if not cmake:
@@ -320,7 +338,7 @@ def setup(target: str) -> None:
              'compiler': compiler, 'cross_toolchain': str(tc) if tc else None,
              'leveldb_source': str(leveldb), 'libarchive': libarchive,
              'assets': {name: sha(path) for name, path in minecraft_data.authored_runtime_sources(REPO / 'data', DATA).items()},
-             'reference_data': reference_data}
+             'reference_data': reference_data, 'mac_java_runtime': mac_jdk}
     write_json(ROOT / 'Setup' / (target + '.json'), stamp)
     say('Setup PASS ' + target + ' (native compiler, resource data, and real LevelDB source verified)')
 
@@ -362,6 +380,8 @@ def validate_setup(target: str) -> dict:
     if doc.get('leveldb_source') != str(leveldb_source()):
         raise RuntimeError('LevelDB source changed since Setup: rerun Setup')
     if target == 'mac' and native_target() == 'mac':
+        if doc.get('mac_java_runtime') != minecraft_data.verify_mac_jdk(BUILDS):
+            raise RuntimeError('Managed Java runtime changed since Setup; rerun ./Cinter setup mac')
         libarchive = doc.get('libarchive')
         if (not isinstance(libarchive, dict) or
             not Path(libarchive.get('include', '')).joinpath('archive.h').is_file() or
@@ -702,9 +722,89 @@ def validate_staged(target: str) -> tuple[Path, Path]:
     return binary, staging / 'data'
 
 
+def java_smoke_name(name: str) -> bool:
+    """The fixed smoke identity and its non-overwriting numbered saves."""
+    return name == JAVA_SMOKE_NAME or re.fullmatch(
+        re.escape(JAVA_SMOKE_NAME) + r' (?:[2-9]|[1-9][0-9]+)', name) is not None
+
+
+def next_java_smoke_world(binary: Path) -> Path:
+    saves = java_saves_root()
+    saves.mkdir(parents=True, exist_ok=True)
+    occupied = set()
+    for path in saves.iterdir():
+        occupied.add(path.name.casefold())
+        # Native conversion rejects duplicate export basenames, including
+        # parenthesized names. Reuse its naming rule rather than duplicate it.
+        if path.is_dir() and (path / 'level.dat').is_file():
+            try:
+                name = subprocess.check_output([str(binary), 'export-name', '--world-folder', path.name],
+                                               text=True, stderr=subprocess.DEVNULL).strip()
+            except subprocess.CalledProcessError:
+                continue  # An unrelated invalid save name, as in the native renderer.
+            occupied.add(name.casefold())
+    number = 1
+    while True:
+        name = JAVA_SMOKE_NAME if number == 1 else f'{JAVA_SMOKE_NAME} {number}'
+        if name.casefold() not in occupied:
+            return saves / name
+        number += 1
+
+
+def test_java_server(target: str, binary: Path, data: Path) -> dict:
+    """Real, isolated Java generation -> conversion -> server smoke.
+
+    Required standalone Mac acceptance. Never use a player's save.
+    """
+    from lifecycle.world_artifacts import inspect_pff, java_content_hashes
+    if target != 'mac' or native_target() != 'mac':
+        raise RuntimeError('Java smoke requires native macOS')
+    minecraft_data.require_java_eula(ROOT / 'Server' / 'Java', interactive=False)
+    run_id = uuid.uuid4().hex
+    test_root = acceptance_root(target) / 'JavaSmoke' / run_id
+    world = next_java_smoke_world(binary)
+    say('Java smoke save: ' + str(world))
+    server_root = ROOT / 'Server' / 'Java'
+    common = ['--world', str(world), '--data-dir', str(data), '--server-root', str(server_root),
+              '--java', minecraft_data.verify_mac_jdk(BUILDS)['java']]
+    previous = os.environ.get('CINTER_CRAFTMASTER_PYTHON')
+    os.environ['CINTER_CRAFTMASTER_PYTHON'] = sys.executable
+    try:
+        run_command([str(binary), 'generate', *common, '--size', str(JAVA_SMOKE_SIZE), '--seed', '12345'],
+                    stage=f'Java {JAVA_SMOKE_SIZE} x {JAVA_SMOKE_SIZE} Overworld generation')
+        run_command([str(binary), 'serve', *common, '--edition', 'java', '--check', '--verify-generated-spawn'],
+                    stage='Generated Java world hosting')
+        result = convert_selected_world(binary, data, world, ['overworld'], world.name)
+        pff = inspect_pff(Path(result['pff']))
+        output = Path(result['pff']).parent
+        if any((output / (world.name + ' ' + dim + '.pff')).exists() for dim in ('Nether','End')):
+            raise RuntimeError('Java smoke unexpectedly produced non-Overworld maps')
+        if (pff['width'], pff['height']) != (JAVA_SMOKE_SIZE, JAVA_SMOKE_SIZE):
+            raise RuntimeError(f'Generated smoke PFF must be {JAVA_SMOKE_SIZE} x {JAVA_SMOKE_SIZE}: ' + str(pff))
+        receipt = {'status': 'PASS', 'world': str(world), 'map': pff,
+                   'mcworld': result['mcworld'], 'mcworld_sha256': sha(Path(result['mcworld'])),
+                   'pff': result['pff'], 'pff_sha256': sha(Path(result['pff'])), 'viewer': result['viewer'],
+                   'binary_sha256': sha(binary), 'java_version': minecraft_data.JAVA_VERSION,
+                   'java_files': java_content_hashes(world),
+                   'output_files': {p.name: sha(p) for p in output.iterdir() if p.is_file()},
+                   'resources': {p.name: sha(p) for p in data.iterdir() if p.is_file()}}
+        write_json(test_root / 'JavaSmoke.json', receipt)
+        write_json(acceptance_root(target) / 'JavaSmoke.json', receipt)
+        return receipt
+    finally:
+        if previous is None:
+            os.environ.pop('CINTER_CRAFTMASTER_PYTHON', None)
+        else:
+            os.environ['CINTER_CRAFTMASTER_PYTHON'] = previous
+
+
 def test(target: str, world_name: str | None = None) -> None:
     binary, data = validate_staged(target)
     (acceptance_root(target) / 'acceptance.json').unlink(missing_ok=True)
+    if target == 'mac' and native_target() == 'mac':
+        (acceptance_root(target) / 'JavaSmoke.json').unlink(missing_ok=True)
+        (acceptance_root(target) / 'PublishedSmoke.json').unlink(missing_ok=True)
+        minecraft_data.require_java_eula(ROOT / 'Server' / 'Java', interactive=False)
     if target != native_target():
         say('Test SKIPPED ' + target + ' (cross-target integrity only; native conversion not run)')
         return
@@ -733,6 +833,8 @@ def test(target: str, world_name: str | None = None) -> None:
     if incremental.get('status') != 'PASS':
         raise RuntimeError('Incremental Bedrock/Zoomify acceptance failed')
     result['incremental'] = incremental
+    if target == 'mac':
+        result['java_server'] = test_java_server(target, binary, data)
     # Large user worlds are optional, selected explicitly by their owner.
     # All native hosts MUST pass atest and incremental regression first.
     def finish():
@@ -993,6 +1095,38 @@ def published_world_inventory() -> dict[str, dict]:
     return inventory
 
 
+def verified_java_smoke_world() -> tuple[Path, dict]:
+    """Only the exact successful native Mac Test output may be published as smoke."""
+    from lifecycle.world_artifacts import java_content_hashes, require_closed_java_save
+    if native_target() != 'mac':
+        raise RuntimeError('Publish the Java smoke result from its macOS test host')
+    root = acceptance_root('mac')
+    receipt = json.loads((root / 'JavaSmoke.json').read_text(encoding='utf-8'))
+    accepted = json.loads((root / 'acceptance.json').read_text(encoding='utf-8'))
+    binary, data = validate_staged('mac')
+    if (receipt.get('status') != 'PASS' or accepted.get('result', {}).get('java_server') != receipt or
+            receipt.get('binary_sha256') != sha(binary) or
+            receipt.get('resources') != {p.name: sha(p) for p in data.iterdir() if p.is_file()}):
+        raise RuntimeError('Java smoke acceptance is stale; rerun Test mac')
+    source = Path(receipt['world'])
+    if (source.parent != java_saves_root() or not java_smoke_name(source.name) or
+            source.resolve(strict=True) != source):
+        raise RuntimeError('Invalid smoke world path')
+    if (receipt.get('map', {}).get('width'), receipt.get('map', {}).get('height')) != (JAVA_SMOKE_SIZE, JAVA_SMOKE_SIZE):
+        raise RuntimeError('Java smoke dimensions are stale; rerun Test mac')
+    require_closed_java_save(source)
+    if java_content_hashes(source) != receipt['java_files']:
+        raise RuntimeError('Java smoke save changed after Test; rerun Test mac')
+    output = source / 'CinterForge/Worlds' / source.name
+    if receipt.get('output_files') != {p.name: sha(p) for p in output.iterdir() if p.is_file()}:
+        raise RuntimeError('Java smoke deliverables changed after Test')
+    for name, extension in (('mcworld', '.mcworld'), ('pff', '.pff')):
+        artifact = output / (source.name + extension)
+        if Path(receipt[name]) != artifact or artifact.is_symlink() or sha(artifact) != receipt[name+'_sha256']:
+            raise RuntimeError('Java smoke output changed after Test: ' + name)
+    return source, receipt
+
+
 def publish_world(name: str | None, channel: str | None) -> None:
     """Publish one approved Java save exactly as it exists, without conversion."""
     inventory = published_world_inventory()
@@ -1015,14 +1149,24 @@ def publish_world(name: str | None, channel: str | None) -> None:
     if os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS') == '1':
         raise RuntimeError('Cloudflare uploads explicitly disabled')
     saves = java_saves_root()
-    source = saves / entry['folder']
     export_name = entry['name']
+    smoke_receipt = None
+    if export_name == JAVA_SMOKE_NAME:
+        (acceptance_root('mac') / 'PublishedSmoke.json').unlink(missing_ok=True)
+        source, smoke_receipt = verified_java_smoke_world()
+        # Keep the real save/export basename throughout the package and Atlas.
+        # The fixed CLI name selects the latest successful receipt, not a folder.
+        export_name = source.name
+    else:
+        source = saves / entry['folder']
     if (saves.is_symlink() or source.is_symlink() or not source.is_dir() or
             not (source / 'level.dat').is_file()):
         raise RuntimeError('Approved Java save is unavailable: ' + str(source))
     from lifecycle.world_artifacts import java_content_hashes, require_closed_java_save
     require_closed_java_save(source)
     java_before = java_content_hashes(source)
+    if smoke_receipt is not None and java_before != smoke_receipt['java_files']:
+        raise RuntimeError('Java smoke save changed before packaging')
     from lifecycle.world_artifacts import package_java_world, catalog_entries, prepare_web_output, upload_web_output
     from lifecycle import r2_transport as r2
     # Publication scratch is owned by this world, never by Builds. The package
@@ -1038,9 +1182,15 @@ def publish_world(name: str | None, channel: str | None) -> None:
         details = package_java_world(source, export_name, archive)
         output = prepare_web_output(source, export_name, scratch)
         if output is None:
+            if smoke_receipt is not None:
+                raise RuntimeError('Smoke publication requires the completed PFF-backed Atlas')
             say('No completed map to publish; publishing the Java package only.')
         if java_before != java_content_hashes(source):
             raise RuntimeError('Java save changed during publication; quit Minecraft and retry')
+        if smoke_receipt is not None:
+            for suffix, expected in (('.pff', smoke_receipt['pff_sha256']), ('.mcworld', smoke_receipt['mcworld_sha256'])):
+                if sha(output / (export_name + suffix)) != expected:
+                    raise RuntimeError('Static smoke output differs from the tested artifact: ' + suffix)
         for selected in selected_channels:
             bucket, dist_prefix = CHANNELS[selected]
             world_prefix = dist_prefix.replace('/Distribution', '/Worlds', 1)
@@ -1058,6 +1208,26 @@ def publish_world(name: str | None, channel: str | None) -> None:
                     raise RuntimeError('Unexpected existing world catalog')
             else:
                 catalog = {'schema': 'cinterforge.craftmaster.java-catalog.v1', 'worlds': {}}
+            # Publish the standalone Atlas before attempting the downloadable ZIP.
+            if output is not None:
+                web_prefix = world_prefix + '/' + export_name + '/Output'
+                upload_web_output(cfg, web_prefix, output)
+                r2.purge_bucket_cache(cfg)
+                from urllib.parse import quote
+                host = 'https://cdn-dev.ucreg.io/' if selected == 'internal' else 'https://cinterforge.ucreg.io/'
+                say('Atlas website: ' + host + quote(web_prefix + '/' + export_name + '.htm', safe='/'))
+            if smoke_receipt is not None:
+                # Confirm the actual public, read-only entry page and final PFF,
+                # not just the authenticated object inventory.
+                for suffix in ('.htm', '.pff'):
+                    asset = output / (export_name + suffix)
+                    url = host + quote(web_prefix + '/' + asset.name, safe='/')
+                    h = hashlib.sha256()
+                    with urllib.request.urlopen(url, timeout=90) as stream:
+                        for block in iter(lambda: stream.read(1024*1024), b''):
+                            h.update(block)
+                    if h.hexdigest() != sha(asset):
+                        raise RuntimeError('Public smoke Atlas verification failed: ' + url)
             # Content-addressed package keeps old catalogs valid if publishing fails.
             key = world_prefix + '/' + export_name + '/' + details['sha256'] + '.zip'
             existing = remote.get(export_name + '/' + details['sha256'] + '.zip') if isinstance(remote, dict) else None
@@ -1092,7 +1262,11 @@ def publish_world(name: str | None, channel: str | None) -> None:
             catalog_entries(catalog)
             # The approved inventory is authoritative for catalog visibility.
             approved = {item['name'] for item in inventory.values() if selected in item['channels']}
-            catalog['worlds'] = {n:e for n,e in catalog['worlds'].items() if n in approved}
+            # Numbered smoke worlds are published only through the verified
+            # Test receipt. Preserve already published members of this family.
+            keep_smokes = JAVA_SMOKE_NAME in approved
+            catalog['worlds'] = {n:e for n,e in catalog['worlds'].items()
+                                 if n in approved or (keep_smokes and java_smoke_name(n) and e['folder'] == n)}
             catalog['worlds'][export_name] = {**details, 'folder': source.name,
                                              'archive': details['sha256'] + '.zip'}
             catalog_entries(catalog)
@@ -1110,14 +1284,12 @@ def publish_world(name: str | None, channel: str | None) -> None:
                 if hashlib.sha256(public_catalog).hexdigest() != sha(receipt):
                     raise RuntimeError('Public Java catalog not yet verifiable')
                 say('World catalog: https://cinterforge.ucreg.io/' + catalog_key)
-            if output is not None:
-                web_prefix = world_prefix + '/' + export_name + '/Output'
-                upload_web_output(cfg, web_prefix, output)
-                r2.purge_bucket_cache(cfg)
-                from urllib.parse import quote
-                host = 'https://cdn-dev.ucreg.io/' if selected == 'internal' else 'https://cinterforge.ucreg.io/'
-                say('Atlas website: ' + host + quote(web_prefix + '/' + export_name + '.htm', safe='/'))
             say('World publish PASS ' + source.name + ' -> ' + bucket + '/' + key)
+            if smoke_receipt is not None:
+                write_json(acceptance_root('mac') / 'PublishedSmoke.json',
+                    {'status': 'PASS', 'test': smoke_receipt, 'channel': selected,
+                     'bucket': bucket, 'archive_key': key, 'archive_sha256': details['sha256'],
+                     'atlas_key': web_prefix + '/' + export_name + '.htm'})
 
 
 def setup_worlds(channel: str = 'release', *, list_only: bool = False, optional: bool = False) -> None:
@@ -1405,6 +1577,8 @@ def dispatch(args: list[str]) -> None:
                 action == 'setup' and len(args) > 1 and args[1] == 'worlds'):
             raise RuntimeError('World and Test/Publish commands require a native Minecraft host')
     if args == ['setup', 'data']:
+        if native_target() == 'mac' and os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') != '1':
+            minecraft_data.require_java_eula(ROOT / 'Server' / 'Java')
         return minecraft_data.setup_data(BUILDS, say, run_command,
             offline=os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1')
     if args[:2] == ['setup', 'status']:
