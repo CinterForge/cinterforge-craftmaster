@@ -6,6 +6,9 @@ its owned HTTP service; it does not leave an orphaned background listener.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import subprocess
+import shutil
 import base64
 import urllib.request
 import io
@@ -86,13 +89,13 @@ def map_annotations(folder: Path, edit=None):
             if not isinstance(data, dict):
                 raise ValueError('Invalid map annotations')
         if edit is not None:
-            if not isinstance(edit, dict) or set(edit) - {'key', 'name', 'color', 'number', 'order'}:
+            if not isinstance(edit, dict) or set(edit) - {'key', 'name', 'color', 'number', 'order', 'hidden'}:
                 raise ValueError('Invalid map annotation')
             key = edit.get('key')
             order_key = re.fullmatch(r'place-order:(overworld|nether|end)', key) if isinstance(key, str) else None
-            if order_key:
+            if order_key or key == 'player-order':
                 order = edit.get('order')
-                pattern = re.compile(r'village:' + order_key.group(1) + r':-?\d{1,10}:-?\d{1,10}')
+                pattern = re.compile(r'village:' + order_key.group(1) + r':-?\d{1,10}:-?\d{1,10}' if order_key else r'player:[0-9a-f-]{36}')
                 if (set(edit) != {'key', 'order'} or not isinstance(order, list) or len(order) > 4096 or
                         any(not isinstance(k, str) or not pattern.fullmatch(k) for k in order) or
                         len(set(order)) != len(order)):
@@ -112,6 +115,10 @@ def map_annotations(folder: Path, edit=None):
                     if not isinstance(edit['color'], str) or not re.fullmatch(r'#[0-9a-fA-F]{6}', edit['color']):
                         raise ValueError('Invalid POI color')
                     item['color'] = edit['color']
+                if 'hidden' in edit:
+                    if not key.startswith('village:') or type(edit['hidden']) is not bool:
+                        raise ValueError('Invalid place visibility')
+                    item['hidden'] = edit['hidden']
                 if 'number' in edit:
                     if (not key.startswith('player:') or type(edit['number']) is not int or not 1 <= edit['number'] <= 1000000 or
                             any(k != key and isinstance(v,dict) and v.get('number') == edit['number'] for k,v in data.items())):
@@ -158,6 +165,117 @@ def map_players(folder: Path):
             player['number'] = number
     return data
 
+
+@contextmanager
+def locked_java_save(source: Path):
+    """Hold Java's OS session lock across staging and commit, not just a preflight."""
+    lock = source / 'session.lock'
+    if lock.is_symlink():
+        raise RuntimeError('Unsafe Minecraft session lock')
+    # Modern Java saves own this file. An older save may not have one yet.
+    with lock.open('a+b') as stream:
+        stream.seek(0)
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.lockf(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError('Quit Minecraft before editing this Java save') from exc
+        yield
+
+
+def edit_map_player(source: Path, folder: Path, binary: Path, edit: dict):
+    """Stage native NBT edits and commit only after every record is verified."""
+    if (not isinstance(edit, dict) or set(edit) != {'uuid', 'action'} or
+            not isinstance(edit['uuid'], str) or not _UUID.fullmatch(edit['uuid']) or
+            edit['action'] not in ('delete', 'reset-spawn')):
+        raise ValueError('Invalid player operation')
+    uuid, action = edit['uuid'], edit['action']
+    if folder != source / 'CinterForge' / 'Maps' / source.name:
+        raise ValueError('Invalid map source')
+    level = source / 'level.dat'
+    if (any(p.is_symlink() for p in (level, source, *source.parents, folder, *folder.parents)) or
+            not level.is_file() or (source / 'db').is_dir()):
+        raise ValueError('Local Java save required')
+    with _annotation_lock, locked_java_save(source):
+        inventory = map_players(folder)
+        if uuid not in {p['uuid'] for p in inventory['players']}:
+            raise ValueError('Player not found in map inventory')
+        files = []
+        for name in ('playerdata','players','players/data','stats','advancements','players/stats','players/advancements'):
+            directory = source / name
+            if any(p.is_symlink() for p in (directory,directory.parent)):
+                raise ValueError('Unsafe player directory')
+            if not directory.is_dir():
+                continue
+            data = name in ('playerdata','players','players/data')
+            if action == 'reset-spawn' and not data:
+                continue
+            # Mirror the existing native scanner, including compact legacy UUIDs.
+            for file in directory.iterdir():
+                if file.stem.lower().replace('-','') != uuid.replace('-',''):
+                    continue
+                if file.suffix not in (('.dat','.dat_old') if data else ('.json',)):
+                    continue
+                if file.is_symlink() or not file.is_file():
+                    raise ValueError('Unsafe player record')
+                # A .dat_old is removed on deletion; on reset keep its original
+                # backup without treating it as an active player record.
+                if action == 'reset-spawn' and file.suffix != '.dat':
+                    continue
+                files.append(file)
+        diagnostics = source / 'CinterForge' / 'Diagnostics'
+        if diagnostics.is_symlink(): raise ValueError('Unsafe player backup folder')
+        diagnostics.mkdir(exist_ok=True)
+        backup = Path(tempfile.mkdtemp(prefix='PlayerEdit-',dir=diagnostics))
+        originals = backup / 'Originals'; originals.mkdir()
+        staged = backup / 'Staged'; staged.mkdir()
+        plan = []
+        def stage(file, embedded=False):
+            relative=file.relative_to(source)
+            destination=staged/relative
+            destination.parent.mkdir(parents=True,exist_ok=True)
+            if action=='delete' and not embedded:
+                plan.append((file,None));return
+            if file.stat().st_size>16*1024*1024:
+                raise ValueError('Player NBT exceeds size limit')
+            result=subprocess.run([str(binary),'stage-player-edit',str(level),str(file),str(destination),uuid,action],capture_output=True,text=True,timeout=60)
+            if embedded and result.returncode==3: return
+            if result.returncode or not destination.is_file():
+                raise RuntimeError(result.stderr.strip()[-400:] or 'Native player edit failed')
+            plan.append((file,destination))
+        committed=[]
+        map_file=folder/'MapPlayers.json'
+        try:
+            for file in files: stage(file)
+            stage(level,True)
+            if not plan: raise ValueError('No matching active player record')
+            for file,_ in plan:
+                dest=originals/file.relative_to(source);dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(file,dest)
+            shutil.copy2(map_file,backup/'MapPlayers.json')
+            for file,replacement in plan:
+                if replacement is None: file.unlink()
+                else: os.replace(replacement,file)
+                committed.append(file)
+            result=subprocess.run([str(binary),'refresh-map-players',str(source),str(map_file)],capture_output=True,text=True,timeout=60)
+            if result.returncode: raise RuntimeError('Could not refresh native player inventory')
+            players=map_players(folder)
+            if action=='delete' and any(p['uuid']==uuid for p in players['players']):
+                raise RuntimeError('Player still present after deletion')
+            return players
+        except Exception:
+            # Restore all changed files, including the inventory, from the
+            # transaction's recoverable copies. Never remove the backup.
+            for file in reversed(committed):
+                saved=originals/file.relative_to(source)
+                temp=staged/file.relative_to(source);temp.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copy2(saved,temp);os.replace(temp,file)
+            if (backup/'MapPlayers.json').is_file():
+                temp=staged/'MapPlayers.json';shutil.copy2(backup/'MapPlayers.json',temp);os.replace(temp,map_file)
+            raise
 
 def _profile_directory(folder: Path, uuid: str) -> Path:
     if not _UUID.fullmatch(uuid) or any(p.is_symlink() for p in (folder,*folder.parents)) or not folder.is_dir():

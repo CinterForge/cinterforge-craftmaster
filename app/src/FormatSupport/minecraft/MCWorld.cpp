@@ -26,6 +26,9 @@
 #include <memory>
 #include <locale>
 #include <filesystem>
+#include <ctime>
+#include <fstream>
+#include "CraftMaster/FormatSupport/rapidjson/include/rapidjson/document.h"
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -79,22 +82,23 @@ std::string JSONEscape(const std::string &s)
     return out;
 }
 
+static std::string ComponentText(const rapidjson::Value& node, unsigned depth=0)
+{
+    if (depth>32) return {};
+    if (node.IsString()) return std::string(node.GetString(),node.GetStringLength());
+    std::string text;
+    if (node.IsArray()) for (const auto& child:node.GetArray()) text+=ComponentText(child,depth+1);
+    if (node.IsObject()) {
+        if (node.HasMember("text")) text+=ComponentText(node["text"],depth+1);
+        if (node.HasMember("extra")) text+=ComponentText(node["extra"],depth+1);
+    }
+    return text;
+}
 static std::string ExtractTextComponentString(const std::string &raw)
 {
-    // Handles both plain strings and old JSON text-component strings like {"text":"Hello"}.
-    // Keeps this lightweight and backward-compatible with your current data.
-
-    if (raw.empty() || raw == "null")
-        return "";
-
-    std::vector<std::string> parts = MCSplitStringSTD(raw, '\"');
-    if (parts.size() >= 2)
-    {
-        // Old code assumed second-to-last quoted token was the visible text.
-        // Keep that behavior for now.
-        return parts[parts.size() - 2];
-    }
-
+    if (raw.empty() || raw=="null") return {};
+    rapidjson::Document doc; doc.Parse(raw.c_str());
+    if (!doc.HasParseError() && (doc.IsObject() || doc.IsArray() || doc.IsString())) return ComponentText(doc);
     return raw;
 }
 
@@ -1260,7 +1264,7 @@ void MCWorld::AssignPOIsToVillages(std::vector<MCVillageInfo *> &villages,
         {
             MCVillageInfo *village = villages[bestIndex];
             c->villageName = village->nameForSorting;
-            village->AddChest((int)c->contents.size());
+            if (c->entityID != "minecraft:lectern") village->AddChest((int)c->contents.size());
         }
     }
 }
@@ -1956,7 +1960,8 @@ bool MCWorld::GenerateColorContoursFromGrayContours(MCDimension dim)
                 channelValue = 255;
             destPixel32[2] = channelValue;
 
-            destPixel32[3] = 255;
+            // Preserve the terrain coverage alpha copied from map. Contours
+            // shade RGB only; ungenerated chunks must remain transparent.
 
             destPixel32 += 4;
             hIndex += hStep;
@@ -2415,6 +2420,27 @@ bool MCWorld::WritePOIsJSON(std::string partialPath)
     std::string filePath = partialPath + " POIs.json";
     MCLog("WritePOIsJSON begin " + filePath);
 
+    std::map<std::pair<int,int>,std::string> firstSeen;
+    std::string previousPath=filePath;
+    const std::string partSuffix=".part POIs.json";
+    if(previousPath.size()>=partSuffix.size()&&previousPath.compare(previousPath.size()-partSuffix.size(),partSuffix.size(),partSuffix)==0)
+        previousPath.replace(previousPath.size()-partSuffix.size(),partSuffix.size()," POIs.json");
+    { std::ifstream previous(previousPath,std::ios::binary); if(previous) {
+        std::ostringstream bytes;bytes<<previous.rdbuf();rapidjson::Document old;old.Parse(bytes.str().c_str());
+        if(old.IsObject()&&old.HasMember("villages")&&old["villages"].IsArray()) for(const auto& v:old["villages"].GetArray()) {
+            if(v.IsObject()&&v.HasMember("bellX")&&v["bellX"].IsInt()&&v.HasMember("bellZ")&&v["bellZ"].IsInt()&&v.HasMember("firstSeen")&&v["firstSeen"].IsString()) {
+                std::string date=v["firstSeen"].GetString();if(date.size()==10)firstSeen[{v["bellX"].GetInt(),v["bellZ"].GetInt()}]=date;
+            }
+        }
+    }}
+    std::time_t now=std::time(nullptr);std::tm utc{};
+#ifdef _WIN32
+    gmtime_s(&utc,&now);
+#else
+    gmtime_r(&now,&utc);
+#endif
+    char today[16]={};std::strftime(today,sizeof(today),"%Y-%m-%d",&utc);
+
     FILE *f = fopen(filePath.c_str(), "wb");
     if (!f)
     {
@@ -2479,7 +2505,8 @@ bool MCWorld::WritePOIsJSON(std::string partialPath)
                     it->second);
         }
 
-        fprintf(f, "}}");
+        const auto found=firstSeen.find({village->bellX,village->bellZ});
+        fprintf(f, "},\"firstSeen\":\"%s\"}",JSONEscape(found==firstSeen.end()?today:found->second).c_str());
     }
     fprintf(f, "\n  ]");
 
@@ -2498,8 +2525,6 @@ bool MCWorld::WritePOIsJSON(std::string partialPath)
         std::string text2 = GetSignLine(sign, 1);
         std::string text3 = GetSignLine(sign, 2);
         std::string text4 = GetSignLine(sign, 3);
-        if (text1.empty() && text2.empty() && text3.empty() && text4.empty())
-            continue;
 
         if (!firstSign)
             fprintf(f, ",\n");
@@ -2511,12 +2536,13 @@ bool MCWorld::WritePOIsJSON(std::string partialPath)
             villageName = "None";
 
         fprintf(f,
-                "    {\"x\": %d, \"y\": %d, \"z\": %d, \"text\": \"%s\", \"village\": \"%s\"}",
+                "    {\"x\": %d, \"y\": %d, \"z\": %d, \"text\": \"%s\", \"village\": \"%s\", \"lines\": [\"%s\",\"%s\",\"%s\",\"%s\"]}",
                 sign->x,
                 sign->y,
                 sign->z,
                 JSONEscape(signText).c_str(),
-                JSONEscape(villageName).c_str());
+                JSONEscape(villageName).c_str(), JSONEscape(text1).c_str(), JSONEscape(text2).c_str(),
+                JSONEscape(text3).c_str(), JSONEscape(text4).c_str());
     }
     fprintf(f, "\n  ]");
 
@@ -2531,7 +2557,7 @@ bool MCWorld::WritePOIsJSON(std::string partialPath)
         if (!chest)
             continue;
 
-        if (!chest->contents.size())
+        if (chest->entityID == "minecraft:lectern" || !chest->contents.size())
             continue;
 
         if (!firstChest)
@@ -2566,6 +2592,22 @@ bool MCWorld::WritePOIsJSON(std::string partialPath)
         fprintf(f, "]}");
     }
     fprintf(f, "\n  ]");
+
+    // Indexed written/writable books from the existing chest inventory.
+    fprintf(f, ",\n  \"books\": [\n");
+    bool firstBook = true;
+    for (const auto* chest : fChests) {
+        if (!chest) continue;
+        for (const auto& slot : chest->contents) {
+            if (slot.fBlockName!="minecraft:written_book" && slot.fBlockName!="minecraft:writable_book") continue;
+            if (!firstBook) fprintf(f,",\n");
+            firstBook=false;
+            fprintf(f,"    {\"x\": %d, \"y\": %d, \"z\": %d, \"slot\": %d, \"title\": \"%s\", \"author\": \"%s\", \"pages\": [",chest->x,chest->y,chest->z,slot.fSlot,JSONEscape(slot.bookTitle).c_str(),JSONEscape(slot.bookAuthor).c_str());
+            for(size_t i=0;i<slot.bookPages.size();++i) fprintf(f,"%s\"%s\"",i?",":"",JSONEscape(ExtractTextComponentString(slot.bookPages[i])).c_str());
+            fprintf(f,"]}");
+        }
+    }
+    fprintf(f,"\n  ]");
 
     /****************************************
      * STRUCTURES
@@ -3379,7 +3421,7 @@ std::string MCWorld::EncodeRegionPOIs(MCRegion& region,const std::string& finger
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::setprecision(std::numeric_limits<float>::max_digits10);
-    out << "CraftMasterPOI/1 " << fingerprint << '\n';
+    out << "CraftMasterPOI/2 " << fingerprint << '\n';
     auto pos=[&](char kind,const MCTileEntity* p) {
         out << kind << ' ' << p->x << ' ' << p->y << ' ' << p->z;
     };
@@ -3389,9 +3431,12 @@ std::string MCWorld::EncodeRegionPOIs(MCRegion& region,const std::string& finger
         out << '\n';
     }
     for (const auto* p : raw.fChests) {
-        pos('C',p); out << ' ' << p->contents.size();
-        for (const auto& slot:p->contents)
-            out << ' ' << slot.fSlot << ' ' << slot.fCount << ' ' << std::quoted(slot.fBlockName);
+        pos('C',p); out << ' ' << std::quoted(p->entityID) << ' ' << p->contents.size();
+        for (const auto& slot:p->contents) {
+            out << ' ' << slot.fSlot << ' ' << slot.fCount << ' ' << std::quoted(slot.fBlockName)
+                << ' ' << std::quoted(slot.bookTitle) << ' ' << std::quoted(slot.bookAuthor) << ' ' << slot.bookPages.size();
+            for (const auto& page:slot.bookPages) out << ' ' << std::quoted(page);
+        }
         out << '\n';
     }
     for (const auto* p : raw.fStructures) {
@@ -3426,7 +3471,7 @@ bool MCWorld::AppendRegionPOIs(const std::string& encoded,const std::string& fin
     std::istringstream in(encoded);
     in.imbue(std::locale::classic());
     std::string header,kind;
-    if (!std::getline(in,header) || header!="CraftMasterPOI/1 "+fingerprint) return false;
+    if (!std::getline(in,header) || header!="CraftMasterPOI/2 "+fingerprint) return false;
     auto pos=[&](MCTileEntity* p) { return bool(in >> p->x >> p->y >> p->z); };
     size_t records=0;
     while (in >> kind) {
@@ -3450,11 +3495,14 @@ bool MCWorld::AppendRegionPOIs(const std::string& encoded,const std::string& fin
         } else if (kind=="C") {
             auto p=std::make_unique<MCChest>();
             size_t count=0;
-            if (!pos(p.get()) || !(in >> count) || count>100000) return false;
+            if (!pos(p.get()) || !(in >> std::quoted(p->entityID) >> count) || count>100000) return false;
             for (size_t i=0;i<count;++i) {
                 int slot=0,n=0; std::string item;
                 if (!(in >> slot >> n >> std::quoted(item))) return false;
                 p->contents.emplace_back(item,slot,n);
+                auto& book=p->contents.back(); size_t pages=0;
+                if (!(in >> std::quoted(book.bookTitle) >> std::quoted(book.bookAuthor) >> pages) || pages>10000) return false;
+                for(size_t page=0;page<pages;++page) {std::string text;if(!(in>>std::quoted(text)))return false;book.bookPages.push_back(std::move(text));}
             }
             raw.fChests.push_back(p.release());
         } else if (kind=="T") {

@@ -698,6 +698,19 @@ static nbt_status dump_int_array_binary(const struct nbt_int_array ia, struct bu
     return NBT_OK;
 }
 
+static nbt_status dump_long_array_binary(const struct nbt_long_array ia, struct buffer* b)
+{
+    int32_t length = ia.length;
+    if(length < 0 || (length && !ia.data)) return NBT_ERR;
+    ne2be((char*)&length, sizeof length);
+    CHECKED_APPEND(b, &length, sizeof length);
+    for(int32_t i=0;i<ia.length;++i) {
+        int64_t value=ia.data[i]; ne2be((char*)&value,sizeof value);
+        CHECKED_APPEND(b,&value,sizeof value);
+    }
+    return NBT_OK;
+}
+
 static nbt_status dump_string_binary(const char* name, struct buffer* b)
 {
     assert(name);
@@ -823,6 +836,8 @@ static inline nbt_status __dump_binary(const nbt_node* tree, bool dump_type, str
         return dump_byte_array_binary(tree->payload.tag_byte_array, b);
     else if(tree->type == TAG_INT_ARRAY)
         return dump_int_array_binary(tree->payload.tag_int_array, b);
+    else if(tree->type == TAG_LONG_ARRAY)
+        return dump_long_array_binary(tree->payload.tag_long_array, b);
     else if(tree->type == TAG_STRING)
         return dump_string_binary(tree->payload.tag_string, b);
     else if(tree->type == TAG_LIST)

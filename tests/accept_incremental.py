@@ -36,6 +36,26 @@ def require(condition: bool, explanation: str) -> None:
         raise RuntimeError(explanation)
 
 
+def png_alpha(path: Path) -> tuple[int, int, bytes]:
+    """Read the native writer's non-interlaced, unfiltered RGBA PNG."""
+    png = path.read_bytes()
+    require(png[:8] == b'\x89PNG\r\n\x1a\n', 'Not a PNG: ' + str(path))
+    width, height, depth, color, compression, filt, interlace = struct.unpack_from('>IIBBBBB', png, 16)
+    require((depth, color, compression, filt, interlace) == (8, 6, 0, 0, 0),
+            'Expected RGBA map PNG: ' + str(path))
+    offset, compressed = 8, bytearray()
+    while offset < len(png):
+        size, kind = struct.unpack_from('>I4s', png, offset)
+        if kind == b'IDAT':
+            compressed.extend(png[offset+8:offset+8+size])
+        offset += size + 12
+    raw = zlib.decompress(compressed)
+    stride = width * 4 + 1
+    require(len(raw) == height * stride and all(raw[y*stride] == 0 for y in range(height)),
+            'Native PNG filter/size unexpectedly changed: ' + str(path))
+    return width, height, b''.join(raw[y*stride+4:(y+1)*stride:4] for y in range(height))
+
+
 def run_native(cli: Path, world: Path, output: Path, data: Path, stage: str,
                *, trace_export: bool = False) -> str:
     command = [str(cli), 'convert', '--world', str(world), '--data-dir', str(data),
@@ -147,6 +167,23 @@ def main() -> int:
         contour = zoomify_root / 'Layers' / 'ColorContours' / (Path(region_name).stem + '.png')
         require(contour.read_bytes() == (zoomify / ('1-0-' + str(i) + '.png')).read_bytes(),
                 'Zoomify base tile must use the colored contour image')
+    # Each real Anvil region is sparse. Check absent chunk coverage rather
+    # than treating all black pixels as missing (black terrain is valid).
+    for i, region_name in enumerate(REGIONS):
+        width, height, alpha = png_alpha(zoomify / ('1-0-' + str(i) + '.png'))
+        require((width, height) == (512, 512) and 255 in alpha, 'Missing rendered terrain')
+        with (region / region_name).open('rb') as stream:
+            locations = stream.read(4096)
+        for chunk in range(1024):
+            if any(locations[chunk*4:chunk*4+3]):
+                continue
+            x, y = (chunk % 32)*16, (chunk // 32)*16
+            require(all(not any(alpha[row*512+x:row*512+x+16]) for row in range(y,y+16)),
+                    'Missing Java chunk is opaque in map: ' + region_name)
+    _, _, overview_alpha = png_alpha(zoomify / '0-0-0.png')
+    require(0 in overview_alpha and any(overview_alpha), 'Pyramid lost terrain transparency')
+    require((map_folder / 'atest Thumbnail.png').read_bytes() == (zoomify / '0-0-0.png').read_bytes(),
+            'Thumbnail lost the transparent overview')
     original_tiles = {p.name: digest(p) for p in zoomify.glob('1-*.png')}
     require(len(original_tiles) == 2, 'Missing 2 region-aligned 512x512 base tiles')
 
@@ -168,6 +205,21 @@ def main() -> int:
     if sys.platform != 'win32':
         require('SOURCE fingerprints: metadata_reused=2 content_hashed=0' in clean,
                 'Clean run reread unchanged region content')
+    # A missing version marker is a legacy map even when all tile receipts
+    # are otherwise valid. Migration must not invalidate Bedrock or POIs.
+    version_path = zoomify_root / 'MapFormatVersion.txt'
+    current_version = version_path.read_text()
+    version_path.unlink()
+    migrated = run_native(args.cli, world, output, args.data_dir, 'map-format-missing')
+    require('STREAM base tiles: dirty=2 clean=0' in migrated and
+            'Bedrock replaced=0 Bedrock reused=2' in migrated and
+            'POI regions: decoded=0 reused=2' in migrated,
+            'Missing map format did not invalidate only the map')
+    require(version_path.read_text() == current_version, 'Map format not recorded')
+    require(check_artifacts(output)['atest.mcworld'] == original_artifacts['atest.mcworld'],
+            'Map format migration changed the Bedrock archive')
+    original_artifacts = check_artifacts(output)
+    original_tiles = {p.name: digest(p) for p in zoomify.glob('1-*.png')}
     # Change the gzip timestamp without changing the decompressed Java NBT.
     level = world / 'level.dat'
     level_bytes = level.read_bytes()
@@ -307,6 +359,20 @@ def main() -> int:
     for dim in ('Nether', 'End'):
         for suffix in ('.png', '.pff'):
             require('EmptySections ' + dim + suffix in files, 'Missing dimension output: ' + dim)
+    # Simulate an older format in every dimension, including otherwise
+    # valid empty-region tiles. No Bedrock data should be regenerated.
+    format_paths = list(live_root.glob('*/*/MapFormatVersion.txt'))
+    require(len(format_paths) == 3, 'Map format not recorded for every dimension')
+    formats = {path: path.read_text() for path in format_paths}
+    archive_before = digest(empty_output)
+    for path, state in formats.items():
+        path.write_text('0\n' + state.split('\n', 1)[1])
+    migrated = run_native(args.cli, empty_world, empty_output_root, args.data_dir, 'map-format-all-dimensions')
+    require(migrated.count('STREAM base tiles: dirty=1 clean=0') == 3 and
+            migrated.count('Bedrock replaced=0 Bedrock reused=1') == 3,
+            'Older map format was not independently invalidated in every dimension')
+    require(all(path.read_text() == state for path, state in formats.items()), 'Map version migration incomplete')
+    require(digest(empty_output) == archive_before, 'Dimension map migration changed Bedrock archive')
     (empty_world / 'DIM1' / 'region' / 'r.0.0.mca').write_bytes(b'')
     run_native(args.cli, empty_world, empty_output_root, args.data_dir, 'removed-dimension')
     files = validated_worlds(empty_output.parent.parent, only='EmptySections')['EmptySections']['files']

@@ -26,6 +26,8 @@
             drawWorldPOIs();
             drawActiveRegion();
             drawNavigator();
+            drawVillagePreview();
+            focusFromURL();
         } });
     const draw = map.draw;
     // Shared masthead for existing and newly exported live/final maps.
@@ -85,27 +87,97 @@
     polishHeader();
     const atlasStyle = document.createElement('style');
     atlasStyle.textContent = `
-html,body{background:#e9d7ae!important;color:#47321f!important;font:14px Georgia,serif!important}
+html,body{height:100%;overflow:hidden;background:#e9d7ae!important;color:#47321f!important;font:14px Georgia,serif!important}
+main{height:100%;min-height:0;overflow:hidden}main>header,main>footer{flex:none}
+.atlas-body{display:flex;flex:1 1 0;min-height:0;min-width:0;overflow:hidden}
+.atlas-map-pane{position:relative;display:flex;flex:1 1 0;min-width:0;min-height:0;overflow:hidden;padding-right:12px;box-sizing:border-box}
+.atlas-map-pane>#map{width:0;min-width:0;height:100%;min-height:0;flex:1 1 0}
+.atlas-divider{flex:0 0 9px;align-self:stretch;position:relative;cursor:col-resize;touch-action:none;outline-offset:-2px;background:#e9d7ae;border-left:1px solid #b69b6a;border-right:1px solid #b69b6a;box-sizing:border-box}
+.atlas-divider::after{content:'';position:absolute;left:2px;right:2px;top:calc(50% - 18px);height:36px;border-left:1px solid #a58a57;border-right:1px solid #a58a57}
+.atlas-divider:hover,.atlas-divider:focus-visible,.atlas-divider.dragging{background:#d1b681}
+.atlas-right{display:flex;flex-direction:column;flex:0 0 auto;min-width:0;min-height:0;overflow:hidden;box-sizing:border-box;padding:10px 12px;background:linear-gradient(115deg,#e9d7ac,#f4e7c6 48%,#e6d1a0)}
+.atlas-right>*{flex-shrink:0;min-width:0}
+.atlas-right>.atlas-village-map{display:block;flex:none;width:100%;height:auto;min-height:0;max-height: min(25vh,260px);object-fit:contain;background:#e8d6a9}
+.atlas-right button[aria-pressed=true]{background:#cbb180!important;border-color:#795b36!important;box-shadow:inset 0 0 0 1px #795b36}
+.atlas-right button{padding:3px 6px;line-height:1.2}
+.atlas-right .atlas-controls{margin:3px 0!important;flex-wrap:wrap}
+.atlas-right .atlas-results{flex:1 1 0;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding-right:6px;box-sizing:border-box}
+.atlas-result{display:flex;align-items:center;gap:6px;min-width:0;padding:4px 0;border-bottom:1px solid #c6b18a}
+.atlas-result-text{flex:1 1 0;min-width:0;overflow-wrap:anywhere}
+.atlas-result-text>button{max-width:100%}
+.atlas-result-location{font-size:11px;line-height:1.2;overflow-wrap:anywhere;margin-top:2px}
+.atlas-result-actions{display:flex;flex:none;align-items:center;gap:3px}
+.atlas-result-actions button{white-space:nowrap;font-size:11px;padding:3px 5px}
+.atlas-results.signs .atlas-result-actions{flex-direction:column;align-items:stretch}
+.atlas-sign{display:grid;grid-template-rows:repeat(4,1fr);background:repeating-linear-gradient(0deg,#b88b53 0px,#b88b53 13px,#a77a45 14px,#c29a61 15px);border:1px solid #805d36;border-radius:2px;padding:3px 4px;text-align:center;box-sizing:border-box;min-width:0;color:#352719;font:12px/1.2 monospace}
+.atlas-sign span{display:block;min-height:1.2em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.atlas-right .atlas-pages{flex:none;margin:6px 0 0!important}
+@media(max-height:520px){.atlas-right{overflow-y:auto}.atlas-right .atlas-results{flex:1 0 72px}.atlas-right>.atlas-village-map{max-height:20vh}}
 .atlas-header{display:flex;align-items:center;gap:10px;padding:12px 18px;background:radial-gradient(ellipse at 45% 0%,#f9edce,#e5cfa0)!important;border-bottom:2px solid #a58a57;flex-wrap:wrap;box-shadow:0 2px 5px #5e432a33}
 button,a{background:#f1e3c0!important;color:#523b25!important;border:1px solid #b59a6c!important;border-radius:4px!important;font:inherit;box-shadow:0 1px 2px #684e2d18}
 button:hover,a:hover{background:#e2ca96!important}button:disabled{opacity:.55;cursor:default}a[aria-current=page]{background:#cbb180!important;border-color:#795b36!important;box-shadow:inset 0 0 0 1px #795b36}
 nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a30!important}#status{color:#614a30!important}aside p{color:#786142;font-style:italic}aside button{padding:6px 8px}aside input[type=color]{border:1px solid #aa9066;background:#e6d2a6;border-radius:4px}#map{background:#e8d6a9}
-.place-row{margin:2px 0!important;gap:4px!important}.place-row button{padding:2px 5px!important;line-height:1.15}.place-row input[type=color]{width:23px!important;height:19px!important}.atlas-nav{position:absolute;right:16px;bottom:16px;width:176px;max-width:32%;background:#efdfb7;border:1px solid #8e7045;padding:7px;box-shadow:0 3px 12px #46311f55;z-index:2;border-radius:3px;box-sizing:border-box}.atlas-nav canvas{display:block;width:100%;height:104px;min-height:0;cursor:crosshair;touch-action:none}.atlas-nav figcaption{font:italic 12px Georgia,serif;text-align:center;margin-top:4px;color:#62492d}
+.place-row{margin:2px 0!important;gap:4px!important}.place-row button{padding:2px 5px!important;line-height:1.15}.place-row input[type=color]{width:23px!important;height:19px!important}.atlas-nav{position:absolute;left:16px;top:16px;width:176px;max-width:32%;background:#efdfb7;border:1px solid #8e7045;padding:7px;box-shadow:0 3px 12px #46311f55;z-index:2;border-radius:3px;box-sizing:border-box}.atlas-nav canvas{display:block;width:100%;height:104px;min-height:0;cursor:crosshair;touch-action:none}.atlas-nav figcaption{font:italic 12px Georgia,serif;text-align:center;margin-top:4px;color:#62492d}
 `;
     document.head.append(atlasStyle);
     const palette = ['#f97316', '#38bdf8', '#a3e635', '#f472b6', '#a78bfa', '#facc15', '#2dd4bf', '#fb7185'];
     let worldOrigin = null, places = [], people = [], annotations = {}, metadataBusy = false, metadataKey = '', mapRoot = '';
     const profiles = new Map();
+    let editable = false, editing = false, selectedVillage = '', worldPOIs = [], searchKey = '';
+    const editButton = document.createElement('button');
+    editButton.textContent = 'Edit'; editButton.hidden = true;
+    document.querySelector('header')?.append(editButton);
+    editButton.addEventListener('click', () => {
+        if (!editable || activePlaceEditor || placeDrag || orderSaving || annotationWrites) return;
+        editing = !editing; editButton.textContent = editing ? 'Done' : 'Edit';
+        metadataKey = ''; refreshLists(); refreshSearch(true); draw();
+    });
     let activePlaceEditor = null, annotationRevision = 0;
     let placeDrag = null, orderSaving = false, annotationWrites = 0;
     let annotationQueue = Promise.resolve();
     const sidebar = document.createElement('aside'), body = document.createElement('div'), coords = document.createElement('span');
-    body.style.cssText = 'display:flex;flex:1;min-height:0;min-width:0';
+    body.className = 'atlas-body';
     sidebar.style.cssText = 'width:280px;max-width:38%;flex-shrink:0;overflow:auto;background:linear-gradient(115deg,#e9d7ac,#f4e7c6 48%,#e6d1a0);padding:12px;box-sizing:border-box;border-right:1px solid #b69b6a';
     cv.parentNode.insertBefore(body, cv);
     const mapPane = document.createElement('div');
-    mapPane.style.cssText = 'position:relative;display:flex;flex:1;min-width:0;min-height:0;overflow:hidden';
+    mapPane.className = 'atlas-map-pane';
     body.append(sidebar, mapPane);
+    const divider = document.createElement('div');
+    divider.className = 'atlas-divider'; divider.tabIndex = 0;
+    divider.setAttribute('role','separator'); divider.setAttribute('aria-orientation','vertical');
+    divider.setAttribute('aria-label','Resize search panel');
+    const right = document.createElement('aside'); right.className = 'atlas-right';
+    right.id = 'atlas-right'; divider.setAttribute('aria-controls',right.id);
+    body.append(divider,right);
+    let preferredRightWidth = 560, resizing = null;
+    function rightWidthLimits() {
+        const available = Math.max(0,body.clientWidth-sidebar.getBoundingClientRect().width-divider.getBoundingClientRect().width);
+        const max = Math.max(0, Math.floor(available-Math.min(180,available*0.35)));
+        return {min:Math.min(340,max),max};
+    }
+    function sizeRightPanel(width=preferredRightWidth, remember=false) {
+        const {min,max}=rightWidthLimits(), actual=Math.round(Math.max(min,Math.min(max,width)));
+        if (remember) preferredRightWidth=actual;
+        right.style.width=actual+'px';
+        divider.setAttribute('aria-valuemin',String(min));divider.setAttribute('aria-valuemax',String(max));divider.setAttribute('aria-valuenow',String(actual));
+    }
+    divider.addEventListener('pointerdown',e=>{
+        if(e.button!==0||resizing)return;
+        e.preventDefault();resizing={id:e.pointerId,x:e.clientX,width:right.getBoundingClientRect().width};
+        divider.setPointerCapture(e.pointerId);divider.classList.add('dragging');
+    });
+    divider.addEventListener('pointermove',e=>{
+        if(resizing?.id===e.pointerId)sizeRightPanel(resizing.width+resizing.x-e.clientX,true);
+    });
+    function endResize(e){if(resizing?.id!==e.pointerId)return;resizing=null;divider.classList.remove('dragging');if(divider.hasPointerCapture(e.pointerId))divider.releasePointerCapture(e.pointerId);}
+    for(const event of ['pointerup','pointercancel','lostpointercapture'])divider.addEventListener(event,endResize);
+    divider.addEventListener('keydown',e=>{
+        if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;
+        e.preventDefault();const {min,max}=rightWidthLimits(),step=e.shiftKey?50:10;
+        sizeRightPanel(e.key==='Home'?min:e.key==='End'?max:right.getBoundingClientRect().width+(e.key==='ArrowLeft'?step:-step),true);
+    });
+    new ResizeObserver(()=>sizeRightPanel()).observe(body);
+    sizeRightPanel();
     mapPane.append(cv);
     cv.style.minWidth = '0';
     cv.style.height = '100%';
@@ -208,7 +280,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         map.center(mx, mz);
     });
     function placeKey(v) {
-        return `village:${dimName}:${v.bellX}:${v.bellZ}`;
+        return `village:${v.dimension || dimName}:${v.bellX}:${v.bellZ}`;
     }
     function placeOrderKey() {
         return `place-order:${dimName}`;
@@ -285,6 +357,8 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     function townName(v) {
         return annotations[placeKey(v)]?.name?.trim() || v.autoName || v.name || 'Village';
     }
+    function hiddenPlace(v) { return annotations[placeKey(v)]?.hidden === true; }
+    function shownPlace(v) { return editing || !hiddenPlace(v); }
     function colorFor(key, i) {
         return /^#[0-9a-f]{6}$/i.test(annotations[key]?.color || '') ? annotations[key].color : palette[i % palette.length];
     }
@@ -333,6 +407,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         ctx.lineWidth = 2;
         const labels = [], occupied = [];
         places.forEach((v, i) => {
+            if (!shownPlace(v)) return;
             const [x, y] = point(v.minX, v.minZ), [x1, y1] = point(v.maxX + 1, v.maxZ + 1), key = placeKey(v), name = townName(v);
             const color = colorFor(key, i);
             ctx.strokeStyle = color;
@@ -384,7 +459,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         return job;
     }
     async function writeAnnotation(key, change) {
-        if (!mapRoot) {
+        if (!mapRoot || !editable || !editing) {
             msg('Map annotation service is not ready');
             return false;
         }
@@ -407,6 +482,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             annotationRevision++;
             metadataKey = '';
             refreshLists();
+            refreshSearch();
             draw();
             return true;
         }
@@ -415,6 +491,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             return false;
         }
     }
+    function colorSwatch(key,i) { const e = document.createElement("span"); e.style.cssText = `width:12px;height:12px;flex-shrink:0;border-radius:50%;background:${colorFor(key,i)}`; return e; }
     function inputColor(key, i) {
         const e = document.createElement('input');
         e.type = 'color';
@@ -498,12 +575,12 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         input.focus();
         input.select();
     }
-    function visiblePlaceRows() {
-        return [...placesSection.list.querySelectorAll('.place-row')];
+    function visiblePlaceRows(kind = "place") {
+        return [...(kind === "player" ? peopleSection : placesSection).list.querySelectorAll(".place-row")];
     }
-    async function persistPlaceMove(key, destination, restoreFocus = false) {
+    async function persistPlaceMove(key, destination, restoreFocus = false, kind = "place") {
         if (orderSaving || activePlaceEditor) return;
-        const visible = visiblePlaceRows().map(r => r.dataset.placeKey);
+        const visible = visiblePlaceRows(kind).map(r => r.dataset.placeKey);
         const order = visible.filter(k => k !== key);
         order.splice(destination, 0, key);
         if (order.join('\n') === visible.join('\n')) {
@@ -514,24 +591,24 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         // silently moving them to the bottom if a partial scan omits them.
         const present = new Set(visible);
         let cursor = 0;
-        const complete = savedPlaceOrder().map(k => present.has(k) ? order[cursor++] : k);
+        const complete = (kind === "player" ? (annotations["player-order"]?.order || []) : savedPlaceOrder()).map(k => present.has(k) ? order[cursor++] : k);
         complete.push(...order.slice(cursor));
         orderSaving = true;
         orderStatus.textContent = 'Saving order…';
-        const ok = await saveAnnotation(placeOrderKey(), { order: complete });
+        const ok = await saveAnnotation(kind === "player" ? "player-order" : placeOrderKey(), { order: complete });
         orderSaving = false;
         orderStatus.textContent = ok ? '' : 'Could not save place order. Try again.';
         metadataKey = '';
         refreshLists();
-        if (restoreFocus) visiblePlaceRows().find(r => r.dataset.placeKey === key)?.querySelector('.place-drag-handle')?.focus();
+        if (restoreFocus) visiblePlaceRows(kind).find(r => r.dataset.placeKey === key)?.querySelector('.place-drag-handle')?.focus();
     }
-    function placeDragHandle(v, r) {
-        const key = placeKey(v), handle = document.createElement('button');
+    function placeDragHandle(v, r, kind = "place") {
+        const key = kind === "player" ? playerKey(v) : placeKey(v), handle = document.createElement('button');
         handle.type = 'button';
         handle.className = 'place-drag-handle';
         handle.textContent = '⠿';
         handle.title = 'Drag to reorder; use Up/Down arrow keys when focused';
-        handle.setAttribute('aria-label', `Reorder ${townName(v)}`);
+        handle.setAttribute('aria-label', `Reorder ${kind === "player" ? (v.playerName || v.uuid) : townName(v)}`);
         handle.style.cssText = 'cursor:grab;touch-action:none;user-select:none;padding:2px 4px;flex-shrink:0';
         let marked = null;
         function clearMarker() {
@@ -539,7 +616,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             marked = null;
         }
         function updateTarget(y) {
-            const rows = visiblePlaceRows().filter(row => row !== r);
+            const rows = visiblePlaceRows(kind).filter(row => row !== r);
             const bounds = sidebar.getBoundingClientRect();
             if (y < bounds.top + 24) sidebar.scrollTop -= 20;
             else if (y > bounds.bottom - 24) sidebar.scrollTop += 20;
@@ -554,11 +631,11 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             placeDrag.destination = index;
         }
         handle.addEventListener('pointerdown', event => {
-            if (event.button !== 0 || placeDrag || orderSaving || activePlaceEditor || visiblePlaceRows().length < 2) return;
+            if (event.button !== 0 || placeDrag || orderSaving || activePlaceEditor || visiblePlaceRows(kind).length < 2) return;
             event.preventDefault();
             handle.focus({ preventScroll: true });
             handle.setPointerCapture(event.pointerId);
-            placeDrag = { pointerId: event.pointerId, destination: visiblePlaceRows().indexOf(r), startY: event.clientY, moved: false };
+            placeDrag = { pointerId: event.pointerId, destination: visiblePlaceRows(kind).indexOf(r), startY: event.clientY, moved: false };
             r.style.opacity = '.55';
             handle.style.cursor = 'grabbing';
         });
@@ -575,7 +652,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             r.style.opacity = '';
             handle.style.cursor = 'grab';
             if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId);
-            if (commit && moved) void persistPlaceMove(key, destination);
+            if (commit && moved) void persistPlaceMove(key, destination, false, kind);
             else refreshLists();
         }
         handle.addEventListener('pointerup', event => finish(event, true));
@@ -585,14 +662,30 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             if (!['ArrowUp', 'ArrowDown'].includes(event.key) || activePlaceEditor || placeDrag || orderSaving) return;
             event.preventDefault();
             event.stopPropagation();
-            const rows = visiblePlaceRows(), index = rows.indexOf(r);
+            const rows = visiblePlaceRows(kind), index = rows.indexOf(r);
             const next = index + (event.key === 'ArrowUp' ? -1 : 1);
-            if (next >= 0 && next < rows.length) void persistPlaceMove(key, next, true);
+            if (next >= 0 && next < rows.length) void persistPlaceMove(key, next, true, kind);
         });
         return handle;
     }
+    function playerAction(p, action) {
+        const dialog=document.createElement('dialog'), description=document.createElement('p');
+        description.textContent=action==='delete' ? `Delete ${p.playerName||p.uuid} from this Java world? Their inventory, stats and advancements will be removed. A backup will be kept.` : `Return ${p.playerName||p.uuid} to the initial world spawn and clear their personal respawn location? Their inventory and progress will be preserved.`;
+        const status=document.createElement('p'), cancel=smallButton('Cancel',()=>dialog.close()), confirm=smallButton(action==='delete'?'Delete':'Reset Spawn',async()=>{
+            confirm.disabled=cancel.disabled=true;status.textContent='Updating Java save…';annotationWrites++;
+            try {
+                const endpoint=new URL('MapPlayers.json',mapRoot),headers={'Content-Type':'application/json'};
+                const issued=endpoint.pathname.match(/^\/craftmaster-map\/([0-9a-f]{32})\/MapPlayers\.json$/);
+                if(issued)headers['X-Cinter-Map-Write']=issued[1];
+                const response=await fetch(endpoint,{method:'POST',mode:'same-origin',headers,body:JSON.stringify({uuid:p.uuid,action})});
+                const result=await response.json();if(!response.ok)throw Error(result.error||'Player update failed');
+                people=result.players.map(p=>({...p,...(profiles.get(p.uuid)||{})}));metadataKey='';refreshLists();draw();dialog.close();msg('Player updated in Java save. Update the world for Bedrock to apply the change there.');
+            }catch(e){status.textContent=e.message;confirm.disabled=cancel.disabled=false;}finally{annotationWrites--;annotationRevision++;}
+        });
+        dialog.append(description,status,cancel,confirm);dialog.addEventListener('close',()=>dialog.remove());dialog.addEventListener('cancel',event=>{if(confirm.disabled)event.preventDefault();});document.body.append(dialog);dialog.showModal();
+    }
     function refreshLists() {
-        const key = JSON.stringify([places, people, annotations]);
+        const key = JSON.stringify([places, people, annotations, editing]);
         if (key === metadataKey)
             return;
         // Metadata polling must never replace an open editor or discard a draft.
@@ -602,25 +695,34 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         const scrollTop = sidebar.scrollTop;
         placesSection.list.replaceChildren();
         peopleSection.list.replaceChildren();
-        const ordered = orderedPlaces();
+        const ordered = orderedPlaces().filter(({v}) => shownPlace(v));
         placesSection.title.textContent = `Places (${ordered.length})`;
         peopleSection.title.textContent = `People (${people.length})`;
         ordered.forEach(({ v, i }) => {
             const k = placeKey(v), r = row(placesSection.list), name = townName(v);
             r.classList.add('place-row');
             r.dataset.placeKey = k;
-            const label = labelButton(`${name} (${v.villagerCount})`, () => frame(v.minX, v.minZ, v.maxX + 1, v.maxZ + 1));
+            const label = labelButton(`${name} (${v.villagerCount})`, () => { selectedVillage = k; frame(v.minX, v.minZ, v.maxX + 1, v.maxZ + 1); refreshSearch(); draw(); });
             label.title = `${name} (${v.villagerCount}) · ${annotations[k]?.name ? 'Custom name' : v.nameSource}`;
-            r.append(placeDragHandle(v, r), inputColor(k, i), label);
+            if (editing) r.append(placeDragHandle(v, r), inputColor(k, i));
+            else r.append(colorSwatch(k, i));
+            r.append(label);
+            if (hiddenPlace(v)) r.style.opacity = ".65";
+            if (!editing) return;
+            const hide = document.createElement("button"); hide.type = "button"; hide.textContent = hiddenPlace(v) ? "Show" : "Hide";
+            hide.title = "Toggle visibility in View mode"; hide.onclick = () => saveAnnotation(k, {hidden: !hiddenPlace(v)}); r.append(hide);
             const edit = document.createElement('button');
             edit.type = 'button';
             edit.textContent = 'Edit';
             edit.addEventListener('click', () => editPlaceName(v, r));
             r.append(edit);
         });
-        people.forEach((p, i) => {
+        const ranks = new Map((annotations["player-order"]?.order || []).map((key,i)=>[key,i]));
+        [...people].sort((a,b)=>(ranks.get(playerKey(a)) ?? Infinity)-(ranks.get(playerKey(b)) ?? Infinity) || playerNumber(a,people.indexOf(a))-playerNumber(b,people.indexOf(b))).forEach((p, i) => {
             const k = playerKey(p), n = playerNumber(p, i), r = row(peopleSection.list);
-            r.append(inputColor(k, n - 1));
+            r.classList.add("place-row"); r.dataset.placeKey = k;
+            if (editing) r.append(placeDragHandle(p,r,"player"), inputColor(k, n - 1));
+            else r.append(colorSwatch(k, n - 1));
             if (p.skin) {
                 const face = document.createElement('span'), im = document.createElement('img');
                 face.style.cssText = 'width:28px;height:28px;position:relative;overflow:hidden;flex-shrink:0';
@@ -637,8 +739,12 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             b.title = p.hasPosition ? `${p.dimension}: ${Math.floor(p.posX)}, ${Math.floor(p.posY)}, ${Math.floor(p.posZ)}` : 'Last position unavailable';
             b.disabled = !visiblePlayer(p);
             r.append(b);
+            if (editing) {
+                const actions=row(peopleSection.list); actions.style.justifyContent="flex-end";
+                actions.append(smallButton("Reset Spawn",()=>playerAction(p,"reset-spawn")),smallButton("Delete",()=>playerAction(p,"delete")));
+            }
         });
-        if (!places.length) {
+        if (!ordered.length) {
             const e = document.createElement('p');
             e.textContent = 'No detected villages';
             placesSection.list.append(e);
@@ -675,14 +781,20 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
                     return null;
                 }
             };
-            const [geometry, po, players, edits] = await Promise.all([json(new URL('LiveMap%20POIs.json', base)), json(new URL(encodeURIComponent(folder + ' POIs.json'), base)), json(new URL('MapPlayers.json', mapRoot)), json(new URL('MapAnnotations.json', mapRoot))]);
+            const [geometry, po, players, edits, capability] = await Promise.all([json(new URL('LiveMap%20POIs.json', base)), json(new URL(encodeURIComponent(folder + ' POIs.json'), base)), json(new URL('MapPlayers.json', mapRoot)), json(new URL('MapAnnotations.json', mapRoot)), json(new URL('MapCapabilities.json', mapRoot))]);
+            editable = capability?.editable === true;
+            editButton.hidden = !editable;
+            if (!editable && editing) { editing = false; editButton.textContent = 'Edit'; metadataKey = ''; }
+            const dimensions = ['Overworld','Nether','End'];
+            const records = await Promise.all(dimensions.map(name => name.toLowerCase() === dimName ? po : json(new URL(name + '/' + encodeURIComponent(folder + ' POIs.json'), mapRoot))));
+            worldPOIs = records.map((record,i)=>({record,dimension:dimensions[i].toLowerCase()})).filter(x=>x.record);
             if (geometry && [geometry.originX, geometry.originZ].every(Number.isFinite))
                 worldOrigin = { x: geometry.originX, z: geometry.originZ };
             places = (po?.villages || []).filter(v => [v.bellX, v.bellZ, v.minX, v.minZ, v.maxX, v.maxZ, v.villagerCount].every(Number.isFinite)).map(v => {
                 const result = resolveTown(v, Array.isArray(po?.signs) ? po.signs : [], folder + ':' + placeKey(v));
-                return { ...v, autoName: result.name, nameSource: result.source };
+                return { ...v, dimension: dimName, autoName: result.name, nameSource: result.source };
             });
-            people = (players?.players || []).filter(p => typeof p.uuid === 'string').map(p => ({ ...p, ...(profiles.get(p.uuid) || {}) }));
+            if (!annotationWrites && revision === annotationRevision) people = (players?.players || []).filter(p => typeof p.uuid === 'string').map(p => ({ ...p, ...(profiles.get(p.uuid) || {}) }));
             for (const p of people) {
                 if (!profiles.has(p.uuid)) {
                     profiles.set(p.uuid, {});
@@ -709,12 +821,136 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             if (!annotationWrites && revision === annotationRevision && edits && typeof edits === 'object')
                 annotations = edits;
             refreshLists();
+            refreshSearch();
             draw();
         }
         finally {
             metadataBusy = false;
         }
     }
+    // Village information and searchable POIs share the existing map inventory.
+    const villageTitle = document.createElement('h2'), villageCanvas = document.createElement('canvas'), villageStats = document.createElement('div');
+    villageTitle.style.cssText = 'font-size:18px;margin:0 0 8px';
+    villageCanvas.width = 640; villageCanvas.height = 340;
+    villageCanvas.className = 'atlas-village-map';
+    villageCanvas.setAttribute('aria-label','Selected village map and bounds');
+    villageStats.style.cssText = 'line-height:1.6;margin:8px 0;border-bottom:1px solid #b69b6a;padding-bottom:8px';
+    right.append(villageTitle,villageCanvas,villageStats);
+    const scopeRow = row(right), tabRow = row(right), searchRow = row(right), filterRow = row(right);
+    for(const controls of [scopeRow,tabRow,searchRow,filterRow])controls.className='atlas-controls';
+    const resultPane = document.createElement('div'), pageRow = row(document.createElement('div'));
+    pageRow.className='atlas-pages';
+    resultPane.className = 'atlas-results'; right.append(resultPane,pageRow);
+    pageRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:3px;margin-top:8px';
+    let scope = 'world', searchTab = 'chests';
+    const searchStates = Object.fromEntries(['chests','signs','books'].map(k=>[k,{query:'',page:0,dimension:'all',minCount:0,nonempty:false,author:''}]));
+    function smallButton(text, fn) { const b=document.createElement('button'); b.type='button'; b.textContent=text; b.onclick=fn; return b; }
+    function updateSearchControls() {
+        for (const [k,b] of scopeButtons) b.setAttribute('aria-pressed',String(scope===k));
+        for (const [k,b] of tabButtons) b.setAttribute('aria-pressed',String(searchTab===k));
+        searchInput.placeholder = {chests:'Search item names…',signs:'Search sign text…',books:'Search book text…'}[searchTab];
+        searchInput.value=searchStates[searchTab].query;
+        const state=searchStates[searchTab];dimensionFilter.value=state.dimension;
+        minCount.hidden=searchTab!=='chests';minCount.value=String(state.minCount||'');
+        signFilter.hidden=searchTab!=='signs';signFilter.value=state.nonempty?'nonempty':'all';
+        authorFilter.hidden=searchTab!=='books';authorFilter.value=state.author;
+    }
+    const scopeButtons = ['village','world'].map(k=>[k,smallButton(k==='village'?'Village':'World',()=>{scope=k;searchStates[searchTab].page=0;updateSearchControls();refreshSearch(true);})]);
+    for (const [,b] of scopeButtons) {b.style.flex='1';scopeRow.append(b);}
+    const tabButtons = ['chests','signs','books'].map(k=>[k,smallButton(k[0].toUpperCase()+k.slice(1),()=>{searchTab=k;updateSearchControls();refreshSearch(true);})]);
+    for (const [,b] of tabButtons) {b.style.flex='1';tabRow.append(b);}
+    const searchInput = document.createElement('input'); searchInput.type='search'; searchInput.style.cssText='min-width:0;flex:1;padding:6px';
+    searchInput.addEventListener('input',()=>{const state=searchStates[searchTab];state.query=searchInput.value;state.page=0;refreshSearch(true);});
+    const filtersButton=smallButton('Filter',()=>{filterRow.hidden=!filterRow.hidden;filterRow.style.display=filterRow.hidden?'none':'flex';});
+    searchRow.append(searchInput,filtersButton);
+    filterRow.hidden=true;filterRow.style.display='none';
+    const dimensionFilter=document.createElement('select'); dimensionFilter.setAttribute('aria-label','Dimension filter');
+    for (const k of ['all','overworld','nether','end']) {const o=document.createElement('option');o.value=k;o.textContent=k==='all'?'All dimensions':k[0].toUpperCase()+k.slice(1);dimensionFilter.append(o);}
+    dimensionFilter.onchange=()=>{const state=searchStates[searchTab];state.dimension=dimensionFilter.value;state.page=0;refreshSearch(true);};filterRow.append(dimensionFilter);
+    const minCount=document.createElement('input');minCount.type='number';minCount.min='1';minCount.placeholder='Min count';minCount.title='Minimum item quantity per chest';minCount.style.cssText='min-width:0;width:90px';minCount.oninput=()=>{const state=searchStates.chests;state.minCount=Math.max(0,Number(minCount.value)||0);state.page=0;refreshSearch(true);};
+    const signFilter=document.createElement('select');signFilter.setAttribute('aria-label','Sign text filter');for(const [value,label] of [['all','All signs'],['nonempty','With text']]){const o=document.createElement('option');o.value=value;o.textContent=label;signFilter.append(o);}signFilter.onchange=()=>{searchStates.signs.nonempty=signFilter.value==='nonempty';searchStates.signs.page=0;refreshSearch(true);};
+    const authorFilter=document.createElement('input');authorFilter.placeholder='Author';authorFilter.setAttribute('aria-label','Book author filter');authorFilter.style.cssText='min-width:0;width:100px';authorFilter.oninput=()=>{searchStates.books.author=authorFilter.value;searchStates.books.page=0;refreshSearch(true);};filterRow.append(minCount,signFilter,authorFilter);
+    updateSearchControls();
+    function activeVillage() {
+        const candidates=orderedPlaces().filter(({v})=>shownPlace(v));
+        let found=candidates.find(({v})=>placeKey(v)===selectedVillage);
+        if (!found) {found=candidates[0];selectedVillage=found?placeKey(found.v):'';}
+        return found;
+    }
+    function drawVillagePreview() {
+        const v=activeVillage(), c=villageCanvas.getContext('2d');
+        if (!v || !worldOrigin || !map.viewport().w || !map.paintRegion) {c.fillStyle='#e8d6a9';c.fillRect(0,0,villageCanvas.width,villageCanvas.height);return;}
+        const p=map.paintRegion(c,villageCanvas.width,villageCanvas.height,v.v.minX-worldOrigin.x,v.v.minZ-worldOrigin.z,v.v.maxX+1-worldOrigin.x,v.v.maxZ+1-worldOrigin.z);
+        c.strokeStyle='#352719';c.lineWidth=7;c.strokeRect(p.x,p.y,p.w,p.h);c.strokeStyle=colorFor(placeKey(v.v),v.i);c.lineWidth=4;c.strokeRect(p.x,p.y,p.w,p.h);
+    }
+    function itemName(id) {return String(id||'').replace(/^minecraft:/,'').replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase());}
+    function inVillage(p,v) {return p.x>=v.minX&&p.x<=v.maxX&&p.z>=v.minZ&&p.z<=v.maxZ;}
+    function dimensionVillages(record,dimension) {
+        if (dimension===dimName) return places;
+        return (record.villages||[]).filter(v=>[v.bellX,v.bellZ,v.minX,v.minZ,v.maxX,v.maxZ].every(Number.isFinite)).map(v=>({...v,dimension,autoName:resolveTown(v,record.signs||[],dimension+':'+placeKey({...v,dimension})).name}));
+    }
+    function closestVillage(p,villages) {let nearest=null,distance=Infinity;for(const v of villages){const d=(p.x-v.bellX)**2+(p.z-v.bellZ)**2;if(d<distance){distance=d;nearest=v;}}return nearest;}
+    function searchResults() {
+        const state=searchStates[searchTab], query=state.query.trim().toLowerCase(), results=[];
+        for (const {record,dimension} of worldPOIs) {
+            if (state.dimension!=='all'&&state.dimension!==dimension) continue;
+            const villages=dimensionVillages(record,dimension);
+            const visible=villages.filter(shownPlace);
+            for (const p of record[searchTab]||[]) {
+                if (![p.x,p.y,p.z].every(Number.isFinite)) continue;
+                if (!editing&&villages.some(v=>hiddenPlace(v)&&inVillage(p,v))) continue;
+                if (scope==='village'&&!visible.some(v=>placeKey(v)===selectedVillage&&inVillage(p,v))) continue;
+                const nearest=closestVillage(p,visible.filter(v=>inVillage(p,v)))||closestVillage(p,visible), town=nearest?townName(nearest):'No village';
+                if (searchTab==='chests') {
+                    // Combine matching stacks in this chest, not across locations.
+                    const counts=new Map();for(const slot of p.contents||[]){if(typeof slot.item!=='string'||!Number.isFinite(slot.count))continue;counts.set(slot.item,(counts.get(slot.item)||0)+slot.count);}
+                    for (const [item,count] of counts) if (count>=state.minCount&&(itemName(item)+' '+item).toLowerCase().includes(query)) results.push({x:p.x,y:p.y,z:p.z,dimension,town,item,count});
+                } else if (searchTab==='signs') {
+                    const text=Array.isArray(p.lines)?p.lines.join('\n'):String(p.text||'');if((!state.nonempty||text.trim())&&text.toLowerCase().includes(query))results.push({...p,dimension,town});
+                } else {
+                    const text=(Array.isArray(p.pages)?p.pages.join('\n'):String(p.text||''));if((text+' '+(p.title||'')).toLowerCase().includes(query)&&String(p.author||'').toLowerCase().includes(state.author.trim().toLowerCase()))results.push({...p,dimension,town});
+                }
+            }
+        }
+        return results;
+    }
+    function goToResult(p) {
+        if (p.dimension===dimName) {frame(p.x-16,p.z-16,p.x+17,p.z+17);return;}
+        const url=new URL(location.href);const label={overworld:'Overworld',nether:'Nether',end:'End'}[p.dimension];
+        if(live) url.pathname=url.pathname.replace(/\/(Overworld|Nether|End)\//,'/'+label+'/');else url.searchParams.set('dimension',p.dimension);
+        url.searchParams.set('follow','0');url.searchParams.set('focus',`${p.x},${p.z}`);location.href=url.href;
+    }
+    async function copyResult(p) {
+        const d={overworld:'overworld',nether:'the_nether',end:'the_end'}[p.dimension];const command=`/execute in minecraft:${d} run tp @s ${p.x} ${p.y} ${p.z}`;
+        try {if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(command);else{const e=document.createElement('textarea');e.value=command;document.body.append(e);e.select();const ok=document.execCommand('copy');e.remove();if(!ok)throw Error();}msg('Copied: '+command);}catch(_){prompt('Copy teleport command',command);}
+    }
+    function addLocation(entry,text,p) {
+        const caption=document.createElement('div');caption.className='atlas-result-location';caption.textContent=`${p.town} · ${p.dimension} · ${p.x}, ${p.y}, ${p.z}`;text.append(caption);
+        const actions=document.createElement('div');actions.className='atlas-result-actions';actions.append(smallButton('Go to Map',()=>goToResult(p)),smallButton('Copy TP',()=>copyResult(p)));entry.append(actions);
+    }
+    function showBook(p) {
+        const dialog=document.createElement('dialog'), title=document.createElement('h2'), content=document.createElement('div');title.textContent=p.title||'Untitled book';content.style.cssText='white-space:pre-wrap;overflow:auto;max-height:55vh;max-width:520px';content.textContent=(p.author?'By '+p.author+'\n\n':'')+(Array.isArray(p.pages)?p.pages.join('\n\n'):p.text||'');dialog.append(title,content,smallButton('Close',()=>dialog.close()));dialog.addEventListener('close',()=>dialog.remove());document.body.append(dialog);dialog.showModal();
+    }
+    function refreshSearch(force=false) {
+        const selected=activeVillage(), v=selected?.v;
+        villageTitle.textContent=v?townName(v):'No village selected';
+        villageStats.textContent=v?`Population: ${v.villagerCount} · Area: ${((v.maxX-v.minX+1)*(v.maxZ-v.minZ+1)).toLocaleString()} m²`:'Select a village to view its information.';
+        if(v){const date=document.createElement('div');date.textContent='Discovered: '+(v.firstSeen||'Unknown');villageStats.append(date);}
+        const state=searchStates[searchTab], results=searchResults(), pages=Math.max(1,Math.ceil(results.length/20));state.page=Math.max(0,Math.min(state.page,pages-1));
+        const key=JSON.stringify([scope,searchTab,state,selectedVillage,editing,results.length,results.slice(state.page*20,state.page*20+20)]);if(!force&&key===searchKey)return;searchKey=key;
+        resultPane.replaceChildren();resultPane.classList.toggle('signs',searchTab==='signs');resultPane.style.display=searchTab==='signs'?'grid':'block';resultPane.style.gridTemplateColumns='repeat(2,minmax(0,1fr))';resultPane.style.alignContent='start';resultPane.style.gap='8px';
+        for(const p of results.slice(state.page*20,state.page*20+20)){
+            const entry=document.createElement('div'),text=document.createElement('div');entry.className='atlas-result';text.className='atlas-result-text';entry.append(text);resultPane.append(entry);
+            if(searchTab==='signs'){const sign=document.createElement('div');sign.className='atlas-sign';const lines=Array.isArray(p.lines)?p.lines:[p.text||''];for(let i=0;i<4;i++){const line=document.createElement('span');line.textContent=lines[i]||'';sign.append(line);}text.append(sign);}
+            else if(searchTab==='books'){text.append(labelButton(p.title||'Untitled book',()=>showBook(p)));}
+            else{const title=document.createElement('strong');title.textContent=`${itemName(p.item)} × ${p.count}`;text.append(title);}
+            addLocation(entry,text,p);
+        }
+        if(!results.length){const e=document.createElement('p');e.textContent=searchTab==='books'&&!worldPOIs.some(({record})=>Array.isArray(record.books))?'Book index unavailable; update this world with a book-capable converter.':'No matching results';resultPane.append(e);}
+        pageRow.replaceChildren();const prev=smallButton('‹',()=>{state.page--;refreshSearch(true);}),next=smallButton('›',()=>{state.page++;refreshSearch(true);}),first=smallButton('«',()=>{state.page=0;refreshSearch(true);}),last=smallButton('»',()=>{state.page=pages-1;refreshSearch(true);});first.disabled=prev.disabled=state.page===0;last.disabled=next.disabled=state.page===pages-1;const indicator=document.createElement('span');indicator.style.fontSize='11px';indicator.textContent=`${results.length?state.page*20+1:0}–${Math.min(results.length,(state.page+1)*20)} of ${results.length} · ${state.page+1}/${pages}`;pageRow.append(first,prev,indicator,next,last);resultPane.scrollTop=0;
+    }
+    let pendingFocus=new URLSearchParams(location.search).get('focus');
+    function focusFromURL() {if(!pendingFocus||!worldOrigin||!map.viewport().w)return;const coords=pendingFocus.split(',').map(Number);pendingFocus=null;if(coords.length===2&&coords.every(Number.isFinite))frame(coords[0]-16,coords[1]-16,coords[0]+17,coords[1]+17);}
     function worldPoint(e) {
         const { w, h, px, py, scale } = map.viewport();
         if (!worldOrigin || !w || !h)

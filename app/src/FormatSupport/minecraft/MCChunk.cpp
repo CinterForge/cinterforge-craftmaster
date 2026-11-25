@@ -153,7 +153,8 @@ void MCChunk::SetNodes(MCNodeMap &nodeMap, MCNodeList &nodeListi)
         else if (id == "Chest" ||
                  id == "minecraft:chest" ||
                  id == "minecraft:trapped_chest" ||
-                 id == "minecraft:barrel")
+                 id == "minecraft:barrel" ||
+                 id == "minecraft:lectern")
         {
             entityNode = new MCChest(entityNodeMap);
         }
@@ -203,7 +204,8 @@ void MCChunk::GetChestList(std::vector<MCChest *> &chests)
         if (id == "Chest" ||
             id == "minecraft:chest" ||
             id == "minecraft:trapped_chest" ||
-            id == "minecraft:barrel")
+            id == "minecraft:barrel" ||
+                 id == "minecraft:lectern")
         {
             MCChest *newChest = new MCChest(*(MCChest*)tileEntityList[i]);
             chests.push_back(newChest);

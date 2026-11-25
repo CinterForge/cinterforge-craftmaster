@@ -348,6 +348,8 @@ public:
 	std::string fBlockName;
 	int fSlot;
 	int fCount;
+    std::string bookTitle, bookAuthor;
+    std::vector<std::string> bookPages;
 	
 };
 class MCTileEntity {

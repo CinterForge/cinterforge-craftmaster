@@ -687,7 +687,9 @@ static bool MCBuildZoomifyAndPFFLocal(const MCImageBuffer& worldImage,
 namespace
 {
 namespace fs = std::filesystem;
-static const char* kMCStreamVersion = "craftmaster-streaming-color-contours-gaussian-512-v3";
+// Bump only for changes that invalidate rendered map pixels/format. The
+// Bedrock export and POI cache have their own independent signatures.
+static constexpr int kMCMapFormatVersion = 4;
 using MCTileCoord = std::pair<int, int>;
 
 static uint64_t MCHashFileStream(const std::string& path, bool& ok)
@@ -722,7 +724,7 @@ static std::string MCStreamAssetSignature()
     // Assets are semantic inputs, not just build dependencies.  A change must
     // invalidate cached pixels even if none of the .mca files changed.
     const char* data = std::getenv("CINTER_CRAFTMASTER_DATA_DIR");
-    std::string signature = kMCStreamVersion;
+    std::string signature = "craftmaster-map-format-" + std::to_string(kMCMapFormatVersion);
     for (const char* name : {"Resources.json", "ResourcesNew.json", "Contours.json"})
     {
         const std::string file = MCPathJoinLocal(data ? data : "", name);
@@ -1227,10 +1229,9 @@ static bool MCStreamWriteProperties(const std::string& root,
                                     const std::vector<MCZoomifyLevelInfo>& levels,
                                     bool& changed);
 
-// An unrendered Zoomify tile is deliberately opaque black. This differs
-// from a legitimate absent Java region, whose finished tile is transparent.
-// PendingBase receipts distinguish seeded placeholders from completed cache.
-static bool MCStreamBlackPlaceholder(const std::string& path, int width, int height,
+// Unrendered and absent terrain are both transparent. PendingBase and the
+// versioned source receipts distinguish placeholders from completed tiles.
+static bool MCStreamTransparentPlaceholder(const std::string& path, int width, int height,
                                      std::map<MCTileCoord, std::vector<unsigned char>>& samples)
 {
     const MCTileCoord dimensions(width,height);
@@ -1241,7 +1242,6 @@ static bool MCStreamBlackPlaceholder(const std::string& path, int width, int hei
         return MCWriteBytesAtomicLocal(path,sample->second.data(),sample->second.size(),changed);
     }
     std::vector<unsigned char> pixels((size_t)width*height*4,0);
-    for (size_t i=3;i<pixels.size();i+=4) pixels[i]=255;
     MCImageBuffer image{};
     image.imageSize.h=width;
     image.imageSize.v=height;
@@ -2080,10 +2080,31 @@ void MCMapRenderJob::WorkerMainStreaming()
     std::string previousGeometry;
     const bool geometryChanged = !MCStreamReadText(geometryPath, previousGeometry) ||
                                  previousGeometry != geometry + "\n";
+    // This is the initialized cache format/geometry, not a completion flag.
+    // Commit it only after every old tile has been invalidated and journaled.
+    // On interruption, completed new-format region receipts can then be reused;
+    // PendingBase keeps their ancestors and packed outputs dirty until complete.
+    const std::string formatPath = MCPathJoinLocal(zoomifyRoot,"MapFormatVersion.txt");
+    const std::string formatState = std::to_string(kMCMapFormatVersion) + "\n" + geometry + "\n";
+    std::string previousFormat;
+    const bool resetMapCache = !MCStreamReadText(formatPath,previousFormat) || previousFormat != formatState;
+    if (resetMapCache)
+    {
+        MCLog("MAP format/geometry changed: invalidating all map tiles (format=" +
+              std::to_string(kMCMapFormatVersion) + ")",fStatePath);
+        // Invalidate existing source receipts even if a placeholder happens to
+        // hash identically to an old finished tile. Keep removed-region receipts
+        // for the normal deleted-region cleanup below.
+        for (const auto& region : regions)
+        {
+            std::error_code error;
+            fs::remove(MCStreamRegionReceipt(zoomifyRoot,region),error);
+            if (error) { fail("Cannot invalidate old map region receipt."); return; }
+        }
+    }
     // Materialize the entire image pyramid before decoding any Java chunks.
-    // Cached complete tiles are reused; missing or differently sized tiles are
-    // seeded black and journaled so they cannot masquerade as completed data.
-    std::map<MCTileCoord,std::vector<unsigned char>> blackSamples;
+    // Missing or stale tiles are seeded transparent and journaled.
+    std::map<MCTileCoord,std::vector<unsigned char>> transparentSamples;
     std::set<MCTileCoord> initialDirtyBase=pendingFromLastRun;
     size_t placeholders=0;
     for (size_t li=0;li<levels.size();++li)
@@ -2096,23 +2117,26 @@ void MCMapRenderJob::WorkerMainStreaming()
                 const std::string path=MCTilePathLocal(zoomifyRoot,levels,(int)li,tx,ty);
                 const int width=std::min(512,level.width-tx*512);
                 const int height=std::min(512,level.height-ty*512);
-                if (!geometryChanged && MCStreamImageHeaderValid(path,width,height)) continue;
+                if (!resetMapCache && MCStreamImageHeaderValid(path,width,height)) continue;
                 const int bx=(int)std::min<int64_t>(levels.back().tilesWide-1,(int64_t)tx*(1LL<<down));
                 const int by=(int)std::min<int64_t>(levels.back().tilesHigh-1,(int64_t)ty*(1LL<<down));
                 if (!markPending(bx,by) ||
-                    !MCStreamBlackPlaceholder(path,width,height,blackSamples))
-                { fail("Cannot initialize black Zoomify tile: " + path); return; }
+                    !MCStreamTransparentPlaceholder(path,width,height,transparentSamples))
+                { fail("Cannot initialize transparent Zoomify tile: " + path); return; }
                 initialDirtyBase.insert(MCTileCoord(bx,by));
                 ++placeholders;
             }
     }
+    bool formatChanged=false;
+    if (!MCWriteTextAtomicLocal(formatPath,formatState,formatChanged))
+    { fail("Cannot commit initialized map format version."); return; }
     if (!MCStreamPrepareLiveViewer(zoomifyRoot,mapFolder,levels))
     { fail("Cannot prepare live ZFY viewer under " + mapFolder); return; }
     bool statusChanged=false;
     if (!activeRegion(false)) { fail("Cannot initialize live region POIs."); return; }
     if (!MCWriteTextAtomicLocal(liveStatus.string(),"rendering\n",statusChanged))
     { fail("Cannot write live ZFY status."); return; }
-    MCLog("MAP ZFY tiles: " + zoomifyRoot + " (black placeholders=" +
+    MCLog("MAP ZFY tiles: " + zoomifyRoot + " (transparent placeholders=" +
           std::to_string(placeholders) + ")",fStatePath);
     MCLog("MAP live viewer: " + (fs::path(mapFolder)/"Live Map.htm").string() +
           " (refresh every 5 seconds; ?refresh=N)",fStatePath);
@@ -2302,7 +2326,7 @@ void MCMapRenderJob::WorkerMainStreaming()
                 // Preserve known empty space unless a region was removed or
                 // the tile no longer validates. Missing tiles are left blank
                 // in the new progress image (never sampled from stale cache).
-                if (geometryChanged || initialDirtyBase.count(MCTileCoord(tileX,tileZ)) ||
+                if (resetMapCache || initialDirtyBase.count(MCTileCoord(tileX,tileZ)) ||
                     !MCStreamImageHeaderValid(tilePath,512,512))
                 {
                     if (!markPending(tileX,tileZ)) { fail("Cannot journal empty-tile change."); return; }
@@ -2329,7 +2353,7 @@ void MCMapRenderJob::WorkerMainStreaming()
             const uint64_t oldDepthHash = MCHashFileStream(depthYPath,depthReadable);
             std::error_code depthError;
             const bool depthValid = depthReadable && fs::file_size(depthYPath,depthError)==512*512*2 && !depthError;
-            const bool mapDirty = geometryChanged || !tileReadable || !depthValid ||
+            const bool mapDirty = !tileReadable || !depthValid ||
                  !MCStreamReadText(receipt,previous) ||
                  previous != expectedPrefix + MCHexStream(oldTileHash) + ":" + MCHexStream(oldDepthHash) + "\n" ||
                  !MCStreamImageHeaderValid(tilePath,512,512);
@@ -2346,7 +2370,7 @@ void MCMapRenderJob::WorkerMainStreaming()
             std::string cachedPOI;
             const bool poiRead=MCStreamReadText(poiFile.string(),cachedPOI);
             // Check the complete header (including newline) and terminal marker.
-            const std::string poiHeader="CraftMasterPOI/1 "+poiFingerprint+"\n";
+            const std::string poiHeader="CraftMasterPOI/2 "+poiFingerprint+"\n";
             const bool poiNeedsDecode=!poiRead || cachedPOI.compare(0,poiHeader.size(),poiHeader)!=0 ||
                 cachedPOI.size()<4 || cachedPOI.compare(cachedPOI.size()-4,4,"END\n")!=0;
             poiReceipts.emplace(fileName,POIReceipt{poiFile,poiFingerprint,source.path});
@@ -2639,15 +2663,6 @@ void MCMapRenderJob::WorkerMainStreaming()
         { fail("Cannot commit POI index."); return; }
     }
     MCLog("POI regions: decoded="+std::to_string(poiDecoded)+" reused="+std::to_string(poiReused),fStatePath);
-    // Clear the journal only after the complete pyramid and packed PFF have
-    // both passed validation. A crash at any earlier point is restart-safe.
-    for (fs::directory_iterator it(pendingRoot,ec),end; !ec && it!=end; it.increment(ec))
-    {
-        if (it->path().extension() != ".dirty") continue;
-        fs::remove(it->path(),ec);
-        if (ec) { fail("Cannot clear completed pyramid journal."); return; }
-    }
-    if (ec) { fail("Cannot enumerate completed pyramid journal."); return; }
     // Zoomify is the sole map output. Only copy its coarsest (at most
     // 512x512) tile as the Bedrock world-icon thumbnail. Never assemble or
     // publish a full-world PNG alongside the incremental ZFY tile pyramid.
@@ -2676,6 +2691,17 @@ void MCMapRenderJob::WorkerMainStreaming()
     {
         fail("Could not commit completed tile geometry."); return;
     }
+
+    // Clear the journal only after the complete pyramid and packed PFF have
+    // both passed validation, and all map overviews/geometry are committed.
+    // A crash at any earlier point is restart-safe.
+    for (fs::directory_iterator it(pendingRoot,ec),end; !ec && it!=end; it.increment(ec))
+    {
+        if (it->path().extension() != ".dirty") continue;
+        fs::remove(it->path(),ec);
+        if (ec) { fail("Cannot clear completed pyramid journal."); return; }
+    }
+    if (ec) { fail("Cannot enumerate completed pyramid journal."); return; }
 
     fPhase = kRenderPhaseWritingFinalImages;
     if (last)

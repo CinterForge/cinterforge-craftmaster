@@ -20,6 +20,8 @@
 
 namespace fs = std::filesystem;
 int CraftMasterConvertNative(const std::string& javaPath);
+int CraftMasterStagePlayerEdit(const std::string&,const std::string&,const std::string&,const std::string&,const std::string&);
+int CraftMasterRefreshMapPlayers(const std::string&,const std::string&);
 #ifdef _WIN32
 static void setEnv(const char* k, const std::string& v) { _putenv_s(k, v.c_str()); }
 #else
@@ -215,6 +217,12 @@ int main(int argc, char** argv) {
         std::cout << "CinterForgeCraftMaster 0.2.0\n";
         return 0;
     }
+    // Private provider commands: transform only a new staging file; the caller
+    // holds the save lock and owns the transaction.
+    if (command == "stage-player-edit" && argc == 7)
+        return CraftMasterStagePlayerEdit(argv[2],argv[3],argv[4],argv[5],argv[6]);
+    if (command == "refresh-map-players" && argc == 4)
+        return CraftMasterRefreshMapPlayers(argv[2],argv[3]);
     if (command == "export-name") {
         if (argc != 4 || std::string(argv[2]) != "--world-folder") {
             std::cerr << "Usage: export-name --world-folder NAME\n";

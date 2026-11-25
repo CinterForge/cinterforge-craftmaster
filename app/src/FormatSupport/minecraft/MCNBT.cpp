@@ -42,6 +42,25 @@ MCTileEntity::MCTileEntity(MCNodeMap &entityNodeMap)
 }
 
 
+// Modern text components can be strings, compounds or lists. Preserve their
+// visible text without serializing unrelated styling/metadata into the index.
+static std::string BookText(MCNode* node, unsigned depth = 0)
+{
+    if (!node || depth > 32) return {};
+    if (node->GetType() == TAG_STRING) return static_cast<MCStringNode*>(node)->GetValue();
+    if (node->GetType() == TAG_COMPOUND) {
+        auto& fields = static_cast<MCCompoundNode*>(node)->GetNodeMap();
+        if (fields.count("raw")) return BookText(fields["raw"], depth+1);
+        return BookText(fields["text"],depth+1) + BookText(fields["extra"],depth+1);
+    }
+    if (node->GetType() == TAG_LIST) {
+        std::string result;
+        for (auto* child : static_cast<MCListNode*>(node)->GetValue()) result += BookText(child,depth+1);
+        return result;
+    }
+    return {};
+}
+
 MCSign::MCSign(MCSign &other) {
     
     villageName = "None";
@@ -89,15 +108,29 @@ MCSign::MCSign(MCNodeMap &entityNodeMap) : MCTileEntity(entityNodeMap)
             std::vector<MCNode*> &msgs = messagesNode->GetValue();
             for (size_t i = 0; i < msgs.size() && i < 4; i++)
             {
-                MCStringNode *msgNode = (MCStringNode*)msgs[i];
-                if (msgNode)
-                    text[i] = msgNode->GetValue();
+                text[i] = BookText(msgs[i]);
             }
         }
     }
 }
 
 
+
+static void ReadBook(MCNodeMap& item, MCSlot& slot)
+{
+    if (slot.fBlockName != "minecraft:written_book" && slot.fBlockName != "minecraft:writable_book") return;
+    MCNode* data = item["tag"];
+    if (auto* components = item["components"]; components && components->GetType() == TAG_COMPOUND) {
+        auto& fields=static_cast<MCCompoundNode*>(components)->GetNodeMap();
+        data=fields[slot.fBlockName=="minecraft:written_book"?"minecraft:written_book_content":"minecraft:writable_book_content"];
+    }
+    if (!data || data->GetType()!=TAG_COMPOUND) return;
+    auto& fields=static_cast<MCCompoundNode*>(data)->GetNodeMap();
+    slot.bookTitle=BookText(fields["title"]); slot.bookAuthor=BookText(fields["author"]);
+    if (auto* pages=fields["pages"];pages && pages->GetType()==TAG_LIST) {
+        for (auto* page:static_cast<MCListNode*>(pages)->GetValue()) slot.bookPages.push_back(BookText(page));
+    }
+}
 
 MCChest::MCChest(MCChest &other) {
 
@@ -114,6 +147,15 @@ MCChest::MCChest(MCChest &other) {
 MCChest::MCChest(MCNodeMap &entityNodeMap) : MCTileEntity(entityNodeMap)
 {
     villageName = "None";
+    if (entityID == "minecraft:lectern") {
+        auto* book=entityNodeMap["Book"];
+        if(!book || book->GetType()!=TAG_COMPOUND) return;
+        auto& item=static_cast<MCCompoundNode*>(book)->GetNodeMap();
+        auto* id=item["id"];
+        if(!id || id->GetType()!=TAG_STRING) return;
+        MCSlot slot(static_cast<MCStringNode*>(id)->GetValue(),0,1);
+        ReadBook(item,slot);contents.push_back(std::move(slot));return;
+    }
     // Direct stored items
     if (MCNode *itemsBase = entityNodeMap["Items"])
     {
@@ -137,8 +179,10 @@ MCChest::MCChest(MCNodeMap &entityNodeMap) : MCTileEntity(entityNodeMap)
                 std::string idString = idNode->GetValue();
 
                 int count = 0;
-                if (MCByteNode *countNode = (MCByteNode*)itemMap["Count"])
-                    count = countNode->GetValue();
+                if (auto* countNode = itemMap["count"]; countNode && countNode->GetType()==TAG_INT)
+                    count = static_cast<MCIntNode*>(countNode)->GetValue();
+                else if (auto* oldCount = itemMap["Count"]; oldCount && oldCount->GetType()==TAG_BYTE)
+                    count = static_cast<unsigned char>(static_cast<MCByteNode*>(oldCount)->GetValue());
 
                 int slot = 0;
                 if (MCByteNode *slotNode = (MCByteNode*)itemMap["Slot"])
@@ -146,6 +190,7 @@ MCChest::MCChest(MCNodeMap &entityNodeMap) : MCTileEntity(entityNodeMap)
 //                printf("slot=%d id=%s count=%d\n", slot, idString.c_str(), count);
                 
                 MCSlot slotInfo(idString, slot, count);
+                ReadBook(itemMap, slotInfo);
                 contents.push_back(slotInfo);
             }
 
