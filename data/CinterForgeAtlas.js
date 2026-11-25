@@ -237,8 +237,9 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     navigatorBox.style.margin = '0';
     navigatorCanvas.width = 320;
     navigatorCanvas.height = 208;
-    navigatorCanvas.setAttribute('aria-label', 'Map overview; click to navigate');
-    navigatorCaption.textContent = 'Overview';
+    const navigatorDimension = { overworld: 'Overworld', nether: 'Nether', end: 'The End' }[dimName] || dimName;
+    navigatorCanvas.setAttribute('aria-label', `${navigatorDimension} map overview; click to navigate`);
+    navigatorCaption.textContent = navigatorDimension;
     navigatorBox.append(navigatorCanvas, navigatorCaption);
     mapPane.append(navigatorBox);
     const navCtx = navigatorCanvas.getContext('2d');
@@ -365,8 +366,14 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     function playerKey(p) {
         return 'player:' + p.uuid;
     }
-    function playerNumber(p, i) {
+    // The persisted number is a stable default-order/color seed, not a display rank.
+    function playerSeed(p, i) {
         return annotations[playerKey(p)]?.number || p.number || i + 1;
+    }
+    function orderedPeople() {
+        const ranks = new Map((annotations["player-order"]?.order || []).map((key, i) => [key, i]));
+        return people.map((p, i) => ({ p, seed: playerSeed(p, i) }))
+            .sort((a, b) => (ranks.get(playerKey(a.p)) ?? Infinity) - (ranks.get(playerKey(b.p)) ?? Infinity) || a.seed - b.seed);
     }
     function visiblePlayer(p) {
         return p.hasPosition && p.dimension === dimName && [p.posX, p.posZ].every(Number.isFinite);
@@ -415,13 +422,13 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             if (name && x1 >= 0 && y1 >= 0 && x <= cv.clientWidth && y <= cv.clientHeight)
                 labels.push({ x, y, right: x1, bottom: y1, name, color });
         });
-        people.forEach((p, i) => {
+        orderedPeople().forEach(({ p, seed }, i) => {
             if (!visiblePlayer(p))
                 return;
             const [x, y] = point(p.posX, p.posZ);
             // Reserve the circle, its outline and a small clearance around it.
             occupied.push({ x: x - 13, y: y - 13, w: 26, h: 26 });
-            ctx.fillStyle = colorFor(playerKey(p), playerNumber(p, i) - 1);
+            ctx.fillStyle = colorFor(playerKey(p), seed - 1);
             ctx.beginPath();
             ctx.arc(x, y, 10, 0, 2 * Math.PI);
             ctx.fill();
@@ -430,7 +437,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             ctx.fillStyle = '#101927';
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
-            ctx.fillText(String(playerNumber(p, i)), x, y);
+            ctx.fillText(String(i + 1), x, y);
             ctx.textAlign = 'left';
             ctx.textBaseline = 'alphabetic';
         });
@@ -717,12 +724,11 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             edit.addEventListener('click', () => editPlaceName(v, r));
             r.append(edit);
         });
-        const ranks = new Map((annotations["player-order"]?.order || []).map((key,i)=>[key,i]));
-        [...people].sort((a,b)=>(ranks.get(playerKey(a)) ?? Infinity)-(ranks.get(playerKey(b)) ?? Infinity) || playerNumber(a,people.indexOf(a))-playerNumber(b,people.indexOf(b))).forEach((p, i) => {
-            const k = playerKey(p), n = playerNumber(p, i), r = row(peopleSection.list);
+        orderedPeople().forEach(({ p, seed }, i) => {
+            const k = playerKey(p), n = i + 1, r = row(peopleSection.list);
             r.classList.add("place-row"); r.dataset.placeKey = k;
-            if (editing) r.append(placeDragHandle(p,r,"player"), inputColor(k, n - 1));
-            else r.append(colorSwatch(k, n - 1));
+            if (editing) r.append(placeDragHandle(p,r,"player"), inputColor(k, seed - 1));
+            else r.append(colorSwatch(k, seed - 1));
             if (p.skin) {
                 const face = document.createElement('span'), im = document.createElement('img');
                 face.style.cssText = 'width:28px;height:28px;position:relative;overflow:hidden;flex-shrink:0';
