@@ -69,6 +69,32 @@ class StageProvenanceTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'source/assets changed'):
                     driver.valid_build('linux')
 
+    def test_only_world_publish_may_use_verified_previous_publisher(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); output = root/'Build/linux'; output.mkdir(parents=True)
+            binary = output/'CinterForgeCraftMaster'; binary.write_bytes(b'test-native-build')
+            with patch.object(driver,'ROOT',root), patch.object(driver,'verify_magic'):
+                current = fixture_resources('linux')
+                data = driver.build_runtime_data('linux')
+                (data/'world_artifacts.py').write_bytes(b'previous publisher')
+                resources = {**current,'world_artifacts.py':driver.sha(data/'world_artifacts.py')}
+                receipt = {'schema':'cinterforge.craftmaster.build.v2','version':driver.VERSION,
+                           'platform':'linux','filename':binary.name,'converter_linked':True,
+                           'sha256':driver.sha(binary),'bytes':binary.stat().st_size,
+                           'source_sha256':driver.build_source_sha256(publisher_hash=resources['world_artifacts.py']),
+                           'resources':resources}
+                driver.write_json(output/'receipt.json',receipt)
+                with patch.object(driver.minecraft_data,'runtime_resource_hashes',return_value=current):
+                    with self.assertRaisesRegex(RuntimeError,'source/assets changed'):
+                        driver.valid_build('linux')
+                    self.assertEqual(driver.valid_build('linux',allow_publisher_update=True)[0],binary)
+                    with patch.object(driver,'build_source_sha256',return_value='different native source'):
+                        with self.assertRaisesRegex(RuntimeError,'source/assets changed'):
+                            driver.valid_build('linux',allow_publisher_update=True)
+                    (data/'world_artifacts.py').write_bytes(b'corrupt previous publisher')
+                    with self.assertRaisesRegex(RuntimeError,'resource integrity failure'):
+                        driver.valid_build('linux',allow_publisher_update=True)
+
     def test_stage_and_test_share_current_build_provenance(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -88,6 +114,18 @@ class StageProvenanceTest(unittest.TestCase):
                 driver.stage('linux')
                 staged_binary, _ = driver.validate_staged('linux')
                 self.assertEqual(driver.sha(staged_binary), receipt['sha256'])
+                accepted_path = driver.acceptance_root('linux') / 'acceptance.json'
+                accepted = {'schema':'cinterforge.craftmaster.acceptance.v1', 'target':'linux',
+                            'version':driver.VERSION, 'binary_sha256':receipt['sha256'],
+                            'resources':receipt['resources'], 'result':{'status':'PASS'}}
+                driver.write_json(accepted_path, accepted)
+                driver.stage('linux')
+                self.assertEqual(__import__('json').loads(accepted_path.read_text()), accepted)
+                binary.write_bytes(b'new native build')
+                receipt.update(sha256=driver.sha(binary), bytes=binary.stat().st_size)
+                driver.write_json(output/'receipt.json', receipt)
+                driver.stage('linux')
+                self.assertFalse(accepted_path.exists())
                 # No source recompile, no current Build receipt: Test must stop.
                 (output / 'receipt.json').unlink()
                 with self.assertRaisesRegex(RuntimeError, 'No successful current Build'):

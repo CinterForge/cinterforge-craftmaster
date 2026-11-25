@@ -146,8 +146,9 @@ def validated_worlds(worlds_root: Path, *, only: str | None = None) -> dict[str,
     return worlds
 
 
-def prepare_web_output(source: Path, name: str, scratch: Path) -> Path | None:
+def prepare_web_output(source: Path, name: str, scratch: Path, *, public_name: str | None = None) -> Path | None:
     """Export the existing packed map and its read-only viewer, never ZFY tiles."""
+    public_name = public_name or name
     local = source / 'CinterForge'
     result = local / 'Worlds' / name
     maps = local / 'Maps' / source.name
@@ -175,7 +176,7 @@ def prepare_web_output(source: Path, name: str, scratch: Path) -> Path | None:
         packed = result / (stem + '.pff')
         inspect_pff(packed)
         for suffix in ('.pff', '.png'):
-            copy(result / (stem + suffix), stem + suffix)
+            copy(result / (stem + suffix), public_name + ('' if dim == 'Overworld' else ' ' + dim) + suffix)
         base = Path('Maps') / source.name / dim
         # The final geometry and POIs are required for coordinates, searches and PiPs.
         for asset in ('LiveMap POIs.json', source.name + ' POIs.json'):
@@ -190,11 +191,11 @@ def prepare_web_output(source: Path, name: str, scratch: Path) -> Path | None:
     assets = Path(__file__).resolve().parents[1] / 'data'
     for asset in (VIEWER, *ATLAS_ASSETS):
         copy(assets / asset, asset)
-    copy(result / (name + '.mcworld'), name + '.mcworld')
-    html = viewer_html(name, dimensions, source.name)
+    copy(result / (name + '.mcworld'), public_name + '.mcworld')
+    html = viewer_html(public_name, dimensions, source.name)
     html = html.replace('data-map-base="../../Maps/', 'data-map-base="Maps/').replace(
         '<canvas id="map"', '<canvas id="map" data-read-only="true"')
-    (staged / (name + '.htm')).write_text(html, encoding='utf-8')
+    (staged / (public_name + '.htm')).write_text(html, encoding='utf-8')
     base = Path('Maps') / source.name
     # Snapshot existing data without calling the mutable local player/profile APIs.
     players_file = maps / 'MapPlayers.json'
@@ -267,7 +268,7 @@ def upload_web_output(cfg: dict, prefix: str, output: Path) -> None:
         raise RuntimeError('Atlas publication missing or incomplete web assets')
 
 
-def package_java_world(source: Path, export: str, archive: Path) -> dict:
+def package_java_world(source: Path, export: str, archive: Path, *, conversion_name: str | None = None) -> dict:
     """Snapshot the selected Java save, including all portable CraftMaster outputs.
 
     The internal manifest preserves exact file times and content hashes across OSes.
@@ -275,6 +276,7 @@ def package_java_world(source: Path, export: str, archive: Path) -> dict:
     not portable world content. Never package the package itself.
     """
     from zipfile import ZIP_DEFLATED
+    conversion_name = conversion_name or export
     if source.is_symlink():
         raise RuntimeError('Linked Java save')
     source = source.resolve(strict=True)
@@ -335,13 +337,15 @@ def package_java_world(source: Path, export: str, archive: Path) -> dict:
         # Transport the real conversion snapshot, not the current Java inventory.
         # Omit the publisher's absolute path and never manufacture freshness.
         receipt = local / 'JavaSourceFiles.json'
-        if receipt.is_file() and ('CinterForge/Worlds/' + export + '/' + export + '.mcworld') in records:
+        if receipt.is_file() and ('CinterForge/Worlds/' + conversion_name + '/' + conversion_name + '.mcworld') in records:
             try:
                 stored = json.loads(receipt.read_text('utf-8'))
                 if (stored.get('schema') == 'cinterforge.craftmaster.java-source-files.v1' and
-                        stored.get('source') == str(source) and stored.get('archive') == export + '.mcworld'):
+                        stored.get('source') == str(source) and stored.get('archive') == conversion_name + '.mcworld'):
                     snapshot = {k:v for k,v in stored['files'].items() if k != 'session.lock'}
                     manifest['conversion_files'] = checked_conversion_files(snapshot)
+                    if conversion_name != export:
+                        manifest['conversion_export'] = conversion_name
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 # A missing/invalid receipt does not prevent publishing the save.
                 pass
@@ -421,6 +425,19 @@ def catalog_entries(document: dict) -> dict:
 PUBLIC_WORLD_ORIGIN = 'https://cinterforge.ucreg.io/'
 
 
+def public_request(url: str) -> urllib.request.Request:
+    # Identify the application explicitly, consistently for Setup and Publish.
+    return urllib.request.Request(url, headers={'User-Agent': 'CinterForgeCraftMaster/0.2',
+                                               'Cache-Control': 'no-cache', 'Accept': '*/*'})
+
+
+def public_http_error(error: urllib.error.HTTPError, url: str) -> str:
+    headers = error.headers or {}
+    return (f'Public CDN GET failed HTTP {error.code}: {url}; '
+            f'CF-Ray={headers.get("CF-Ray", "unavailable")}, '
+            f'CF-Mitigated={headers.get("CF-Mitigated", "unavailable")}')
+
+
 def public_world_prefix(channel: str) -> str:
     if channel not in ('beta', 'release'):
         raise ValueError('Public world channel must be beta or release')
@@ -430,8 +447,7 @@ def public_world_prefix(channel: str) -> str:
 def fetch_public_catalog(channel: str) -> dict:
     """The same public catalog is used by Setup and installed Terminal."""
     key = public_world_prefix(channel) + '/catalog.json'
-    request = urllib.request.Request(PUBLIC_WORLD_ORIGIN + key,
-        headers={'Cache-Control': 'no-cache'})
+    request = public_request(PUBLIC_WORLD_ORIGIN + key)
     with urllib.request.urlopen(request, timeout=90) as stream:
         raw = stream.read(4*1024**2+1)
     if len(raw) > 4*1024**2:
@@ -446,7 +462,7 @@ def download_public_package(channel: str, name: str, entry: dict, archive: Path,
     total = 0
     last_report = time.monotonic()
     report(f'Downloading {channel} Java world {name}: {entry["bytes"]:,} bytes')
-    with urllib.request.urlopen(url, timeout=90) as stream, archive.open('xb') as out:
+    with urllib.request.urlopen(public_request(url), timeout=90) as stream, archive.open('xb') as out:
         for chunk in iter(lambda: stream.read(1024*1024), b''):
             total += len(chunk)
             if total > entry['bytes']:
@@ -599,10 +615,14 @@ def install_java_package(archive: Path, saves: Path, name: str, entry: dict, cha
         # precision for files whose published metadata still matches that snapshot.
         (pending / 'CinterForge').mkdir(exist_ok=True)
         snapshot = manifest.get('conversion_files')
-        archive_name = name + '.mcworld'
+        conversion_name = manifest.get('conversion_export', name)
+        if (not isinstance(conversion_name, str) or len(safe_member(conversion_name).parts) != 1 or
+                conversion_name not in (name, destination.name)):
+            raise RuntimeError('Invalid packaged conversion export name')
+        archive_name = conversion_name + '.mcworld'
         if snapshot is not None:
             files = checked_conversion_files(snapshot)
-            if ('CinterForge/Worlds/' + name + '/' + archive_name) not in records:
+            if ('CinterForge/Worlds/' + conversion_name + '/' + archive_name) not in records:
                 raise RuntimeError('Conversion receipt has no corresponding Bedrock archive')
             for rel, old in files.items():
                 record = records.get(rel)

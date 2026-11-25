@@ -58,7 +58,7 @@ def sha(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def build_source_sha256() -> str:
+def build_source_sha256(*, publisher_hash: str | None = None) -> str:
     """Fingerprint the native inputs, including headers copied into CMake's include tree.
 
     This lets Stage/Test refuse a successful but older executable after source
@@ -79,7 +79,8 @@ def build_source_sha256() -> str:
             raise RuntimeError('Missing or invalid native build input: ' + str(path))
         digest.update(path.relative_to(REPO).as_posix().encode('utf-8'))
         digest.update(b'\0')
-        digest.update(bytes.fromhex(sha(path)))
+        digest.update(bytes.fromhex(publisher_hash if publisher_hash is not None and
+                                   path == REPO / 'lifecycle/world_artifacts.py' else sha(path)))
     return digest.hexdigest()
 
 
@@ -571,7 +572,7 @@ def build_runtime_data(target: str) -> Path:
     return minecraft_data.data_root() / 'Runtime' / target / 'data'
 
 
-def valid_build(target: str) -> tuple[Path, dict]:
+def valid_build(target: str, *, allow_publisher_update: bool = False) -> tuple[Path, dict]:
     """Require a successful Build of the *current* source before Stage or Test."""
     build_dir = ROOT / 'Build' / target
     receipt_path = build_dir / 'receipt.json'
@@ -586,7 +587,12 @@ def valid_build(target: str) -> tuple[Path, dict]:
             receipt.get('converter_linked') is not True):
         raise RuntimeError('Stale or invalid Build receipt for ' + target +
                            '; run ./Cinter build ' + target)
-    if receipt.get('source_sha256') != build_source_sha256():
+    # World publication may use an updated publisher against the exact previous
+    # tested binary/resource closure. No native or other resource changes qualify.
+    old_publisher = receipt.get('resources', {}).get('world_artifacts.py') if allow_publisher_update else None
+    if old_publisher is not None and not re.fullmatch(r'[0-9a-f]{64}', old_publisher):
+        raise RuntimeError('Invalid Build publisher hash')
+    if receipt.get('source_sha256') != build_source_sha256(publisher_hash=old_publisher):
         raise RuntimeError('Native source/assets changed since last Build for ' + target +
                            '; run ./Cinter build ' + target)
     if not binary.is_file() or binary.is_symlink():
@@ -598,7 +604,10 @@ def valid_build(target: str) -> tuple[Path, dict]:
     resources = receipt.get('resources')
     if not isinstance(resources, dict) or not set(minecraft_data.authored_runtime_sources(REPO / 'data', DATA)).issubset(resources):
         raise RuntimeError('Build resource receipt missing; rebuild ' + target)
-    if resources != minecraft_data.runtime_resource_hashes(BUILDS, REPO / 'data', DATA):
+    expected_resources = minecraft_data.runtime_resource_hashes(BUILDS, REPO / 'data', DATA)
+    if old_publisher is not None:
+        expected_resources['world_artifacts.py'] = old_publisher
+    if resources != expected_resources:
         raise RuntimeError('Runtime resources changed since Build; rebuild ' + target)
     if not data.is_dir() or {p.name for p in data.iterdir()} != set(resources):
         raise RuntimeError('Build resource inventory changed; rebuild ' + target)
@@ -693,12 +702,22 @@ def stage(target: str) -> None:
             shutil.rmtree(staging)
         os.replace(staged, staging)
     validate_staged(target)
-    (acceptance_root(target) / 'acceptance.json').unlink(missing_ok=True)
+    # Restaging the exact accepted binary/resources does not invalidate Test.
+    accepted_path = acceptance_root(target) / 'acceptance.json'
+    if accepted_path.is_file():
+        accepted = json.loads(accepted_path.read_text(encoding='utf-8'))
+        if (accepted.get('schema') != 'cinterforge.craftmaster.acceptance.v1' or
+                accepted.get('target') != target or accepted.get('version') != VERSION or
+                accepted.get('binary_sha256') != receipt['sha256'] or
+                accepted.get('resources') != receipt['resources']):
+            accepted_path.unlink()
+        else:
+            say('Stage retained acceptance for unchanged binary and resources')
     say('Stage PASS ' + target + ': ' + str(staging))
 
 
-def validate_staged(target: str) -> tuple[Path, Path]:
-    built, receipt = valid_build(target)
+def validate_staged(target: str, *, allow_publisher_update: bool = False) -> tuple[Path, Path]:
+    built, receipt = valid_build(target, allow_publisher_update=True) if allow_publisher_update else valid_build(target)
     staging = ROOT / 'Stage' / target
     manifest = json.loads((staging / 'manifest.json').read_text())
     if (manifest.get('source_sha256') != receipt['source_sha256'] or
@@ -1101,10 +1120,31 @@ def verified_java_smoke_world() -> tuple[Path, dict]:
     if native_target() != 'mac':
         raise RuntimeError('Publish the Java smoke result from its macOS test host')
     root = acceptance_root('mac')
-    receipt = json.loads((root / 'JavaSmoke.json').read_text(encoding='utf-8'))
-    accepted = json.loads((root / 'acceptance.json').read_text(encoding='utf-8'))
-    binary, data = validate_staged('mac')
-    if (receipt.get('status') != 'PASS' or accepted.get('result', {}).get('java_server') != receipt or
+    receipt_path = root / 'JavaSmoke.json'
+    if not receipt_path.is_file():
+        raise RuntimeError('No current successful Java smoke receipt: ' + str(receipt_path))
+    receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+    accepted_path = root / 'acceptance.json'
+    recovered = not accepted_path.exists()
+    if not recovered:
+        accepted = json.loads(accepted_path.read_text(encoding='utf-8'))
+        if accepted.get('result', {}).get('java_server') != receipt:
+            raise RuntimeError('Java smoke acceptance is stale; rerun Test mac')
+    else:
+        # Older Stage removed the aggregate even for an identical restage.
+        # The existing native smoke writes an immutable per-run copy only
+        # after generation, hosting, conversion and map verification pass.
+        # Recover ONLY that exact current receipt, not the newest save or an
+        # arbitrary historical run, and require the earlier native test gates.
+        matches = [path for path in (root / 'JavaSmoke').glob('*/JavaSmoke.json')
+                   if path.is_file() and not path.is_symlink() and not path.parent.is_symlink()
+                   and json.loads(path.read_text(encoding='utf-8')) == receipt]
+        if not matches or any(not (root / name).is_file() or
+                json.loads((root / name).read_text(encoding='utf-8')).get('status') != 'PASS'
+                for name in ('TestResult.json', 'IncrementalResult.json')):
+            raise RuntimeError('Missing aggregate acceptance and no matching complete native smoke evidence; rerun Test mac')
+    binary, data = validate_staged('mac', allow_publisher_update=True)
+    if (receipt.get('status') != 'PASS' or
             receipt.get('binary_sha256') != sha(binary) or
             receipt.get('resources') != {p.name: sha(p) for p in data.iterdir() if p.is_file()}):
         raise RuntimeError('Java smoke acceptance is stale; rerun Test mac')
@@ -1124,6 +1164,8 @@ def verified_java_smoke_world() -> tuple[Path, dict]:
         artifact = output / (source.name + extension)
         if Path(receipt[name]) != artifact or artifact.is_symlink() or sha(artifact) != receipt[name+'_sha256']:
             raise RuntimeError('Java smoke output changed after Test: ' + name)
+    if recovered:
+        say('Recovered world publication eligibility from exact native JavaSmoke and regression receipts; aggregate application acceptance remains absent')
     return source, receipt
 
 
@@ -1151,12 +1193,11 @@ def publish_world(name: str | None, channel: str | None) -> None:
     saves = java_saves_root()
     export_name = entry['name']
     smoke_receipt = None
+    local_export = export_name
     if export_name == JAVA_SMOKE_NAME:
-        (acceptance_root('mac') / 'PublishedSmoke.json').unlink(missing_ok=True)
         source, smoke_receipt = verified_java_smoke_world()
-        # Keep the real save/export basename throughout the package and Atlas.
-        # The fixed CLI name selects the latest successful receipt, not a folder.
-        export_name = source.name
+        # Keep the numbered local save untouched; use the approved stable public name.
+        local_export = source.name
     else:
         source = saves / entry['folder']
     if (saves.is_symlink() or source.is_symlink() or not source.is_dir() or
@@ -1167,7 +1208,8 @@ def publish_world(name: str | None, channel: str | None) -> None:
     java_before = java_content_hashes(source)
     if smoke_receipt is not None and java_before != smoke_receipt['java_files']:
         raise RuntimeError('Java smoke save changed before packaging')
-    from lifecycle.world_artifacts import package_java_world, catalog_entries, prepare_web_output, upload_web_output
+    from lifecycle.world_artifacts import (package_java_world, catalog_entries, prepare_web_output,
+                                            upload_web_output, public_request, public_http_error)
     from lifecycle import r2_transport as r2
     # Publication scratch is owned by this world, never by Builds. The package
     # contains the complete Java save and CraftMaster output, not this scratch.
@@ -1179,8 +1221,8 @@ def publish_world(name: str | None, channel: str | None) -> None:
     with tempfile.TemporaryDirectory(prefix='Publication-', dir=local if local.is_dir() else saves) as scratch:
         scratch = Path(scratch)
         archive = scratch / (export_name + '.zip')
-        details = package_java_world(source, export_name, archive)
-        output = prepare_web_output(source, export_name, scratch)
+        details = package_java_world(source, export_name, archive, conversion_name=local_export)
+        output = prepare_web_output(source, local_export, scratch, public_name=export_name)
         if output is None:
             if smoke_receipt is not None:
                 raise RuntimeError('Smoke publication requires the completed PFF-backed Atlas')
@@ -1223,9 +1265,13 @@ def publish_world(name: str | None, channel: str | None) -> None:
                     asset = output / (export_name + suffix)
                     url = host + quote(web_prefix + '/' + asset.name, safe='/')
                     h = hashlib.sha256()
-                    with urllib.request.urlopen(url, timeout=90) as stream:
-                        for block in iter(lambda: stream.read(1024*1024), b''):
-                            h.update(block)
+                    say('Verifying public Atlas asset: ' + url)
+                    try:
+                        with urllib.request.urlopen(public_request(url), timeout=90) as stream:
+                            for block in iter(lambda: stream.read(1024*1024), b''):
+                                h.update(block)
+                    except urllib.error.HTTPError as error:
+                        raise RuntimeError(public_http_error(error, url) + '; authenticated Output upload verified; catalog not updated.') from error
                     if h.hexdigest() != sha(asset):
                         raise RuntimeError('Public smoke Atlas verification failed: ' + url)
             # Content-addressed package keeps old catalogs valid if publishing fails.
@@ -1249,24 +1295,21 @@ def publish_world(name: str | None, channel: str | None) -> None:
                 url = 'https://cinterforge.ucreg.io/' + quote(key, safe='/')
                 say('Verifying public CDN package: ' + url)
                 try:
-                    with urllib.request.urlopen(url, timeout=90) as response:
+                    with urllib.request.urlopen(public_request(url), timeout=90) as response:
                         for chunk in iter(lambda: response.read(1024*1024), b''):
                             size += len(chunk)
                             digest.update(chunk)
                             if size > details['bytes']:
                                 raise RuntimeError('Unexpected public package length')
                 except urllib.error.HTTPError as error:
-                    raise RuntimeError(f'Public CDN package GET failed HTTP {error.code}: {url}; authenticated R2 verification passed. Catalog not updated. Check the cinterforge bucket custom domain and access rules. Retry reuses the same verified object if the save is unchanged.') from error
+                    raise RuntimeError(public_http_error(error, url) + '; authenticated R2 verification passed. Catalog not updated. Check the cinterforge bucket custom domain and access rules. Retry reuses the same verified object if the save is unchanged.') from error
                 if size != details['bytes'] or digest.hexdigest() != details['sha256']:
                     raise RuntimeError('Public Java package verification failed')
             catalog_entries(catalog)
             # The approved inventory is authoritative for catalog visibility.
             approved = {item['name'] for item in inventory.values() if selected in item['channels']}
-            # Numbered smoke worlds are published only through the verified
-            # Test receipt. Preserve already published members of this family.
-            keep_smokes = JAVA_SMOKE_NAME in approved
-            catalog['worlds'] = {n:e for n,e in catalog['worlds'].items()
-                                 if n in approved or (keep_smokes and java_smoke_name(n) and e['folder'] == n)}
+            # One approved public entry, even as new numbered local saves are generated.
+            catalog['worlds'] = {n:e for n,e in catalog['worlds'].items() if n in approved}
             catalog['worlds'][export_name] = {**details, 'folder': source.name,
                                              'archive': details['sha256'] + '.zip'}
             catalog_entries(catalog)
@@ -1278,9 +1321,13 @@ def publish_world(name: str | None, channel: str | None) -> None:
                 raise RuntimeError('Cloudflare world catalog verification failed')
             r2.purge_bucket_cache(cfg)
             if selected != 'internal':
-                request = urllib.request.Request('https://cinterforge.ucreg.io/' + catalog_key, headers={'Cache-Control':'no-cache'})
-                with urllib.request.urlopen(request, timeout=90) as response:
-                    public_catalog = response.read(4*1024**2+1)
+                request = public_request('https://cinterforge.ucreg.io/' + catalog_key)
+                say('Verifying public world catalog: ' + request.full_url)
+                try:
+                    with urllib.request.urlopen(request, timeout=90) as response:
+                        public_catalog = response.read(4*1024**2+1)
+                except urllib.error.HTTPError as error:
+                    raise RuntimeError(public_http_error(error, request.full_url) + '; authenticated catalog upload verified; public verification failed.') from error
                 if hashlib.sha256(public_catalog).hexdigest() != sha(receipt):
                     raise RuntimeError('Public Java catalog not yet verifiable')
                 say('World catalog: https://cinterforge.ucreg.io/' + catalog_key)

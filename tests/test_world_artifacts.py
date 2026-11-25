@@ -758,6 +758,72 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
             self.assertEqual(persisted['player:'+first]['number'],1)
             self.assertEqual(persisted[key]['order'], order[::-1])
 
+    def test_numbered_smoke_publication_has_stable_name_and_installs_exact_conversion(self):
+        import io
+        from urllib.parse import unquote
+        from lifecycle import world_artifacts as wa
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); saves = root/'saves'; name = driver.JAVA_SMOKE_NAME
+            source = saves/(name+' 3'); source.mkdir(parents=True)
+            (source/'level.dat').write_bytes(b'publication fixture')
+            (source/'region').mkdir(); (source/'region/r.0.0.mca').write_bytes(b'fixture')
+            result = make_web_map(source, source.name)
+            st = (source/'level.dat').stat()
+            (source/'CinterForge/JavaSourceFiles.json').write_text(json.dumps({
+                'schema':'cinterforge.craftmaster.java-source-files.v1', 'source':str(source),
+                'archive':source.name+'.mcworld', 'files':{'level.dat':{'size':st.st_size,'mtime_ns':st.st_mtime_ns}}}))
+            smoke = {'java_files':wa.java_content_hashes(source),
+                     'pff_sha256':wa.sha256(result/(source.name+'.pff')),
+                     'mcworld_sha256':wa.sha256(result/(source.name+'.mcworld'))}
+            inventory={name.casefold():{'name':name,'folder':name,'channels':['beta']}}
+            remote={}; requests=[]; uploads=[]; deny=True
+            def put(_cfg,key,path):
+                uploads.append(key); remote[key]=path.read_bytes()
+            def get(_cfg,key,path,expected_size=None):
+                path.write_bytes(remote[key]); self.assertEqual(path.stat().st_size,expected_size)
+            def listing(_cfg,prefix):
+                return {k[len(prefix)+1:]:{'size':len(v)} for k,v in remote.items() if k.startswith(prefix+'/')}
+            def public(req,timeout):
+                from urllib.error import HTTPError
+                self.assertEqual(req.get_header('User-agent'),'CinterForgeCraftMaster/0.2')
+                key=unquote(req.full_url.split('ucreg.io/',1)[1]); requests.append(key)
+                if deny and key.endswith('.htm'):
+                    raise HTTPError(req.full_url,403,'Forbidden',{'CF-Ray':'fixture-ray'},None)
+                return io.BytesIO(remote[key])
+            with (patch.object(driver,'java_saves_root',return_value=saves),
+                  patch.object(driver,'acceptance_root',return_value=root),
+                  patch.object(driver,'verified_java_smoke_world',return_value=(source,smoke)),
+                  patch.object(driver,'published_world_inventory',return_value=inventory),
+                  patch.object(driver,'cloudflare_config',return_value={}),
+                  patch('lifecycle.r2_transport._list_remote',side_effect=listing),
+                  patch('lifecycle.r2_transport._cache_purge_settings'),
+                  patch('lifecycle.r2_transport.purge_bucket_cache'),
+                  patch('lifecycle.r2_transport._put_file',side_effect=put),
+                  patch('lifecycle.r2_transport._get_file',side_effect=get),
+                  patch('lifecycle.r2_transport._request',side_effect=lambda _cfg,method,*,key:(200,{},remote[key])),
+                  patch('urllib.request.urlopen',side_effect=public)):
+                prefix=wa.public_world_prefix('beta'); web=prefix+'/'+name+'/Output/'
+                with self.assertRaisesRegex(RuntimeError,'HTTP 403.*CF-Ray=fixture-ray'):
+                    driver.publish_world(name,'beta')
+                self.assertIn(web+name+'.htm',remote)
+                self.assertFalse(any(k.endswith('.zip') for k in uploads))
+                self.assertFalse((root/'PublishedSmoke.json').exists())
+                deny=False
+                driver.publish_world(name,'beta')
+                self.assertEqual(remote[web+name+'.pff'],(result/(source.name+'.pff')).read_bytes())
+                self.assertEqual(remote[web+name+'.mcworld'],(result/(source.name+'.mcworld')).read_bytes())
+                self.assertIn('Maps/CinterForge%20TestGrounds%203/Overworld/',remote[web+name+'.htm'].decode())
+                self.assertFalse(any(k.startswith(prefix+'/'+source.name+'/') for k in remote))
+                catalog=json.loads(remote[prefix+'/catalog.json'])['worlds']
+                self.assertEqual(set(catalog),{name}); entry=catalog[name]
+                self.assertEqual(entry['folder'],source.name)
+                archive=root/'download.zip';archive.write_bytes(remote[prefix+'/'+name+'/'+entry['archive']])
+                installed=wa.install_java_package(archive,root/'receiver',name,entry,'beta')
+                self.assertEqual(wa.java_content_hashes(installed),smoke['java_files'])
+                self.assertEqual(wa.sha256(installed/'CinterForge/Worlds'/source.name/(source.name+'.mcworld')),smoke['mcworld_sha256'])
+                self.assertEqual(json.loads((installed/'CinterForge/JavaSourceFiles.json').read_text())['archive'],source.name+'.mcworld')
+                self.assertEqual(json.loads((root/'PublishedSmoke.json').read_text())['atlas_key'],web+name+'.htm')
+
     def test_public_403_retry_reuses_package_and_preserves_catalog_gate(self):
         import io
         from urllib.error import HTTPError

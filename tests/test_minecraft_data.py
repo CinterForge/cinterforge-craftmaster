@@ -381,10 +381,25 @@ class ReferenceDataTest(unittest.TestCase):
                    'mcworld_sha256':driver.sha(mcworld)}
         with patch.object(driver,'native_target',return_value='mac'), patch.object(driver,'validate_staged',return_value=(binary,data)):
             driver.write_json(root/'JavaSmoke.json', receipt)
-            with self.assertRaises(FileNotFoundError):
+            with self.assertRaisesRegex(RuntimeError, 'no matching complete native smoke evidence'):
+                driver.verified_java_smoke_world()
+            driver.write_json(root/'JavaSmoke'/'native-run'/'JavaSmoke.json', receipt)
+            with self.assertRaisesRegex(RuntimeError, 'no matching complete native smoke evidence'):
+                driver.verified_java_smoke_world()
+            for name in ('TestResult.json', 'IncrementalResult.json'):
+                driver.write_json(root/name, {'status':'PASS'})
+            self.assertEqual(driver.verified_java_smoke_world()[0],world)
+            self.assertFalse((root/'acceptance.json').exists())
+            driver.write_json(root/'acceptance.json', {'result':{'java_server':{}}})
+            with self.assertRaisesRegex(RuntimeError, 'acceptance is stale'):
                 driver.verified_java_smoke_world()
             driver.write_json(root/'acceptance.json', {'result':{'java_server':receipt}})
             self.assertEqual(driver.verified_java_smoke_world()[0],world)
+            (root/'acceptance.json').unlink()
+            binary.write_bytes(b'changed binary')
+            with self.assertRaisesRegex(RuntimeError,'acceptance is stale'):
+                driver.verified_java_smoke_world()
+            binary.write_bytes(b'fixture')
             pff.write_bytes(b'changed')
             with self.assertRaisesRegex(RuntimeError,'deliverables changed'):
                 driver.verified_java_smoke_world()
