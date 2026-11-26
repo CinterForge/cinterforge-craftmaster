@@ -218,6 +218,7 @@ class WorldArtifactsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             for asset in driver.DATA:
+                (root / asset).parent.mkdir(parents=True, exist_ok=True)
                 (root / asset).write_bytes((driver.REPO / 'data' / asset).read_bytes())
             driver.asset_check(root)
             (root / 'TownNames.json').write_text('{"prefixes":[],"suffixes":["wood"]}')
@@ -462,12 +463,16 @@ class WorldArtifactsTest(unittest.TestCase):
                     'schema':'cinterforge.craftmaster.java-catalog.v1',
                     'worlds':{'Candlewood':entry, 'Other':other}}))
                 return entry
-            def install():
-                entries = publications.fetch_public_catalog('beta')
-                return publications.install_catalog_world(saves, 'Candlewood', entries['Candlewood'], 'beta', report=lambda _:None)
+            def install(revision=None, name='Candlewood'):
+                args = ['setup', 'worlds', 'beta', name]
+                if revision is not None:
+                    args.append(revision)
+                with patch.object(driver, 'java_saves_root', return_value=saves):
+                    driver.dispatch(args)
+                return saves / source.name
             with patch.object(publications, 'PUBLIC_WORLD_ORIGIN', f'http://127.0.0.1:{server.server_port}/'):
                 first = publish_revision()
-                destination = install()
+                destination = install(first['sha256'])
                 self.assertEqual(publications.java_content_hashes(source), publications.java_content_hashes(destination))
                 self.assertEqual(destination, saves / source.name)
                 self.assertEqual(len(requests), 2)
@@ -475,13 +480,24 @@ class WorldArtifactsTest(unittest.TestCase):
                 self.assertTrue(all(auth is None for _, _, auth in requests))
                 self.assertEqual(install(), destination)
                 self.assertEqual(len(requests), 3)  # catalog only; no repeated download
+                before = len(requests)
+                with self.assertRaisesRegex(RuntimeError, 'differs from requested SHA-256'):
+                    install('0' * 64)
+                with self.assertRaisesRegex(RuntimeError, 'not in beta catalog'):
+                    install(name='Missing')
+                self.assertEqual(len(requests), before + 2)  # catalog only
+                with self.assertRaisesRegex(ValueError, 'lowercase SHA-256'):
+                    install('bad-digest')
+                self.assertEqual(len(requests), before + 2)
                 annotations = destination / 'CinterForge/Maps' / destination.name / 'MapAnnotations.json'
                 annotations.parent.mkdir(parents=True, exist_ok=True)
                 annotations.write_text('{"village:overworld:16:32":{"name":"Local"}}')
                 (source / 'publication-revision.txt').write_text('second')
                 second = publish_revision()
                 self.assertNotEqual(first['sha256'], second['sha256'])
-                install()
+                with self.assertRaisesRegex(RuntimeError, 'differs from requested SHA-256'):
+                    install(first['sha256'])
+                install(second['sha256'])
                 self.assertEqual((destination / 'publication-revision.txt').read_text(), 'second')
                 self.assertIn('Local', annotations.read_text())
                 (source / 'publication-revision.txt').write_text('third')
@@ -753,8 +769,28 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
                 persisted=json.loads(response.read())
                 self.assertEqual(persisted[key]['order'], order[::-1])
                 self.assertEqual(persisted[order[0]], {'name':'Everwake','color':'#123abc'})
+                bounds = {'minX': -100, 'maxX': 100, 'minZ': -200, 'maxZ': 300}
+                for poi_key, value, expected in (
+                        (order[0], bounds, 200),
+                        (order[0], {**bounds, 'minX': 101}, 400),
+                        (order[0], {**bounds, 'minZ': 301}, 400),
+                        (order[0], {**bounds, 'minX': True}, 400),
+                        (order[0], {**bounds, 'maxX': 30000001}, 400),
+                        (order[0], {'minX': 1}, 400),
+                        ('player:'+first, bounds, 400)):
+                    conn.request('POST',target,json.dumps({'key':poi_key,'bounds':value}),headers)
+                    response=conn.getresponse();self.assertEqual(response.status,expected);response.read()
+                conn.request('GET',target)
+                response=conn.getresponse();self.assertEqual(response.status,200)
+                self.assertEqual(json.loads(response.read())[order[0]], {'name':'Everwake','color':'#123abc','bounds':bounds})
+                conn.request('POST',target,json.dumps({'key':order[0],'bounds':None}),headers)
+                response=conn.getresponse();self.assertEqual(response.status,200)
+                self.assertEqual(json.loads(response.read())[order[0]], {'name':'Everwake','color':'#123abc'})
+                conn.request('POST',target,json.dumps({'key':order[0],'bounds':bounds}),headers)
+                response=conn.getresponse();self.assertEqual(response.status,200);response.read()
                 conn.close()
             persisted=json.loads((folder/'MapAnnotations.json').read_text())
+            self.assertEqual(persisted[order[0]]['bounds'],bounds)
             self.assertEqual(persisted['player:'+first]['number'],1)
             self.assertEqual(persisted[key]['order'], order[::-1])
 

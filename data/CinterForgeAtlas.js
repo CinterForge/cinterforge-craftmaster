@@ -129,7 +129,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     const palette = ['#f97316', '#38bdf8', '#a3e635', '#f472b6', '#a78bfa', '#facc15', '#2dd4bf', '#fb7185'];
     let worldOrigin = null, places = [], people = [], annotations = {}, metadataBusy = false, metadataKey = '', mapRoot = '';
     const profiles = new Map();
-    let editable = false, editing = false, selectedVillage = '', worldPOIs = [], searchKey = '';
+    let editable = false, editing = false, selectedVillage = '', worldPOIs = [], searchKey = '', worldFolder = '';
     const editButton = document.createElement('button');
     editButton.textContent = 'Edit'; editButton.hidden = true;
     if (!standalone) document.querySelector('header')?.append(editButton);
@@ -288,6 +288,23 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     });
     function placeKey(v) {
         return `village:${v.dimension || dimName}:${v.bellX}:${v.bellZ}`;
+    }
+    const boundFields = [['North (Z)', 'minZ'], ['South (Z)', 'maxZ'], ['West (X)', 'minX'], ['East (X)', 'maxX']];
+    function validBounds(b) {
+        return b && boundFields.every(([,k]) => Number.isInteger(b[k]) && Math.abs(b[k]) <= 30000000)
+            && b.minX <= b.maxX && b.minZ <= b.maxZ;
+    }
+    function effectiveVillage(v, dimension) {
+        const bounds = annotations[placeKey({...v,dimension})]?.bounds;
+        return {...v, dimension, ...(validBounds(bounds) ? Object.fromEntries(boundFields.map(([,k])=>[k,bounds[k]])) : {})};
+    }
+    function refreshEffectivePlaces() {
+        const record = worldPOIs.find(p => p.dimension === dimName)?.record;
+        places = (record?.villages || []).filter(v => [v.bellX,v.bellZ,v.minX,v.minZ,v.maxX,v.maxZ,v.villagerCount].every(Number.isFinite)).map(raw => {
+            const v = effectiveVillage(raw, dimName);
+            const result = resolveTown(v, Array.isArray(record.signs) ? record.signs : [], worldFolder + ':' + placeKey(v));
+            return {...v, autoName:result.name, nameSource:result.source};
+        });
     }
     function placeOrderKey() {
         return `place-order:${dimName}`;
@@ -492,6 +509,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
                 throw Error(`Unable to save map annotation (HTTP ${r.status})${detail ? ': ' + detail : ''}`);
             }
             annotations = await r.json();
+            refreshEffectivePlaces();
             annotationRevision++;
             metadataKey = '';
             refreshLists();
@@ -802,10 +820,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             worldPOIs = records.map((record,i)=>({record,dimension:dimensions[i].toLowerCase()})).filter(x=>x.record);
             if (geometry && [geometry.originX, geometry.originZ].every(Number.isFinite))
                 worldOrigin = { x: geometry.originX, z: geometry.originZ };
-            places = (po?.villages || []).filter(v => [v.bellX, v.bellZ, v.minX, v.minZ, v.maxX, v.maxZ, v.villagerCount].every(Number.isFinite)).map(v => {
-                const result = resolveTown(v, Array.isArray(po?.signs) ? po.signs : [], folder + ':' + placeKey(v));
-                return { ...v, dimension: dimName, autoName: result.name, nameSource: result.source };
-            });
+            worldFolder = folder;
             if (!annotationWrites && revision === annotationRevision) people = (players?.players || []).filter(p => typeof p.uuid === 'string').map(p => ({ ...p, ...(profiles.get(p.uuid) || {}) }));
             for (const p of people) {
                 if (!profiles.has(p.uuid)) {
@@ -832,6 +847,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             // A transient failed GET must not erase saved edits either.
             if (!annotationWrites && revision === annotationRevision && edits && typeof edits === 'object')
                 annotations = edits;
+            refreshEffectivePlaces();
             refreshLists();
             refreshSearch();
             draw();
@@ -899,7 +915,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     function inVillage(p,v) {return p.x>=v.minX&&p.x<=v.maxX&&p.z>=v.minZ&&p.z<=v.maxZ;}
     function dimensionVillages(record,dimension) {
         if (dimension===dimName) return places;
-        return (record.villages||[]).filter(v=>[v.bellX,v.bellZ,v.minX,v.minZ,v.maxX,v.maxZ].every(Number.isFinite)).map(v=>({...v,dimension,autoName:resolveTown(v,record.signs||[],dimension+':'+placeKey({...v,dimension})).name}));
+        return (record.villages||[]).filter(v=>[v.bellX,v.bellZ,v.minX,v.minZ,v.maxX,v.maxZ].every(Number.isFinite)).map(raw=>{const v=effectiveVillage(raw,dimension);return {...v,autoName:resolveTown(v,record.signs||[],dimension+':'+placeKey(v)).name};});
     }
     function closestVillage(p,villages) {let nearest=null,distance=Infinity;for(const v of villages){const d=(p.x-v.bellX)**2+(p.z-v.bellZ)**2;if(d<distance){distance=d;nearest=v;}}return nearest;}
     function searchResults() {
@@ -943,11 +959,51 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     function showBook(p) {
         const dialog=document.createElement('dialog'), title=document.createElement('h2'), content=document.createElement('div');title.textContent=p.title||'Untitled book';content.style.cssText='white-space:pre-wrap;overflow:auto;max-height:55vh;max-width:520px';content.textContent=(p.author?'By '+p.author+'\n\n':'')+(Array.isArray(p.pages)?p.pages.join('\n\n'):p.text||'');dialog.append(title,content,smallButton('Close',()=>dialog.close()));dialog.addEventListener('close',()=>dialog.remove());document.body.append(dialog);dialog.showModal();
     }
+    function editVillageBounds(v) {
+        if (!editable || !editing || annotationWrites) return;
+        const key=placeKey(v), dialog=document.createElement('dialog'), form=document.createElement('form');
+        const title=document.createElement('h2');title.textContent='Village bounds — '+townName(v);
+        const inputs={}, fields=document.createElement('div');fields.style.cssText='display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px';
+        for(const [label,k] of boundFields){
+            const field=document.createElement('label'), input=document.createElement('input');
+            field.textContent=label;input.type='number';input.step='1';input.min='-30000000';input.max='30000000';input.required=true;input.value=String(v[k]);input.style.cssText='display:block;width:100%;box-sizing:border-box';
+            field.append(input);fields.append(field);inputs[k]=input;
+        }
+        const status=document.createElement('div');status.setAttribute('role','status');status.style.cssText='margin:8px 0;color:#8c3024';
+        const actions=document.createElement('div');actions.style.cssText='display:flex;gap:6px;flex-wrap:wrap';
+        const save=document.createElement('button');save.type='submit';save.textContent='Save';
+        const cancel=smallButton('Cancel',()=>dialog.close());
+        const reset=smallButton('Reset to detected bounds',()=>commit(null));
+        const hadOverride=validBounds(annotations[key]?.bounds);reset.disabled=!hadOverride;
+        let busy=false;
+        async function commit(bounds){
+            if(busy)return;
+            if(bounds!==null&&!validBounds(bounds)){status.textContent='North must be ≤ South and West must be ≤ East. Use integer block coordinates.';return;}
+            busy=true;save.disabled=cancel.disabled=reset.disabled=true;Object.values(inputs).forEach(e=>e.disabled=true);
+            if(await saveAnnotation(key,{bounds})){
+                dialog.close();
+                const updated=places.find(p=>placeKey(p)===key);
+                if(updated&&selectedVillage===key)frame(updated.minX,updated.minZ,updated.maxX+1,updated.maxZ+1);
+            }else{
+                status.textContent='Could not save bounds. Your draft is retained.';
+                busy=false;save.disabled=cancel.disabled=false;reset.disabled=!hadOverride;Object.values(inputs).forEach(e=>e.disabled=false);
+            }
+        }
+        form.addEventListener('submit',e=>{e.preventDefault();commit(Object.fromEntries(boundFields.map(([,k])=>[k,inputs[k].valueAsNumber])));});
+        dialog.addEventListener('cancel',e=>{if(busy)e.preventDefault();});
+        dialog.addEventListener('close',()=>dialog.remove());
+        actions.append(save,reset,cancel);form.append(title,fields,status,actions);dialog.append(form);document.body.append(dialog);dialog.showModal();
+    }
     function refreshSearch(force=false) {
         const selected=activeVillage(), v=selected?.v;
         villageTitle.textContent=v?townName(v):'No village selected';
         villageStats.textContent=v?`Population: ${v.villagerCount} · Area: ${((v.maxX-v.minX+1)*(v.maxZ-v.minZ+1)).toLocaleString()} m²`:'Select a village to view its information.';
-        if(v){const date=document.createElement('div');date.textContent='Discovered: '+(v.firstSeen||'Unknown');villageStats.append(date);}
+        if(v){
+            const date=document.createElement('div');date.textContent='Discovered: '+(v.firstSeen||'Unknown');villageStats.append(date);
+            const bounds=document.createElement('div');bounds.textContent=`N (Z): ${v.minZ} · S (Z): ${v.maxZ} · W (X): ${v.minX} · E (X): ${v.maxX}`;bounds.style.cssText='font-size:12px;overflow-wrap:anywhere';villageStats.append(bounds);
+            if(validBounds(annotations[placeKey(v)]?.bounds)){const note=document.createElement('span');note.textContent='Manual bounds ';villageStats.append(note);}
+            if(editable&&editing)villageStats.append(smallButton('Edit bounds',()=>editVillageBounds(v)));
+        }
         const state=searchStates[searchTab], results=searchResults(), pages=Math.max(1,Math.ceil(results.length/20));state.page=Math.max(0,Math.min(state.page,pages-1));
         const key=JSON.stringify([scope,searchTab,state,selectedVillage,editing,results.length,results.slice(state.page*20,state.page*20+20)]);if(!force&&key===searchKey)return;searchKey=key;
         resultPane.replaceChildren();resultPane.classList.toggle('signs',searchTab==='signs');resultPane.style.display=searchTab==='signs'?'grid':'block';resultPane.style.gridTemplateColumns='repeat(2,minmax(0,1fr))';resultPane.style.alignContent='start';resultPane.style.gap='8px';

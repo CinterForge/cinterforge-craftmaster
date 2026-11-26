@@ -135,15 +135,6 @@ world-only `./Cinter setup testgrounds` uses this same installer; the special
 prepares the normal managed server save. No additional conversion or
 publication is required. Native Mac server acceptance remains pending.
 
-## Terminal Windows Java console output
+## Routine acceptance cost — Nov 26, 2026
 
-The November 25 Terminal retry confirmed that the acceptance-only C1 JVM
-setting was picked up under Wine. Minecraft reached server initialization,
-but the CraftMaster stdout reader crashed with a CP1252 UnicodeEncodeError.
-The controller now emits UTF-8 on redirected stdout, preserves the interactive
-console encoding with a nonthrowing escape policy, and propagates reader
-exceptions to its command waiter instead of silently waiting for a timeout.
-The existing real readiness, list and clean-stop gates remain mandatory.
-No changes to the JVM, save data, generation, server properties or publication.
-Terminal must rebuild and stage the updated verified CraftMaster resource.
-Full Windows/Wine and native Windows acceptance remain pending.
+Supersedes earlier automatic-generation instructions. Routine native Test retains atest and incremental conversion acceptance; it no longer generates the full 4096-chunk TestGrounds world. Explicit `./Cinter test mac "CinterForge TestGrounds"` runs the original complete generation/hosting/conversion path and records the exact acceptance proof required by world publication. Existing worlds are untouched. No new lifecycle commands or files. Terminal's separate real Java hosting smoke continues to use the published fixture, without generation. Native macOS acceptance of this change remains pending.

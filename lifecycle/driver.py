@@ -6,6 +6,7 @@ Publish alone creates ZIPs, checks CDN connections, uploads and verifies.
 """
 from __future__ import annotations
 
+import argparse
 import codecs
 import datetime as dt
 import hashlib
@@ -25,6 +26,7 @@ import uuid
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from lifecycle import minecraft_data
+from data import CinterForgeJava as java_runtime
 
 REPO = Path(__file__).resolve().parents[1]
 BUILDS = Path(os.environ.get('CINTER_BUILDS_ROOT', str(REPO.parent / 'Builds'))).resolve()
@@ -35,7 +37,12 @@ VERSION = '0.2.0'
 SCHEMA = 'cinterforge.craftmaster.distribution.v1'
 DATA = ('Resources.json', 'Contours.json', 'MCTemplate.mcworld',
         'world-template.htm', 'zoomify-viewer.min.js', 'CinterForgeAtlas.js', 'TownNames.json', 'preview.py',
-        'java_server.py', 'JavaGenerate.mcfunction')
+        'java_server.py', 'JavaGenerate.mcfunction', 'CinterForgeJava.py',
+        'CinterForgeBedrockAccess.py', 'CinterForgeBedrockProperties.py', 'CinterForgeLifecycleBedrock.py',
+        *(path.relative_to(REPO / 'data').as_posix()
+          for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds')
+          for path in sorted((REPO / 'data' / pack).rglob('*')) if path.is_file()
+          and not any(part.startswith('.') for part in path.relative_to(REPO / 'data').parts)))
 # Acceptance world is deliberately fixed: never substitute the newest save.
 ACCEPTANCE_WORLD = 'Candlewood (Candlewood)'
 JAVA_SMOKE_NAME = 'CinterForge TestGrounds'
@@ -112,6 +119,9 @@ def targets_for(selection: str) -> tuple[str, ...]:
 
 
 def asset_check(root: Path) -> None:
+    for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds'):
+        if not (root / pack / 'manifest.json').is_file():
+            raise RuntimeError('Missing required CraftMaster pack: ' + pack)
     for name in DATA:
         path = root / name
         if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
@@ -119,8 +129,9 @@ def asset_check(root: Path) -> None:
     preview = root / 'preview.py'
     # Validate with the actual lifecycle interpreter, including Python 3.11.
     compile(preview.read_bytes(), str(preview), 'exec')
-    java_server = root / 'java_server.py'
-    compile(java_server.read_bytes(), str(java_server), 'exec')
+    for name in ('java_server.py', 'CinterForgeJava.py', 'CinterForgeBedrockAccess.py', 'CinterForgeBedrockProperties.py', 'CinterForgeLifecycleBedrock.py'):
+        source = root / name
+        compile(source.read_bytes(), str(source), 'exec')
     for name in DATA[:2]:
         payload = json.loads((root / name).read_text(encoding='utf-8'))
         if not isinstance(payload, (dict, list)):
@@ -204,7 +215,8 @@ def command_output(command: list[str]) -> str:
     return completed.stdout.strip().splitlines()[0]
 
 
-def run_command(command: list[str], *, stage: str | None = None, cwd: Path | None = None) -> None:
+def run_command(command: list[str], *, stage: str | None = None, cwd: Path | None = None,
+                shutdown_timeout: float = 5) -> None:
     """Mirror each child stdout/stderr byte stream into console + lifecycle log.
 
     Never use subprocess.run(capture_output=True) for long-running native work.
@@ -267,7 +279,7 @@ def run_command(command: list[str], *, stage: str | None = None, cwd: Path | Non
         if proc.poll() is None:
             proc.terminate()
             try:
-                proc.wait(timeout=5)
+                proc.wait(timeout=shutdown_timeout)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
@@ -282,23 +294,43 @@ def run_command(command: list[str], *, stage: str | None = None, cwd: Path | Non
     say(f'PASS {label}: exit=0 elapsed={elapsed:.1f}s')
 
 
-def setup(target: str) -> None:
-    asset_check(REPO / 'data')
-    offline = os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1'
-    if target == 'mac' and native_target() == 'mac':
-        minecraft_data.require_java_eula(ROOT / 'Server' / 'Java')
-    mac_jdk = minecraft_data.setup_mac_jdk(BUILDS, say, offline=offline) if target == 'mac' and native_target() == 'mac' else None
+def setup_minecraft_data(target: str, *, offline: bool):
+    """Provision the native host runtime before datagen; compiler guests stay offline."""
+    mac_jdk = None
+    prepared_java = None
+    native = target == native_target() and not os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT')
+    root = ROOT / 'Server' / 'Java'
+    if native:
+        minecraft_data.require_java_eula(root, interactive=False if offline else None)
+        if target == 'mac':
+            mac_jdk = minecraft_data.setup_mac_jdk(BUILDS, say, offline=offline)
+            prepared_java = mac_jdk['java']
+        else:
+            _, arch = java_runtime.native_target()
+            if offline:
+                prepared_java = java_runtime.verify_jdk(root, target, arch, minecraft_data, execute=True)
+            else:
+                prepared_java = java_runtime.provision_jdk(root, target, arch, minecraft_data, execute=True)
     previous_java = os.environ.get('CINTER_CRAFTMASTER_JAVA')
-    if mac_jdk:
-        say('Setup PASS mac Java ' + mac_jdk['version'] + ': ' + mac_jdk['java'])
-        os.environ['CINTER_CRAFTMASTER_JAVA'] = mac_jdk['java']
+    if prepared_java:
+        os.environ['CINTER_CRAFTMASTER_JAVA'] = str(prepared_java)
     try:
         reference_data = minecraft_data.setup_data(BUILDS, say, run_command, offline=offline)
+        if native:
+            cached = minecraft_data.java_root(BUILDS) / f'minecraft_server_{minecraft_data.JAVA_VERSION}.jar'
+            java_runtime.server_jar(root, minecraft_data, acquire=not offline, cached=cached)
     finally:
         if previous_java is None:
             os.environ.pop('CINTER_CRAFTMASTER_JAVA', None)
         else:
             os.environ['CINTER_CRAFTMASTER_JAVA'] = previous_java
+    return mac_jdk, reference_data
+
+
+def setup(target: str) -> None:
+    asset_check(REPO / 'data')
+    offline = os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1'
+    mac_jdk, reference_data = setup_minecraft_data(target, offline=offline)
     leveldb = leveldb_source()
     cmake = shutil.which('cmake')
     if not cmake:
@@ -609,7 +641,7 @@ def valid_build(target: str, *, allow_publisher_update: bool = False) -> tuple[P
         expected_resources['world_artifacts.py'] = old_publisher
     if resources != expected_resources:
         raise RuntimeError('Runtime resources changed since Build; rebuild ' + target)
-    if not data.is_dir() or {p.name for p in data.iterdir()} != set(resources):
+    if not data.is_dir() or {p.relative_to(data).as_posix() for p in data.rglob('*') if p.is_file() or p.is_symlink()} != set(resources):
         raise RuntimeError('Build resource inventory changed; rebuild ' + target)
     for name, expected in resources.items():
         path = data / name
@@ -630,8 +662,21 @@ def build(target: str) -> None:
     build_data = build_runtime_data(target)
     minecraft_data.build_data(BUILDS, REPO / 'data', say)
     minecraft_data.stage_build_resources(BUILDS, REPO / 'data', build_data, DATA)
-    resource_hashes = {p.name: sha(p) for p in build_data.iterdir() if p.is_file()}
+    resource_hashes = {p.relative_to(build_data).as_posix(): sha(p) for p in build_data.rglob('*') if p.is_file()}
     source = ROOT / 'Intermediates' / target
+    # A Terminal-managed source migration changes the native CMake source
+    # directory. Never reuse a cache tied to the old sibling checkout.
+    cache = source / 'CMakeCache.txt'
+    if source.is_symlink() or cache.is_symlink():
+        raise RuntimeError('Unsafe CMake intermediate: ' + str(source))
+    if cache.is_file():
+        fields = dict(line.split('=', 1) for line in cache.read_text(encoding='utf-8', errors='replace').splitlines()
+                      if '=' in line and not line.startswith(('#', '//')))
+        home = fields.get('CMAKE_HOME_DIRECTORY:INTERNAL')
+        leveldb = next((value for key, value in fields.items() if key.startswith('CINTER_LEVELDB_SOURCE:')), None)
+        if home != str(REPO) or (leveldb is not None and leveldb != setup_doc['leveldb_source']):
+            say('Resetting obsolete CMake intermediates for moved source checkout: ' + str(source))
+            shutil.rmtree(source)
     source.mkdir(parents=True, exist_ok=True)
     # Build explicitly configures CMake before every compile. On host-shared
     # build directories, Ninja's automatic CMake regeneration can otherwise
@@ -689,7 +734,9 @@ def stage(target: str) -> None:
         (staged / 'data').mkdir(parents=True)
         shutil.copy2(binary, staged / 'bin' / binary.name)
         for name in receipt['resources']:
-            shutil.copy2(build_runtime_data(target) / name, staged / 'data' / name)
+            output = staged / 'data' / name
+            output.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(build_runtime_data(target) / name, output)
         asset_check(staged / 'data')
         contents = {file.relative_to(staged).as_posix(): sha(file) for file in staged.rglob('*') if file.is_file()}
         write_json(staged / 'manifest.json', {'schema': 'cinterforge.craftmaster.stage.v1',
@@ -806,7 +853,7 @@ def test_java_server(target: str, binary: Path, data: Path) -> dict:
                    'binary_sha256': sha(binary), 'java_version': minecraft_data.JAVA_VERSION,
                    'java_files': java_content_hashes(world),
                    'output_files': {p.name: sha(p) for p in output.iterdir() if p.is_file()},
-                   'resources': {p.name: sha(p) for p in data.iterdir() if p.is_file()}}
+                   'resources': {p.relative_to(data).as_posix(): sha(p) for p in data.rglob('*') if p.is_file()}}
         write_json(test_root / 'JavaSmoke.json', receipt)
         write_json(acceptance_root(target) / 'JavaSmoke.json', receipt)
         return receipt
@@ -852,15 +899,26 @@ def test(target: str, world_name: str | None = None) -> None:
     if incremental.get('status') != 'PASS':
         raise RuntimeError('Incremental Bedrock/Zoomify acceptance failed')
     result['incremental'] = incremental
-    if target == 'mac':
+    # Generating 4,096 chunks and building the spawn is not a routine product
+    # acceptance requirement. Retain the real generation + restart + conversion
+    # proof for an explicit TestGrounds publication request using the existing
+    # optional world selector. Routine Test still runs the two native converter
+    # acceptance fixtures above; Terminal separately hosts its published fixture.
+    generate_testgrounds = world_name == JAVA_SMOKE_NAME
+    if generate_testgrounds:
+        if target != 'mac':
+            raise RuntimeError('TestGrounds generation requires native macOS')
         result['java_server'] = test_java_server(target, binary, data)
+        world_name = None  # The generated save was already converted and checked.
+    else:
+        say('Skipping fresh TestGrounds generation (explicit world test only)')
     # Large user worlds are optional, selected explicitly by their owner.
     # All native hosts MUST pass atest and incremental regression first.
     def finish():
         write_json(acceptance_root(target) / 'acceptance.json',
                    {'schema': 'cinterforge.craftmaster.acceptance.v1', 'target': target,
                     'version': VERSION, 'binary_sha256': sha(binary),
-                    'resources': {p.name: sha(p) for p in data.iterdir() if p.is_file()}, 'result': result})
+                    'resources': {p.relative_to(data).as_posix(): sha(p) for p in data.rglob('*') if p.is_file()}, 'result': result})
         say('Test PASS ' + target + ' (real native Java -> Bedrock conversion)')
     if world_name is not None:
         world, dimensions, export_name = select_java_world(binary, world_name)
@@ -928,7 +986,7 @@ def select_java_world(binary: Path, selection: str) -> tuple[Path, list[str], st
             choices.append((item, export_name))
     if len(choices) != 1:
         raise ValueError(('Ambiguous' if choices else 'Unknown') + ' Java world: ' + repr(selection) +
-                         '; run ./Cinter publish world to see available names')
+                         '; run ./Cinter worlds local to see available names')
     item, export_name = choices[0]
     dimensions = list(item.get('dimensions', {}).keys())
     if 'overworld' not in dimensions:
@@ -1079,6 +1137,71 @@ def convert_selected_world(binary: Path, data: Path, world: Path,
     return result
 
 
+def local_worlds() -> None:
+    """List the same local Java inventory used by conversion and hosting."""
+    binary, _ = validate_staged(native_target())
+    worlds = discover_java_worlds(binary)
+    if not worlds:
+        say('No local Java saves found in ' + str(java_saves_root()))
+    for item in worlds:
+        say('  ' + item['name'])
+
+
+def convert_world(name: str) -> None:
+    binary, data = validate_staged(native_target())
+    world, dimensions, export_name = select_java_world(binary, name)
+    result = convert_selected_world(binary, data, world, dimensions, export_name)
+    say('Bedrock archive: ' + result['mcworld'])
+    say('Map: ' + result['viewer'])
+
+
+def start_world(arguments: list[str]) -> None:
+    """Host an existing save with the staged, owner-controlled server launcher.
+
+    No compiler, remote download, new world generation or Terminal import.
+    The Java server owns its saved datapack configuration and foreground console.
+    Bedrock requires the standalone Endstone hosting closure, not a bare BDS
+    process which would silently omit CinterForge's packs and services.
+    """
+    parser = argparse.ArgumentParser(prog='./Cinter start', exit_on_error=False)
+    parser.add_argument('edition', choices=('java', 'bedrock'))
+    parser.add_argument('world')
+    parser.add_argument('--memory-mib', type=int, default=2048,
+                        help='Java maximum heap (default 2048 MiB)')
+    parser.add_argument('--check', action='store_true',
+                        help='Isolated Java readiness check followed by clean shutdown')
+    parser.add_argument('--pack', help='Explicit pack selection (not implemented yet)')
+    try:
+        args = parser.parse_args(arguments)
+    except argparse.ArgumentError as exc:
+        raise ValueError(str(exc)) from exc
+    if args.edition == 'bedrock':
+        raise RuntimeError('Standalone Bedrock hosting requires the verified Server/Endstone runtime and migrated pack/launch controller; not implemented yet')
+    if args.pack is not None:
+        raise RuntimeError('Explicit Java datapack selection is not implemented; existing world datapack settings are preserved')
+    if args.memory_mib < 1024:
+        raise ValueError('Java memory must be at least 1024 MiB')
+    target = native_target()
+    binary, data = validate_staged(target)
+    world, _, _ = select_java_world(binary, args.world)
+    from lifecycle.world_artifacts import require_closed_java_save
+    require_closed_java_save(world)
+    root = ROOT / 'Server' / 'Java'
+    # The native runtime must already be provisioned. No PATH Java fallback,
+    # network access or EULA acceptance during start.
+    _, arch = java_runtime.native_target()
+    prepared = java_runtime.ensure_runtime(root, minecraft_data, target=target,
+        arch=arch, offline=True, execute=True,
+        setup_mac_builds=BUILDS if target == 'mac' else None)
+    command = java_runtime.controller_command(binary, data, root, world, 'serve',
+        prepared=prepared, extra=('--memory-mib', str(args.memory_mib)))
+    if args.check:
+        command.append('--check')
+    else:
+        say('Starting Java world ' + world.name + '; type stop in the server console to save and shut down')
+    run_command(command, stage='Java hosting: ' + world.name, shutdown_timeout=180)
+
+
 def cloudflare_config(bucket: str) -> dict:
     from lifecycle import r2_transport as r2
     path = Path(os.environ.get('CINTERFORGE_CLOUDFLARE_CONFIG') or
@@ -1122,7 +1245,7 @@ def verified_java_smoke_world() -> tuple[Path, dict]:
     root = acceptance_root('mac')
     receipt_path = root / 'JavaSmoke.json'
     if not receipt_path.is_file():
-        raise RuntimeError('No current successful Java smoke receipt: ' + str(receipt_path))
+        raise RuntimeError('No current successful Java smoke receipt; run ./Cinter test mac "CinterForge TestGrounds": ' + str(receipt_path))
     receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
     accepted_path = root / 'acceptance.json'
     recovered = not accepted_path.exists()
@@ -1146,7 +1269,7 @@ def verified_java_smoke_world() -> tuple[Path, dict]:
     binary, data = validate_staged('mac', allow_publisher_update=True)
     if (receipt.get('status') != 'PASS' or
             receipt.get('binary_sha256') != sha(binary) or
-            receipt.get('resources') != {p.name: sha(p) for p in data.iterdir() if p.is_file()}):
+            receipt.get('resources') != {p.relative_to(data).as_posix(): sha(p) for p in data.rglob('*') if p.is_file()}):
         raise RuntimeError('Java smoke acceptance is stale; rerun Test mac')
     source = Path(receipt['world'])
     if (source.parent != java_saves_root() or not java_smoke_name(source.name) or
@@ -1339,8 +1462,18 @@ def publish_world(name: str | None, channel: str | None) -> None:
                      'atlas_key': web_prefix + '/' + export_name + '.htm'})
 
 
-def setup_worlds(channel: str = 'release', *, list_only: bool = False, optional: bool = False) -> None:
-    """Install the chosen channel's complete saves on the actual host, not a build guest."""
+def setup_worlds(channel: str = 'release', *, list_only: bool = False, optional: bool = False,
+                 world_name: str | None = None, expected_sha256: str | None = None) -> None:
+    """Install all channel saves, or exactly one named, optionally revision-pinned save.
+
+    Hosting uses an isolated persistent saves root through the existing
+    CINTER_CRAFTMASTER_SAVES_ROOT contract. No running save is overwritten.
+    """
+    if expected_sha256 is not None and (world_name is None or
+            not re.fullmatch(r'[0-9a-f]{64}', expected_sha256)):
+        raise ValueError('A pinned world requires an exact name and lowercase SHA-256')
+    if world_name is not None:
+        optional = False  # An explicit deployment must never silently skip its world.
     from lifecycle.world_artifacts import catalog_entries, fetch_public_catalog, install_catalog_world
     from lifecycle import r2_transport as r2
     from urllib.error import HTTPError
@@ -1368,6 +1501,13 @@ def setup_worlds(channel: str = 'release', *, list_only: bool = False, optional:
                 say('Published Java world catalog unavailable (HTTP ' + str(error.code) + ') in ' + channel + '; use explicit setup worlds to retry')
                 return
             raise
+    if world_name is not None:
+        if world_name not in entries:
+            raise RuntimeError('World not in ' + channel + ' catalog: ' + world_name)
+        entry = entries[world_name]
+        if expected_sha256 is not None and entry['sha256'] != expected_sha256:
+            raise RuntimeError('Published world revision differs from requested SHA-256: ' + world_name)
+        entries = {world_name: entry}
     saves = java_saves_root()
     conflicts = []
     for name, entry in sorted(entries.items()):
@@ -1381,6 +1521,8 @@ def setup_worlds(channel: str = 'release', *, list_only: bool = False, optional:
                                   download=private_download if cfg is not None else None)
         except RuntimeError as error:
             if str(error).startswith('Preserving '):
+                if world_name is not None:
+                    raise  # Preserve the exact selected-world failure for deployment callers.
                 say(str(error))
                 conflicts.append(name)
                 continue
@@ -1477,7 +1619,7 @@ def package(target: str) -> dict:
         raise RuntimeError('Cannot publish ' + target + ': real native conversion acceptance has not passed')
     accepted = json.loads(acceptance_file.read_text(encoding='utf-8'))
     if (accepted.get('binary_sha256') != sha(binary) or accepted.get('version') != VERSION or
-            accepted.get('resources') != {p.name: sha(p) for p in data.iterdir() if p.is_file()}):
+            accepted.get('resources') != {p.relative_to(data).as_posix(): sha(p) for p in data.rglob('*') if p.is_file()}):
         raise RuntimeError('Cannot publish ' + target + ': conversion acceptance is stale')
     staging = ROOT / 'Stage' / target
     distribution = ROOT / 'Distribution'
@@ -1606,12 +1748,21 @@ def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
 
 
 def dispatch(args: list[str]) -> None:
-    if not args or args[0] in ('--help', '-h', 'help'):
-        print('Usage: ./Cinter setup|build|stage|test|all [mac|linux|win|all] [world name]\n'
+    if not args or args == ['report']:
+        if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
+            raise RuntimeError('World report requires a native Minecraft host')
+        binary, _ = validate_staged(native_target())
+        from lifecycle.preview import serve_worlds_report
+        return serve_worlds_report(lambda: discover_java_worlds(binary))
+    if args[0] in ('--help', '-h', 'help'):
+        print('Usage: ./Cinter [report]  (local Java worlds report)\n'
+              '       ./Cinter setup|build|stage|test|all [mac|linux|win|all] [world name]\n'
               '       ./Cinter publish world ["<worldname>" <internal|beta|release|all>]\n'
-              '       ./Cinter setup data | setup status mac|linux|win | build data | build mappings | build draft-mappings\n'
-              '       ./Cinter setup worlds [internal|beta|release]\n'
-              '       ./Cinter worlds [internal|beta|release]\n'
+              '       ./Cinter setup data | setup bedrock | setup status mac|linux|win | build data | build mappings | build draft-mappings\n'
+              '       ./Cinter setup worlds [internal|beta|release ["<worldname>" [<sha256>]]]\n'
+              '       ./Cinter worlds [internal|beta|release|local]\n'
+              '       ./Cinter convert "<worldname>"\n'
+              '       ./Cinter start java "<worldname>" [--memory-mib MIB] [--check]\n'
               '       ./Cinter diagnostics list | diagnostics get <case-id>\n'
               '       ./Cinter publish [craftmaster] [dryrun|internal|beta|release]')
         return
@@ -1623,11 +1774,17 @@ def dispatch(args: list[str]) -> None:
         if action not in ('setup', 'build', 'stage') or (
                 action == 'setup' and len(args) > 1 and args[1] == 'worlds'):
             raise RuntimeError('World and Test/Publish commands require a native Minecraft host')
+    if args == ['setup', 'bedrock']:
+        if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT') or os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1':
+            raise RuntimeError('Bedrock acquisition requires native online Setup, not an offline compiler guest')
+        from data.CinterForgeLifecycleBedrock import require_bedrock_eula, prepare_official_bedrock_archive
+        BUILDS.mkdir(parents=True, exist_ok=True)
+        system = native_target()
+        require_bedrock_eula(BUILDS, system, app='CinterForgeCraftMaster')
+        return prepare_official_bedrock_archive(BUILDS, 'win' if system == 'win' else 'linux',
+                                                system=system, app='CinterForgeCraftMaster')
     if args == ['setup', 'data']:
-        if native_target() == 'mac' and os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') != '1':
-            minecraft_data.require_java_eula(ROOT / 'Server' / 'Java')
-        return minecraft_data.setup_data(BUILDS, say, run_command,
-            offline=os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1')
+        return setup_minecraft_data(native_target(), offline=os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1')
     if args[:2] == ['setup', 'status']:
         # Host-side, read-only dirty gate for Terminal's per-target Setup.
         # Do not attempt to resolve guest-specific compiler paths on the host.
@@ -1643,10 +1800,22 @@ def dispatch(args: list[str]) -> None:
     if args == ['build', 'draft-mappings']:
         return minecraft_data.build_draft_mappings(BUILDS, REPO, say, run_command)
     if action == 'setup' and len(args) >= 2 and args[1] == 'worlds':
-        if len(args) > 3:
-            raise ValueError('Usage: ./Cinter setup worlds [internal|beta|release]')
-        return setup_worlds(args[2] if len(args) == 3 else 'release',
-                            optional=os.environ.get('CINTER_CRAFTMASTER_OPTIONAL_WORLD_SETUP') == '1')
+        if len(args) > 5:
+            raise ValueError('Usage: ./Cinter setup worlds [internal|beta|release ["<worldname>" [<sha256>]]]')
+        return setup_worlds(args[2] if len(args) >= 3 else 'release',
+                            optional=os.environ.get('CINTER_CRAFTMASTER_OPTIONAL_WORLD_SETUP') == '1',
+                            world_name=args[3] if len(args) >= 4 else None,
+                            expected_sha256=args[4] if len(args) == 5 else None)
+    if args == ['worlds', 'local']:
+        return local_worlds()
+    if action == 'convert':
+        if len(args) != 2:
+            raise ValueError('Usage: ./Cinter convert "<worldname>"')
+        return convert_world(args[1])
+    if action == 'start':
+        if len(args) < 3:
+            raise ValueError('Usage: ./Cinter start java "<worldname>" [--memory-mib MIB] [--check]')
+        return start_world(args[1:])
     if action == 'worlds' and len(args) in (1, 2):
         return setup_worlds(args[1] if len(args) == 2 else 'release', list_only=True)
     if action == 'preview':
@@ -1704,7 +1873,8 @@ def main(argv: list[str]) -> int:
     started = time.monotonic()
     LOGS.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S-%f')
-    basename = f'{stamp}-{os.getpid()}-' + '-'.join(argv or ['help'])
+    label = re.sub(r'[^A-Za-z0-9_.-]+', '_', '-'.join(argv or ['help']))[:100].strip('.') or 'command'
+    basename = f'{stamp}-{os.getpid()}-' + label
     log = LOGS / (basename + '.log')
     result = LOGS / (basename + '.json')
     # Stream stderr/stdout live while teeing persistent output, including CMake.
@@ -1725,6 +1895,11 @@ def main(argv: list[str]) -> int:
             say('START ' + ' '.join(argv))
             dispatch(argv)
             code = 0
+        except KeyboardInterrupt:
+            code = 130
+            say('Cancelled')
+        except SystemExit as exc:
+            code = int(exc.code or 0) if isinstance(exc.code, (int, type(None))) else 1
         except (OSError, ValueError, RuntimeError, SyntaxError, ImportError,
                 subprocess.CalledProcessError, __import__('zipfile').BadZipFile) as exc:
             code = 1

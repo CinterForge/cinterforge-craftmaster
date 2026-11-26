@@ -2,7 +2,7 @@
 
 **[Explore your world — CraftMaster Atlas User Guide](docs/AtlasUserGuide.md)**
 
-Standalone native C++ command-line Minecraft world scanner, terrain mapper, and Java-to-Bedrock exporter. The actual CraftMaster `MCWorld` / `MCMapRenderJob` / `MCBedrockWorld` sources perform the combined render and Bedrock chunk export. **No diagnostic map renderer or placeholder exporter is included.** A foreground-only local preview server is available on demand; it is not a separate conversion API or background daemon. Terminal will manage this executable as a subprocess.
+Standalone native C++ command-line Minecraft world scanner, terrain mapper, and Java-to-Bedrock exporter. The actual CraftMaster `MCWorld` / `MCMapRenderJob` / `MCBedrockWorld` sources perform the combined render and Bedrock chunk export. **No diagnostic map renderer or placeholder exporter is included.** A foreground-only local preview server is available on demand; it is not a separate conversion API or background daemon. Terminal and the hosted Linux deployment will consume the same CraftMaster-owned hosting and conversion products. The full hosting migration is in progress.
 
 ## Source dependencies
 
@@ -24,8 +24,7 @@ The source and dependency were compiled and tested here on **Linux x86-64**. No 
 CraftMaster owns its Mojang acquisition and conversion mapping generators;
 Plugins owns RAG indexing, not the native conversion database. The recovered
 Java acquisition uses the original `net.minecraft.data.Main --all` invocation
-and pins the official Java 26.2 metadata/server jar and the full block and
-registry report hashes from the supplied Downloads cache. No truncated RAG
+and pins the official Java 26.3 metadata/server jar. Setup generates the full block and registry reports from that JAR and seals their hashes in a version-specific local datagen receipt; Build verifies the receipt offline. No truncated RAG
 records are used for block-state inference.
 
 ```sh
@@ -38,10 +37,7 @@ operations. The Terminal-managed networkless compiler guest consumes the
 host-acquired and host-generated data; it never downloads Minecraft data.
 
 * All shared reference downloads, generated tables and coverage reports live under
-  `minecraft/saves/CinterForge/ReferenceData/`. Setup adopts the old verified Java
-  cache read-only; it never writes to the old Downloads directory. Missing data
-  requires Java 25+ and the pinned official acquisition. The supplied Java 26.2
-  cache contains 1,196 IDs and 32,366 state permutations.
+  `minecraft/saves/CinterForge/ReferenceData/`. Setup creates a separate 26.3 reference cache, leaving the 26.2 cache intact. Missing data requires Java 25+ and the pinned official acquisition. Coverage counts come from the actual 26.3 datagen reports.
 * The recovered original 26.1 conversion inputs, authored CSV, workbook, Wiki
   tables and Microsoft reference documents are source resources in `data/mappings/`.
   `Recovery.json` records the original archive member and checksum. Setup verifies
@@ -196,6 +192,8 @@ From either the CraftMaster repository or the Terminal repository (which delegat
 ./Cinter setup worlds internal                    # install channel saves only
 ./Cinter setup worlds beta
 ./Cinter setup worlds release
+./Cinter setup worlds beta Candlewood             # exactly one world
+./Cinter setup worlds beta Candlewood <sha256>    # require catalog revision
 ```
 
 Quit Minecraft Java and stop any conversion first. Publish needs no staged native CLI and never converts, updates, or requires a Bedrock conversion. It snapshots the approved Java save and whatever portable CraftMaster data already exists (maps, state/progress, working LevelDB, `.mcworld`, PFF, thumbnail and viewer), and uploads a content-addressed ZIP. Missing or outdated conversions are allowed; convert explicitly before publication if desired. Existing conversion provenance is retained without falsely marking a stale conversion as current. The catalog is committed only after SHA-256/length verification of the upload. Internal uses authenticated `cdn-assets-dev`; beta and release use public `cinterforge` with separate channel paths. Do not include private player information in a world approved for a public channel. Local session locks, logs containing machine paths, host-local inventory/receipts, local pack selection/downloads, serving caches, and diagnostic archives are not portable CraftMaster data and are not published. `./Cinter publish craftmaster` publishes native software only.
@@ -203,6 +201,8 @@ Quit Minecraft Java and stop any conversion first. Publish needs no staged nativ
 When a completed map exists, the same world publication also exports a standalone, read-only Atlas into `<Java save>/CinterForge/Output/` and uploads that directory separately under `Worlds/<channel>/<world>/Output/` (release and internal omit the channel segment). Open `<world>.htm` there. The site uses the original packed `.pff` files for every available dimension, thumbnails, viewer scripts, and relative metadata and terrain-height files. The unpacked ZFY render cache is not part of the website. The existing Java ZIP retains its original contents; the generated `Output` export is excluded to avoid duplicating it. No Terminal server is required, and editing is disabled. A save with no completed map is still publishable as a ZIP.
 
 Setup uses the selected channel catalog and exact archive/member hashes, verifies portable safe paths, and installs the full save directly in the standard Minecraft Java saves directory. Run Setup with Minecraft and Bedrock stopped. Ordinary Setup refreshes release by default, even when toolchain Setup is already current; set `CINTER_CRAFTMASTER_WORLD_CHANNEL=internal` or `beta` to select a different channel. Internal requires the existing private bucket credentials. An unavailable catalog before first publication is reported by ordinary Setup; explicit `setup worlds` fails if it cannot fetch the catalog. Existing untracked or locally changed Java saves are preserved; explicit Setup reports conflicts rather than overwriting them. Unmodified installed saves can receive newer published revisions; identical installed revisions are not reinstalled. Generated conversion data is replaced only as part of such an update; local packs/serving caches/diagnostics are preserved. No real world data is written into Builds.
+
+For an isolated hosted instance, set the existing `CINTER_CRAFTMASTER_SAVES_ROOT` to its persistent saves directory outside Builds. Select one catalog name and optionally its exact current archive SHA-256. A missing name or changed pinned revision fails before any package download, never falling back to another world or the whole catalog. This is initial world acquisition, not a restore-over-live-world operation. Restarting a hosted instance must preserve its live data rather than run catalog installation again.
 
 Terminal automatically discovers the installed Java worlds. `bedrock Candlewood` in the installed app checks the public beta catalog, installs or updates only the named Java save using the same CraftMaster-owned `world_artifacts.py` installer as Setup, updates missing/stale conversion output, and starts Bedrock. Build includes the canonical Python module in the runtime data closure; Stage and Terminal verify its SHA-256. No source checkout, credential file, or developer paths are needed. Local Java edits and independently edited map annotations are preserved. `craftmaster Candlewood` updates the local conversion; `bedrock world Candlewood` selects it and `bedrock start` retains the existing local launch behavior. Terminal's writable running server copy remains in its designated Bedrock runtime tree. The old direct public `.mcworld` fallback is retired. Previous on-disk legacy caches are not automatically deleted.
 
@@ -222,3 +222,36 @@ The renderer and atlas are readable, unminified authored JavaScript. `CinterForg
 The shared Atlas defaults to View. Terminal's issued map route supplies `MapCapabilities.json` (`editable: true` only for a verified Java save in the platform's saves root). `MapAnnotations.json` persists marker colors, manual village names, `hidden` village flags, per-dimension place order and world-wide `player-order`; stable UUID player number seeds retain default colors, while the sidebar and map markers share contiguous display numbers based on the world-wide People order. Hidden bounds are filtered from map overlays, village list, selected-village information and all three search tabs in View. Edit shows hidden places and includes their results. All search tabs use 20 results per page and retain their own search/filter state. Books index written/writable books in the existing chest/barrel storage inventory and lecterns; signs export their four front lines. Village `firstSeen` is the first recorded CraftMaster observation (UTC), not a claimed historical founding date. Existing maps need one update to refresh POI metadata; cache schema `CraftMasterPOI/2` invalidates only old POI summaries, not valid rendered tiles.
 
 The existing manifest-verified CraftMaster 0.2.0 provider (`data/preview.py`) owns Java player changes. Terminal delegates `POST MapPlayers.json` with a UUID and `delete` or `reset-spawn` under the same authorized map scope as annotations. The provider holds Java's session lock, calls the native `stage-player-edit` CLI on staged copies and verifies the NBT round trip before committing; `refresh-map-players` regenerates the canonical map inventory. Unknown/malformed NBT, missing spawn coordinates, open worlds and overlapping Terminal conversion jobs are errors, not fallback writes. Rollback originals remain in `<Java save>/CinterForge/Diagnostics/PlayerEdit-*`, excluded from published packages by the existing Diagnostics rule. Reset clears personal spawn and returns current position to the world spawn without deleting inventories/stats; Delete removes the active player records, stats and advancements, including a matching embedded `level.dat` Player. Neither operation edits the generated Bedrock save directly; Update for Bedrock propagates Java-derived changes. The standalone preview without an authorized Terminal provider is read-only in the Atlas.
+
+### Routine Test versus TestGrounds generation
+
+Routine `./Cinter test mac` and `./Cinter all all` run the existing native `atest` and incremental conversion fixtures without creating a new 1024 × 1024 Java world. To explicitly create, host, verify and convert the publishable TestGrounds save, use the existing optional world selector: `./Cinter test mac "CinterForge TestGrounds"`. This reserves the exact canonical TestGrounds name for the original generation acceptance path; other explicitly selected worlds still use their normal conversion preview. The full generation proof remains required to publish a fresh TestGrounds world. Existing saves are not deleted or replaced. Terminal continues hosting copies of the existing Setup-verified publication.
+
+
+### Hosted-world container (planned additional target)
+
+The planned Linux amd64 `container` target will compose the existing CraftMaster Linux converter and Atlas, Server RuntimeEnv/services, standalone CinterForge runtime, Endstone/MediaPlayer and pinned official Java/Bedrock server acquisition into a single portable image. Publish the accepted image archive to the existing CraftMaster R2 channel alongside, but independently from, world packages and native executables. It is intended for a conventional Linux Docker host or low-cost VPS; no desktop or DevTools are installed at runtime. Initial deployment selects exactly one published world, using the named-world/pin installer above. Durable customer state and private verified backups remain separate from the image and the public world catalog. The `container` lifecycle, actual native service acceptance, provider adapters and backup/restore are not implemented yet. See Server's `RuntimeArchitecture.md` for ownership and release gates.
+
+## Standalone CLI and built-in packs (hosting migration)
+
+After a current native Build and Stage, use the existing lifecycle entry point:
+
+```sh
+./Cinter                         # foreground localhost Java worlds report
+./Cinter worlds local            # native Java inventory in console
+./Cinter convert "Candlewood"    # existing converter + verified Atlas/export
+./Cinter start java "Candlewood" # foreground Java console; type stop to save
+./Cinter start java "Candlewood" --check # isolated readiness/clean shutdown check
+```
+
+A world name must match the native discovery inventory uniquely. Setup owns Java acquisition and EULA acceptance. Existing Java datapack settings are preserved. The report is read-only, Java-only for now, and closes with Ctrl-C. Standalone Bedrock launch and explicit pack selection are not implemented; they must consume the actual standalone Server/Endstone runtime and the existing migrated host controller, not bare BDS. Native macOS Java 26.2 readiness and clean shutdown were user-verified; 26.3 and LAN client discovery remain pending. Normal Java hosting announces the ready server using Minecraft LAN multicast and prints the connection address; isolated checks do not announce. Back up saves before upgrading to 26.3.
+
+CraftMaster now authors the CinterForge Essentials behavior/resource pair and the optional CinterForge Test Grounds behavior pack in `data/`. Terminal packages the exact verified CraftMaster Stage copies. Essentials combines the existing communications and Terminal item implementations; future Book/Card/Binder items belong here. Test Grounds depends on Essentials, is not enabled by normal Essentials installation, and only generates fixtures on explicit operator request. It requires suitable loaded clear grass terrain. No legacy fixture relocation or restocking migration; use a fresh test world. The eventual CLI/container both consume the same installation/hosting code. Direct standalone DevTools acquisition, full portable CLI distribution, all native tests and hosted container remain release gates.
+
+### Official Bedrock server prerequisites
+
+`./Cinter setup bedrock` requests explicit installation-scoped EULA consent and acquires the version-pinned official Bedrock server archive into `Builds/CinterForgeCraftMaster/Server/Bedrock/Downloads/`. macOS uses the Linux x64 archive; native Windows uses the Windows x64 archive. A matching previously downloaded Terminal cache archive is moved and reused during Setup. No world is generated or started. Build/Test do not download the archive, and it is not redistributed with the CLI. The standalone Endstone host, macOS guest provisioning, full world/pack launch, and CLI/container distribution are still in progress; `start bedrock` remains intentionally unavailable until they work.
+
+### Native Java runtime ownership
+
+`./Cinter setup data` (or native platform Setup) now provisions the existing pinned Temurin JDK and verifies/acquires the official Java server JAR using CraftMaster's owner code. macOS retains the previously established shared Mac JDK; Windows and Linux use the existing installation-scoped verified JDK layout under `Builds/CinterForgeCraftMaster/Server/Java/JDK/`. Setup reuses the verified Java reference JAR where present. Offline compiler guests still use the existing verified reference-data mount and do not install a hosting runtime. `./Cinter start java "Candlewood"` requires consent and the prepared pinned JDK/JAR; it never downloads or silently substitutes a PATH Java executable. The exact owner module `data/CinterForgeJava.py` is included in the existing Stage inventory and verified by Terminal before it loads or invokes the module. Terminal retains only its authorized HTTP/PTY session adapter. The native distributions and actual Java launch on each platform remain to be verified.

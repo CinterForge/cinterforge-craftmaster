@@ -89,7 +89,7 @@ def map_annotations(folder: Path, edit=None):
             if not isinstance(data, dict):
                 raise ValueError('Invalid map annotations')
         if edit is not None:
-            if not isinstance(edit, dict) or set(edit) - {'key', 'name', 'color', 'number', 'order', 'hidden'}:
+            if not isinstance(edit, dict) or set(edit) - {'key', 'name', 'color', 'number', 'order', 'hidden', 'bounds'}:
                 raise ValueError('Invalid map annotation')
             key = edit.get('key')
             order_key = re.fullmatch(r'place-order:(overworld|nether|end)', key) if isinstance(key, str) else None
@@ -119,6 +119,18 @@ def map_annotations(folder: Path, edit=None):
                     if not key.startswith('village:') or type(edit['hidden']) is not bool:
                         raise ValueError('Invalid place visibility')
                     item['hidden'] = edit['hidden']
+                if 'bounds' in edit:
+                    bounds = edit['bounds']
+                    if not key.startswith('village:'):
+                        raise ValueError('Invalid village bounds key')
+                    if bounds is None:
+                        item.pop('bounds', None)
+                    else:
+                        if (not isinstance(bounds, dict) or set(bounds) != {'minX', 'maxX', 'minZ', 'maxZ'} or
+                                any(type(n) is not int or abs(n) > 30000000 for n in bounds.values()) or
+                                bounds['minX'] > bounds['maxX'] or bounds['minZ'] > bounds['maxZ']):
+                            raise ValueError('Invalid village bounds: use ordered integer block coordinates')
+                        item['bounds'] = bounds
                 if 'number' in edit:
                     if (not key.startswith('player:') or type(edit['number']) is not int or not 1 <= edit['number'] <= 1000000 or
                             any(k != key and isinstance(v,dict) and v.get('number') == edit['number'] for k,v in data.items())):
@@ -505,6 +517,51 @@ class TestPreview:
     def complete(self):
         self.phase = 'complete'
         print('[CRAFTMASTER PREVIEW] Final map: ' + self.url.rstrip('/') + self.state()['url'], flush=True)
+
+
+def serve_worlds_report(discover, *, browser=True):
+    """Foreground read-only localhost report using the owner's actual native scan."""
+    from html import escape
+    from http.server import BaseHTTPRequestHandler
+    class ReportHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path not in ('/', '/index.html'):
+                self.send_error(404)
+                return
+            try:
+                worlds = discover()
+                rows = []
+                for world in worlds:
+                    title = escape(world['name'])
+                    dimensions = escape(', '.join(world.get('dimensions', {})))
+                    rows.append(f'<tr><td>{title}</td><td>{dimensions}</td></tr>')
+                body = ('<!doctype html><html lang="en"><meta charset="utf-8">'
+                        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+                        '<title>CinterForge CraftMaster — Worlds</title><style>'
+                        'body{font:16px system-ui;max-width:900px;margin:3rem auto;padding:0 1rem;}'
+                        'table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:12px;border-bottom:1px solid #aaa}'
+                        '</style><h1>CinterForge CraftMaster</h1><h2>Local Java worlds</h2>'
+                        '<p>Reload to refresh. Use Cinter convert or Cinter start java in the console.</p>'
+                        '<table><thead><tr><th>World</th><th>Dimensions</th></tr></thead><tbody>'
+                        + (''.join(rows) or '<tr><td colspan="2">No local saves found</td></tr>') + '</tbody></table></html>').encode('utf-8')
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                self.send_error(500, 'World scan failed')
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    with ThreadingHTTPServer(('127.0.0.1', 0), ReportHandler) as server:
+        url = f'http://127.0.0.1:{server.server_port}/'
+        print('[CRAFTMASTER] Worlds report: ' + url + ' (Ctrl-C to close)', flush=True)
+        if browser:
+            webbrowser.open(url)
+        try:
+            server.serve_forever(poll_interval=.25)
+        except KeyboardInterrupt:
+            pass
 
 
 def serve(folder: Path, *, browser: bool = True,

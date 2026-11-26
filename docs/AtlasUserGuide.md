@@ -71,6 +71,10 @@ Select a village in the Places list to zoom to it. The right panel also displays
 - **Area** — the village's bounding-box footprint in square meters, not the sum of its building footprints.
 - **Discovered** — the date CraftMaster first recorded the village, not its historical founding date. Older records may initially show Unknown.
 
+- **Bounds** — inclusive North (minimum Z), South (maximum Z), West (minimum X), and East (maximum X) block coordinates.
+
+In Edit mode, select a village and click **Edit bounds**. Enter the four integer coordinates and save. The main outline, preview, area, and Village searches use the saved rectangle; expand it to include outlying structures and their indexed contents. **Reset to detected bounds** removes the manual override without changing the village name, color, or visibility. Overrides are saved with the existing world-local map annotations, keyed by dimension and bell location. The detected POI remains unchanged. A moved or removed bell may result in a new village identity; bounds do not migrate automatically. Shared/read-only maps display saved bounds but cannot change them.
+
 The preview stays focused on the selected village while you explore elsewhere on the main map.
 
 ## Search your world

@@ -16,8 +16,10 @@ def fixture_resources(target):
     data = driver.build_runtime_data(target)
     data.mkdir(parents=True)
     for name, source in driver.minecraft_data.authored_runtime_sources(driver.REPO / 'data', driver.DATA).items():
-        shutil.copy2(source, data / name)
-    return {p.name: driver.sha(p) for p in data.iterdir()}
+        output = data / name
+        output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, output)
+    return {p.relative_to(data).as_posix(): driver.sha(p) for p in data.rglob('*') if p.is_file()}
 
 
 class StageProvenanceTest(unittest.TestCase):
@@ -134,3 +136,87 @@ class StageProvenanceTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class HostingDispatchTest(unittest.TestCase):
+    def test_local_commands_reuse_verified_owner(self):
+        binary, data, world = Path('/native/bin'), Path('/native/data'), Path('/saves/Candlewood')
+        with (patch.object(driver, 'validate_staged', return_value=(binary, data)) as staged,
+              patch.object(driver, 'discover_java_worlds', return_value=[{'name': 'Candlewood'}]) as scan,
+              patch.object(driver, 'select_java_world', return_value=(world, ['overworld'], 'Candlewood')) as select,
+              patch.object(driver, 'convert_selected_world', return_value={'mcworld': 'world.mcworld', 'viewer': 'map.htm'}) as convert):
+            driver.dispatch(['worlds', 'local'])
+            scan.assert_called_once_with(binary)
+            driver.dispatch(['convert', 'Candlewood'])
+            select.assert_called_once_with(binary, 'Candlewood')
+            convert.assert_called_once_with(binary, data, world, ['overworld'], 'Candlewood')
+            self.assertEqual(staged.call_count, 2)
+
+    def test_java_start_requires_verified_jar_and_uses_existing_controller(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            world = root / 'saves' / 'Candlewood'; world.mkdir(parents=True)
+            binary = root / 'bin'; data = root / 'data'; java = root / 'java'; java.touch()
+            server = root / 'Server/Java'; server.mkdir(parents=True)
+            jar = server / f'minecraft_server_{driver.minecraft_data.JAVA_VERSION}.jar'
+            jar.write_bytes(b'fixture')
+            with (patch.object(driver, 'ROOT', root), patch.object(driver, 'native_target', return_value='linux'),
+                  patch.object(driver, 'validate_staged', return_value=(binary, data)),
+                  patch.object(driver, 'select_java_world', return_value=(world, ['overworld'], 'Candlewood')),
+                  patch.object(driver.java_runtime, 'native_target', return_value=('linux', 'x64')),
+                  patch.object(driver.java_runtime, 'verify_jdk', return_value=java) as verify,
+                  patch.object(driver.java_runtime, 'provision_jdk') as acquire,
+                  patch.object(driver.minecraft_data, '_download') as download,
+                  patch.object(driver.minecraft_data, 'SERVER_SHA1', driver.minecraft_data.digest(jar, 'sha1')),
+                  patch.object(driver, 'run_command') as launch):
+                with self.assertRaisesRegex(RuntimeError, 'EULA acceptance is required'):
+                    driver.dispatch(['start', 'java', 'Candlewood'])
+                launch.assert_not_called(); verify.assert_not_called()
+                driver.minecraft_data.require_java_eula(server, interactive=True, input_fn=lambda _: 'accept')
+                driver.dispatch(['start', 'java', 'Candlewood', '--check'])
+                command = launch.call_args.args[0]
+                self.assertEqual(command[2:4], [str(data / 'java_server.py'), 'serve'])
+                self.assertEqual(command[command.index('--world')+1], str(world))
+                self.assertEqual(command[command.index('--java')+1], str(java))
+                self.assertEqual(command[command.index('--memory-mib')+1], '2048')
+                self.assertIn('--check', command)
+                launch.reset_mock()
+                jar.write_bytes(b'wrong')
+                with self.assertRaisesRegex(RuntimeError, 'server dependency missing or incompatible'):
+                    driver.dispatch(['start', 'java', 'Candlewood'])
+                launch.assert_not_called()
+                acquire.assert_not_called(); download.assert_not_called()
+
+    def test_native_java_setup_uses_owner_and_reuses_reference_jar(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); java = root / 'jdk/bin/java'
+            reference = root / 'reference'; reference.mkdir()
+            jar = reference / f'minecraft_server_{driver.minecraft_data.JAVA_VERSION}.jar'
+            jar.write_bytes(b'fixture')
+            server = root / 'Server/Java'
+            driver.minecraft_data.require_java_eula(server, interactive=True, input_fn=lambda _: 'accept')
+            def setup_data(*args, **kwargs):
+                self.assertEqual(os.environ['CINTER_CRAFTMASTER_JAVA'], str(java))
+                return {'java': 'verified'}
+            with (patch.object(driver, 'ROOT', root), patch.object(driver, 'native_target', return_value='linux'),
+                  patch.object(driver.java_runtime, 'native_target', return_value=('linux', 'x64')),
+                  patch.object(driver.java_runtime, 'provision_jdk', return_value=java) as provision,
+                  patch.object(driver.minecraft_data, 'setup_data', side_effect=setup_data),
+                  patch.object(driver.minecraft_data, 'java_root', return_value=reference),
+                  patch.object(driver.minecraft_data, 'SERVER_SHA1', driver.minecraft_data.digest(jar, 'sha1')),
+                  patch.object(driver.minecraft_data, '_download') as download,
+                  patch.dict(os.environ, {'CINTER_CRAFTMASTER_JAVA': 'previous'})):
+                _, result = driver.setup_minecraft_data('linux', offline=False)
+                self.assertEqual(result, {'java': 'verified'})
+                self.assertEqual(os.environ['CINTER_CRAFTMASTER_JAVA'], 'previous')
+                self.assertEqual((server/jar.name).read_bytes(), jar.read_bytes())
+                provision.assert_called_once_with(server, 'linux', 'x64', driver.minecraft_data, execute=True)
+                download.assert_not_called()
+
+    def test_unfinished_modes_fail_before_touching_world(self):
+        with patch.object(driver, 'validate_staged') as staged:
+            with self.assertRaisesRegex(RuntimeError, 'Standalone Bedrock hosting'):
+                driver.dispatch(['start', 'bedrock', 'Candlewood', '--pack', 'Pack'])
+            with self.assertRaisesRegex(RuntimeError, 'Explicit Java datapack selection'):
+                driver.dispatch(['start', 'java', 'Candlewood', '--pack', 'Pack'])
+            staged.assert_not_called()

@@ -22,17 +22,13 @@ import tempfile
 import time
 import urllib.request
 
-JAVA_VERSION = '26.2'
-# Pins from the supplied official Mojang version metadata and server JAR.
-VERSION_URL = 'https://piston-meta.mojang.com/v1/packages/09165f570b16394790c4e37c93b0918729615d17/26.2.json'
-VERSION_SHA1 = '09165f570b16394790c4e37c93b0918729615d17'
-SERVER_SHA1 = '823e2250d24b3ddac457a60c92a6a941943fcd6a'
-# Adopt the two unabridged reports from the supplied official datagen cache.
-# Both existing Downloads/craftmaster and Downloads/minecraft copies matched.
-REPORT_PINS = {
-    'blocks.json': 'dec22eb9547b0bbea396cbf35569f7ec81b7be662775ce03dc2236227473af7b',
-    'registries.json': '9f34d4deb0b494627f6a1a1590e7fb21c11a3949d84bacb59a304e6315287b24',
-}
+JAVA_VERSION = '26.3'
+# Version-specific official Mojang metadata and server identity. Datagen reports
+# are generated locally from this verified JAR, then sealed in the cache receipt.
+VERSION_SHA1 = '61fff1316bd50312624a858bbb5eb18fa45208ed'
+VERSION_URL = f'https://piston-meta.mojang.com/v1/packages/{VERSION_SHA1}/{JAVA_VERSION}.json'
+SERVER_SHA1 = '33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c'
+REPORT_NAMES = ('blocks.json', 'registries.json')
 REFERENCE_NAMES = ('AuxValueToBlockStateMap.md', 'IntrinsicBlockStatesList.md',
                    'BlockStateAndTraitListings.md')
 
@@ -165,25 +161,6 @@ def reference_root(builds: Path) -> Path:
     return data_root() / 'Bedrock' / 'Recovered26.1'
 
 
-def adopt_java_cache(builds: Path, log) -> None:
-    """Read the old Downloads cache, without creating or modifying it."""
-    dest = java_root(builds)
-    for old in (builds / 'Intermediates/Downloads/craftmaster/java' / JAVA_VERSION,
-                builds / 'Intermediates/Downloads/minecraft/java' / JAVA_VERSION):
-        names = ['version.json', f'minecraft_server_{JAVA_VERSION}.jar',
-                 'datagen/reports/blocks.json', 'datagen/reports/registries.json']
-        if not all((old / name).is_file() for name in names):
-            continue
-        if digest(old / names[1], 'sha1') != SERVER_SHA1 or _report_hashes(old) != REPORT_PINS:
-            continue
-        for name in names:
-            target = dest / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(old / name, target)
-        log('Adopted verified Java reference cache into ' + str(dest))
-        return
-
-
 def read_reports(root: Path):
     """Validate real Java states and registries, not abbreviated RAG records."""
     reports = root / 'datagen/reports'
@@ -213,23 +190,28 @@ def read_reports(root: Path):
 
 
 def _report_hashes(root: Path):
-    return {name: digest(root / 'datagen/reports' / name) for name in REPORT_PINS}
+    return {name: digest(root / 'datagen/reports' / name) for name in REPORT_NAMES}
 
 
 def verify_java(builds: Path) -> dict:
     root = java_root(builds)
     try:
-        metadata = json_read(root / 'version.json')
+        metadata_path = root / 'version.json'
+        if digest(metadata_path, 'sha1') != VERSION_SHA1:
+            raise RuntimeError('Wrong Java metadata checksum; run ./Cinter setup data')
+        metadata = json_read(metadata_path)
         server = root / f'minecraft_server_{JAVA_VERSION}.jar'
         if metadata['id'] != JAVA_VERSION or metadata['downloads']['server']['sha1'] != SERVER_SHA1:
             raise RuntimeError('Wrong Java version or server pin')
-        # The existing metadata may be refreshed by Mojang; the server identity
-        # and pinned report hashes must still match the exact supplied version.
+        # The official server pin and local generation receipt bind both reports
+        # to this version; never reuse an unsealed 26.2 or third-party report.
         if digest(server, 'sha1') != SERVER_SHA1:
             raise RuntimeError('Java server JAR checksum mismatch')
         hashes = _report_hashes(root)
-        if hashes != REPORT_PINS:
-            raise RuntimeError('Java datagen reports differ from the pinned 26.2 reports')
+        receipt = json_read(root / 'Datagen.json')
+        if receipt != {'version': JAVA_VERSION, 'server_sha1': SERVER_SHA1,
+                       'metadata_sha1': VERSION_SHA1, 'reports': hashes}:
+            raise RuntimeError('Java datagen receipt mismatch; run ./Cinter setup data')
         blocks, registries = read_reports(root)
         return {'version': JAVA_VERSION, 'server_sha1': SERVER_SHA1, 'reports': hashes,
                 'blocks': len(blocks), 'states': sum(len(b['states']) for b in blocks.values()),
@@ -297,7 +279,7 @@ def java_command(explicit=None) -> str:
     output = subprocess.check_output([str(java), '-version'], stderr=subprocess.STDOUT, text=True, timeout=20)
     match = re.search(r'version\s+"(\d+)', output)
     if not match or int(match.group(1)) < 25:
-        raise RuntimeError('Minecraft Java 26.2 requires Java 25+')
+        raise RuntimeError(f'Minecraft Java {JAVA_VERSION} requires Java 25+')
     return str(java)
 
 
@@ -377,11 +359,6 @@ def setup_java(builds: Path, log, run, *, offline=False) -> dict:
     except RuntimeError:
         if offline:
             raise
-    adopt_java_cache(builds, log)
-    try:
-        return verify_java(builds)
-    except RuntimeError:
-        pass
     root = java_root(builds)
     metadata_path = root / 'version.json'
     _download(VERSION_URL, metadata_path, log, sha1=VERSION_SHA1)
@@ -399,13 +376,17 @@ def setup_java(builds: Path, log, run, *, offline=False) -> dict:
         generated = working / 'datagen'
         run([java, '-DbundlerMainClass=net.minecraft.data.Main', '-jar', str(server),
              '--all', '--output', str(generated)], cwd=working, stage='Minecraft Java datagen')
-        if _report_hashes(working) != REPORT_PINS:
-            raise RuntimeError('Regenerated Java reports do not match the pinned datagen output; inspect before changing pins')
         read_reports(working)
+        hashes = _report_hashes(working)
+        if digest(server, 'sha1') != SERVER_SHA1:
+            raise RuntimeError('Java server changed during datagen')
         destination = root / 'datagen'
         if destination.exists():
             shutil.rmtree(destination)
         os.replace(generated, destination)
+        json_write(root / 'Datagen.json', {'version': JAVA_VERSION,
+                   'server_sha1': SERVER_SHA1, 'metadata_sha1': VERSION_SHA1,
+                   'reports': hashes})
     return verify_java(builds)
 
 
@@ -648,7 +629,9 @@ def stage_build_resources(builds: Path, authored: Path, destination: Path, names
         pending = Path(temp) / 'data'
         pending.mkdir()
         for name, source in authored_runtime_sources(authored, names).items():
-            shutil.copy2(source, pending / name)
+            output = pending / name
+            output.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, output)
         for name in REFERENCE_NAMES:
             shutil.copy2(refs / name, pending / name)
         overlay = reviewed_overlay(builds, authored)

@@ -91,6 +91,46 @@ class ReferenceDataTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'Invalid state properties'):
                 m.read_reports(root)
 
+    def test_versioned_datagen_receipt_rejects_changed_reports_and_server(self):
+        # A small local fixture exercises cache integrity, not Minecraft parity.
+        builds = Path('/unused-builds')
+        root = m.java_root(builds)
+        reports = root / 'datagen/reports'
+        jar = root / f'minecraft_server_{m.JAVA_VERSION}.jar'
+        root.mkdir(parents=True)
+        jar.write_bytes(b'verified-server-fixture')
+        server_hash = m.digest(jar, 'sha1')
+        metadata = root / 'version.json'
+        m.json_write(metadata, {'id': m.JAVA_VERSION,
+                               'downloads': {'server': {'sha1': server_hash}}})
+        blocks = {'minecraft:fixture': {'states': [{'id': 0, 'default': True}]}}
+        regs = {'minecraft:block': {'entries': {'minecraft:fixture': {}}},
+                'minecraft:entity_type': {'entries': {'minecraft:fixture': {}}},
+                'minecraft:block_entity_type': {'entries': {'minecraft:fixture': {}}}}
+        m.json_write(reports / 'blocks.json', blocks)
+        m.json_write(reports / 'registries.json', regs)
+        with patch.object(m, 'VERSION_SHA1', m.digest(metadata, 'sha1')), \
+             patch.object(m, 'SERVER_SHA1', server_hash):
+            with self.assertRaisesRegex(RuntimeError, 'missing or invalid'):
+                m.verify_java(builds)
+            receipt = {'version': m.JAVA_VERSION, 'server_sha1': m.SERVER_SHA1,
+                       'metadata_sha1': m.VERSION_SHA1, 'reports': m._report_hashes(root)}
+            m.json_write(root / 'Datagen.json', receipt)
+            self.assertEqual(m.verify_java(builds)['states'], 1)
+            receipt['version'] = '26.2'
+            m.json_write(root / 'Datagen.json', receipt)
+            with self.assertRaisesRegex(RuntimeError, 'datagen receipt mismatch'):
+                m.verify_java(builds)
+            receipt['version'] = m.JAVA_VERSION
+            m.json_write(root / 'Datagen.json', receipt)
+            blocks['minecraft:fixture']['states'][0]['id'] = 2
+            m.json_write(reports / 'blocks.json', blocks)
+            with self.assertRaisesRegex(RuntimeError, 'datagen receipt mismatch'):
+                m.verify_java(builds)
+            jar.write_bytes(b'wrong-server')
+            with self.assertRaisesRegex(RuntimeError, 'JAR checksum mismatch'):
+                m.verify_java(builds)
+
     def test_reference_closure_and_draft_is_not_runtime_overlay(self):
         with tempfile.TemporaryDirectory() as temp:
             builds = Path(temp) / 'Builds'
@@ -104,8 +144,8 @@ class ReferenceDataTest(unittest.TestCase):
             m.stage_build_resources(builds, authored, destination, driver.DATA)
             self.assertTrue((destination / 'ResourcesNew.json').is_file())
             self.assertNotEqual(m.digest(draft), m.digest(destination / 'ResourcesNew.json'))
-            self.assertEqual(set(p.name for p in destination.iterdir()), set(driver.DATA) | set(m.REFERENCE_NAMES) | {'ResourcesNew.json', 'world_artifacts.py', 'minecraft_data.py'})
-            self.assertEqual({p.name: m.digest(p) for p in destination.iterdir()},
+            self.assertEqual({p.relative_to(destination).as_posix() for p in destination.rglob('*') if p.is_file()}, set(driver.DATA) | set(m.REFERENCE_NAMES) | {'ResourcesNew.json', 'world_artifacts.py', 'minecraft_data.py'})
+            self.assertEqual({p.relative_to(destination).as_posix(): m.digest(p) for p in destination.rglob('*') if p.is_file()},
                              m.runtime_resource_hashes(builds, authored, driver.DATA))
             self.assertFalse(builds.exists())
             (m.reference_root(builds) / m.REFERENCE_NAMES[0]).write_text('invalid')
@@ -410,3 +450,52 @@ class ReferenceDataTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class BedrockOwnershipTest(unittest.TestCase):
+    def test_pinned_archive_requires_consent_and_reuses_verified_cache(self):
+        from data import CinterForgeLifecycleBedrock as b
+        from zipfile import ZipFile
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            app = 'CinterForgeCraftMaster'
+            with patch.object(b, 'download_official_bedrock') as download:
+                with self.assertRaises(PermissionError):
+                    b.prepare_official_bedrock_archive(root, 'linux', system='linux', app=app)
+                download.assert_not_called()
+                self.assertFalse(b.bedrock_archive_path(root, 'linux').exists())
+                b.require_bedrock_eula(root, 'linux', app=app, interactive=True, input_fn=lambda _: 'accept')
+                self.assertFalse(b.CinterForgeLifecycleBedrock(root, 'linux', app='CinterForgeTerminal').accepted())
+                legacy = root / 'Intermediates/CinterForgeTerminal/LinuxKit/Downloads/bedrock-server-linux.zip'
+                legacy.parent.mkdir(parents=True)
+                with ZipFile(legacy, 'w') as archive:
+                    archive.writestr('bedrock_server', b'unit-test archive, not a server')
+                entry = dict(b.compatible_bds_entry('linux'), sha256=b._sha256(legacy))
+                with patch.object(b, 'compatible_bds_entry', return_value=entry):
+                    result = b.prepare_official_bedrock_archive(root, 'linux', system='linux', app=app)
+                    self.assertEqual(result, b.bedrock_archive_path(root, 'linux'))
+                    self.assertFalse(legacy.exists())
+                    self.assertEqual(b.official_bedrock_archive(root, 'linux'), result)
+                    self.assertEqual(b.prepare_official_bedrock_archive(root, 'linux', system='linux', app=app), result)
+                    download.assert_not_called()
+                    result.write_bytes(b'corrupt')
+                    with self.assertRaises(RuntimeError):
+                        b.official_bedrock_archive(root, 'linux')
+                    download.side_effect = lambda url, path: path.write_bytes(b'wrong digest')
+                    with self.assertRaisesRegex(RuntimeError, 'SHA-256 mismatch'):
+                        b.prepare_official_bedrock_archive(root, 'linux', system='linux', app=app)
+                    self.assertEqual(result.read_bytes(), b'corrupt')
+
+    def test_shared_bds_pins_and_raknet_parser(self):
+        from data import CinterForgeBedrockAccess as a
+        for target in ('linux', 'win'):
+            pin = a.compatible_bds_entry(target)
+            receipt = {'schema': 'cinterforge.bedrock.package.v1', 'platform': target,
+                       'sha256': pin['sha256'], 'version': None}
+            self.assertEqual(a.verified_bds_receipt(receipt, target)['version'], pin['version'])
+            with self.assertRaises(ValueError):
+                a.verified_bds_receipt(dict(receipt, sha256='0'*64), target)
+        motd = b'MCPE;CraftMaster;1'
+        packet = b'\x1c' + bytes(16) + a._RAKNET_MAGIC + len(motd).to_bytes(2, 'big') + motd
+        self.assertEqual(a._parse_raknet_pong(packet, '127.0.0.1', 19132)['name'], 'CraftMaster')
+        self.assertIsNone(a._parse_raknet_pong(packet[:-1], '127.0.0.1', 19132))

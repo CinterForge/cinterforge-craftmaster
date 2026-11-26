@@ -1,10 +1,11 @@
-"""CraftMaster's Java server runtime. The server is Mojang's verified 26.2 JAR.
+"""CraftMaster's Java server runtime. The server is Mojang's verified version-pinned JAR.
 No download, EULA auto-acceptance, alternate terrain engine or shell execution.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import signal
 import os
 import platform
@@ -30,7 +31,7 @@ def runtime(args):
     jar = (args.server_jar or (minecraft_data.java_root(None) /
            f'minecraft_server_{minecraft_data.JAVA_VERSION}.jar')).resolve(strict=True)
     if minecraft_data.digest(jar, 'sha1') != minecraft_data.SERVER_SHA1:
-        raise RuntimeError('Java server JAR does not match CraftMaster\'s official 26.2 pin')
+        raise RuntimeError(f'Java server JAR does not match the official {minecraft_data.JAVA_VERSION} pin')
     return minecraft_data.java_command(args.java), jar
 
 
@@ -403,6 +404,91 @@ def generate(args):
     log('Generated Java save: '+str(world))
 
 
+
+LAN_GROUP = ('224.0.2.60', 4445)
+
+
+def lan_payload(name, port):
+    # Do not permit a world name to inject another protocol field.
+    name = ''.join(c for c in name if c.isprintable()).replace('[', '(').replace(']', ')')
+    return f'[MOTD]{name[:200]}[/MOTD][AD]{port}[/AD]'.encode('utf-8')
+
+
+def announce_lan(name, address, port, stopped):
+    """Advertise only a ready, non-loopback IPv4-accessible Java server."""
+    if address in ('*', '0.0.0.0', '::', '[::]'):
+        interface = None
+    else:
+        try:
+            interface = ipaddress.ip_address(address.strip('[]'))
+        except ValueError:
+            log('LAN announcement skipped: unrecognized listening address ' + address)
+            return
+        if interface.version != 4 or interface.is_loopback:
+            log('LAN announcement skipped: server is not listening on a LAN IPv4 address')
+            return
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as sock:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+            if interface is not None:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, interface.packed)
+                sock.bind((str(interface), 0))
+            sock.connect(LAN_GROUP)
+            local = sock.getsockname()[0]
+            if interface is None:
+                log(f'Java Direct Connection: localhost:{port}')
+            log(f'Java LAN connection: {local}:{port}')
+            packet = lan_payload(name, port)
+            while not stopped.is_set():
+                sock.send(packet)
+                if stopped.wait(1.5):
+                    break
+    except OSError as error:
+        # Discovery failure must not shut down a working server.
+        log(f'LAN announcement unavailable: {error}; use Direct Connection on TCP port {port}')
+
+
+def host_foreground(command, root, name):
+    # Keep the real foreground stdin (including Terminal's PTY), and observe
+    # stdout only to detect readiness and the actual configured listen port.
+    stopped = threading.Event()
+    announcer = None
+    endpoint = None
+    proc = subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, encoding='utf-8',
+                            errors='replace', bufsize=1)
+    try:
+        for line in proc.stdout:
+            print(line, end='', flush=True)
+            match = re.search(r'Starting Minecraft server on (.+):(\d+)\s*$', line)
+            if match and 1 <= int(match.group(2)) <= 65535:
+                endpoint = (match.group(1), int(match.group(2)))
+            if 'Done (' in line and 'For help' in line and announcer is None:
+                if endpoint is None:
+                    log('LAN announcement skipped: actual server listen port not reported')
+                else:
+                    announcer = threading.Thread(target=announce_lan,
+                        args=(name, *endpoint, stopped), daemon=True)
+                    announcer.start()
+            if 'Stopping server' in line or 'Stopping the server' in line:
+                stopped.set()
+        return proc.wait()
+    finally:
+        stopped.set()
+        if announcer is not None:
+            announcer.join(timeout=3)
+        if proc.poll() is None:
+            # JVM termination runs the normal shutdown hook. The parent
+            # lifecycle gives this controller time to wait for saves.
+            proc.terminate()
+            try:
+                proc.wait(timeout=150)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        proc.stdout.close()
+
 def main(argv=None):
     # The host reads redirected server output as UTF-8. Windows Python pipes
     # otherwise default to the ANSI code page (e.g. CP1252), which can kill
@@ -475,10 +561,7 @@ def main(argv=None):
             else:
                 # Use the actual foreground console, including commands and
                 # live server output, rather than a second control service.
-                if os.name != 'nt':
-                    os.chdir(root)
-                    os.execv(command[0], command)
-                return subprocess.call(command,cwd=root)
+                return host_foreground(command, root, world.name)
     except KeyboardInterrupt:
         log('Cancelled')
         return 130
