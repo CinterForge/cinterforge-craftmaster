@@ -154,7 +154,7 @@ _UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 _profile_lock = threading.Lock()
 
 
-def map_players(folder: Path):
+def map_players(folder: Path, *, persist=True):
     path = folder / 'MapPlayers.json'
     if any(p.is_symlink() for p in (path, folder, *folder.parents)) or not path.is_file() or path.stat().st_size > 8 * 1024 * 1024:
         raise ValueError('Map player inventory unavailable')
@@ -173,7 +173,8 @@ def map_players(folder: Path):
             if type(number) is not int:
                 while n in used: n += 1
                 number = n; used.add(n)
-                edits = map_annotations(folder, {'key':key,'number':number})
+                if persist:
+                    edits = map_annotations(folder, {'key':key,'number':number})
             player['number'] = number
     return data
 
@@ -289,15 +290,16 @@ def edit_map_player(source: Path, folder: Path, binary: Path, edit: dict):
                 temp=staged/'MapPlayers.json';shutil.copy2(backup/'MapPlayers.json',temp);os.replace(temp,map_file)
             raise
 
-def _profile_directory(folder: Path, uuid: str) -> Path:
+def _profile_directory(folder: Path, uuid: str, *, create=True) -> Path:
     if not _UUID.fullmatch(uuid) or any(p.is_symlink() for p in (folder,*folder.parents)) or not folder.is_dir():
         raise ValueError('Invalid player profile path')
     # An arbitrary UUID cannot be used to make the host perform remote requests.
-    if not any(p['uuid'] == uuid for p in map_players(folder)['players']):
+    if not any(p['uuid'] == uuid for p in map_players(folder, persist=create)['players']):
         raise ValueError('Unknown world player')
     directory = folder / 'Profiles'
     if directory.is_symlink(): raise ValueError('Linked profile directory')
-    directory.mkdir(exist_ok=True)
+    if create:
+        directory.mkdir(exist_ok=True)
     return directory
 
 
@@ -351,8 +353,8 @@ def map_profile(folder: Path, uuid: str) -> dict:
         return {'name':result['name'],'skin':'Profiles/'+uuid+'.png' if result['skin'] else None}
 
 
-def map_profile_skin(folder: Path, uuid: str) -> bytes:
-    directory = _profile_directory(folder,uuid)
+def map_profile_skin(folder: Path, uuid: str, *, create=True) -> bytes:
+    directory = _profile_directory(folder,uuid,create=create)
     path=directory/(uuid+'.png')
     if path.is_symlink() or not path.is_file() or path.stat().st_size>512*1024: raise ValueError('Player skin unavailable')
     return path.read_bytes()
@@ -365,11 +367,13 @@ class TestPreview:
     navigates to the native final HTML. Only the selected world's map assets
     and completed deliverables can be served; no Java or working LevelDB files.
     """
-    def __init__(self, root: Path, world: str, export: str, *, browser: bool = True):
+    def __init__(self, root: Path, world: str, export: str, *, browser: bool = True, hosted=False, port=0):
         self.root = root.resolve()
         self.world = world
         self.export = export
         self.browser = browser
+        self.hosted = hosted
+        self.port = port
         self.phase = 'waiting'
         self.started_ns = time.time_ns()
         self.server = None
@@ -438,6 +442,8 @@ class TestPreview:
                 pass
 
             def do_POST(self):
+                if owner.hosted:
+                    self.send_error(405, 'Hosted Atlas is read-only'); return
                 target = '/Maps/' + quote(owner.world, safe='') + '/MapAnnotations.json'
                 if self.path != target or self.headers.get('Origin') != 'http://' + self.headers.get('Host', ''):
                     self.send_error(403); return
@@ -453,6 +459,29 @@ class TestPreview:
             def send_head(self):
                 self.byte_range = None
                 path = urlsplit(self.path).path
+                if owner.hosted:
+                    # Keep local hosting private; reject DNS-rebinding hosts and
+                    # never expose the authoring/player-edit endpoints.
+                    if self.headers.get('Host') not in (f'127.0.0.1:{owner.server.server_port}', f'localhost:{owner.server.server_port}'):
+                        self.send_error(403); return None
+                    if unquote(path) == '/' + owner.export and owner.phase == 'complete':
+                        self.send_response(302)
+                        self.send_header('Location', owner.state()['url'])
+                        self.send_header('Content-Length', '0'); self.end_headers(); return None
+                    if path == '/':
+                        from html import escape
+                        link = ('<a href="/' + quote(owner.export, safe='') + '">Open Atlas</a>'
+                                if owner.phase == 'complete' else '<p>No completed Atlas for this hosted world.</p>')
+                        body = ('<!doctype html><meta charset="utf-8"><title>CraftMaster Atlas</title>'
+                                '<h1>CraftMaster Atlas — ' + escape(owner.export) + '</h1>' + link).encode('utf-8')
+                        self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8')
+                        self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
+                    if unquote(path) == '/Maps/' + owner.world + '/MapCapabilities.json':
+                        body = b'{"editable":false}'
+                        self.send_response(200); self.send_header('Content-Type', 'application/json')
+                        self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
+                    if owner.phase != 'complete':
+                        self.send_error(404, 'Atlas not available'); return None
                 if path == '/':
                     body = b'''<!doctype html><html><head><meta charset="utf-8"><title>CraftMaster Test Preview</title>
 <style>html,body{margin:0;height:100%;background:#101927;color:white;font:16px system-ui}iframe{width:100%;height:100%;border:0}p{padding:20px}</style></head>
@@ -460,16 +489,25 @@ class TestPreview:
 <script>const frame=document.querySelector('#map'),status=document.querySelector('#status');let loaded=false,busy=false;async function poll(){if(busy)return;busy=true;try{const r=await fetch('/test-state',{cache:'no-store'}),s=await r.json();if(s.phase==='live'&&!loaded){loaded=true;frame.src=s.url;frame.hidden=false;status.hidden=true;}if(s.phase==='complete'){let dim='';try{const path=frame.contentWindow.location.pathname;dim=path.includes('/Nether/')?'nether':path.includes('/End/')?'end':'';}catch(_){}location.replace(s.url+(dim?'?dimension='+dim:''));}if(s.phase==='failed'){status.hidden=false;status.textContent='Conversion failed; see the Test console.';frame.hidden=true;}}catch(e){if(!loaded)status.textContent='Waiting for the CraftMaster test preview server...';}finally{busy=false;}}setInterval(poll,1000);poll();</script></body></html>'''
                     ctype = 'text/html; charset=utf-8'
                 elif unquote(path) == '/Maps/' + owner.world + '/MapPlayers.json':
-                    try: body=json.dumps(map_players(owner.maps)).encode('utf-8')
+                    try: body=json.dumps(map_players(owner.maps, persist=not owner.hosted)).encode('utf-8')
                     except (OSError,ValueError,TypeError): self.send_error(404);return None
                     ctype='application/json'
                 elif unquote(path).startswith('/Maps/' + owner.world + '/Profiles/'):
                     name=unquote(path).rsplit('/',1)[-1]
                     try:
-                        if name.endswith('.json'):
+                        if owner.hosted and name.endswith('.json'):
+                            # GET must not write a cache or fetch remote profiles.
+                            directory = _profile_directory(owner.maps, name[:-5], create=False)
+                            profile = directory / name
+                            if profile.is_symlink() or not profile.is_file() or profile.stat().st_size > 4096:
+                                raise ValueError('Profile unavailable')
+                            record = json.loads(profile.read_text('utf-8'))
+                            skin = directory / (name[:-5] + '.png')
+                            body = json.dumps({'name': record.get('name'), 'skin': 'Profiles/'+skin.name if record.get('skin') and skin.is_file() and not skin.is_symlink() else None}).encode('utf-8'); ctype='application/json'
+                        elif name.endswith('.json'):
                             body=json.dumps(map_profile(owner.maps,name[:-5])).encode('utf-8');ctype='application/json'
                         elif name.endswith('.png'):
-                            body=map_profile_skin(owner.maps,name[:-4]);ctype='image/png'
+                            body=map_profile_skin(owner.maps,name[:-4],create=not owner.hosted);ctype='image/png'
                         else: raise ValueError('Unknown profile asset')
                     except (OSError,ValueError,TypeError): self.send_error(404);return None
                 elif unquote(path) == '/Maps/' + owner.world + '/MapAnnotations.json':
@@ -482,7 +520,7 @@ class TestPreview:
                     body = json.dumps(owner.state()).encode('utf-8')
                     ctype = 'application/json'
                 else:
-                    if not owner.allowed(self.path):
+                    if not owner.allowed(self.path) or (owner.hosted and not Path(self.translate_path(self.path)).is_file()):
                         self.send_error(404)
                         return None
                     return super().send_head()
@@ -492,7 +530,7 @@ class TestPreview:
                 self.end_headers()
                 return io.BytesIO(body)
 
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), partial(Handler, directory=str(self.root)))
+        self.server = ThreadingHTTPServer(('127.0.0.1', self.port), partial(Handler, directory=str(self.root)))
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.25}, daemon=True)
         self.thread.start()
         self.url = f'http://127.0.0.1:{self.server.server_port}/'
@@ -618,13 +656,35 @@ def serve(folder: Path, *, browser: bool = True,
             server.shutdown()
 
 
+def serve_hosted_atlas(root: Path, world: str, export: str, *, port=20330):
+    """Use the existing authored viewer and allowlist for a single hosted save."""
+    import sys
+    if (not root.is_dir() or any(p.is_symlink() for p in (root, *root.parents)) or
+            any(not value or value in ('.', '..') or '/' in value or '\\' in value for value in (world, export))):
+        raise ValueError('Unsafe hosted Atlas source')
+    with TestPreview(root, world, export, browser=False, hosted=True, port=port) as preview:
+        result = root / 'Worlds' / export
+        files = [result / (export + suffix) for suffix in ('.htm', '.pff')]
+        if all(p.is_file() and not any(q.is_symlink() for q in (p, *p.parents)) for p in files):
+            preview.complete()
+        print('CINTERFORGE_HOSTED_ATLAS_READY', flush=True)
+        # A parent-owned stdin pipe supplies the lifetime, including parent death.
+        sys.stdin.read(1)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--world-dir', type=Path)
     source.add_argument('--map-dir', type=Path)
+    source.add_argument('--hosted-atlas', type=Path)
+    parser.add_argument('--hosted-world')
+    parser.add_argument('--hosted-export')
     parser.add_argument('--refresh-seconds', type=int, default=5)
     parser.add_argument('--no-browser', action='store_true')
     args = parser.parse_args()
-    serve(args.map_dir or args.world_dir, browser=not args.no_browser,
-          live=args.map_dir is not None, refresh_seconds=args.refresh_seconds)
+    if args.hosted_atlas is not None:
+        serve_hosted_atlas(args.hosted_atlas, args.hosted_world, args.hosted_export)
+    else:
+        serve(args.map_dir or args.world_dir, browser=not args.no_browser,
+              live=args.map_dir is not None, refresh_seconds=args.refresh_seconds)

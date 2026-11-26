@@ -43,6 +43,189 @@ class StageProvenanceTest(unittest.TestCase):
                 java_setup.assert_called_once()
                 self.assertFalse(receipt.exists())
 
+    def test_native_setup_acquires_bedrock_and_records_existing_receipt(self):
+        from data import CinterForgeLifecycleBedrock as bedrock
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            env = {k: v for k, v in os.environ.items() if k not in (
+                'CINTER_CRAFTMASTER_REFERENCE_ROOT', 'CINTER_CRAFTMASTER_SKIP_WORLD_SETUP',
+                'CINTER_CRAFTMASTER_DATA_OFFLINE')}
+            for host in ('mac', 'linux', 'win'):
+                with self.subTest(host=host):
+                    provider = 'win' if host == 'win' else 'linux'
+                    archive = bedrock.bedrock_archive_path(root, provider)
+                    archive.parent.mkdir(parents=True, exist_ok=True)
+                    archive.write_bytes(b'fixture')
+                    with (patch.dict(os.environ, env, clear=True),
+                          patch.object(driver, 'BUILDS', root),
+                          patch.object(driver, 'ROOT', root/'CinterForgeCraftMaster'),
+                          patch.object(driver, 'native_target', return_value=host),
+                          patch.object(driver, 'asset_check'),
+                          patch.object(driver, 'setup_minecraft_data', return_value=(None, {})),
+                          patch.object(driver, 'leveldb_source', return_value=root/'leveldb'),
+                          patch.object(driver.shutil, 'which', return_value='/fixture/tool'),
+                          patch.object(driver, 'command_output', return_value='fixture cmake'),
+                          patch.object(driver, 'toolchain_path', return_value=None),
+                          patch.object(driver, 'provision_mac_libarchive', return_value={}),
+                          patch.object(bedrock, 'require_bedrock_eula') as consent,
+                          patch.object(bedrock, 'prepare_official_bedrock_archive', return_value=archive) as acquire,
+                          patch.object(driver, 'setup_runtime_env', return_value={'fixture': 'RuntimeEnv'}) as runtime,
+                          patch.object(driver, 'setup_worlds')):
+                        driver.dispatch(['setup', host])
+                        runtime.assert_called_once_with(host, offline=False)
+                        self.assertEqual(driver.read_setup_receipt(host)['server_runtime_env'], {'fixture': 'RuntimeEnv'})
+                        consent.assert_called_once_with(root, host, app='CinterForgeCraftMaster', interactive=None)
+                        acquire.assert_called_once_with(root, provider, system=host, app='CinterForgeCraftMaster')
+                        self.assertEqual(driver.read_setup_receipt(host)['bedrock_archive'],
+                            {'target': provider, 'archive': str(archive), 'sha256': driver.sha(archive)})
+                        with self.assertRaisesRegex(ValueError, 'Expected target'):
+                            driver.dispatch(['setup', 'bedrock'])
+
+    def test_bedrock_setup_respects_offline_delegated_and_foreign_paths(self):
+        from data import CinterForgeLifecycleBedrock as bedrock
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve(); archive = root/'fixture.zip'; archive.touch()
+            env = {k: v for k, v in os.environ.items() if k not in (
+                'CINTER_CRAFTMASTER_REFERENCE_ROOT', 'CINTER_CRAFTMASTER_SKIP_WORLD_SETUP')}
+            with (patch.dict(os.environ, env, clear=True),
+                  patch.object(driver, 'BUILDS', root),
+                  patch.object(driver, 'native_target', return_value='mac'),
+                  patch.object(bedrock, 'require_bedrock_eula') as consent,
+                  patch.object(bedrock, 'prepare_official_bedrock_archive') as acquire,
+                  patch.object(bedrock, 'official_bedrock_archive', return_value=archive) as verify):
+                self.assertIsNone(driver.setup_bedrock_host('win', offline=False))
+                with patch.dict(os.environ, {'CINTER_CRAFTMASTER_SKIP_WORLD_SETUP': '1'}):
+                    self.assertIsNone(driver.setup_bedrock_host('mac', offline=False))
+                with patch.dict(os.environ, {'CINTER_CRAFTMASTER_REFERENCE_ROOT': '/fixture'}):
+                    self.assertIsNone(driver.setup_bedrock_host('mac', offline=True))
+                consent.assert_not_called(); acquire.assert_not_called(); verify.assert_not_called()
+                self.assertEqual(driver.setup_bedrock_host('mac', offline=True)['target'], 'linux')
+                consent.assert_called_once_with(root, 'mac', app='CinterForgeCraftMaster', interactive=False)
+                verify.assert_called_once_with(root, 'linux'); acquire.assert_not_called()
+                consent.side_effect = RuntimeError('Bedrock EULA not accepted')
+                with self.assertRaisesRegex(RuntimeError, 'not accepted'):
+                    driver.setup_bedrock_host('mac', offline=False)
+                acquire.assert_not_called()
+
+    def _runtime_fixture(self, root, target='linux', arch='x64'):
+        from zipfile import ZipFile
+        import json
+        archive, staged, publication = driver._runtime_env_paths(target, arch)
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        exe = 'python/python.exe' if target == 'win' else 'python/bin/cinter-python'
+        with ZipFile(archive, 'w') as z:
+            z.writestr(exe, 'fixture only; not an executable')
+            z.writestr('manifest.json', json.dumps({
+                'schema': 'cinterforge.python-environment.candidate.v1',
+                'version': driver.SERVER_RUNTIME_VERSION, 'profile': 'RuntimeEnv',
+                'inputs': {'platform': target, 'arch': arch}, 'files': {exe: {}}}))
+        digest, size = driver.sha(archive), archive.stat().st_size
+        test = {'schema': 'cinterforge.python-environment.test.v1', 'version': driver.SERVER_RUNTIME_VERSION,
+                'platform': target, 'arch': arch, 'profile': 'RuntimeEnv', 'archive_sha256': digest,
+                'bytes': size, 'scope': 'relocated environment execution', 'result': 'pass',
+                'standalone_endstone_accepted': False, 'test_producer_sha256': 'a'*64,
+                'native_status': {'limitations': ['fixture only']}, 'passed_probes': ['fixture only']}
+        doc = {'schema': 'cinterforge.python-environment.distribution.v1', 'version': driver.SERVER_RUNTIME_VERSION,
+               'channel': 'beta', 'platform': target, 'arch': arch,
+               'scope': 'tested Python environments; not standalone Endstone',
+               'artifacts': {'RuntimeEnv': {'key': f'{driver.SERVER_RUNTIME_PREFIX}/Environments/{target}/{arch}/{digest}/RuntimeEnv.zip',
+                                           'bytes': size, 'sha256': digest, 'test': test}}}
+        return archive, staged, publication, doc
+
+    def test_runtime_env_local_owner_and_offline_start(self):
+        from data import CinterForgeJava
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve(); repo = root/'craftmaster'; repo.mkdir()
+            owner = root/'CinterForgeServer'
+            producer = owner/'cf/build_cinterforge/runtime/developer_runtime_bundle.py'
+            for path in (owner/'Cinter', owner/'requirements.txt', owner/'cf/io/CinterIO.py', producer):
+                path.parent.mkdir(parents=True, exist_ok=True); path.write_text('fixture')
+            with (patch.object(driver, 'REPO', repo), patch.object(driver, 'BUILDS', root/'Builds'),
+                  patch.object(driver, 'ROOT', root/'Builds/CinterForgeCraftMaster'),
+                  patch.object(driver, 'native_target', return_value='linux'),
+                  patch.object(CinterForgeJava, 'native_target', return_value=('linux', 'x64')),
+                  patch.object(driver.urllib.request, 'urlopen', side_effect=AssertionError('no download'))):
+                archive, staged, publication, doc = self._runtime_fixture(root)
+                test = doc['artifacts']['RuntimeEnv']['test']
+                with self.assertRaisesRegex(RuntimeError, 'not accepted'):
+                    driver.setup_runtime_env('linux', offline=False)
+                staged.parent.mkdir(parents=True); shutil.copyfile(archive, staged)
+                test['test_producer_sha256'] = driver.sha(producer)
+                driver.write_json(staged.with_suffix('.test.json'), test)
+                entry = driver.setup_runtime_env('linux', offline=False)
+                self.assertEqual(entry['origin'], 'local-server-test')
+                self.assertFalse(publication.exists())
+                driver.write_json(driver.ROOT/'Setup/linux.json', {'schema': 'cinterforge.craftmaster.setup.v1',
+                    'version': driver.VERSION, 'target': 'linux', 'server_runtime_env': entry})
+                self.assertEqual(driver.verified_runtime_env('linux'), archive)
+                # A producer source edit does not change an already accepted
+                # artifact. Do not require publication or another owner Test.
+                producer.write_text('changed')
+                self.assertEqual(driver.setup_runtime_env('linux', offline=True), entry)
+                self.assertEqual(driver.setup_runtime_env('linux', offline=False), entry)
+                self.assertFalse(publication.exists())
+                receipt_path = staged.with_suffix('.test.json')
+                for key, value in (('result', 'fail'), ('profile', 'CinterEnv'),
+                                   ('test_producer_sha256', 'invalid'), ('archive_sha256', 'b'*64),
+                                   ('bytes', test['bytes'] + 1)):
+                    with self.subTest(field=key):
+                        driver.write_json(receipt_path, {**test, key: value})
+                        with self.assertRaisesRegex(RuntimeError, 'receipt|size/SHA-256 mismatch'):
+                            driver.setup_runtime_env('linux', offline=False)
+                receipt_path.unlink()
+                with self.assertRaisesRegex(RuntimeError, 'not accepted'):
+                    driver.setup_runtime_env('linux', offline=False)
+                driver.write_json(receipt_path, test)
+                staged.write_bytes(b'corrupt stage')
+                with self.assertRaisesRegex(RuntimeError, 'Build and Stage differ'):
+                    driver.setup_runtime_env('linux', offline=False)
+                shutil.copyfile(archive, staged)
+                self.assertEqual(driver.setup_runtime_env('linux', offline=False), entry)
+                archive.write_bytes(b'corrupt')
+                with self.assertRaisesRegex(RuntimeError, 'size/SHA-256 mismatch'):
+                    driver.verified_runtime_env('linux')
+
+    def test_runtime_env_published_only_correct_target_and_hash(self):
+        from data import CinterForgeJava
+        import io, json
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve(); repo = root/'craftmaster'; repo.mkdir()
+            for target, native_arch, arch in (('mac', 'aarch64', 'arm64'), ('linux', 'x64', 'x64'), ('win', 'x64', 'x64')):
+                with (self.subTest(target=target), patch.object(driver, 'REPO', repo),
+                      patch.object(driver, 'BUILDS', root/'Builds'), patch.object(driver, 'native_target', return_value=target),
+                      patch.object(CinterForgeJava, 'native_target', return_value=(target, native_arch))):
+                    archive, _, publication, doc = self._runtime_fixture(root, target, arch)
+                    payload = archive.read_bytes(); archive.unlink()
+                    urls = []
+                    def response(request, **kwargs):
+                        url = getattr(request, 'full_url', request); urls.append(url)
+                        return io.BytesIO(json.dumps(doc).encode() if url.endswith('/manifest.json') else payload)
+                    with patch.object(driver.urllib.request, 'urlopen', side_effect=response):
+                        entry = driver.setup_runtime_env(target, offline=False)
+                    self.assertEqual(entry['origin'], 'published-beta')
+                    self.assertEqual(len(urls), 2)
+                    self.assertTrue(urls[1].endswith('/RuntimeEnv.zip'))
+                    self.assertNotIn('CinterEnv', ''.join(urls))
+                    self.assertTrue(publication.is_file())
+                    with patch.object(driver.urllib.request, 'urlopen', side_effect=AssertionError('offline')):
+                        self.assertEqual(driver.setup_runtime_env(target, offline=True), entry)
+                        archive.write_bytes(b'bad')
+                        with self.assertRaisesRegex(RuntimeError, 'size/SHA-256 mismatch'):
+                            driver.setup_runtime_env(target, offline=True)
+                    doc['artifacts']['RuntimeEnv']['key'] = 'wrong/path.zip'
+                    with self.assertRaisesRegex(RuntimeError, 'publication key'):
+                        driver._runtime_env_publication(doc, target, arch)
+
+    def test_runtime_env_skips_delegated_foreign_and_compiler_guest(self):
+        with (patch.object(driver, 'native_target', return_value='linux'),
+              patch.object(driver, '_runtime_env_arch', side_effect=AssertionError('must not acquire'))):
+            self.assertIsNone(driver.setup_runtime_env('win', offline=False))
+            with patch.dict(os.environ, {'CINTER_CRAFTMASTER_SKIP_WORLD_SETUP': '1'}):
+                self.assertIsNone(driver.setup_runtime_env('linux', offline=False))
+            with patch.dict(os.environ, {'CINTER_CRAFTMASTER_REFERENCE_ROOT': '/fixture'}):
+                self.assertIsNone(driver.setup_runtime_env('linux', offline=True))
+
     def test_failed_build_invalidates_previous_success_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -283,3 +466,139 @@ class HostingDispatchTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'Explicit Java datapack selection'):
                 driver.dispatch(['start', 'java', 'Candlewood', '--pack', 'Pack'])
             staged.assert_not_called()
+
+    def test_bedrock_start_dispatch_and_existing_conversion_selection(self):
+        from types import SimpleNamespace
+        with patch.object(driver, 'start_bedrock_world') as launch:
+            driver.dispatch(['start', 'bedrock', 'Candlewood'])
+            launch.assert_called_once_with('Candlewood')
+        native = {'name': 'Candlewood', 'folder': 'Native', 'path': '/saves/Native', 'root': '/saves'}
+        manager = SimpleNamespace(list_worlds=lambda: {'worlds': [native]})
+        with patch.object(driver, 'select_java_world') as java:
+            self.assertEqual(driver.select_bedrock_source(manager, 'Candlewood', Path('/bin'), Path('/data')), native)
+            java.assert_not_called()
+        with tempfile.TemporaryDirectory() as temp:
+            world = Path(temp) / 'Candlewood'
+            archive = world / 'CinterForge/Worlds/Candlewood/Candlewood.mcworld'
+            archive.parent.mkdir(parents=True); archive.touch()
+            manager.list_worlds = lambda: {'worlds': []}
+            with (patch.object(driver, 'select_java_world', return_value=(world, ['overworld'], 'Candlewood')),
+                  patch.object(driver, 'verify_converted_world', return_value={'mcworld': str(archive)}) as verify,
+                  patch.object(driver, 'convert_selected_world') as convert,
+                  patch.object(driver, 'install_converted_bedrock_world', return_value=world/'CinterForge/Bedrock/Candlewood') as install):
+                record = driver.select_bedrock_source(manager, 'Candlewood', Path('/bin'), Path('/data'))
+                verify.assert_called_once(); convert.assert_not_called()
+                install.assert_called_once_with(archive, 'Candlewood')
+                self.assertEqual(record['folder'], 'Candlewood')
+
+    def test_standalone_archive_rejects_aliases_and_paths(self):
+        from zipfile import ZipFile
+        import io
+        for names in (['a', 'A'], ['../outside'], ['a//b'], ['C:/absolute'], ['a\\b'], ['dir/']):
+            buffer = io.BytesIO()
+            with ZipFile(buffer, 'w') as archive:
+                for name in names:
+                    archive.writestr(name, b'fixture')
+            with ZipFile(buffer) as archive:
+                with self.assertRaisesRegex(RuntimeError, 'Unsafe standalone deployment member'):
+                    driver._deployment_members(archive)
+
+
+class HostedRuntimeTest(unittest.TestCase):
+    def test_runtime_extraction_preserves_exact_files_and_modes(self):
+        import hashlib
+        import json
+        from zipfile import ZipFile, ZipInfo
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            archive = root / 'RuntimeEnv.zip'
+            data = b'fixture launcher bytes'
+            member = 'python/bin/cinter-python'
+            manifest = {'schema': 'cinterforge.python-environment.candidate.v1',
+                        'version': driver.SERVER_RUNTIME_VERSION, 'profile': 'RuntimeEnv',
+                        'inputs': {'platform': 'linux', 'arch': 'x64'},
+                        'files': {member: {'sha256': hashlib.sha256(data).hexdigest(),
+                                           'size': len(data), 'mode': 0o755}}}
+            def seal():
+                info = ZipInfo(member); info.create_system = 3
+                info.external_attr = (0o100755 << 16)
+                with ZipFile(archive, 'w') as package:
+                    package.writestr(info, data)
+                    package.writestr('manifest.json', json.dumps(manifest))
+                return {'schema': 'cinterforge.python-environment.test.v1', 'version': driver.SERVER_RUNTIME_VERSION,
+                        'platform': 'linux', 'arch': 'x64', 'profile': 'RuntimeEnv',
+                        'archive_sha256': driver.sha(archive), 'bytes': archive.stat().st_size,
+                        'scope': 'relocated environment execution', 'result': 'pass',
+                        'standalone_endstone_accepted': False, 'native_status': {'limitations': []},
+                        'passed_probes': ['fixture'], 'test_producer_sha256': 'a' * 64}
+            test = seal()
+            with (patch.object(driver, '_runtime_env_arch', return_value='x64'),
+                  patch.object(driver, 'read_setup_receipt', return_value={'server_runtime_env': {'test': test}})):
+                scratch = root/'extracted'; scratch.mkdir()
+                result = driver.extract_host_runtime(archive, 'linux', scratch)
+                self.assertEqual(result.read_bytes(), data)
+                if os.name != 'nt':
+                    self.assertEqual(result.stat().st_mode & 0o777, 0o755)
+                with patch.object(driver, 'ROOT', root/'Builds/CinterForgeCraftMaster'):
+                    cached = driver.cached_host_runtime(archive, 'linux')
+                    with patch.object(driver, 'extract_host_runtime', side_effect=AssertionError('must reuse')):
+                        self.assertEqual(driver.cached_host_runtime(archive, 'linux'), cached)
+                    self.assertEqual(cached.read_bytes(), data)
+                    cached.write_bytes(b'corrupt')
+                    self.assertEqual(driver.cached_host_runtime(archive, 'linux'), cached)
+                    self.assertEqual(cached.read_bytes(), data)
+                    self.assertEqual(len(list(cached.parents[2].parent.glob('*-rejected-*'))), 1)
+                manifest['files'][member]['sha256'] = '0' * 64
+                test.update(seal())
+                with self.assertRaisesRegex(RuntimeError, 'member SHA mismatch'):
+                    driver.extract_host_runtime(archive, 'linux', root/'bad')
+
+    def test_hosted_atlas_uses_actual_source_not_matching_title(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            saves = root/'saves'; world = saves/'Java name'; world.mkdir(parents=True)
+            (world/'level.dat').touch()
+            converted = world/'CinterForge/Bedrock/Export'; converted.mkdir(parents=True)
+            scratch = root/'scratch'; scratch.mkdir()
+            with patch.object(driver, 'java_saves_root', return_value=saves):
+                self.assertEqual(driver.hosted_atlas_source({'path': str(converted)}, scratch),
+                                 (world/'CinterForge', 'Java name', 'Export'))
+                unrelated = root/'native/Export'; unrelated.mkdir(parents=True)
+                self.assertEqual(driver.hosted_atlas_source({'path': str(unrelated)}, scratch),
+                                 (scratch/'NoAtlas', 'Export', 'Export'))
+
+    def test_hosted_atlas_real_http_and_readonly_metadata(self):
+        import http.client
+        import json
+        from data.preview import TestPreview
+        from lifecycle.world_artifacts import viewer_html
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve(); name = 'World'
+            world = root/'Worlds'/name; world.mkdir(parents=True)
+            html = viewer_html(name)
+            (world/'World.htm').write_text(html, encoding='utf-8')
+            (world/'World.pff').write_bytes(b'packed range fixture')
+            maps = root/'Maps'/name; maps.mkdir(parents=True)
+            uuid = '00000000-0000-0000-0000-000000000001'
+            (maps/'MapPlayers.json').write_text(json.dumps({'players': [{'uuid':uuid}]}))
+            with TestPreview(root, name, name, browser=False, hosted=True) as preview:
+                preview.complete()
+                conn = http.client.HTTPConnection('127.0.0.1', preview.server.server_port, timeout=5)
+                def get(path, headers=None):
+                    conn.request('GET', path, headers=headers or {})
+                    response = conn.getresponse(); return response.status, response.read()
+                self.assertIn(b'Open Atlas', get('/')[1])
+                self.assertEqual(get('/World')[0], 302)
+                self.assertEqual(get('/Worlds/World/World.htm'), (200, html.encode()))
+                self.assertEqual(get('/Worlds/World/World.pff', {'Range': 'bytes=0-5'}), (206, b'packed'))
+                self.assertEqual(json.loads(get('/Maps/World/MapCapabilities.json')[1]), {'editable': False})
+                self.assertEqual(json.loads(get('/Maps/World/MapPlayers.json')[1])['players'][0]['number'], 1)
+                self.assertEqual(get('/Maps/World/Profiles/'+uuid+'.json')[0], 404)
+                self.assertFalse((maps/'Profiles').exists())
+                self.assertFalse((maps/'MapAnnotations.json').exists())
+                self.assertEqual(get('/Maps/Other/MapPlayers.json')[0], 404)
+                self.assertEqual(get('/', {'Host': 'untrusted.example'})[0], 403)
+                conn.request('POST', '/Maps/World/MapAnnotations.json', '{}')
+                response = conn.getresponse(); self.assertEqual(response.status, 405); response.read(); conn.close()
+            self.assertFalse((maps/'MapAnnotations.json').exists())
+            self.assertFalse(preview.thread.is_alive())

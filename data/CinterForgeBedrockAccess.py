@@ -422,6 +422,242 @@ def install_selected_world_pack(server_root: Path, target: Path, record: dict | 
         temporary.unlink(missing_ok=True)
 
 
+def copy_managed_world(source: Path, destination: Path) -> None:
+    # Never follow Minecraft-world symlinks or overwrite an existing server save.
+    if source.is_symlink() or not source.is_dir():
+        raise RuntimeError('World source is not a safe directory')
+    for parent, dirs, files in os.walk(source, followlinks=False):
+        for name in dirs + files:
+            if (Path(parent) / name).is_symlink():
+                raise RuntimeError('World contains a symlink: ' + name)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temp = destination.parent / ('world-import-' + uuid.uuid4().hex)
+    try:
+        shutil.copytree(source, temp, symlinks=False)
+        if destination.exists() or destination.is_symlink():
+            raise RuntimeError('Selected server world already exists unexpectedly')
+        temp.rename(destination)
+    finally:
+        if temp.exists():
+            shutil.rmtree(temp)
+
+
+def install_cinter_utility_pack(server_root: Path, target: Path, *, report=lambda message: None) -> dict:
+    """Install the existing Cinter chest command AFTER the selected Add-On.
+
+    Generate the function in the stopped managed BDS copy, never in a Java save.
+    Only item definitions belonging to the selected, registered behavior
+    modules are included; an unrelated server pack cannot contaminate it.
+    """
+    if (server_root.is_symlink() or target.is_symlink() or not server_root.is_dir()
+            or not target.is_dir() or target.parent != server_root / 'worlds'
+            or target.parent.is_symlink()):
+        raise RuntimeError('Expected a managed Bedrock world directly inside the server worlds directory')
+    pack_id = str(uuid.uuid5(uuid.NAMESPACE_URL,
+        'https://cinterforge.com/minecraft/cinter-utility-pack'))
+    module_id = str(uuid.uuid5(uuid.NAMESPACE_URL,
+        'https://cinterforge.com/minecraft/cinter-utility-pack/module'))
+    registry = target / 'world_behavior_packs.json'
+    applied = target / 'cinterforge-selected-pack.json'
+    if registry.is_symlink() or applied.is_symlink():
+        raise RuntimeError('Unsafe world pack registration path')
+    references = json.loads(registry.read_text('utf-8')) if registry.is_file() else []
+    receipt = json.loads(applied.read_text('utf-8')) if applied.is_file() else {}
+    if (not isinstance(references, list) or
+            any(not isinstance(row, dict) for row in references) or
+            not isinstance(receipt, dict) or not isinstance(receipt.get('entries', []), list)):
+        raise RuntimeError('Invalid selected pack registration for utility commands')
+    selected_ids = {row.get('pack_id') for row in receipt.get('entries', [])
+                    if isinstance(row, dict) and row.get('kind') == 'behavior'
+                    and isinstance(row.get('pack_id'), str)}
+    active_ids = {row.get('pack_id') for row in references}
+    selected_ids.intersection_update(active_ids)
+    behavior_root = server_root / 'behavior_packs'
+    if behavior_root.is_symlink():
+        raise RuntimeError('Unsafe Bedrock behavior pack root')
+    item_ids: set[str] = set()
+    matched_ids: set[str] = set()
+    if selected_ids:
+        for pack_root in behavior_root.iterdir():
+            if pack_root.is_symlink():
+                raise RuntimeError('Unsafe symlinked server behavior pack')
+            if not pack_root.is_dir() or not (pack_root / 'manifest.json').is_file():
+                continue
+            manifest_file = pack_root / 'manifest.json'
+            if manifest_file.is_symlink():
+                raise RuntimeError('Unsafe symlinked pack manifest')
+            manifest = json.loads(manifest_file.read_text('utf-8'))
+            identity = (manifest.get('header') or {}).get('uuid')
+            if identity not in selected_ids:
+                continue
+            matched_ids.add(identity)
+            items = pack_root / 'items'
+            if not items.is_dir():
+                continue
+            if items.is_symlink():
+                raise RuntimeError('Unsafe symlinked item definitions')
+            for path in items.rglob('*.json'):
+                if path.is_symlink() or any(parent.is_symlink() for parent in path.parents
+                                           if parent == items or items in parent.parents):
+                    raise RuntimeError('Unsafe linked item definition: ' + str(path))
+                entry = json.loads(path.read_text('utf-8'))
+                identifier = str((((entry.get('minecraft:item') or {}).get('description') or {})
+                                  .get('identifier') or '')).strip()
+                if identifier.startswith('cinter:'):
+                    if not re.fullmatch(r'cinter:[a-z0-9_./-]+', identifier):
+                        raise RuntimeError('Invalid Cinter item identifier: ' + identifier)
+                    item_ids.add(identifier)
+    if matched_ids != selected_ids:
+        raise RuntimeError('A selected behavior pack was not installed in the managed Bedrock server')
+    if len(item_ids) + (len(item_ids) + 26) // 27 > 10000:
+        raise RuntimeError('Cinter chest function exceeds Minecraft command limit')
+    utility_dir = behavior_root / ('cinterforge_' + pack_id)
+    if utility_dir.is_symlink():
+        raise RuntimeError('Unsafe generated Cinter utility pack path')
+    # No selected behavior pack: retire ONLY our own utility registration.
+    # Preserve the status bridge and other user-owned pack references.
+    if not selected_ids:
+        updated = [row for row in references if row.get('pack_id') != pack_id]
+        if updated != references:
+            replacement = registry.with_name(registry.name + '-' + uuid.uuid4().hex + '.tmp')
+            try:
+                replacement.write_text(json.dumps(updated, indent=2) + '\n', 'utf-8')
+                os.replace(replacement, registry)
+            finally:
+                replacement.unlink(missing_ok=True)
+        report('Cinter utility commands: no selected behavior pack; previous utility disabled')
+        return {'items': 0, 'chests': 0, 'enabled': False}
+
+    sorted_items = sorted(item_ids)
+    # Change the pack version with the actual command contents so a different
+    # per-world pack does not reuse Minecraft's cached utility definition.
+    signature = hashlib.sha256('\n'.join(sorted_items).encode('utf-8')).digest()
+    version = [1, int.from_bytes(signature[:2], 'big'),
+               int.from_bytes(signature[2:4], 'big')]
+    manifest = {'format_version': 2,
+                'header': {'name': 'Cinter Utility Commands',
+                           'description': 'World-level utilities generated by CinterForge.',
+                           'uuid': pack_id, 'version': version,
+                           'min_engine_version': [1, 20, 0]},
+                'modules': [{'type': 'data', 'uuid': module_id, 'version': version}]}
+    lines = []
+    # Preserve the original CraftMaster two-chest behavior: 27 items per
+    # chest, five columns, spaced two blocks, starting three ahead.
+    for index, item in enumerate(sorted_items):
+        chest, slot = divmod(index, 27)
+        x = (chest % 5) * 2
+        z = 3 + (chest // 5) * 2
+        if slot == 0:
+            lines.append(f'setblock ^{x} ^ ^{z} chest replace')
+        lines.append(f'replaceitem block ^{x} ^ ^{z} slot.container {slot} {item} 1')
+    if not lines:
+        lines.append('say CinterForge: the selected pack contains no cinter items')
+    behavior_root.mkdir(parents=True, exist_ok=True)
+    staging = behavior_root / ('cinterforge-utility-stage-' + uuid.uuid4().hex)
+    backup = behavior_root / ('cinterforge-utility-backup-' + uuid.uuid4().hex)
+    committed = False
+    try:
+        (staging / 'functions' / 'cinter').mkdir(parents=True)
+        (staging / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', 'utf-8')
+        (staging / 'functions' / 'cinter' / 'makechests.mcfunction').write_text(
+            '\n'.join(lines) + '\n', 'utf-8')
+        if utility_dir.exists():
+            utility_dir.rename(backup)
+        try:
+            staging.rename(utility_dir)
+        except BaseException:
+            if backup.exists():
+                backup.rename(utility_dir)
+            raise
+        updated = [row for row in references if row.get('pack_id') != pack_id]
+        updated.append({'pack_id': pack_id, 'version': version})
+        replacement = registry.with_name(registry.name + '-' + uuid.uuid4().hex + '.tmp')
+        try:
+            replacement.write_text(json.dumps(updated, indent=2) + '\n', 'utf-8')
+            os.replace(replacement, registry)
+            committed = True
+        except BaseException:
+            shutil.rmtree(utility_dir)
+            if backup.exists():
+                backup.rename(utility_dir)
+            raise
+        finally:
+            replacement.unlink(missing_ok=True)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+        if committed and backup.exists():
+            shutil.rmtree(backup)
+    chests = (len(sorted_items) + 26) // 27
+    report(f'CINTER_UTILITY_READY items={len(sorted_items)} chests={chests} '
+                     'command=/function cinter/makechests')
+    if not item_ids:
+        report('Cinter utility commands: selected Add-On provides no cinter:* items')
+    return {'items': len(sorted_items), 'chests': chests,
+            'enabled': True, 'command': '/function cinter/makechests'}
+
+
+def sync_package_run_tree(package: Path, run_root: Path, target: str, *,
+                          live, report=lambda message: None) -> None:
+    """Refresh official runtime files on package changes, never user state.
+
+    A pre-existing Run directory used to keep the old executable even
+    after the verified package changed. The receipt is committed only
+    after all package-owned runtime files have been copied successfully.
+    """
+    if target not in ('linux', 'win') or package.is_symlink() or run_root.is_symlink():
+        raise RuntimeError('Invalid Bedrock package or Run directory')
+    receipt = json.loads((package / 'receipt.json').read_text('utf-8'))
+    digest = receipt.get('sha256')
+    if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise RuntimeError('Invalid Bedrock package digest')
+    marker = run_root / '.cinter/run-package.json'
+    if marker.is_symlink() or marker.parent.is_symlink():
+        raise RuntimeError('Linked Bedrock run package receipt')
+    previous = json.loads(marker.read_text('utf-8')) if marker.is_file() else {}
+    executable = 'bedrock_server.exe' if target == 'win' else 'bedrock_server'
+    current_binary = run_root / executable
+    if current_binary.is_symlink():
+        raise RuntimeError('Linked Bedrock run executable')
+    # A legacy or interrupted Run tree has no matching receipt. Refresh
+    # every package-owned file, not just the executable (which may have
+    # already been copied before an interruption).
+    refresh = previous.get('sha256') != digest or not current_binary.is_file()
+    if refresh and live():
+        raise RuntimeError('Stop Bedrock before refreshing its runtime files')
+    mutable_roots = {'worlds', 'plugins', 'logs', 'config', 'development_behavior_packs',
+                     'development_resource_packs', 'server.properties', 'allowlist.json',
+                     'whitelist.json', 'permissions.json', 'valid_known_packs.json'}
+    for source in package.rglob('*'):
+        relative = source.relative_to(package)
+        if source.is_symlink():
+            raise RuntimeError('Linked Bedrock package member: ' + str(source))
+        if relative == Path('receipt.json'):
+            continue
+        destination = run_root / relative
+        if destination.is_symlink() or not destination.resolve().is_relative_to(run_root.resolve()):
+            raise RuntimeError('Linked Bedrock runtime destination: ' + str(destination))
+        if source.is_dir():
+            destination.mkdir(parents=True, exist_ok=True)
+        elif source.is_file():
+            if destination.exists() and (not refresh or relative.parts[0] in mutable_roots):
+                continue
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            # Atomic per-file promotion preserves executable mode and makes
+            # an interrupted upgrade retryable without touching world data.
+            fd, temp_name = tempfile.mkstemp(prefix='bedrock-runtime-', dir=destination.parent)
+            os.close(fd)
+            temp = Path(temp_name)
+            try:
+                shutil.copy2(source, temp)
+                os.replace(temp, destination)
+            finally:
+                temp.unlink(missing_ok=True)
+    _atomic_json(marker, {'sha256': digest, 'version': receipt.get('version')})
+    if refresh:
+        report('Bedrock run package refreshed; preserving worlds and server settings: ' + str(receipt.get('version')))
+
+
 class BedrockServerAccess:
     def __init__(self, installation_root: Path, run_root: Path, *, live, send, event, command):
         self.root = installation_root
@@ -676,6 +912,130 @@ def verified_bds_receipt(receipt, target):
                          f'Endstone 0.11.16 requires the official {BDS_ARCHIVE_VERSION} {target} archive '
                          f'({expected["sha256"]})')
     return {**receipt, 'version': expected['version'], 'source': expected['url']}
+
+
+def mac_bedrock_run_command(builds: Path, run_root: Path) -> tuple[list[str], dict[str, str]]:
+    """Use the existing signed LinuxKit guest and property-aware LAN relay.
+
+    The producer and staged dependency path are unchanged. Callers own process
+    supervision, EULA, world selection and provider preparation.
+    """
+    guest = builds / 'CinterForgeTerminal/Dependencies/LinuxKit/mac/arm64'
+    launcher = guest / 'run-mac-bds.sh'
+    for name in ('run-mac-bds.sh', 'CinterBDSVM', 'cinter-bds-kernel',
+                 'cinter-bds-initrd.img', 'cinter-bds-cmdline',
+                 'GuestRuntime/glibc-x86_64/ld-linux-x86-64.so.2',
+                 'GuestRuntime/cinter-nethernet-probe', 'CinterBDSNetRelay'):
+        path = guest / name
+        if not path.is_file():
+            raise RuntimeError('LinuxKit networking dependency missing: ' + str(path))
+    script = launcher.read_text(encoding='utf-8', errors='replace')
+    if 'CinterBDSNetRelay' not in script or 'CINTER_BDS_PROPERTY_PORTS_V1' not in script:
+        raise RuntimeError('Installed LinuxKit launcher is stale (missing LAN relay). '
+                           'Run ./Cinter setup all, ./Cinter build all and ./Cinter stage all.')
+    for name in ('bedrock_server', 'server.properties'):
+        if not (run_root / name).is_file():
+            raise RuntimeError('LinuxKit server runtime incomplete: ' + str(run_root / name))
+    return ['/bin/sh', str(launcher), str(run_root)], {}
+
+
+def _display_provider_members(root: Path, meta: dict, target: str) -> None:
+    """Validate the existing Setup receipt against the exact installed bytes."""
+    files = meta.get('files')
+    plugin = 'endstone_mediaplayer.dll' if target == 'win' else 'endstone_mediaplayer.so'
+    python = 'python/python.exe' if target == 'win' else 'python/bin/python3'
+    if not isinstance(files, dict) or not {plugin, python} <= files.keys() or not any(
+            isinstance(name, str) and name.startswith('site/') for name in files):
+        raise RuntimeError('Incomplete Bedrock display dependency receipt')
+    for name, digest in files.items():
+        if (not isinstance(name, str) or not name or '\\' in name or ':' in name or
+                Path(name).is_absolute() or '..' in Path(name).parts or
+                name in ('receipt.json', 'enabled') or Path(name).as_posix() != name or
+                not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)):
+            raise RuntimeError('Invalid Bedrock display dependency member: ' + repr(name))
+        path = root / name
+        if (path.is_symlink() or not path.is_file() or
+                any(parent.is_symlink() for parent in path.parents if parent != root and parent.is_relative_to(root)) or
+                not path.resolve().is_relative_to(root.resolve())):
+            raise RuntimeError('Missing or linked Bedrock display dependency: ' + str(path))
+        if _pack_sha256(path) != digest:
+            raise RuntimeError('Corrupt Bedrock display dependency: ' + str(path))
+
+
+def prepare_display_provider(source: Path, run_root: Path, target: str) -> Path:
+    """Install the existing provider closure, never a substitute BDS runtime.
+
+    Source is supplied by the caller (currently the existing Terminal Setup
+    dependency). Only the provider-owned display-runtime directory is replaced;
+    worlds, settings and unrelated plugins are outside this operation. The
+    caller installs its application adapter and commits the enabled marker last.
+    """
+    if target not in ('linux', 'win') or run_root.is_symlink() or source.is_symlink():
+        raise RuntimeError('Invalid Bedrock display provider location')
+    root = run_root / '.cinter/display-runtime'
+    if root.is_symlink() or root.parent.is_symlink():
+        raise RuntimeError('Linked Bedrock display runtime')
+    (root / 'enabled').unlink(missing_ok=True)
+    receipt = source / 'receipt.json'
+    if receipt.is_symlink() or not receipt.is_file():
+        raise RuntimeError('Bedrock display dependencies missing: run ./Cinter setup all, build and stage')
+    raw = receipt.read_bytes()
+    meta = json.loads(raw)
+    if (not isinstance(meta, dict) or meta.get('schema') != 'cinterforge.terminal.bedrock-display.v1'
+            or meta.get('target') != target):
+        raise RuntimeError('Invalid Bedrock display dependency receipt')
+    marker = root / 'receipt.json'
+    if marker.is_symlink():
+        raise RuntimeError('Linked Bedrock display runtime receipt')
+    if marker.is_file() and marker.read_bytes() == raw:
+        try:
+            _display_provider_members(root, meta, target)
+            return root
+        except RuntimeError:
+            pass  # Repair from the verified producer, not from the network.
+    _display_provider_members(source, meta, target)
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='display-runtime-install-', dir=root.parent) as scratch:
+        stage = Path(scratch) / 'runtime'
+        previous = Path(scratch) / 'previous'
+        stage.mkdir()
+        # Copy exactly the receipt inventory, never unrelated source entries.
+        for name in meta['files']:
+            destination = stage / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source / name, destination)
+        (stage / 'receipt.json').write_bytes(raw)
+        _display_provider_members(stage, meta, target)
+        if root.exists():
+            root.rename(previous)
+        try:
+            stage.rename(root)
+        except Exception:
+            if previous.exists():
+                previous.rename(root)
+            raise
+    return root
+
+
+def install_display_native_plugin(root: Path, run_root: Path, target: str) -> None:
+    """Replace only the known MediaPlayer binary; leave other plugins intact."""
+    if target not in ('linux', 'win'):
+        raise RuntimeError('Unsupported Bedrock display target')
+    plugin = 'endstone_mediaplayer.dll' if target == 'win' else 'endstone_mediaplayer.so'
+    source = root / plugin
+    plugins = run_root / 'plugins'
+    destination = plugins / plugin
+    if plugins.is_symlink() or destination.is_symlink() or source.is_symlink() or not source.is_file():
+        raise RuntimeError('Missing or linked Bedrock MediaPlayer plugin')
+    plugins.mkdir(exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix='mediaplayer-', dir=plugins)
+    os.close(fd)
+    temp = Path(name)
+    try:
+        shutil.copy2(source, temp)
+        os.replace(temp, destination)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _checked_url(url: str) -> str:

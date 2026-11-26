@@ -47,12 +47,12 @@ def _sha256(path: Path) -> str:
 # used by the lifecycle consumer and the staged runtime data closure.
 if __package__:
     from .CinterForgeBedrockAccess import (MAX_DOWNLOAD_BYTES, DOWNLOAD_URL,
-        _checked_url, _curl_download, discover_lan_bedrock, extract_bedrock_archive,
-        compatible_bds_entry, download_official_bedrock)
+        _checked_url, _curl_download, discover_lan_bedrock, extract_bedrock_archive, copy_managed_world, sync_package_run_tree,
+        compatible_bds_entry, verified_bds_receipt, download_official_bedrock, mac_bedrock_run_command)
 else:
     from CinterForgeBedrockAccess import (MAX_DOWNLOAD_BYTES, DOWNLOAD_URL,
-        _checked_url, _curl_download, discover_lan_bedrock, extract_bedrock_archive,
-        compatible_bds_entry, download_official_bedrock)
+        _checked_url, _curl_download, discover_lan_bedrock, extract_bedrock_archive, copy_managed_world, sync_package_run_tree,
+        compatible_bds_entry, verified_bds_receipt, download_official_bedrock, mac_bedrock_run_command)
 
 
 def _safe_extract(archive: Path, target: Path) -> None:
@@ -408,27 +408,9 @@ class CinterForgeLifecycleBedrock:
         return {'roots': [str(r) for r in self.world_roots()], 'configured_root': settings.get('root'),
                 'selected': settings.get('selected'), 'worlds': entries}
 
-    @staticmethod
-    def _safe_world_copy(source: Path, destination: Path) -> None:
-        # Never follow Minecraft-world symlinks or overwrite an existing server save.
-        if source.is_symlink() or not source.is_dir():
-            raise RuntimeError('World source is not a safe directory')
-        for parent, dirs, files in os.walk(source, followlinks=False):
-            for name in dirs + files:
-                if (Path(parent) / name).is_symlink():
-                    raise RuntimeError('World contains a symlink: ' + name)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        temp = destination.parent / ('world-import-' + uuid.uuid4().hex)
-        try:
-            shutil.copytree(source, temp, symlinks=False)
-            if destination.exists():
-                raise RuntimeError('Selected server world already exists unexpectedly')
-            temp.rename(destination)
-        finally:
-            if temp.exists():
-                shutil.rmtree(temp)
+    _safe_world_copy = staticmethod(copy_managed_world)
 
-    def run_world(self, name: str, *, launch: bool = True) -> dict:
+    def run_world(self, name: str, *, launch: bool = True, source_world: dict | None = None) -> dict:
         with self._lock:
             # `bedrock run ""` explicitly reuses the previously chosen save;
             # never guess a world when no selection has been made.
@@ -437,7 +419,8 @@ class CinterForgeLifecycleBedrock:
                 name = str(selected.get('folder') or '')
                 if not name:
                     raise ValueError('No Bedrock save selected; type bedrock start to list saves')
-            matches = [world for world in self.list_worlds()['worlds']
+            inventory = [source_world] if source_world is not None else self.list_worlds()['worlds']
+            matches = [world for world in inventory
                        if world['name'].casefold() == name.strip().casefold() or world['folder'].casefold() == name.strip().casefold()]
             if not matches:
                 raise ValueError('No Bedrock save named ' + repr(name) + '; type bedrock start for the list')
@@ -490,16 +473,9 @@ class CinterForgeLifecycleBedrock:
 
     def _prepare_run_tree(self) -> None:
         self.run_root.mkdir(parents=True, exist_ok=True)
-        for source in self.package.rglob('*'):
-            relative = source.relative_to(self.package)
-            if relative == Path('receipt.json'):
-                continue
-            destination = self.run_root / relative
-            if source.is_dir():
-                destination.mkdir(parents=True, exist_ok=True)
-            elif source.is_file() and not destination.exists():
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, destination)
+        sync_package_run_tree(self.package, self.run_root, self.target,
+                              live=lambda: self._live_session_locked()[0] is not None,
+                              report=self._append_log)
 
     def installed(self) -> bool:
         executable = 'bedrock_server.exe' if self.target == 'win' else 'bedrock_server'
@@ -809,82 +785,97 @@ class CinterForgeLifecycleBedrock:
                     time.sleep(min(2 * attempt, 6))
             copied = archive.stat().st_size
             report(f'Archive ready ({copied / (1024 * 1024):.1f} MiB); verifying SHA-256...')
-            checksum = _sha256(archive)
-            if checksum != entry['sha256'].lower():
-                raise RuntimeError('Bedrock archive checksum mismatch; installation aborted')
-            # No redundant archive copy: the verified extracted installation and
-            # its receipt are the durable package; every fresh install fetches Mojang.
-            report('SHA-256 verified; extracting official package...')
-            payload = root / 'payload'
-            payload.mkdir()
-            _safe_extract(archive, payload)
-            executable = payload / ('bedrock_server.exe' if self.target == 'win' else 'bedrock_server')
-            if not executable.is_file():
-                raise RuntimeError('Official Bedrock binary missing from verified archive')
-            if self.target == 'linux':
-                executable.chmod(executable.stat().st_mode | 0o111)
-            if self.platform == 'mac':
-                # LinuxKit runs Bedrock under Rosetta using the same guest
-                # runtime closure already staged by `./Cinter stage mac`.
-                # Do not copy LinuxKit source or invent another guest installer.
-                guest = self.builds / 'CinterForgeTerminal/Dependencies/LinuxKit/mac/arm64'
-                tools = guest / 'GuestRuntime'
-                for required in ('CinterBDSVM', 'cinter-bds-kernel',
-                                 'cinter-bds-initrd.img', 'cinter-bds-cmdline'):
-                    if not (guest / required).is_file():
-                        raise RuntimeError('LinuxKit/Rosetta guest not staged: ' + str(guest / required))
-                for required in ('glibc-x86_64/ld-linux-x86-64.so.2',
-                                 'cinter-nethernet-probe'):
-                    if not (tools / required).is_file():
-                        raise RuntimeError('LinuxKit guest dependency missing: ' + str(tools / required))
-                shutil.copytree(tools, payload / '.cinter')
-            (payload / 'receipt.json').write_text(json.dumps({
-                'schema': 'cinterforge.bedrock.package.v1', 'sha256': checksum,
-                'source': entry['url'], 'platform': self.target,
-                'version': entry.get('version')}, indent=2) + '\n')
-            # A damaged prior application download can be replaced only after
-            # the new official ZIP is fully verified. Preserve rollback until
-            # the new payload has been promoted; no user worlds live here.
-            previous = self.package_dir / 'previous-incomplete'
-            if self.package.exists():
-                if previous.exists():
-                    raise RuntimeError('Prior incomplete Bedrock package needs inspection: ' + str(previous))
-                self.package.rename(previous)
-            try:
-                payload.rename(self.package)
-            except Exception:
-                if previous.exists(): previous.rename(self.package)
-                raise
-            if previous.exists(): shutil.rmtree(previous)
+            self._install_archive_payload(archive, root, entry, report)
         # The immutable receipt inside the installed tree pins these bytes;
         # there is no separate package manifest for users to create or maintain.
         report('Bedrock installed at ' + str(self.package))
         return self.status()
 
+    def _install_archive_payload(self, archive: Path, root: Path, entry: dict, report) -> None:
+        """Install verified official bytes through the existing transactional owner."""
+        if (archive.is_symlink() or self.package.is_symlink() or self.package_dir.is_symlink() or
+                any(parent.is_symlink() for parent in self.package_dir.parents)):
+            raise RuntimeError('Refusing linked official Bedrock installation')
+        checksum = _sha256(archive)
+        if checksum != entry['sha256'].lower():
+            raise RuntimeError('Bedrock archive checksum mismatch; installation aborted')
+        report('SHA-256 verified; extracting official package...')
+        payload = root / 'payload'
+        payload.mkdir()
+        _safe_extract(archive, payload)
+        executable = payload / ('bedrock_server.exe' if self.target == 'win' else 'bedrock_server')
+        if not executable.is_file():
+            raise RuntimeError('Official Bedrock binary missing from verified archive')
+        if self.target == 'linux':
+            executable.chmod(executable.stat().st_mode | 0o111)
+        if self.platform == 'mac':
+            # LinuxKit runs Bedrock under Rosetta using the same guest
+            # runtime closure already staged by `./Cinter stage mac`.
+            # Do not copy LinuxKit source or invent another guest installer.
+            guest = self.builds / 'CinterForgeTerminal/Dependencies/LinuxKit/mac/arm64'
+            tools = guest / 'GuestRuntime'
+            for required in ('CinterBDSVM', 'cinter-bds-kernel',
+                             'cinter-bds-initrd.img', 'cinter-bds-cmdline'):
+                if not (guest / required).is_file():
+                    raise RuntimeError('LinuxKit/Rosetta guest not staged: ' + str(guest / required))
+            for required in ('glibc-x86_64/ld-linux-x86-64.so.2',
+                             'cinter-nethernet-probe'):
+                if not (tools / required).is_file():
+                    raise RuntimeError('LinuxKit guest dependency missing: ' + str(tools / required))
+            shutil.copytree(tools, payload / '.cinter')
+        (payload / 'receipt.json').write_text(json.dumps({
+            'schema': 'cinterforge.bedrock.package.v1', 'sha256': checksum,
+            'source': entry['url'], 'platform': self.target,
+            'version': entry.get('version')}, indent=2) + '\n')
+        # A damaged prior application download can be replaced only after
+        # the new official ZIP is fully verified. Preserve rollback until
+        # the new payload has been promoted; no user worlds live here.
+        previous = self.package_dir / 'previous-incomplete'
+        if self.package.exists():
+            if previous.exists():
+                raise RuntimeError('Prior incomplete Bedrock package needs inspection: ' + str(previous))
+            self.package.rename(previous)
+        try:
+            payload.rename(self.package)
+        except Exception:
+            if previous.exists(): previous.rename(self.package)
+            raise
+        if previous.exists(): shutil.rmtree(previous)
+
+    def install_from_setup(self) -> None:
+        """Offline pinned installation for standalone CraftMaster; no network fallback."""
+        if not self.accepted():
+            raise PermissionError(f'Bedrock EULA acceptance required; run ./Cinter setup {self.platform}')
+        with self._lock:
+            if self._live_session_locked()[0] is not None:
+                raise RuntimeError('Stop Bedrock before preparing standalone hosting')
+            if self.package.is_symlink() or self.package_dir.is_symlink():
+                raise RuntimeError('Refusing linked official Bedrock package')
+            archive = official_bedrock_archive(self.builds, self.target)
+            entry = compatible_bds_entry(self.target)
+            if self.installed():
+                try:
+                    receipt = self.package / 'receipt.json'
+                    if receipt.is_symlink():
+                        raise ValueError('Linked official package receipt')
+                    verified_bds_receipt(json.loads(receipt.read_text('utf-8')), self.target)
+                    executable = 'bedrock_server.exe' if self.target == 'win' else 'bedrock_server'
+                    installed = self.package / executable
+                    with zipfile.ZipFile(archive) as original, original.open(executable) as stream:
+                        expected = hashlib.file_digest(stream, 'sha256').hexdigest()
+                    if (not installed.is_symlink() and _sha256(installed) == expected and
+                            (self.platform != 'mac' or all((self.package / '.cinter' / name).is_file()
+                                for name in ('glibc-x86_64/ld-linux-x86-64.so.2', 'cinter-nethernet-probe')))):
+                        return
+                except (OSError, ValueError, TypeError):
+                    pass
+            self.package_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='bedrock-stage-', dir=self.package_dir) as temp:
+                self._install_archive_payload(archive, Path(temp), entry, self._append_log)
+
     def _run_command(self) -> tuple[list[str], dict[str,str]]:
         if self.platform == 'mac':
-            # The original locally signed Mac VM uses a host-side LAN relay.
-            guest = self.builds / 'CinterForgeTerminal/Dependencies/LinuxKit/mac/arm64'
-            launcher = guest / 'run-mac-bds.sh'
-            required = ('CinterBDSVM', 'cinter-bds-kernel',
-                        'cinter-bds-initrd.img', 'cinter-bds-cmdline',
-                        'GuestRuntime/glibc-x86_64/ld-linux-x86-64.so.2',
-                        'GuestRuntime/cinter-nethernet-probe',
-                        'CinterBDSNetRelay')
-            for name in ('run-mac-bds.sh', *required):
-                path = guest / name
-                if not path.is_file():
-                    raise RuntimeError('LinuxKit networking dependency missing: ' + str(path))
-            # Keep the locally signed VM and its LAN relay together.
-            script = launcher.read_text(encoding='utf-8', errors='replace')
-            if ('CinterBDSNetRelay' not in script or
-                    'CINTER_BDS_NETWORK host-relay' not in script):
-                raise RuntimeError('Installed LinuxKit launcher is stale (missing LAN relay). '
-                                   'Run ./Cinter build all followed by ./Cinter stage all.')
-            for name in ('bedrock_server', 'server.properties'):
-                if not (self.run_root / name).is_file():
-                    raise RuntimeError('LinuxKit server runtime incomplete: ' + str(self.run_root / name))
-            return ['/bin/sh', str(launcher), str(self.run_root)], {}
+            return mac_bedrock_run_command(self.builds, self.run_root)
         executable = self.run_root / ('bedrock_server.exe' if self.platform == 'win' else 'bedrock_server')
         return [str(executable)], {}
 

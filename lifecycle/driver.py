@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+from contextlib import contextmanager
 import datetime as dt
 import hashlib
 import json
@@ -351,6 +352,189 @@ def setup_minecraft_data(target: str, *, offline: bool):
     return mac_jdk, reference_data
 
 
+def setup_bedrock_host(target: str, *, offline: bool) -> dict | None:
+    """Provision only the native standalone hosting installation, never compiler guests.
+
+    Terminal's existing delegated converter lifecycle skips host world setup;
+    it retains its own Bedrock EULA and provider acquisition flow.
+    """
+    if (target != native_target() or os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT') or
+            os.environ.get('CINTER_CRAFTMASTER_SKIP_WORLD_SETUP') == '1'):
+        return None
+    from data.CinterForgeLifecycleBedrock import (require_bedrock_eula,
+        prepare_official_bedrock_archive, official_bedrock_archive)
+    BUILDS.mkdir(parents=True, exist_ok=True)
+    app = 'CinterForgeCraftMaster'
+    provider_target = 'win' if target == 'win' else 'linux'
+    require_bedrock_eula(BUILDS, target, app=app, interactive=False if offline else None)
+    if offline:
+        archive = official_bedrock_archive(BUILDS, provider_target)
+    else:
+        archive = prepare_official_bedrock_archive(BUILDS, provider_target, system=target, app=app)
+    return {'target': provider_target, 'archive': str(archive), 'sha256': sha(archive)}
+
+
+# Server owns the environment ZIP and its scoped acceptance/publication schemas.
+# Mac hosts runtime HTTP services natively; the Linux Bedrock provider inside
+# the Mac guest has its own independent interpreter.
+SERVER_RUNTIME_VERSION = '0.1.0'
+SERVER_RUNTIME_PREFIX = 'CinterForgeServer/Distribution/beta'
+SERVER_RUNTIME_CDN = 'https://cinterforge.ucreg.io/'
+
+
+def _runtime_env_arch(target: str) -> str:
+    system, arch = java_runtime.native_target()
+    arch = 'arm64' if arch == 'aarch64' else arch
+    if system != target or (target, arch) not in (('mac', 'arm64'), ('linux', 'x64'), ('win', 'x64')):
+        raise RuntimeError('No published Server RuntimeEnv for this native host: ' + target + '/' + arch)
+    return arch
+
+
+def _runtime_env_paths(target: str, arch: str):
+    server = BUILDS / 'CinterForgeServer'
+    relative = Path('Environments') / target / arch
+    archive = server / relative / 'RuntimeEnv.zip'
+    staged = server / 'Staged' / SERVER_RUNTIME_VERSION / relative / archive.name
+    publication = server / 'Distribution/beta' / relative / 'manifest.json'
+    return archive, staged, publication
+
+
+def _runtime_env_regular(path: Path) -> bool:
+    return path.is_file() and not any(p.is_symlink() for p in (path, *path.parents))
+
+
+def _runtime_env_test(receipt: dict, target: str, arch: str, digest: str, size: int):
+    expected = {'schema': 'cinterforge.python-environment.test.v1',
+                'version': SERVER_RUNTIME_VERSION, 'platform': target, 'arch': arch,
+                'profile': 'RuntimeEnv', 'archive_sha256': digest, 'bytes': size,
+                'scope': 'relocated environment execution', 'result': 'pass',
+                'standalone_endstone_accepted': False}
+    if (not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest) or
+            type(size) is not int or not 0 < size <= 8 * 1024**3 or
+            not isinstance(receipt, dict) or any(receipt.get(k) != v for k, v in expected.items()) or
+            not isinstance(receipt.get('native_status'), dict) or
+            not isinstance(receipt['native_status'].get('limitations'), list) or
+            not isinstance(receipt.get('passed_probes'), list) or not receipt['passed_probes'] or
+            not isinstance(receipt.get('test_producer_sha256'), str) or
+            not re.fullmatch(r'[0-9a-f]{64}', receipt['test_producer_sha256'])):
+        raise RuntimeError('Missing or incompatible Server RuntimeEnv Test receipt')
+
+
+def _runtime_env_archive(path: Path, target: str, arch: str, digest: str, size: int):
+    if not _runtime_env_regular(path) or path.stat().st_size != size or sha(path) != digest:
+        raise RuntimeError('Server RuntimeEnv archive size/SHA-256 mismatch: ' + str(path))
+    # The entire ZIP is bound to the owner's Test receipt. Confirm the owner
+    # manifest identifies the correct profile, platform and interpreter.
+    with ZipFile(path) as archive:
+        manifest = json.loads(archive.read('manifest.json'))
+        if not isinstance(manifest, dict):
+            raise RuntimeError('Invalid Server RuntimeEnv archive manifest')
+        inputs = manifest.get('inputs', {})
+        files = manifest.get('files', {})
+        executable = 'python/python.exe' if target == 'win' else 'python/bin/cinter-python'
+        if (manifest.get('schema') != 'cinterforge.python-environment.candidate.v1' or
+                manifest.get('version') != SERVER_RUNTIME_VERSION or manifest.get('profile') != 'RuntimeEnv' or
+                not isinstance(inputs, dict) or inputs.get('platform') != target or inputs.get('arch') != arch or
+                not isinstance(files, dict) or executable not in files or executable not in archive.namelist()):
+            raise RuntimeError('Wrong Server RuntimeEnv archive identity or entrypoint')
+
+
+def _runtime_env_publication(doc: dict, target: str, arch: str) -> dict:
+    fields = {'schema': 'cinterforge.python-environment.distribution.v1',
+              'version': SERVER_RUNTIME_VERSION, 'channel': 'beta', 'platform': target, 'arch': arch,
+              'scope': 'tested Python environments; not standalone Endstone'}
+    if not isinstance(doc, dict) or any(doc.get(k) != v for k, v in fields.items()):
+        raise RuntimeError('Incompatible Server beta RuntimeEnv distribution manifest')
+    artifacts = doc.get('artifacts')
+    entry = artifacts.get('RuntimeEnv') if isinstance(artifacts, dict) else None
+    if not isinstance(entry, dict):
+        raise RuntimeError('Server beta publication has no RuntimeEnv for ' + target + '/' + arch)
+    digest, size = entry.get('sha256'), entry.get('bytes')
+    _runtime_env_test(entry.get('test'), target, arch, digest, size)
+    if entry.get('key') != f'{SERVER_RUNTIME_PREFIX}/Environments/{target}/{arch}/{digest}/RuntimeEnv.zip':
+        raise RuntimeError('Invalid Server RuntimeEnv publication key')
+    return entry
+
+
+def setup_runtime_env(target: str, *, offline: bool) -> dict | None:
+    """Acquire only the native hosting dependency, not the converter's toolchain.
+
+    Do not launch another owner lifecycle over a running Server all-platform
+    build. A complete local checkout consumes the current accepted owner ZIP;
+    an absent checkout consumes the owner's exact beta publication instead.
+    """
+    if (target != native_target() or os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT') or
+            os.environ.get('CINTER_CRAFTMASTER_SKIP_WORLD_SETUP') == '1'):
+        return None
+    arch = _runtime_env_arch(target)
+    archive, staged, publication = _runtime_env_paths(target, arch)
+    owner = REPO.parent / 'CinterForgeServer'
+    producer = owner / 'cf/build_cinterforge/runtime/developer_runtime_bundle.py'
+    if owner.exists() or owner.is_symlink():
+        if not all(_runtime_env_regular(p) for p in (owner / 'Cinter', owner / 'requirements.txt',
+                                                     owner / 'cf/io/CinterIO.py', producer)):
+            raise RuntimeError('Incomplete or linked local Server checkout: ' + str(owner))
+        test_path = staged.with_suffix('.test.json')
+        if not all(_runtime_env_regular(p) for p in (archive, staged, test_path)):
+            raise RuntimeError(f'Local Server RuntimeEnv not accepted; finish Server ./Cinter all {target} publish beta')
+        test = json.loads(test_path.read_text(encoding='utf-8'))
+        if not isinstance(test, dict):
+            raise RuntimeError('Invalid local Server RuntimeEnv Test receipt')
+        digest, size = test.get('archive_sha256'), test.get('bytes')
+        _runtime_env_test(test, target, arch, digest, size)
+        # The owner Test receipt identifies an accepted artifact, not a
+        # particular checkout revision. Use the same versioned receipt
+        # contract as the published distribution; producer SHA is provenance.
+        # Server alone decides when to invalidate/reissue its Test receipts.
+        # A consumer must not maintain a second producer-source allowlist.
+        _runtime_env_archive(archive, target, arch, digest, size)
+        if staged.stat().st_size != size or sha(staged) != digest:
+            raise RuntimeError('Local Server RuntimeEnv Build and Stage differ; finish Server lifecycle')
+        origin = 'local-server-test'
+    else:
+        if offline:
+            if not _runtime_env_regular(publication):
+                raise RuntimeError('Missing cached Server beta manifest; run online CraftMaster Setup')
+            doc = json.loads(publication.read_text(encoding='utf-8'))
+        else:
+            url = f'{SERVER_RUNTIME_CDN}{SERVER_RUNTIME_PREFIX}/Environments/{target}/{arch}/manifest.json'
+            with urllib.request.urlopen(url, timeout=90) as response:
+                raw = response.read(1024*1024 + 1)
+            if len(raw) > 1024*1024:
+                raise RuntimeError('Server beta manifest too large')
+            doc = json.loads(raw)
+        entry = _runtime_env_publication(doc, target, arch)
+        digest, size, test = entry['sha256'], entry['bytes'], entry['test']
+        if any(p.is_symlink() for p in (archive, *archive.parents, publication, *publication.parents)):
+            raise RuntimeError('Linked Server RuntimeEnv cache path')
+        def validate(path):
+            _runtime_env_archive(path, target, arch, digest, size)
+        if offline:
+            validate(archive)
+        else:
+            minecraft_data._download(SERVER_RUNTIME_CDN + entry['key'], archive, say, validator=validate)
+            write_json(publication, doc)
+        origin = 'published-beta'
+    say(f'Server RuntimeEnv verified: {target}/{arch} ({origin}) {archive}')
+    return {'origin': origin, 'archive': str(archive), 'test': test}
+
+
+def verified_runtime_env(target: str) -> Path:
+    """Read-only Start gate; never acquire dependencies or run Server builds."""
+    arch = _runtime_env_arch(target)
+    archive, _, _ = _runtime_env_paths(target, arch)
+    entry = read_setup_receipt(target).get('server_runtime_env')
+    if not isinstance(entry, dict) or entry.get('archive') != str(archive):
+        raise RuntimeError(f'Missing Server RuntimeEnv Setup receipt; run ./Cinter setup {target}')
+    test = entry.get('test', {})
+    if not isinstance(test, dict):
+        raise RuntimeError('Invalid Server RuntimeEnv Setup receipt')
+    digest, size = test.get('archive_sha256'), test.get('bytes')
+    _runtime_env_test(test, target, arch, digest, size)
+    _runtime_env_archive(archive, target, arch, digest, size)
+    return archive
+
+
 def setup(target: str) -> None:
     # An unsuccessful Setup must not leave a previously successful receipt.
     (ROOT / 'Setup' / (target + '.json')).unlink(missing_ok=True)
@@ -392,12 +576,18 @@ def setup(target: str) -> None:
     else:
         compiler = str(tc)
     libarchive = provision_mac_libarchive() if target == 'mac' and native else None
+    bedrock = setup_bedrock_host(target, offline=offline)
+    runtime_env = setup_runtime_env(target, offline=offline)
     stamp = {'schema': 'cinterforge.craftmaster.setup.v1', 'target': target,
              'version': VERSION, 'cmake': cmake, 'cmake_version': version,
              'compiler': compiler, 'cross_toolchain': str(tc) if tc else None,
              'leveldb_source': str(leveldb), 'libarchive': libarchive,
              'assets': {name: sha(path) for name, path in minecraft_data.authored_runtime_sources(REPO / 'data', DATA).items()},
              'reference_data': reference_data, 'mac_java_runtime': mac_jdk}
+    if bedrock is not None:
+        stamp['bedrock_archive'] = bedrock
+    if runtime_env is not None:
+        stamp['server_runtime_env'] = runtime_env
     write_json(ROOT / 'Setup' / (target + '.json'), stamp)
     say('Setup PASS ' + target + ' (native compiler, resource data, and real LevelDB source verified)')
 
@@ -1031,10 +1221,13 @@ def install_converted_bedrock_world(archive: Path, name: str, *,
     if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 _().-]{0,120}', name) or
             name.endswith((' ', '.'))):
         raise ValueError('Unsafe converted Bedrock world name: ' + repr(name))
+    java_source = None
     if destination_root is None:
-        if (archive.parent.parent.name != 'Worlds' or archive.parent.parent.parent.name != 'CinterForge'):
+        if (archive.parent.parent.name != 'Worlds' or archive.parent.parent.parent.name != 'CinterForge' or
+                archive.parent.name != name or archive.name != name + '.mcworld'):
             raise ValueError('Expected a world-local CraftMaster archive or explicit destination')
         destination_root = archive.parent.parent.parent / 'Bedrock'
+        java_source = archive.parent.parent.parent.parent.resolve(strict=True)
     if not archive.is_file() or archive.is_symlink():
         raise RuntimeError('Converted Bedrock .mcworld is unavailable: ' + str(archive))
     digest = sha(archive)
@@ -1051,7 +1244,16 @@ def install_converted_bedrock_world(archive: Path, name: str, *,
                 any(path.is_symlink() for path in target.rglob('*'))):
             raise RuntimeError('Cannot overwrite an unowned Bedrock world: ' + str(target))
         receipt = json.loads(owned.read_text('utf-8'))
-        if receipt.get('schema') != 'cinterforge.craftmaster.local-bedrock.v1' or receipt.get('world') != name:
+        # Terminal already wrote the authoritative source-bound receipt for
+        # world-local conversions. Reuse it without rewriting the save or marker.
+        if (isinstance(receipt, dict) and receipt.get('schema') == 'cinterforge.terminal.craftmaster-world.v1' and
+                java_source is not None and receipt.get('source') == str(java_source) and receipt.get('world') == name):
+            if (receipt.get('archive_sha256') != digest or not (target / 'level.dat').is_file() or
+                    not (target / 'db/CURRENT').is_file() or not any((target / 'db').glob('MANIFEST-*'))):
+                raise RuntimeError('Existing Terminal conversion differs from verified archive or is incomplete; preserve world and explicitly update in Terminal: ' + str(target))
+            say('Reusing verified Terminal Bedrock conversion: ' + str(target))
+            return target
+        if not isinstance(receipt, dict) or receipt.get('schema') != 'cinterforge.craftmaster.local-bedrock.v1' or receipt.get('world') != name:
             raise RuntimeError('Bedrock world has a different owner: ' + str(target))
         if (receipt.get('sha256') == digest and (target / 'level.dat').is_file() and
                 (target / 'db/CURRENT').is_file() and
@@ -1098,10 +1300,12 @@ def install_converted_bedrock_world(archive: Path, name: str, *,
                 not any((pending / 'db').glob('MANIFEST-*'))):
             raise RuntimeError('Converted .mcworld lacks required Bedrock LevelDB files')
         (pending / 'levelname.txt').write_text(name + '\n', encoding='utf-8')
-        write_json(pending / receipt_name, {
-            'schema': 'cinterforge.craftmaster.local-bedrock.v1',
-            'world': name, 'sha256': digest, 'bytes': archive.stat().st_size,
-        })
+        if java_source is not None:
+            write_json(pending / receipt_name, {'schema': 'cinterforge.terminal.craftmaster-world.v1',
+                       'source': str(java_source), 'world': name, 'archive_sha256': digest})
+        else:
+            write_json(pending / receipt_name, {'schema': 'cinterforge.craftmaster.local-bedrock.v1',
+                       'world': name, 'sha256': digest, 'bytes': archive.stat().st_size})
         if target.exists():
             target.rename(backup)
             had_backup = True
@@ -1181,13 +1385,455 @@ def convert_world(name: str) -> None:
     say('Map: ' + result['viewer'])
 
 
+def _deployment_members(archive: ZipFile, *, limit: int = 64 * 1024**2) -> dict:
+    """Check portable member names and regular-file inventory before extraction."""
+    members = {}
+    folded = set()
+    total = 0
+    for member in archive.infolist():
+        name = member.filename
+        rel = PurePosixPath(name)
+        mode = (member.external_attr >> 16) & 0o170000
+        if (not name or name != rel.as_posix() or rel.is_absolute() or '..' in rel.parts or
+                '\\' in name or ':' in name or any(ord(c) < 32 for c in name) or
+                member.is_dir() or mode not in (0, stat.S_IFREG) or name.casefold() in folded):
+            raise RuntimeError('Unsafe standalone deployment member: ' + repr(name))
+        total += member.file_size
+        if total > limit or len(members) >= 25000:
+            raise RuntimeError('Standalone deployment archive exceeds limits')
+        members[name] = member
+        folded.add(name.casefold())
+    return members
+
+
+
+def extract_host_runtime(archive: Path, target: str, scratch: Path) -> Path:
+    """Extract the exact accepted owner bytes into an owned session directory."""
+    test = read_setup_receipt(target)['server_runtime_env']['test']
+    digest, size = test['archive_sha256'], test['bytes']
+    _runtime_env_test(test, target, _runtime_env_arch(target), digest, size)
+    _runtime_env_archive(archive, target, _runtime_env_arch(target), digest, size)
+    with ZipFile(archive) as package:
+        members = _deployment_members(package, limit=8 * 1024**3)
+        manifest = json.loads(package.read('manifest.json'))
+        files = manifest['files']
+        if set(members) != set(files) | {'manifest.json'}:
+            raise RuntimeError('RuntimeEnv member inventory differs from manifest')
+        for name, expected in files.items():
+            rel = PurePosixPath(name)
+            info = members[name]
+            mode = info.external_attr >> 16
+            if (rel.parts[:1] != ('python',) or not stat.S_ISREG(mode) or
+                    not isinstance(expected, dict) or expected.get('size') != info.file_size or
+                    expected.get('mode') != mode & 0o777 or
+                    not re.fullmatch(r'[0-9a-f]{64}', str(expected.get('sha256', '')))):
+                raise RuntimeError('Invalid RuntimeEnv member metadata: ' + name)
+            output = scratch.joinpath(*rel.parts)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            digest_file = hashlib.sha256()
+            with package.open(info) as stream, output.open('xb') as dest:
+                for block in iter(lambda: stream.read(1024*1024), b''):
+                    dest.write(block); digest_file.update(block)
+            if digest_file.hexdigest() != expected['sha256']:
+                raise RuntimeError('RuntimeEnv extracted member SHA mismatch: ' + name)
+            if os.name != 'nt':
+                output.chmod(expected['mode'])
+    if sha(archive) != digest:
+        raise RuntimeError('RuntimeEnv changed during extraction; finish Server lifecycle and rerun Setup')
+    python = scratch / ('python/python.exe' if target == 'win' else 'python/bin/cinter-python')
+    if not python.is_file():
+        raise RuntimeError('Missing extracted RuntimeEnv entrypoint')
+    return python
+
+
+def cached_host_runtime(archive: Path, target: str) -> Path:
+    """Keep the accepted owner environment under Builds across hosting sessions."""
+    test = read_setup_receipt(target)['server_runtime_env']['test']
+    digest, size = test['archive_sha256'], test['bytes']
+    arch = _runtime_env_arch(target)
+    _runtime_env_test(test, target, arch, digest, size)
+    _runtime_env_archive(archive, target, arch, digest, size)
+    parent = ROOT / 'Intermediates' / 'HostedRuntime' / target / arch
+    parent.mkdir(parents=True, exist_ok=True)
+    cache = parent / digest
+    with ZipFile(archive) as package:
+        files = json.loads(package.read('manifest.json'))['files']
+    def verify(root):
+        if root.is_symlink() or not root.is_dir():
+            raise RuntimeError('Missing or linked cached RuntimeEnv')
+        members = set()
+        for path in root.rglob('*'):
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                raise RuntimeError('Unsafe cached RuntimeEnv member: ' + str(path))
+            if not path.is_file():
+                continue
+            name = path.relative_to(root).as_posix()
+            # The existing Mac launcher writes Fontconfig's derived cache here.
+            # Keep it, but never treat these bytes as archive members.
+            if name not in files and name.startswith('python/native/cache/fontconfig/'):
+                continue
+            entry = files.get(name)
+            if (not entry or path.stat().st_size != entry['size'] or sha(path) != entry['sha256'] or
+                    (os.name != 'nt' and path.stat().st_mode & 0o777 != entry['mode'])):
+                raise RuntimeError('Cached RuntimeEnv member differs from owner archive: ' + name)
+            members.add(name)
+        if members != set(files):
+            raise RuntimeError('Cached RuntimeEnv inventory differs from owner archive')
+    if cache.exists() or cache.is_symlink():
+        try:
+            verify(cache)
+        except (OSError, RuntimeError, KeyError, ValueError) as exc:
+            rejected = parent / (digest + '-rejected-' + uuid.uuid4().hex)
+            cache.replace(rejected)
+            say(f'RuntimeEnv cache rejected ({exc}); retained at {rejected}')
+        else:
+            say('Reusing verified extracted RuntimeEnv: ' + str(cache))
+            return cache / ('python/python.exe' if target == 'win' else 'python/bin/cinter-python')
+    pending = Path(tempfile.mkdtemp(prefix=digest + '-pending-', dir=parent))
+    extract_host_runtime(archive, target, pending)
+    verify(pending)
+    pending.replace(cache)
+    say('Retained verified extracted RuntimeEnv: ' + str(cache))
+    return cache / ('python/python.exe' if target == 'win' else 'python/bin/cinter-python')
+
+
+def hosted_atlas_source(source: dict, scratch: Path) -> tuple[Path, str, str]:
+    """Associate only a converted world's actual Java parent, never a name guess."""
+    path = Path(source['path'])
+    root = path.parent.parent
+    saves = java_saves_root()
+    if (path.parent.name == 'Bedrock' and root.name == 'CinterForge' and
+            root.parent.parent == saves and (root.parent / 'level.dat').is_file() and
+            not any(p.is_symlink() for p in (path, *path.parents))):
+        return root, root.parent.name, path.name
+    empty = scratch / 'NoAtlas'; empty.mkdir()
+    # Native Bedrock saves currently have no owner-produced Java map. Do not
+    # accidentally display a different world with the same title.
+    return empty, path.name, path.name
+
+
+@contextmanager
+def hosted_runtime(archive: Path, target: str, data: Path, source: dict):
+    """Own the verified runtime process and its HTTP listener for the BDS lifetime."""
+    import urllib.request
+    sessions = ROOT / 'Intermediates/HostedSessions'; sessions.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix='hosted-runtime-', dir=sessions))
+    python = cached_host_runtime(archive, target)
+    root, world, export = hosted_atlas_source(source, scratch)
+    preview = data / 'preview.py'
+    if not _runtime_env_regular(preview):
+        raise RuntimeError('Missing verified staged Atlas service')
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('PYTHON', 'DYLD_', 'LD_')) and k != 'VIRTUAL_ENV'}
+    # Use the owner's launcher for its native library configuration. Do
+    # not activate a global venv or mutate the accepted ZIP.
+    temp = scratch / 'tmp'; temp.mkdir()
+    cache = ROOT / 'Intermediates/Cache'; cache.mkdir(parents=True, exist_ok=True)
+    env.update(TMPDIR=str(temp), TMP=str(temp), TEMP=str(temp), XDG_CACHE_HOME=str(cache))
+    command = [str(python), '-B', '-I', str(preview), '--hosted-atlas', str(root),
+               '--hosted-world', world, '--hosted-export', export]
+    log = scratch / 'atlas.log'
+    with log.open('wb') as output:
+        process = subprocess.Popen(command, cwd=scratch, env=env, stdin=subprocess.PIPE,
+                                   stdout=output, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    raise RuntimeError('Hosted Atlas exited: ' + log.read_text('utf-8', errors='replace')[-4000:])
+                if 'CINTERFORGE_HOSTED_ATLAS_READY' in log.read_text('utf-8', errors='replace'):
+                    # Confirm actual HTTP response after the child bound its port.
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    with opener.open('http://127.0.0.1:20330/', timeout=5) as response:
+                        if response.status != 200 or b'CraftMaster Atlas' not in response.read(65536):
+                            raise RuntimeError('Hosted Atlas returned an unexpected readiness response')
+                    break
+                time.sleep(.1)
+            else:
+                raise RuntimeError('Hosted Atlas startup timed out: ' + log.read_text('utf-8', errors='replace')[-4000:])
+            say('RuntimeEnv Atlas: http://127.0.0.1:20330/ (read-only, hosted world only)')
+            yield process
+        finally:
+            # EOF also shuts down the child if the parent dies abruptly.
+            if process.stdin:
+                process.stdin.close()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill(); process.wait()
+
+
+def prepare_standalone_inputs(manager, scratch: Path) -> tuple[Path, Path, Path, dict]:
+    """Local developer acceptance only: consume the actual staged Server candidate.
+
+    Endstone publication/clean-machine provider acquisition is a separate gate.
+    No Server source import, desktop launch or network download occurs here.
+    """
+    from data.CinterForgeBedrockAccess import compatible_bds_entry, _display_provider_members
+    server = BUILDS / 'CinterForgeServer'
+    candidate = server / 'Staged/0.1.0/CinterForgeRuntime-0.1.0.zip'
+    built = server / candidate.name
+    if any(p.is_symlink() or not p.is_file() for p in (candidate, built)):
+        raise RuntimeError('Missing local Server deployment candidate; finish Server Build and Stage first')
+    digest = sha(candidate)
+    if sha(built) != digest:
+        raise RuntimeError('Server deployment Build and Stage differ; finish the active Server lifecycle')
+    deploy = scratch / 'deployment'; deploy.mkdir()
+    with ZipFile(candidate) as archive:
+        members = _deployment_members(archive)
+        manifest = json.loads(archive.read('manifest.json'))
+        files = manifest.get('files')
+        wheel = 'endstone_cinterforge_runtime-0.1.0-py3-none-any.whl'
+        required = {wheel, 'prepare.py', 'terminal_mount.py', 'CinterForgeBedrockAccess.py',
+                    'bedrock_status_bridge/manifest.json', 'bedrock_terminal_resources/manifest.json',
+                    'bedrock_testgrounds/manifest.json'}
+        if (manifest.get('schema') != 'cinterforge.runtime.deployment.v1' or
+                manifest.get('version') != '0.1.0' or manifest.get('endstone') != '0.11.16' or
+                manifest.get('mediaplayer') != '2.3.1' or manifest.get('sdk') != '0.1.0' or
+                manifest.get('bds') != '1.26.65.1' or not isinstance(files, dict) or
+                not required <= files.keys() or set(members) != set(files) | {'manifest.json'}):
+            raise RuntimeError('Incompatible Server deployment manifest')
+        for name, expected in files.items():
+            content = archive.read(name)
+            if hashlib.sha256(content).hexdigest() != expected:
+                raise RuntimeError('Server deployment member SHA mismatch: ' + name)
+            output = deploy / name
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(content)
+    if sha(candidate) != digest or sha(built) != digest:
+        raise RuntimeError('Server deployment changed during preparation; retry after lifecycle completes')
+    pins = manifest['provider_pins']
+    expected_bds = compatible_bds_entry(manager.target)['sha256']
+    if pins['bds_archive_sha256'][manager.target] != expected_bds:
+        raise RuntimeError('Server and CraftMaster official Bedrock pins differ')
+    provider = BUILDS / 'CinterForgeTerminal/Dependencies/BedrockDisplay' / manager.target
+    receipt = provider / 'receipt.json'
+    if receipt.is_symlink() or not receipt.is_file() or provider.is_symlink():
+        raise RuntimeError('Missing existing Bedrock display provider; local development requires Terminal Setup dependencies')
+    meta = json.loads(receipt.read_text('utf-8'))
+    pin = pins['endstone_and_mediaplayer'][manager.target]
+    expected = {'schema': 'cinterforge.terminal.bedrock-display.v1', 'target': manager.target,
+                'endstone': manifest['endstone'], 'mediaplayer': manifest['mediaplayer'],
+                'wheel_sha256': pin[1], 'provider_sha256': pin[3], 'sdk_sha256': pins['sdk_archive'][1]}
+    if any(meta.get(k) != v for k, v in expected.items()):
+        raise RuntimeError('Bedrock provider does not match the staged Server pins')
+    _display_provider_members(provider, meta, manager.target)
+    # This is the exact existing local launch adapter used for Endstone. It is
+    # not yet included in the Server deployment candidate. Declare the local
+    # source dependency rather than reconstructing the upstream launcher.
+    launcher = REPO.parent / 'CinterForgeTerminal/webapp/bedrock_display/launch.py'
+    if launcher.is_symlink() or not launcher.is_file():
+        raise RuntimeError('Local Terminal Endstone launcher source required for this development milestone')
+    snapshot = scratch / 'launch.py'; shutil.copy2(launcher, snapshot)
+    evidence = {'deployment_sha256': digest, 'provider_receipt_sha256': sha(receipt),
+                'launcher_sha256': sha(snapshot), 'scope': 'local standalone display candidate'}
+    say('Verified local standalone deployment and provider ' + digest)
+    return deploy, provider, snapshot, evidence
+
+
+def install_standalone_adapter(manager, world: Path, deploy: Path, provider: Path,
+                               launcher: Path, evidence: dict) -> None:
+    """Prepare only the isolated CraftMaster managed world and provider tree."""
+    from data.CinterForgeBedrockAccess import (prepare_display_provider, install_display_native_plugin,
+        install_world_status_bridge, install_cinter_utility_pack)
+    from data.CinterForgeBedrockProperties import BedrockProperties, _atomic_write, _merge_text
+    root = manager.run_root
+    if (manager.status()['running'] or root.is_symlink() or world.parent != root / 'worlds' or
+            world.parent.is_symlink() or world.is_symlink()):
+        raise RuntimeError('Standalone preparation requires a stopped managed world')
+    # The provider inventory is validated again by the shared installer. The
+    # enabled marker is committed last, so a failed preparation cannot launch BDS.
+    if sha(provider / 'receipt.json') != evidence['provider_receipt_sha256']:
+        raise RuntimeError('Bedrock provider changed during preparation')
+    display = prepare_display_provider(provider, root, manager.target)
+    site = display / 'site'
+    if (any((site / name).exists() for name in ('endstone_cinterforge_display-1.0.dist-info',
+                                               'cinterforge_display-1.0.dist-info')) or
+            any((root / 'plugins').glob('endstone_cinterforge_display-*.whl'))):
+        raise RuntimeError('Desktop Terminal display plugin cannot coexist with standalone Runtime')
+    wheel = deploy / 'endstone_cinterforge_runtime-0.1.0-py3-none-any.whl'
+    info = 'endstone_cinterforge_runtime-0.1.0.dist-info/'
+    required = {'cinterforge_runtime.py', 'cinterforge_display.py', 'terminal_mount.py',
+                info + 'METADATA', info + 'entry_points.txt', info + 'WHEEL', info + 'RECORD'}
+    with ZipFile(wheel) as package:
+        members = _deployment_members(package, limit=8 * 1024**2)
+        if (not required <= members.keys() or any(name not in required and not name.startswith(info) for name in members) or
+                b'cinterforge-runtime = cinterforge_runtime:CinterForgeRuntime' not in package.read(info + 'entry_points.txt') or
+                b'Root-Is-Purelib: true' not in package.read(info + 'WHEEL')):
+            raise RuntimeError('Unexpected standalone Runtime wheel contents')
+        for name in members:
+            dest = site / name
+            if dest.is_symlink() or any(p.is_symlink() for p in dest.parents if p.is_relative_to(site)):
+                raise RuntimeError('Linked standalone plugin destination: ' + name)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write(dest, package.read(name))
+    _atomic_write(display / 'launch.py', launcher.read_bytes())
+    install_display_native_plugin(display, root, manager.target)
+    install_world_status_bridge(root, world, deploy / 'bedrock_status_bridge')
+    install_cinter_utility_pack(root, world, report=say)
+    props = BedrockProperties(manager.run_root, manager.run_root, manager.package)
+    props.apply_world(world / 'level.dat')
+    props.apply_server(level_name=world.name)
+    # Existing Bedrock contract: cheats always enabled; preserve other native settings.
+    config = root / 'server.properties'
+    _atomic_write(config, _merge_text(config.read_text('utf-8'), {'allow-cheats': 'true',
+                          'content-log-console-output-enabled': 'true'}).encode('utf-8'))
+    # Use the exact existing structure encoder, not a substitute. The launch
+    # adapter also seeds before BDS starts, as it does in the working Terminal.
+    import runpy
+    runpy.run_path(str(deploy / 'terminal_mount.py'))['seed_slots'](root)
+    io = root / '.cinter/display-io'
+    if io.is_symlink():
+        raise RuntimeError('Linked standalone display IO directory')
+    io.mkdir(parents=True, exist_ok=True)
+    for pattern in ('*.request.json', '*.response.json', '*.tmp'):
+        for item in io.glob(pattern):
+            if item.is_file() and not item.is_symlink(): item.unlink()
+    write_json(display / 'standalone.json', evidence)
+    _atomic_write(display / 'enabled', b'Endstone 0.11.16 / MediaPlayer 2.3.1 / standalone Runtime 0.1.0\n')
+
+
+def select_bedrock_source(manager, name: str, binary: Path, data: Path) -> dict:
+    """Existing Bedrock save first, otherwise world-local verified Java conversion."""
+    matches = [world for world in manager.list_worlds()['worlds']
+               if name.casefold() in (world['name'].casefold(), world['folder'].casefold())]
+    if len(matches) > 1:
+        raise ValueError('Ambiguous Bedrock world: ' + name)
+    if matches:
+        return matches[0]
+    world, dimensions, export = select_java_world(binary, name)
+    root = world / 'CinterForge'
+    archive = root / 'Worlds' / export / (export + '.mcworld')
+    if archive.is_file():
+        result = verify_converted_world(root / 'Maps', root / 'Worlds', world.name, export, dimensions)
+        say('Using existing verified Bedrock conversion; use convert explicitly to refresh Java changes')
+    else:
+        result = convert_selected_world(binary, data, world, dimensions, export)
+    source = install_converted_bedrock_world(Path(result['mcworld']), export)
+    return {'name': export, 'folder': source.name, 'path': str(source), 'root': str(source.parent)}
+
+
+def start_bedrock_world(name: str) -> None:
+    """Serialize local CraftMaster hosting for the whole foreground lifetime."""
+    ROOT.mkdir(parents=True, exist_ok=True)
+    lock = ROOT / 'Server/Bedrock/hosting.lock'
+    if lock.is_symlink() or any(p.is_symlink() for p in lock.parents):
+        raise RuntimeError('Linked standalone Bedrock hosting lock')
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open('a+b') as handle:
+        handle.seek(0)
+        if not handle.read(1):
+            handle.write(b'\0'); handle.flush()
+        handle.seek(0)
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError('A CraftMaster Bedrock hosting command is already active') from exc
+        _serve_standalone_bedrock(name)
+
+
+def _serve_standalone_bedrock(name: str) -> None:
+    """Run the existing Endstone display adapter without a desktop Terminal."""
+    import queue
+    import threading
+    from data.CinterForgeLifecycleBedrock import CinterForgeLifecycleBedrock
+    from data.CinterForgeBedrockAccess import mac_bedrock_run_command
+
+    class Standalone(CinterForgeLifecycleBedrock):
+        def _run_command(self):
+            display = self.run_root / '.cinter/display-runtime'
+            if not (display / 'enabled').is_file() or not (display / 'standalone.json').is_file():
+                raise RuntimeError('Standalone Endstone preparation incomplete; refusing bare BDS')
+            if self.platform == 'mac':
+                return mac_bedrock_run_command(self.builds, self.run_root)
+            python = display / 'python' / ('python.exe' if self.target == 'win' else 'bin/python3')
+            return [str(python), '-B', '-s', str(display / 'launch.py')], {}
+
+    target = native_target()
+    binary, data = validate_staged(target)
+    runtime_env = verified_runtime_env(target)
+    say('Verified Server RuntimeEnv dependency: ' + str(runtime_env))
+    manager = Standalone(BUILDS, target, app='CinterForgeCraftMaster')
+    if manager.status()['running']:
+        raise RuntimeError('Stop the existing CraftMaster Bedrock session before launching another')
+    if not manager.accepted():
+        raise RuntimeError(f'Bedrock EULA acceptance required; run ./Cinter setup {target}')
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='standalone-bedrock-', dir=ROOT) as temp:
+        deploy, provider, launcher, evidence = prepare_standalone_inputs(manager, Path(temp))
+        manager.install_from_setup()
+        source = select_bedrock_source(manager, name, binary, data)
+        state = manager.run_world(source['folder'], launch=False, source_world=source)
+        executable = 'bedrock_server.exe' if manager.target == 'win' else 'bedrock_server'
+        if sha(manager.run_root / executable) != sha(manager.package / executable):
+            raise RuntimeError('Managed Bedrock executable differs from the verified official package')
+        install_standalone_adapter(manager, Path(state['active_world']), deploy, provider, launcher, evidence)
+        # No runtime depends on the temporary preparation directory after launch.
+    log = manager._log_path()
+    offset = log.stat().st_size if log.is_file() else 0
+    say('Starting standalone Bedrock world ' + source['name'] + '; type stop to save and shut down')
+    commands = queue.Queue()
+    def read_console():
+        try:
+            for line in sys.stdin:
+                commands.put(line.strip())
+        finally:
+            commands.put('stop')
+    markers = {'Server started.', 'CINTERFORGE_DISPLAY_PROVIDER_READY',
+               'CINTERFORGE_TERMINAL_MOUNT_READY', 'CINTERFORGE_RUNTIME_STANDALONE_READY'}
+    seen = set(); tail = ''; ready = False
+    decoder = codecs.getincrementaldecoder('utf-8')('replace')
+    with hosted_runtime(runtime_env, target, data, source) as runtime_service:
+        try:
+            deadline = time.monotonic() + 180
+            manager.start()
+            threading.Thread(target=read_console, daemon=True).start()
+            while True:
+                if runtime_service.poll() is not None:
+                    raise RuntimeError('Hosted RuntimeEnv Atlas exited unexpectedly')
+                if log.is_file():
+                    with log.open('rb') as stream:
+                        stream.seek(offset); raw = stream.read(65536); offset = stream.tell()
+                    if raw:
+                        output = decoder.decode(raw); print(output, end='', flush=True)
+                        combined = tail + output
+                        seen.update(marker for marker in markers if marker in combined)
+                        tail = combined[-256:]
+                status = manager.status()
+                if not status['running']:
+                    raise RuntimeError(status.get('startup_error') or 'Standalone Bedrock exited unexpectedly')
+                if not ready and seen == markers:
+                    ready = True
+                    say('Standalone display startup probes passed; join from Minecraft to test real Terminal placement and input')
+                if not ready and time.monotonic() > deadline:
+                    raise RuntimeError('Standalone startup readiness timed out; missing ' + ', '.join(sorted(markers - seen)))
+                try:
+                    command = commands.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if command.lower() in ('stop', '/stop', 'quit'):
+                    break
+                if command:
+                    manager.console_command(command)
+        finally:
+            manager.stop()
+
+
 def start_world(arguments: list[str]) -> None:
     """Host an existing save with the staged, owner-controlled server launcher.
 
     No compiler, remote download, new world generation or Terminal import.
     The Java server owns its saved datapack configuration and foreground console.
-    Bedrock requires the standalone Endstone hosting closure, not a bare BDS
-    process which would silently omit CinterForge's packs and services.
+    Bedrock uses the existing local standalone Endstone candidate and never
+    silently launches bare BDS.
     """
     parser = argparse.ArgumentParser(prog='./Cinter start', exit_on_error=False)
     parser.add_argument('edition', choices=('java', 'bedrock'))
@@ -1202,7 +1848,9 @@ def start_world(arguments: list[str]) -> None:
     except argparse.ArgumentError as exc:
         raise ValueError(str(exc)) from exc
     if args.edition == 'bedrock':
-        raise RuntimeError('Standalone Bedrock hosting requires the verified Server/Endstone runtime and migrated pack/launch controller; not implemented yet')
+        if args.pack is not None or args.check:
+            raise RuntimeError('Standalone Bedrock hosting: explicit pack selection and isolated --check are not implemented; use a disposable world for real client acceptance')
+        return start_bedrock_world(args.world)
     if args.pack is not None:
         raise RuntimeError('Explicit Java datapack selection is not implemented; existing world datapack settings are preserved')
     if args.memory_mib < 1024:
@@ -1774,11 +2422,12 @@ def dispatch(args: list[str]) -> None:
         print('Usage: ./Cinter [report]  (local Java worlds report)\n'
               '       ./Cinter setup|build|stage|test|all [mac|linux|win|all] [world name]\n'
               '       ./Cinter publish world ["<worldname>" <internal|beta|release|all>]\n'
-              '       ./Cinter setup data | setup bedrock | setup status mac|linux|win | build data | build mappings | build draft-mappings\n'
+              '       ./Cinter setup data | setup status mac|linux|win | build data | build mappings | build draft-mappings\n'
               '       ./Cinter setup worlds [internal|beta|release ["<worldname>" [<sha256>]]]\n'
               '       ./Cinter worlds [internal|beta|release|local]\n'
               '       ./Cinter convert "<worldname>"\n'
               '       ./Cinter start java "<worldname>" [--memory-mib MIB] [--check]\n'
+              '       ./Cinter start bedrock "<worldname>" (local standalone Endstone display candidate)\n'
               '       ./Cinter diagnostics list | diagnostics get <case-id>\n'
               '       ./Cinter publish [craftmaster] [dryrun|internal|beta|release]')
         return
@@ -1790,15 +2439,6 @@ def dispatch(args: list[str]) -> None:
         if action not in ('setup', 'build', 'stage') or (
                 action == 'setup' and len(args) > 1 and args[1] == 'worlds'):
             raise RuntimeError('World and Test/Publish commands require a native Minecraft host')
-    if args == ['setup', 'bedrock']:
-        if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT') or os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1':
-            raise RuntimeError('Bedrock acquisition requires native online Setup, not an offline compiler guest')
-        from data.CinterForgeLifecycleBedrock import require_bedrock_eula, prepare_official_bedrock_archive
-        BUILDS.mkdir(parents=True, exist_ok=True)
-        system = native_target()
-        require_bedrock_eula(BUILDS, system, app='CinterForgeCraftMaster')
-        return prepare_official_bedrock_archive(BUILDS, 'win' if system == 'win' else 'linux',
-                                                system=system, app='CinterForgeCraftMaster')
     if args == ['setup', 'data']:
         return setup_minecraft_data(native_target(), offline=os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1')
     if args[:2] == ['setup', 'status']:
@@ -1888,6 +2528,14 @@ def dispatch(args: list[str]) -> None:
 def main(argv: list[str]) -> int:
     started = time.monotonic()
     LOGS.mkdir(parents=True, exist_ok=True)
+    temporary = ROOT / 'Intermediates/Temp'
+    cache = ROOT / 'Intermediates/Cache'
+    for directory in (temporary, cache):
+        directory.mkdir(parents=True, exist_ok=True)
+    os.environ.update(TMPDIR=str(temporary), TMP=str(temporary), TEMP=str(temporary),
+                      XDG_CACHE_HOME=str(cache), PIP_CACHE_DIR=str(cache / 'pip'),
+                      PYTHONDONTWRITEBYTECODE='1')
+    tempfile.tempdir = str(temporary)
     stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S-%f')
     label = re.sub(r'[^A-Za-z0-9_.-]+', '_', '-'.join(argv or ['help']))[:100].strip('.') or 'command'
     basename = f'{stamp}-{os.getpid()}-' + label

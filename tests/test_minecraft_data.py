@@ -532,3 +532,242 @@ class BedrockOwnershipTest(unittest.TestCase):
         packet = b'\x1c' + bytes(16) + a._RAKNET_MAGIC + len(motd).to_bytes(2, 'big') + motd
         self.assertEqual(a._parse_raknet_pong(packet, '127.0.0.1', 19132)['name'], 'CraftMaster')
         self.assertIsNone(a._parse_raknet_pong(packet[:-1], '127.0.0.1', 19132))
+
+    def test_shared_mac_launch_uses_property_aware_relay(self):
+        from data import CinterForgeBedrockAccess as a
+        with tempfile.TemporaryDirectory() as temp:
+            builds = Path(temp)
+            guest = builds / 'CinterForgeTerminal/Dependencies/LinuxKit/mac/arm64'
+            run = builds / 'Run/Bedrock/CinterForgeCraftMaster'
+            run.mkdir(parents=True)
+            for name in ('CinterBDSVM', 'cinter-bds-kernel', 'cinter-bds-initrd.img',
+                         'cinter-bds-cmdline', 'GuestRuntime/glibc-x86_64/ld-linux-x86-64.so.2',
+                         'GuestRuntime/cinter-nethernet-probe', 'CinterBDSNetRelay'):
+                path = guest / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'fixture')
+            launcher = guest / 'run-mac-bds.sh'
+            launcher.write_text('CinterBDSNetRelay CINTER_BDS_NETWORK host-relay')
+            with self.assertRaisesRegex(RuntimeError, 'stale'):
+                a.mac_bedrock_run_command(builds, run)
+            launcher.write_text('CinterBDSNetRelay CINTER_BDS_PROPERTY_PORTS_V1')
+            with self.assertRaisesRegex(RuntimeError, 'runtime incomplete'):
+                a.mac_bedrock_run_command(builds, run)
+            for name in ('bedrock_server', 'server.properties'):
+                (run / name).write_bytes(b'fixture')
+            self.assertEqual(a.mac_bedrock_run_command(builds, run),
+                             (['/bin/sh', str(launcher), str(run)], {}))
+            (guest / 'CinterBDSNetRelay').unlink()
+            with self.assertRaisesRegex(RuntimeError, 'networking dependency missing'):
+                a.mac_bedrock_run_command(builds, run)
+
+    def test_provider_install_preserves_world_and_repairs_corruption(self):
+        from data import CinterForgeBedrockAccess as a
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            for target, python, plugin in (
+                    ('linux', 'python/bin/python3', 'endstone_mediaplayer.so'),
+                    ('win', 'python/python.exe', 'endstone_mediaplayer.dll')):
+                with self.subTest(target=target):
+                    source = base / target / 'source'
+                    run = base / target / 'Run'
+                    files = {python: b'python fixture', plugin: b'plugin fixture',
+                             'site/endstone/__init__.py': b'package fixture'}
+                    for name, data in files.items():
+                        path = source / name
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(data)
+                    meta = {'schema': 'cinterforge.terminal.bedrock-display.v1', 'target': target,
+                            'files': {name: a._pack_sha256(source / name) for name in files}}
+                    (source / 'receipt.json').write_text(json.dumps(meta))
+                    (source / 'unreceipted').write_text('not part of the provider')
+                    world = run / 'worlds/play/level.dat'
+                    world.parent.mkdir(parents=True)
+                    world.write_bytes(b'played world')
+                    plugins = run / 'plugins'
+                    plugins.mkdir()
+                    (plugins / 'other.plugin').write_bytes(b'other plugin')
+                    root = a.prepare_display_provider(source, run, target)
+                    self.assertFalse((root / 'enabled').exists())
+                    self.assertFalse((root / 'unreceipted').exists())
+                    self.assertEqual((root / python).read_bytes(), files[python])
+                    (root / 'launch.py').write_text('application adapter')
+                    (root / 'enabled').touch()
+                    self.assertEqual(a.prepare_display_provider(source, run, target), root)
+                    self.assertTrue((root / 'launch.py').is_file())
+                    self.assertFalse((root / 'enabled').exists())
+                    (root / plugin).write_bytes(b'corrupt')
+                    a.prepare_display_provider(source, run, target)
+                    a.install_display_native_plugin(root, run, target)
+                    self.assertEqual((plugins / plugin).read_bytes(), files[plugin])
+                    self.assertEqual((plugins / 'other.plugin').read_bytes(), b'other plugin')
+                    self.assertEqual(world.read_bytes(), b'played world')
+                    (root / 'enabled').touch()
+                    (source / plugin).write_bytes(b'bad new source')
+                    (root / plugin).write_bytes(b'bad cached copy')
+                    with self.assertRaisesRegex(RuntimeError, 'Corrupt Bedrock display dependency'):
+                        a.prepare_display_provider(source, run, target)
+                    self.assertFalse((root / 'enabled').exists())
+                    self.assertEqual(world.read_bytes(), b'played world')
+                    self.assertEqual((plugins / plugin).read_bytes(), files[plugin])
+                    meta['files']['../escape'] = '0' * 64
+                    (source / 'receipt.json').write_text(json.dumps(meta))
+                    (source / plugin).write_bytes(files[plugin])
+                    with self.assertRaisesRegex(RuntimeError, 'Invalid Bedrock display dependency member'):
+                        a.prepare_display_provider(source, run, target)
+                    self.assertFalse((base / target / 'escape').exists())
+
+    def test_managed_world_copy_preserves_source_and_existing_save(self):
+        from data import CinterForgeBedrockAccess as a
+        from data import CinterForgeLifecycleBedrock as b
+        self.assertIs(b.CinterForgeLifecycleBedrock._safe_world_copy, a.copy_managed_world)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source, target = root / 'source', root / 'server/worlds/save'
+            (source / 'db').mkdir(parents=True)
+            (source / 'level.dat').write_bytes(b'fixture-level')
+            (source / 'db/CURRENT').write_bytes(b'fixture-db')
+            a.copy_managed_world(source, target)
+            self.assertEqual((target / 'db/CURRENT').read_bytes(), b'fixture-db')
+            (target / 'level.dat').write_bytes(b'played')
+            with self.assertRaisesRegex(RuntimeError, 'already exists'):
+                a.copy_managed_world(source, target)
+            self.assertEqual((target / 'level.dat').read_bytes(), b'played')
+            self.assertEqual((source / 'level.dat').read_bytes(), b'fixture-level')
+            self.assertFalse(list(target.parent.glob('world-import-*')))
+            if os.name != 'nt':
+                (source / 'alias').symlink_to(source / 'level.dat')
+                with self.assertRaisesRegex(RuntimeError, 'symlink'):
+                    a.copy_managed_world(source, target.parent / 'another')
+                self.assertFalse((target.parent / 'another').exists())
+
+    def test_selected_addon_utility_uses_only_selected_items_and_preserves_registry(self):
+        from data import CinterForgeBedrockAccess as a
+        from zipfile import ZipFile
+        import hashlib
+        import uuid
+        with tempfile.TemporaryDirectory() as temp:
+            server = Path(temp)
+            world = server / 'worlds/save'
+            world.mkdir(parents=True)
+            registry = world / 'world_behavior_packs.json'
+            unrelated = {'pack_id': str(uuid.uuid4()), 'version': [1, 0, 0]}
+            registry.write_text(json.dumps([unrelated]))
+            other = server / 'behavior_packs/unrelated'
+            (other / 'items').mkdir(parents=True)
+            (other / 'manifest.json').write_text(json.dumps({'header': {'uuid': unrelated['pack_id']}}))
+            def item(identifier):
+                return json.dumps({'minecraft:item': {'description': {'identifier': identifier}}})
+            (other / 'items/no.json').write_text(item('cinter:unrelated'))
+            selected = str(uuid.uuid4())
+            inner = io.BytesIO()
+            with ZipFile(inner, 'w') as module:
+                module.writestr('manifest.json', json.dumps({'header': {'uuid': selected, 'version': [1, 0, 0]}, 'modules': [{'type': 'data'}]}))
+                for index in range(28):
+                    module.writestr(f'items/{index}.json', item(f'cinter:item{index:02}'))
+                module.writestr('items/vanilla.json', item('minecraft:ignored'))
+            addon = server / 'fixture.mcaddon'
+            with ZipFile(addon, 'w') as package:
+                package.writestr('behavior.mcpack', inner.getvalue())
+            record = {'name': 'fixture', 'sha256': hashlib.sha256(addon.read_bytes()).hexdigest(), 'bytes': addon.stat().st_size}
+            a.install_selected_world_pack(server, world, record, addon)
+            messages = []
+            result = a.install_cinter_utility_pack(server, world, report=messages.append)
+            self.assertEqual(result, {'items': 28, 'chests': 2, 'enabled': True, 'command': '/function cinter/makechests'})
+            pack = next((server / 'behavior_packs').glob('cinterforge_*'))
+            function = pack / 'functions/cinter/makechests.mcfunction'
+            original = function.read_bytes()
+            before = registry.read_bytes()
+            lines = original.decode().splitlines()
+            self.assertEqual(len(lines), 30)
+            self.assertIn('setblock ^2 ^ ^3 chest replace', lines)
+            self.assertNotIn('unrelated', original.decode())
+            self.assertNotIn('minecraft:', original.decode())
+            self.assertIn(unrelated, json.loads(before))
+            self.assertTrue(any('CINTER_UTILITY_READY items=28 chests=2' in x for x in messages))
+            a.install_cinter_utility_pack(server, world)
+            self.assertEqual(function.read_bytes(), original)
+            self.assertEqual(registry.read_bytes(), before)
+            real_replace = os.replace
+            def fail_registry(src, dst):
+                if dst == registry:
+                    raise OSError('fixture registry write failed')
+                return real_replace(src, dst)
+            with patch.object(a.os, 'replace', side_effect=fail_registry):
+                with self.assertRaisesRegex(OSError, 'fixture registry write failed'):
+                    a.install_cinter_utility_pack(server, world)
+            self.assertEqual(registry.read_bytes(), before)
+            self.assertEqual(function.read_bytes(), original)
+            a.install_selected_world_pack(server, world, None)
+            self.assertEqual(a.install_cinter_utility_pack(server, world), {'items': 0, 'chests': 0, 'enabled': False})
+            self.assertEqual(json.loads(registry.read_bytes()), [unrelated])
+            with self.assertRaisesRegex(RuntimeError, 'managed Bedrock world'):
+                a.install_cinter_utility_pack(server, server)
+
+    def test_package_refresh_keeps_played_world_and_settings(self):
+        from data import CinterForgeBedrockAccess as a
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            package, run = root / 'package', root / 'run'
+            package.mkdir()
+            (package / 'bedrock_server').write_bytes(b'old executable')
+            (package / 'bedrock_server').chmod(0o755)
+            (package / 'server.properties').write_text('level-name=default\n')
+            (package / 'receipt.json').write_text(json.dumps({'sha256': 'a'*64, 'version': 'old'}))
+            a.sync_package_run_tree(package, run, 'linux', live=lambda: False)
+            self.assertEqual((run / 'bedrock_server').read_bytes(), b'old executable')
+            (run / 'worlds/played/db').mkdir(parents=True)
+            (run / 'worlds/played/db/CURRENT').write_bytes(b'played world')
+            (run / 'server.properties').write_text('level-name=played\n')
+            marker = run / '.cinter/run-package.json'
+            old_receipt = marker.read_bytes()
+            (package / 'bedrock_server').write_bytes(b'new executable')
+            (package / 'receipt.json').write_text(json.dumps({'sha256': 'b'*64, 'version': 'new'}))
+            with self.assertRaisesRegex(RuntimeError, 'Stop Bedrock'):
+                a.sync_package_run_tree(package, run, 'linux', live=lambda: True)
+            self.assertEqual(marker.read_bytes(), old_receipt)
+            self.assertEqual((run / 'bedrock_server').read_bytes(), b'old executable')
+            messages = []
+            a.sync_package_run_tree(package, run, 'linux', live=lambda: False, report=messages.append)
+            self.assertEqual((run / 'bedrock_server').read_bytes(), b'new executable')
+            if os.name != 'nt':
+                self.assertTrue((run / 'bedrock_server').stat().st_mode & 0o111)
+            self.assertEqual((run / 'server.properties').read_text(), 'level-name=played\n')
+            self.assertEqual((run / 'worlds/played/db/CURRENT').read_bytes(), b'played world')
+            self.assertEqual(json.loads(marker.read_bytes())['sha256'], 'b'*64)
+            self.assertTrue(messages)
+            self.assertFalse(list(run.glob('bedrock-runtime-*')))
+            if os.name != 'nt':
+                (package / 'linked').symlink_to(package / 'bedrock_server')
+                with self.assertRaisesRegex(RuntimeError, 'Linked Bedrock package'):
+                    a.sync_package_run_tree(package, run, 'linux', live=lambda: False)
+
+    def test_standalone_offline_install_uses_verified_setup_archive(self):
+        from data import CinterForgeLifecycleBedrock as b, CinterForgeBedrockAccess as a
+        from zipfile import ZipFile
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / 'Builds'; root.mkdir()
+            manager = b.CinterForgeLifecycleBedrock(root, 'linux', app='CinterForgeCraftMaster')
+            with self.assertRaises(PermissionError):
+                manager.install_from_setup()
+            manager.accept(True)
+            archive = b.bedrock_archive_path(root, 'linux'); archive.parent.mkdir(parents=True)
+            with ZipFile(archive, 'w') as package:
+                package.writestr('bedrock_server', b'fixture executable, never launched')
+                package.writestr('server.properties', b'level-name=fixture\n')
+            pin = dict(b.compatible_bds_entry('linux'), sha256=b._sha256(archive))
+            with (patch.object(b, 'compatible_bds_entry', return_value=pin),
+                  patch.object(a, 'compatible_bds_entry', return_value=pin),
+                  patch.object(b, 'download_official_bedrock') as download,
+                  patch.object(manager, '_manifest') as registry):
+                manager.install_from_setup()
+                self.assertEqual((manager.package/'bedrock_server').read_bytes(), b'fixture executable, never launched')
+                with patch.object(manager, '_install_archive_payload', wraps=manager._install_archive_payload) as install:
+                    manager.install_from_setup(); install.assert_not_called()
+                    (manager.package/'bedrock_server').write_bytes(b'corrupt')
+                    manager.install_from_setup(); install.assert_called_once()
+                self.assertEqual((manager.package/'bedrock_server').read_bytes(), b'fixture executable, never launched')
+                archive.write_bytes(b'corrupt setup archive')
+                with self.assertRaisesRegex(RuntimeError, 'Missing or incompatible Setup Bedrock archive'):
+                    manager.install_from_setup()
+                download.assert_not_called(); registry.assert_not_called()
