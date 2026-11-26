@@ -117,10 +117,15 @@ class Console:
                                      text=True, encoding='utf-8', errors='replace', bufsize=1)
         self.lines = queue.Queue()
         def read():
-            for line in self.proc.stdout:
-                print(line, end='', flush=True)
-                self.lines.put(line.rstrip())
-            self.lines.put(None)
+            try:
+                for line in self.proc.stdout:
+                    print(line, end='', flush=True)
+                    self.lines.put(line.rstrip())
+            except Exception as error:
+                # Report a failed reader to the waiting caller immediately.
+                self.lines.put(error)
+            finally:
+                self.lines.put(None)
         self.reader = threading.Thread(target=read, daemon=True)
         self.reader.start()
 
@@ -142,6 +147,8 @@ class Console:
                     log('Waiting for server response...')
                     heartbeat = time.monotonic() + 15
                 continue
+            if isinstance(line, Exception):
+                raise RuntimeError(f'Java server output reader failed: {line}') from line
             if line is None:
                 raise RuntimeError('Java server exited before completing the requested operation')
             result.append(line)
@@ -397,6 +404,12 @@ def generate(args):
 
 
 def main(argv=None):
+    # The host reads redirected server output as UTF-8. Windows Python pipes
+    # otherwise default to the ANSI code page (e.g. CP1252), which can kill
+    # the console reader on ordinary Unicode Minecraft log messages.
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8' if not sys.stdout.isatty() else None,
+                               errors='backslashreplace')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('generate','serve'))
     parser.add_argument('--world', required=True, type=Path)
