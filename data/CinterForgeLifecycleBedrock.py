@@ -1228,17 +1228,18 @@ def prepare_official_bedrock_archive(builds: Path, target: str, *, system: str,
         print(f'[BEDROCK SETUP] Verified {target} official archive {entry["version"]}', flush=True)
         return archive
     # The final cache is never promoted before the official pin and ZIP pass.
-    with tempfile.TemporaryDirectory(prefix='bedrock-download-', dir=archive.parent) as temp:
-        pending = Path(temp) / archive.name
-        print(f'[BEDROCK SETUP] Acquiring {target} official BDS {entry["version"]}', flush=True)
-        download_official_bedrock(entry['url'], pending)
-        if _sha256(pending) != entry['sha256']:
-            raise RuntimeError(f'Official {target} Bedrock archive SHA-256 mismatch')
-        executable = 'bedrock_server.exe' if target == 'win' else 'bedrock_server'
-        with zipfile.ZipFile(pending) as package:
-            if package.testzip() is not None or executable not in package.namelist():
-                raise RuntimeError(f'Official {target} Bedrock archive is missing its server executable')
-        os.replace(pending, archive)
+    # Retain failed transfers and curl diagnostics under Builds. Only the
+    # final verified ZIP is promoted; no automatic removal of failed scratch.
+    pending = Path(tempfile.mkdtemp(prefix='bedrock-download-', dir=archive.parent)) / archive.name
+    print(f'[BEDROCK SETUP] Acquiring {target} official BDS {entry["version"]} from {entry["url"]}', flush=True)
+    download_official_bedrock(entry['url'], pending)
+    if _sha256(pending) != entry['sha256']:
+        raise RuntimeError(f'Official {target} Bedrock archive SHA-256 mismatch; retained {pending}')
+    executable = 'bedrock_server.exe' if target == 'win' else 'bedrock_server'
+    with zipfile.ZipFile(pending) as package:
+        if package.testzip() is not None or executable not in package.namelist():
+            raise RuntimeError(f'Official {target} Bedrock archive is missing its server executable; retained {pending}')
+    os.replace(pending, archive)
     return archive
 
 

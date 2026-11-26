@@ -486,6 +486,45 @@ if __name__ == '__main__':
 
 
 class BedrockOwnershipTest(unittest.TestCase):
+    def test_official_setup_download_403_uses_existing_curl_and_checks_pin(self):
+        from data import CinterForgeBedrockAccess as a, CinterForgeLifecycleBedrock as b
+        from urllib.error import HTTPError
+        from zipfile import ZipFile
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / 'Builds'; root.mkdir()
+            manager = b.CinterForgeLifecycleBedrock(root, 'mac', app='CinterForgeCraftMaster')
+            manager.accept(True)
+            fixture = root / 'fixture.zip'
+            with ZipFile(fixture, 'w') as package:
+                package.writestr('bedrock_server', b'fixture; not an executable')
+            entry = dict(b.compatible_bds_entry('linux'), sha256=b._sha256(fixture))
+            error = HTTPError(entry['url'], 403, 'Forbidden', {}, None)
+            def curl(url, partial, report):
+                self.assertEqual(url, entry['url'])
+                self.assertTrue(partial.is_relative_to(root))
+                partial.write_bytes(fixture.read_bytes())
+            with (patch.object(b, 'compatible_bds_entry', return_value=entry),
+                  patch.object(a.urllib.request, 'build_opener') as opener,
+                  patch.object(a.shutil, 'which', return_value='/usr/bin/curl'),
+                  patch.object(a, '_curl_download', side_effect=curl) as fallback):
+                opener.return_value.open.side_effect = error
+                archive = b.prepare_official_bedrock_archive(root, 'linux', system='mac', app=manager.app)
+                self.assertEqual(archive.read_bytes(), fixture.read_bytes())
+                fallback.assert_called_once()
+                opener.return_value.open.assert_called_once()
+                b.prepare_official_bedrock_archive(root, 'linux', system='mac', app=manager.app)
+                fallback.assert_called_once()
+                archive.unlink()
+                def denied(url, partial, report):
+                    partial.write_bytes(b'partial diagnostic bytes')
+                    raise RuntimeError('HTTP 403')
+                fallback.side_effect = denied
+                with self.assertRaisesRegex(RuntimeError, 'retained acquisition folder'):
+                    b.prepare_official_bedrock_archive(root, 'linux', system='mac', app=manager.app)
+                self.assertFalse(archive.exists())
+                self.assertTrue(any(path.read_bytes() == b'partial diagnostic bytes'
+                                    for path in archive.parent.glob('bedrock-download-*/*.part')))
+
     def test_pinned_archive_requires_consent_and_reuses_verified_cache(self):
         from data import CinterForgeLifecycleBedrock as b
         from zipfile import ZipFile
@@ -741,6 +780,55 @@ class BedrockOwnershipTest(unittest.TestCase):
                 (package / 'linked').symlink_to(package / 'bedrock_server')
                 with self.assertRaisesRegex(RuntimeError, 'Linked Bedrock package'):
                     a.sync_package_run_tree(package, run, 'linux', live=lambda: False)
+
+    @unittest.skipIf(os.name == 'nt', 'LinuxKit library aliases are a Mac/Linux fixture')
+    def test_package_refresh_repairs_linuxkit_leaf_aliases_only(self):
+        from data import CinterForgeBedrockAccess as a
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            package, run = root / 'package', root / 'run'
+            lib = Path('.cinter/glibc-x86_64')
+            (package / lib).mkdir(parents=True)
+            (package / 'bedrock_server').write_bytes(b'official executable')
+            (package / 'receipt.json').write_text(json.dumps({'sha256': 'a'*64, 'version': 'pinned'}))
+            (package / lib / 'libseccomp.so.2').write_bytes(b'verified library')
+            (package / lib / 'libseccomp.so.2.5.4').write_bytes(b'verified library')
+            a.sync_package_run_tree(package, run, 'linux', live=lambda: False)
+            alias = run / lib / 'libseccomp.so.2'
+            marker = run / '.cinter/run-package.json'
+            original_receipt = marker.read_bytes()
+            (run / 'worlds/played/db').mkdir(parents=True)
+            world = run / 'worlds/played/db/CURRENT'
+            world.write_bytes(b'played world')
+            outside = root / 'outside'
+            outside.write_bytes(b'never change this')
+            # The launcher can reintroduce a relative alias after every launch.
+            # Absolute and dangling leaf links are replaced without opening
+            # their targets, even when the package receipt is unchanged.
+            for target in ('libseccomp.so.2.5.4', str(outside), 'missing'):
+                alias.unlink()
+                alias.symlink_to(target)
+                with self.assertRaisesRegex(RuntimeError, 'Stop Bedrock'):
+                    a.sync_package_run_tree(package, run, 'linux', live=lambda: True)
+                self.assertTrue(alias.is_symlink())
+                a.sync_package_run_tree(package, run, 'linux', live=lambda: False)
+                self.assertFalse(alias.is_symlink())
+                self.assertEqual(alias.read_bytes(), b'verified library')
+                self.assertEqual(outside.read_bytes(), b'never change this')
+                self.assertEqual(world.read_bytes(), b'played world')
+                self.assertEqual(marker.read_bytes(), original_receipt)
+            # Other runtime leaf links and linked directories are never allowed.
+            (package / 'server.properties').write_text('level-name=default')
+            (run / 'server.properties').symlink_to(outside)
+            with self.assertRaisesRegex(RuntimeError, 'Linked Bedrock runtime destination'):
+                a.sync_package_run_tree(package, run, 'linux', live=lambda: False)
+            (run / 'server.properties').unlink()
+            (run / lib).rename(run / '.cinter/old-libs')
+            (run / lib).symlink_to('old-libs', target_is_directory=True)
+            with self.assertRaisesRegex(RuntimeError, 'Linked Bedrock runtime destination'):
+                a.sync_package_run_tree(package, run, 'linux', live=lambda: False)
+            self.assertEqual(outside.read_bytes(), b'never change this')
+            self.assertEqual(world.read_bytes(), b'played world')
 
     def test_standalone_offline_install_uses_verified_setup_archive(self):
         from data import CinterForgeLifecycleBedrock as b, CinterForgeBedrockAccess as a

@@ -635,12 +635,31 @@ def sync_package_run_tree(package: Path, run_root: Path, target: str, *,
         if relative == Path('receipt.json'):
             continue
         destination = run_root / relative
-        if destination.is_symlink() or not destination.resolve().is_relative_to(run_root.resolve()):
+        # LinuxKit's existing Mac launcher refreshes its glibc tree with
+        # cp -R, which can recreate the producer's shared-library aliases.
+        # Our installed package has regular copies of those same members.
+        # Reconcile only a package-owned leaf alias in that guest tree;
+        # never dereference its target (even if dangling or absolute).
+        # Parent links, source links and all other destination links remain
+        # forbidden. Atomic replacement below replaces the directory entry,
+        # not the object to which it points.
+        if (any(parent.is_symlink() for parent in destination.parents
+                if parent.is_relative_to(run_root)) or
+                not destination.parent.resolve().is_relative_to(run_root.resolve())):
+            raise RuntimeError('Linked Bedrock runtime destination: ' + str(destination))
+        repair_alias = destination.is_symlink()
+        if repair_alias:
+            if not (target == 'linux' and len(relative.parts) > 2 and
+                    relative.parts[:2] == ('.cinter', 'glibc-x86_64') and source.is_file()):
+                raise RuntimeError('Linked Bedrock runtime destination: ' + str(destination))
+            if live():
+                raise RuntimeError('Stop Bedrock before refreshing its runtime files')
+        elif not destination.resolve().is_relative_to(run_root.resolve()):
             raise RuntimeError('Linked Bedrock runtime destination: ' + str(destination))
         if source.is_dir():
             destination.mkdir(parents=True, exist_ok=True)
         elif source.is_file():
-            if destination.exists() and (not refresh or relative.parts[0] in mutable_roots):
+            if not repair_alias and destination.exists() and (not refresh or relative.parts[0] in mutable_roots):
                 continue
             destination.parent.mkdir(parents=True, exist_ok=True)
             # Atomic per-file promotion preserves executable mode and makes
@@ -1102,6 +1121,10 @@ def _curl_download(url: str, archive: Path, report: Callable[[str], None]) -> No
         raise RuntimeError(f'curl failed with exit {result}: {tail or "no HTTP response"}')
     if not archive.is_file() or archive.stat().st_size == 0:
         raise RuntimeError(f'curl returned no archive bytes: {tail}')
+    final = re.search(r'HTTP \d+ final=(\S+) bytes=', tail)
+    if not final:
+        raise RuntimeError('curl did not report its final official URL')
+    _checked_url(final.group(1))
     report(f'curl completed ({archive.stat().st_size / 1048576:.2f} MiB): {tail}')
 
 
@@ -1194,34 +1217,82 @@ def _zip_header(path: Path) -> bytes:
 
 
 def download_official_bedrock(url: str, archive: Path, attempts: int = 3):
- _checked_url(url)
- headers={'User-Agent':'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/140 Safari/537.36','Accept':'application/zip,application/octet-stream;q=0.9,*/*;q=0.8','Accept-Encoding':'identity','Referer':DOWNLOAD_URL,'Connection':'close'}
- part=archive.with_suffix(archive.suffix+'.part')
- last=None
- for attempt in range(1,attempts+1):
-  part.unlink(missing_ok=True)
-  try:
-   req=urllib.request.Request(url,headers=headers)
-   with urllib.request.urlopen(req,timeout=90) as r, part.open('wb') as out:
-    _checked_url(r.geturl())
-    status=getattr(r,'status',200); ctype=(r.headers.get('Content-Type') or '').lower(); expected=r.headers.get('Content-Length')
-    if status!=200: raise RuntimeError(f'HTTP {status}')
-    total=0
-    while True:
-     chunk=r.read(1024*1024)
-     if not chunk: break
-     total+=len(chunk)
-     if total>MAX_DOWNLOAD_BYTES: raise RuntimeError('BDS download exceeds size limit')
-     out.write(chunk)
-    out.flush(); os.fsync(out.fileno())
-   if expected is not None and total!=int(expected): raise RuntimeError(f'truncated response bytes={total} expected={expected}')
-   if total<4 or _zip_header(part)!=b'PK\x03\x04': raise RuntimeError(f'response is not a ZIP bytes={total} content-type={ctype or "unknown"}')
-   with zipfile.ZipFile(part) as z:
-    bad=z.testzip()
-    if bad is not None: raise RuntimeError(f'BDS ZIP CRC failure at {bad}')
-   os.replace(part,archive); return
-  except Exception as exc:
-   last=exc; part.unlink(missing_ok=True)
-   if attempt<attempts:
-    print(f'[craftmaster-server] download attempt {attempt}/{attempts} failed: {exc}; retrying...',flush=True); time.sleep(attempt*2)
- raise RuntimeError(f'official BDS download failed after {attempts} attempts: {url}: {last}') from last
+    """Acquire official bytes using the existing HTTP/curl transports.
+
+    The caller owns the pinned SHA-256 and platform executable checks. Keep
+    failed partials and diagnostics in the caller's Builds acquisition folder.
+    """
+    _checked_url(url)
+    headers = {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/140 Safari/537.36',
+               'Accept': 'application/zip,application/octet-stream;q=0.9,*/*;q=0.8',
+               'Accept-Encoding': 'identity', 'Referer': DOWNLOAD_URL,
+               'Accept-Language': 'en-US,en;q=0.9', 'Connection': 'close'}
+    part = archive.with_suffix(archive.suffix + '.part')
+
+    class OfficialRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, request, fp, code, msg, headers, newurl):
+            _checked_url(newurl)
+            return super().redirect_request(request, fp, code, msg, headers, newurl)
+
+    def report(message):
+        print('[BEDROCK SETUP] ' + message, flush=True)
+
+    def validate():
+        if not part.is_file() or not 4 <= part.stat().st_size <= MAX_DOWNLOAD_BYTES or _zip_header(part) != b'PK\x03\x04':
+            raise RuntimeError('Official response is not a bounded ZIP archive')
+        with zipfile.ZipFile(part) as package:
+            bad = package.testzip()
+            if bad is not None:
+                raise RuntimeError(f'BDS ZIP CRC failure at {bad}')
+        os.replace(part, archive)
+
+    errors = []
+    opener = urllib.request.build_opener(OfficialRedirect())
+    for attempt in range(1, attempts + 1):
+        try:
+            if part.exists():
+                # Preserve an earlier attempt rather than overwrite its bytes.
+                part.rename(part.with_name(part.name + '.' + uuid.uuid4().hex))
+            req = urllib.request.Request(url, headers=headers)
+            with opener.open(req, timeout=90) as response, part.open('wb') as out:
+                _checked_url(response.geturl())
+                if getattr(response, 'status', 200) != 200:
+                    raise RuntimeError(f'HTTP {response.status}')
+                expected = response.headers.get('Content-Length')
+                total = 0
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_DOWNLOAD_BYTES:
+                        raise RuntimeError('BDS download exceeds size limit')
+                    out.write(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+            if expected is not None and total != int(expected):
+                raise RuntimeError(f'truncated response bytes={total} expected={expected}')
+            validate()
+            return
+        except Exception as exc:
+            errors.append(f'Python attempt {attempt}: {exc}')
+            report(f'{errors[-1]} ({url})')
+            if shutil.which('curl'):
+                # Resume only a plausible ZIP prefix; keep invalid responses
+                # for diagnosis rather than appending to an HTML error page.
+                if part.exists() and _zip_header(part) != b'PK\x03\x04':
+                    part.rename(part.with_name(part.name + '.' + uuid.uuid4().hex))
+                try:
+                    _curl_download(url, part, report)
+                    validate()
+                    return
+                except Exception as fallback:
+                    errors.append(f'curl: {fallback}')
+                    report(errors[-1])
+                # curl already performs bounded retries. Do not repeat a
+                # blocked request several more times with the same settings.
+                break
+            if attempt < attempts:
+                time.sleep(attempt * 2)
+    raise RuntimeError(f'Official BDS download failed: {url}; ' + '; '.join(errors)
+                       + f'; retained acquisition folder: {archive.parent}')
