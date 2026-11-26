@@ -6,7 +6,7 @@ Standalone native C++ command-line Minecraft world scanner, terrain mapper, and 
 
 ## Source dependencies
 
-This repository keeps LevelDB in its independently maintained sibling repository, `cinterforge-leveldb`. Place both checkouts under the same parent directory:
+LevelDB is a native source-library dependency of CraftMaster, not a separately deployed product. Online CraftMaster Setup clones the maintained `CinterForge/cinterforge-leveldb` fork when the sibling checkout is absent. Existing checkouts are used unchanged (no pull, reset or branch switch):
 
 ```
 Source/
@@ -15,7 +15,7 @@ Source/
   Builds/                     # generated next to the source checkouts
 ```
 
-CraftMaster Setup checks for the actual LevelDB fork's CMake project and headers. Set `CINTER_LEVELDB_SOURCE=/path/to/cinterforge-leveldb` if the fork is not alongside this repository. The native compiler environment also needs CMake, C/C++17 toolchains, zlib and libarchive development libraries. CMake compiles CraftMaster's **bundled libpng 1.0** because its ABI is incompatible with system libpng 1.6. The native CLI statically links the original renderer/exporter, the LevelDB fork and the older PNG sources; it never silently substitutes a fake database writer.
+CraftMaster Setup checks for the actual LevelDB fork's CMake project and headers. A failed clone leaves no partial checkout. Build and offline guest Setup never clone; Terminal delegates acquisition to CraftMaster only when building local CraftMaster source. Consumers of a published CraftMaster build need no LevelDB checkout. Set `CINTER_LEVELDB_SOURCE=/path/to/cinterforge-leveldb` if the fork is not alongside this repository. The native compiler environment also needs CMake, C/C++17 toolchains, zlib and libarchive development libraries. CMake compiles CraftMaster's **bundled libpng 1.0** because its ABI is incompatible with system libpng 1.6. The native CLI statically links the original renderer/exporter, the LevelDB fork and the older PNG sources; it never silently substitutes a fake database writer.
 
 The source and dependency were compiled and tested here on **Linux x86-64**. No claim is made that macOS or Windows builds have been executed in this environment; the platform lifecycle remains in place for Terminal to orchestrate with its existing native/guest toolchains.
 
@@ -255,3 +255,8 @@ CraftMaster now authors the CinterForge Essentials behavior/resource pair and th
 ### Native Java runtime ownership
 
 `./Cinter setup data` (or native platform Setup) now provisions the existing pinned Temurin JDK and verifies/acquires the official Java server JAR using CraftMaster's owner code. macOS retains the previously established shared Mac JDK; Windows and Linux use the existing installation-scoped verified JDK layout under `Builds/CinterForgeCraftMaster/Server/Java/JDK/`. Setup reuses the verified Java reference JAR where present. Offline compiler guests still use the existing verified reference-data mount and do not install a hosting runtime. `./Cinter start java "Candlewood"` requires consent and the prepared pinned JDK/JAR; it never downloads or silently substitutes a PATH Java executable. The exact owner module `data/CinterForgeJava.py` is included in the existing Stage inventory and verified by Terminal before it loads or invokes the module. Terminal retains only its authorized HTTP/PTY session adapter. The native distributions and actual Java launch on each platform remain to be verified.
+
+
+### Owner distribution (Drop 16)
+
+The software publisher selects Mac, Linux and Windows native artifacts by default and requires matching real native and incremental acceptance receipts before upload. A foreign-target Stage integrity check is not native acceptance. `./Cinter publish beta` packages already accepted targets; `./Cinter all all publish beta` invokes the normal lifecycle first and cannot publish without acceptance for all targets. No world republish is necessary for software-only changes. Terminal restores the owner ZIP into the existing shared Stage location when no local CraftMaster checkout exists. Actual cross-target acceptance is still outstanding; no release gates were bypassed.

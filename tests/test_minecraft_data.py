@@ -222,6 +222,39 @@ class ReferenceDataTest(unittest.TestCase):
                 data.assert_not_called()
                 self.assertFalse((root / 'Server/Java/eula-acceptance.json').exists())
 
+    def test_leveldb_setup_clones_once_and_preserves_existing_checkout(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            repo = root / 'craftmaster'
+            repo.mkdir()
+            upstream = root / 'upstream'
+            upstream.mkdir()
+            (upstream / 'include/leveldb').mkdir(parents=True)
+            (upstream / 'CMakeLists.txt').write_text('# test fixture only')
+            (upstream / 'include/leveldb/db.h').write_text('// test fixture only')
+            subprocess.run(['git', 'init', '-q', str(upstream)], check=True)
+            subprocess.run(['git', '-C', str(upstream), 'add', '.'], check=True)
+            subprocess.run(['git', '-C', str(upstream), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture'], check=True)
+            with patch.object(driver, 'REPO', repo), patch.object(driver, 'LEVELDB_REMOTE', str(upstream)), \
+                    patch.dict(driver.os.environ, {'CINTER_LEVELDB_SOURCE': '', 'CINTER_CRAFTMASTER_DATA_OFFLINE': '0'}):
+                with self.assertRaisesRegex(RuntimeError, 'Run online CraftMaster Setup'):
+                    driver.leveldb_source()
+                with patch.dict(driver.os.environ, {'CINTER_CRAFTMASTER_DATA_OFFLINE': '1'}):
+                    with self.assertRaisesRegex(RuntimeError, 'Run online CraftMaster Setup'):
+                        driver.leveldb_source(acquire=True)
+                target = driver.leveldb_source(acquire=True)
+                self.assertEqual(target, root / 'cinterforge-leveldb')
+                header = target / 'include/leveldb/db.h'
+                header.write_text('// local edit')
+                with patch.object(driver, 'run_command', side_effect=AssertionError('must not clone or pull')):
+                    self.assertEqual(driver.leveldb_source(acquire=True), target)
+                    self.assertEqual(header.read_text(), '// local edit')
+                    header.unlink()
+                    with self.assertRaisesRegex(RuntimeError, 'Incomplete LevelDB'):
+                        driver.leveldb_source(acquire=True)
+                self.assertFalse(list(root.glob('CraftMaster-LevelDB-*')))
+
     def test_mac_jdk_pin_and_platform_boundary(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

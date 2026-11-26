@@ -455,6 +455,59 @@ def fetch_public_catalog(channel: str) -> dict:
     return catalog_entries(json.loads(raw))
 
 
+def install_public_worlds(saves: Path, channel: str, *, name: str | None = None,
+                          expected_sha256: str | None = None, list_only: bool = False,
+                          optional: bool = False, report=print) -> None:
+    """Owner public catalog selection shared by source and published consumers."""
+    from urllib.error import HTTPError
+    if expected_sha256 is not None and (name is None or not re.fullmatch(r'[0-9a-f]{64}', expected_sha256)):
+        raise ValueError('A pinned world requires an exact name and lowercase SHA-256')
+    if name is not None:
+        optional = False
+    try:
+        entries = fetch_public_catalog(channel)
+    except HTTPError as error:
+        if optional and error.code in (403, 404):
+            report(f'Published Java world catalog unavailable (HTTP {error.code}) in {channel}; use explicit setup worlds to retry')
+            return
+        raise
+    return install_catalog_selection(saves, entries, channel, name=name, expected_sha256=expected_sha256,
+                                     list_only=list_only, optional=optional, report=report)
+
+
+def install_catalog_selection(saves: Path, entries: dict, channel: str, *, name: str | None = None,
+                              expected_sha256: str | None = None, list_only: bool = False,
+                              optional: bool = False, report=print, download=None) -> None:
+    """Shared owner selection/preservation rules for public and private catalogs."""
+    if expected_sha256 is not None and (name is None or not re.fullmatch(r'[0-9a-f]{64}', expected_sha256)):
+        raise ValueError('A pinned world requires an exact name and lowercase SHA-256')
+    if name is not None:
+        optional = False
+        if name not in entries:
+            raise RuntimeError('World not in ' + channel + ' catalog: ' + name)
+        entry = entries[name]
+        if expected_sha256 is not None and entry['sha256'] != expected_sha256:
+            raise RuntimeError('Published world revision differs from requested SHA-256: ' + name)
+        entries = {name: entry}
+    conflicts = []
+    for world_name, entry in sorted(entries.items()):
+        report(f'{channel}: {world_name} — {entry["folder"]} ({entry["bytes"]:,} bytes)')
+        if list_only:
+            continue
+        def fetch(archive):
+            download(world_name, entry, archive)
+        try:
+            install_catalog_world(saves, world_name, entry, channel, report=report,
+                                  download=fetch if download is not None else None)
+        except RuntimeError as error:
+            if name is not None or not str(error).startswith('Preserving '):
+                raise
+            report(str(error))
+            conflicts.append(world_name)
+    if conflicts and not optional:
+        raise RuntimeError('Local saves preserved; not updated: ' + ', '.join(conflicts))
+
+
 def download_public_package(channel: str, name: str, entry: dict, archive: Path, report) -> None:
     catalog_entries({'schema':'cinterforge.craftmaster.java-catalog.v1', 'worlds':{name:entry}})
     key = public_world_prefix(channel) + '/' + name + '/' + entry['archive']

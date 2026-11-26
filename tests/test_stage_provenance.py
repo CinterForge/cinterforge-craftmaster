@@ -30,6 +30,19 @@ class StageProvenanceTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_invalid_explicit_leveldb_checkout_invalidates_setup_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt = root / 'Setup/mac.json'
+            driver.write_json(receipt, {'schema': 'cinterforge.craftmaster.setup.v1'})
+            with (patch.object(driver, 'ROOT', root),
+                  patch.dict(os.environ, {'CINTER_LEVELDB_SOURCE': str(root / 'missing')}),
+                  patch.object(driver, 'setup_minecraft_data', return_value=(None, {})) as java_setup):
+                with self.assertRaisesRegex(RuntimeError, 'Incomplete LevelDB source checkout'):
+                    driver.setup('mac')
+                java_setup.assert_called_once()
+                self.assertFalse(receipt.exists())
+
     def test_failed_build_invalidates_previous_success_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -132,6 +145,56 @@ class StageProvenanceTest(unittest.TestCase):
                 (output / 'receipt.json').unlink()
                 with self.assertRaisesRegex(RuntimeError, 'No successful current Build'):
                     driver.validate_staged('linux')
+
+    def test_package_requires_native_and_incremental_acceptance_and_exact_stage(self):
+        from zipfile import ZipFile
+        import stat
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage = root / 'Stage/linux'
+            binary = stage / 'bin/CinterForgeCraftMaster'
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b'\x7fELF' + b'fixture' * 300)
+            binary.chmod(0o755)
+            data = stage / 'data'
+            data.mkdir()
+            (data / 'fixture.json').write_text('{}')
+            files = {p.relative_to(stage).as_posix(): driver.sha(p) for p in stage.rglob('*') if p.is_file()}
+            driver.write_json(stage / 'manifest.json', {'schema': 'cinterforge.craftmaster.stage.v1',
+                'platform': 'linux', 'version': driver.VERSION, 'files': files})
+            with patch.object(driver, 'ROOT', root), patch.object(driver, 'validate_staged', return_value=(binary, data)):
+                receipt = driver.acceptance_root('linux') / 'acceptance.json'
+                with self.assertRaisesRegex(RuntimeError, 'acceptance has not passed'):
+                    driver.package('linux')
+                accepted = {'schema': 'cinterforge.craftmaster.acceptance.v1', 'target': 'linux',
+                            'version': driver.VERSION, 'binary_sha256': driver.sha(binary),
+                            'resources': {'fixture.json': files['data/fixture.json']},
+                            'result': {'status': 'PASS'}}
+                driver.write_json(receipt, accepted)
+                with self.assertRaisesRegex(RuntimeError, 'acceptance is stale'):
+                    driver.package('linux')
+                accepted['result']['incremental'] = {'status': 'PASS'}
+                driver.write_json(receipt, accepted)
+                (stage / 'unlisted').write_text('not part of Stage')
+                with self.assertRaisesRegex(RuntimeError, 'inventory differs'):
+                    driver.package('linux')
+                (stage / 'unlisted').unlink()
+                result = driver.package('linux')
+                archive = root / 'Distribution' / result['filename']
+                self.assertEqual(driver.sha(archive), result['sha256'])
+                with ZipFile(archive) as package:
+                    self.assertEqual(set(package.namelist()), {'CinterForgeCraftMaster/' + name for name in files} | {'CinterForgeCraftMaster/manifest.json'})
+                    mode = package.getinfo('CinterForgeCraftMaster/bin/CinterForgeCraftMaster').external_attr >> 16
+                    self.assertTrue(mode & stat.S_IXUSR)
+
+    def test_cross_target_integrity_skip_does_not_erase_valid_native_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt = driver.acceptance_root('win') / 'acceptance.json'
+            driver.write_json(receipt, {'existing': 'native test fixture receipt'})
+            with patch.object(driver, 'validate_staged', return_value=(root/'bin', root/'data')), patch.object(driver, 'native_target', return_value='mac'):
+                driver.test('win')
+                self.assertEqual(__import__('json').loads(receipt.read_text()), {'existing': 'native test fixture receipt'})
 
 
 if __name__ == '__main__':

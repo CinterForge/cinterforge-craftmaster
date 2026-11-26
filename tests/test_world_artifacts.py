@@ -315,10 +315,12 @@ class WorldArtifactsTest(unittest.TestCase):
             make_world(worlds_root)
             dist = root / 'CinterForgeCraftMaster/Distribution'
             dist.mkdir(parents=True)
-            build_file = dist / 'CinterForgeCraftMaster-mac.zip'
-            build_file.write_bytes(b'fake-package-only-for-transport-test')
-            details = {'filename': build_file.name, 'platform': 'mac', 'version': driver.VERSION,
-                       'bytes': build_file.stat().st_size, 'sha256': driver.sha(build_file)}
+            details = {}
+            for target in driver.TARGETS:
+                build_file = dist / ('CinterForgeCraftMaster-' + target + '.zip')
+                build_file.write_bytes(('fake-package-only-for-transport-test-' + target).encode())
+                details[target] = {'filename': build_file.name, 'platform': target, 'version': driver.VERSION,
+                                   'bytes': build_file.stat().st_size, 'sha256': driver.sha(build_file)}
             remote: dict[str, bytes] = {}
 
             def put(_cfg, key, source):
@@ -333,7 +335,7 @@ class WorldArtifactsTest(unittest.TestCase):
                 return 200, {}, remote[key]
 
             with (patch.object(driver, 'BUILDS', root), patch.object(driver, 'ROOT', root / 'CinterForgeCraftMaster'),
-                  patch.object(driver, 'package', return_value=details),
+                  patch.object(driver, 'package', side_effect=details.__getitem__),
                   patch('lifecycle.r2_transport._load_config', return_value={}),
                   patch('lifecycle.r2_transport._list_remote', return_value=[]),
                   patch('lifecycle.r2_transport._cache_purge_settings'),
@@ -341,12 +343,14 @@ class WorldArtifactsTest(unittest.TestCase):
                   patch('lifecycle.r2_transport._put_file', side_effect=put),
                   patch('lifecycle.r2_transport._get_file', side_effect=get),
                   patch('lifecycle.r2_transport._request', side_effect=request)):
-                driver.publish('internal', targets=('mac',))
+                driver.publish('internal')
             self.assertFalse(any('/Worlds/' in k for k in remote))
-            self.assertIn('CinterForgeCraftMaster/Distribution/CinterForgeCraftMaster-mac.zip', remote)
+            for target in driver.TARGETS:
+                self.assertIn('CinterForgeCraftMaster/Distribution/CinterForgeCraftMaster-' + target + '.zip', remote)
+            self.assertEqual(list(remote)[-1], 'CinterForgeCraftMaster/Distribution/manifest.json')
             manifest = json.loads(remote['CinterForgeCraftMaster/Distribution/manifest.json'])
             self.assertEqual(manifest['worlds'], {})
-            self.assertEqual(set(manifest['artifacts']), {'mac'})
+            self.assertEqual(set(manifest['artifacts']), set(driver.TARGETS))
 
     def test_publish_existing_java_save_without_native_cli_or_conversion(self):
         from accept_atest import extract_fixture

@@ -152,16 +152,40 @@ def asset_check(root: Path) -> None:
             raise RuntimeError('Template does not include Bedrock LevelDB')
 
 
-def leveldb_source() -> Path:
-    """Use the separately managed CinterForge LevelDB checkout, never a dummy DB."""
+LEVELDB_REMOTE = 'https://github.com/CinterForge/cinterforge-leveldb.git'
+
+
+def leveldb_source(*, acquire: bool = False) -> Path:
+    """Resolve the native source-library input; only online Setup may clone it."""
     configured = os.environ.get('CINTER_LEVELDB_SOURCE', '').strip()
-    root = (Path(configured).expanduser() if configured else REPO.parent / 'cinterforge-leveldb').resolve()
-    cmake = root / 'CMakeLists.txt'
-    hdr = root / 'include/leveldb/db.h'
-    if not cmake.is_file() or not hdr.is_file():
-        raise RuntimeError('Real Bedrock exporter requires the cinterforge-leveldb source at ' +
-                           str(root) + '. Provision it in Setup; do not build a stub converter. ' +
-                           'For an external toolchain set CINTER_LEVELDB_SOURCE.')
+    requested = Path(configured).expanduser() if configured else REPO.parent / 'cinterforge-leveldb'
+    root = requested.resolve()
+
+    def valid(path: Path) -> bool:
+        return (path.is_dir() and (path / 'CMakeLists.txt').is_file() and
+                (path / 'include/leveldb/db.h').is_file())
+
+    if valid(root):
+        return root
+    if requested.exists() or requested.is_symlink() or configured:
+        raise RuntimeError('Incomplete LevelDB source checkout: ' + str(root) +
+                           '. Repair the existing checkout or correct CINTER_LEVELDB_SOURCE; it will not be replaced.')
+    if not acquire or os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1':
+        raise RuntimeError('Missing cinterforge-leveldb source: ' + str(root) +
+                           '. Run online CraftMaster Setup before Build or offline guest Setup.')
+    if not shutil.which('git'):
+        raise RuntimeError('Git is required in CraftMaster Setup to acquire the LevelDB fork')
+    # Clone into a temporary sibling, not over an existing developer checkout.
+    # The final rename is on the same filesystem; a failed clone leaves no partial checkout.
+    with tempfile.TemporaryDirectory(prefix='CraftMaster-LevelDB-', dir=root.parent) as temporary:
+        candidate = Path(temporary) / 'source'
+        run_command(['git', 'clone', '--', LEVELDB_REMOTE, str(candidate)], stage='LevelDB source acquisition')
+        if not valid(candidate):
+            raise RuntimeError('The maintained LevelDB fork is missing required CMake/header inputs')
+        if root.exists() or root.is_symlink():
+            raise RuntimeError('LevelDB destination appeared during Setup; refusing to replace it: ' + str(root))
+        candidate.rename(root)
+    say('Installed maintained LevelDB source: ' + str(root))
     return root
 
 
@@ -328,10 +352,12 @@ def setup_minecraft_data(target: str, *, offline: bool):
 
 
 def setup(target: str) -> None:
+    # An unsuccessful Setup must not leave a previously successful receipt.
+    (ROOT / 'Setup' / (target + '.json')).unlink(missing_ok=True)
     asset_check(REPO / 'data')
     offline = os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1'
     mac_jdk, reference_data = setup_minecraft_data(target, offline=offline)
-    leveldb = leveldb_source()
+    leveldb = leveldb_source(acquire=not offline)
     cmake = shutil.which('cmake')
     if not cmake:
         raise RuntimeError('CMake missing. Install/provision CMake during Setup before Build.')
@@ -866,14 +892,14 @@ def test_java_server(target: str, binary: Path, data: Path) -> dict:
 
 def test(target: str, world_name: str | None = None) -> None:
     binary, data = validate_staged(target)
+    if target != native_target():
+        say('Test SKIPPED ' + target + ' (cross-target integrity only; native conversion not run)')
+        return
     (acceptance_root(target) / 'acceptance.json').unlink(missing_ok=True)
     if target == 'mac' and native_target() == 'mac':
         (acceptance_root(target) / 'JavaSmoke.json').unlink(missing_ok=True)
         (acceptance_root(target) / 'PublishedSmoke.json').unlink(missing_ok=True)
         minecraft_data.require_java_eula(ROOT / 'Server' / 'Java', interactive=False)
-    if target != native_target():
-        say('Test SKIPPED ' + target + ' (cross-target integrity only; native conversion not run)')
-        return
     run_native(binary, data)
     # Every native platform proves the same genuine converter and incremental
     # path with atest FIRST. In particular mac must not jump straight to the
@@ -1474,61 +1500,32 @@ def setup_worlds(channel: str = 'release', *, list_only: bool = False, optional:
         raise ValueError('A pinned world requires an exact name and lowercase SHA-256')
     if world_name is not None:
         optional = False  # An explicit deployment must never silently skip its world.
-    from lifecycle.world_artifacts import catalog_entries, fetch_public_catalog, install_catalog_world
+    from lifecycle.world_artifacts import catalog_entries, install_catalog_selection, install_public_worlds
     from lifecycle import r2_transport as r2
-    from urllib.error import HTTPError
     if channel not in CHANNELS:
         raise ValueError('World channel must be internal|beta|release')
+    if channel != 'internal':
+        return install_public_worlds(java_saves_root(), channel, name=world_name,
+                                     expected_sha256=expected_sha256, list_only=list_only,
+                                     optional=optional, report=say)
     bucket, prefix = CHANNELS[channel]
     prefix = prefix.replace('/Distribution', '/Worlds', 1)
     key = prefix + '/catalog.json'
-    cfg = cloudflare_config(bucket) if channel == 'internal' else None
-    if cfg is not None:
-        if 'catalog.json' not in r2._list_remote(cfg, prefix):
-            if optional:
-                say('No published Java world catalog in ' + channel + '; publish first')
-                return
-            raise RuntimeError('No published Java world catalog in ' + channel)
-        _, _, raw = r2._request(cfg, 'GET', key=key)
-        if len(raw) > 4*1024**2:
-            raise RuntimeError('Oversized Java world catalog')
-        entries = catalog_entries(json.loads(raw))
-    else:
-        try:
-            entries = fetch_public_catalog(channel)
-        except HTTPError as error:
-            if optional and error.code in (403, 404):
-                say('Published Java world catalog unavailable (HTTP ' + str(error.code) + ') in ' + channel + '; use explicit setup worlds to retry')
-                return
-            raise
-    if world_name is not None:
-        if world_name not in entries:
-            raise RuntimeError('World not in ' + channel + ' catalog: ' + world_name)
-        entry = entries[world_name]
-        if expected_sha256 is not None and entry['sha256'] != expected_sha256:
-            raise RuntimeError('Published world revision differs from requested SHA-256: ' + world_name)
-        entries = {world_name: entry}
-    saves = java_saves_root()
-    conflicts = []
-    for name, entry in sorted(entries.items()):
-        say(f'{channel}: {name} — {entry["folder"]} ({entry["bytes"]:,} bytes)')
-        if list_only:
-            continue
-        def private_download(archive):
-            r2._get_file(cfg, prefix + '/' + name + '/' + entry['archive'], archive, expected_size=entry['bytes'])
-        try:
-            install_catalog_world(saves, name, entry, channel, report=say,
-                                  download=private_download if cfg is not None else None)
-        except RuntimeError as error:
-            if str(error).startswith('Preserving '):
-                if world_name is not None:
-                    raise  # Preserve the exact selected-world failure for deployment callers.
-                say(str(error))
-                conflicts.append(name)
-                continue
-            raise
-    if conflicts and not optional:
-        raise RuntimeError('Local saves preserved; not updated: ' + ', '.join(conflicts))
+    cfg = cloudflare_config(bucket)
+    if 'catalog.json' not in r2._list_remote(cfg, prefix):
+        if optional:
+            say('No published Java world catalog in ' + channel + '; publish first')
+            return
+        raise RuntimeError('No published Java world catalog in ' + channel)
+    _, _, raw = r2._request(cfg, 'GET', key=key)
+    if len(raw) > 4*1024**2:
+        raise RuntimeError('Oversized Java world catalog')
+    entries = catalog_entries(json.loads(raw))
+    def private_download(name, entry, archive):
+        r2._get_file(cfg, prefix + '/' + name + '/' + entry['archive'], archive, expected_size=entry['bytes'])
+    return install_catalog_selection(java_saves_root(), entries, channel, name=world_name,
+                                     expected_sha256=expected_sha256, list_only=list_only,
+                                     optional=optional, report=say, download=private_download)
 
 
 def offer_private_diagnostic_upload(world: Path, failure: str) -> None:
@@ -1618,20 +1615,33 @@ def package(target: str) -> dict:
     if not acceptance_file.is_file():
         raise RuntimeError('Cannot publish ' + target + ': real native conversion acceptance has not passed')
     accepted = json.loads(acceptance_file.read_text(encoding='utf-8'))
-    if (accepted.get('binary_sha256') != sha(binary) or accepted.get('version') != VERSION or
+    if (accepted.get('schema') != 'cinterforge.craftmaster.acceptance.v1'
+            or accepted.get('target') != target or accepted.get('result', {}).get('status') != 'PASS'
+            or accepted.get('result', {}).get('incremental', {}).get('status') != 'PASS'
+            or accepted.get('binary_sha256') != sha(binary) or accepted.get('version') != VERSION or
             accepted.get('resources') != {p.relative_to(data).as_posix(): sha(p) for p in data.rglob('*') if p.is_file()}):
         raise RuntimeError('Cannot publish ' + target + ': conversion acceptance is stale')
     staging = ROOT / 'Stage' / target
+    manifest_bytes = (staging / 'manifest.json').read_bytes()
+    stage_manifest = json.loads(manifest_bytes)
+    members = set(stage_manifest['files']) | {'manifest.json'}
+    observed = set()
+    for path in staging.rglob('*'):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise RuntimeError('Unsafe CraftMaster Stage entry: ' + str(path))
+        if path.is_file():
+            observed.add(path.relative_to(staging).as_posix())
+    if observed != members:
+        raise RuntimeError('CraftMaster Stage inventory differs from its receipt; restage before Publish')
     distribution = ROOT / 'Distribution'
     distribution.mkdir(parents=True, exist_ok=True)
     archive = distribution / ('CinterForgeCraftMaster-' + target + '.zip')
     pending = archive.with_name(archive.name + '.part')
     try:
         with ZipFile(pending, 'w', ZIP_DEFLATED, compresslevel=6) as out:
-            for file in sorted(staging.rglob('*')):
-                if not file.is_file():
-                    continue
-                rel = Path('CinterForgeCraftMaster') / file.relative_to(staging)
+            for member in sorted(members):
+                file = staging / member
+                rel = Path('CinterForgeCraftMaster') / member
                 # Preserve executable permissions in mac/linux ZIPs.
                 item = __import__('zipfile').ZipInfo(rel.as_posix())
                 item.create_system = 3
@@ -1640,8 +1650,14 @@ def package(target: str) -> dict:
                 with file.open('rb') as src, out.open(item, 'w') as dst:
                     shutil.copyfileobj(src, dst)
         with ZipFile(pending) as check:
-            if check.testzip() is not None:
-                raise RuntimeError('Publish ZIP failed CRC verification: ' + target)
+            expected = {**stage_manifest['files'], 'manifest.json': hashlib.sha256(manifest_bytes).hexdigest()}
+            for member, digest in expected.items():
+                actual = hashlib.sha256()
+                with check.open('CinterForgeCraftMaster/' + member) as stream:
+                    for block in iter(lambda: stream.read(1024 * 1024), b''):
+                        actual.update(block)
+                if actual.hexdigest() != digest:
+                    raise RuntimeError('Stage changed during packaging: ' + member)
         os.replace(pending, archive)
     finally:
         pending.unlink(missing_ok=True)
@@ -1653,12 +1669,12 @@ def package(target: str) -> dict:
 def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
     """Publish validated native builds; world packages use explicit publish world.
 
-    The standalone CraftMaster lifecycle publishes only its native platform
-    (Mac on the development machine). Terminal owns three-platform builds.
+    CraftMaster owns all three native platform artifacts. Consumers do not
+    publish them. Each target needs its own real native acceptance receipt.
     """
     if channel not in ('dryrun', *CHANNELS):
         raise ValueError('Publish channel must be dryrun|internal|beta|release')
-    targets = targets if targets is not None else (native_target(),)
+    targets = targets if targets is not None else TARGETS
     artifacts = {target: package(target) for target in targets}
     worlds = {}  # World publication is explicit: ./Cinter publish world.
     root = ROOT / 'Distribution'
@@ -1846,7 +1862,7 @@ def dispatch(args: list[str]) -> None:
             build(selected)
             stage(selected)
             test(selected)
-        return publish(args[3] if len(args) == 4 else 'dryrun')
+        return publish(args[3] if len(args) == 4 else 'dryrun', TARGETS)
     if action not in ('setup', 'build', 'stage', 'test', 'all') or len(args) > 3:
         raise ValueError('Unknown command: ' + ' '.join(args))
     target = args[1] if len(args) >= 2 else native_target()
