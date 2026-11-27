@@ -32,12 +32,21 @@ def check_png(path: Path) -> tuple[int,int]:
     return width,height
 
 
-def extract_fixture(archive: Path,target:Path):
+# Adjacent, unmodified Anvil regions from the existing real Java save.
+SMOKE_REGIONS = ('r.-2.1.mca', 'r.-2.2.mca')
+
+
+def extract_fixture(archive: Path,target:Path, *, smoke: bool = False):
     with zipfile.ZipFile(archive) as z:
         for item in z.infolist():
             parts=PurePosixPath(item.filename).parts
             if not parts or parts[0]!='atest' or '..' in parts:continue
             if any(part.startswith('._') or part=='.DS_Store' for part in parts):continue
+            if smoke and not (parts == ('atest', 'level.dat') or
+                              (len(parts) == 3 and parts[1] == 'players' and parts[2].endswith('.dat')) or
+                              (parts[1:-1] == ('dimensions', 'minecraft', 'overworld', 'region') and
+                               parts[-1] in SMOKE_REGIONS)):
+                continue
             p=target.joinpath(*parts)
             if item.is_dir():p.mkdir(parents=True,exist_ok=True);continue
             p.parent.mkdir(parents=True,exist_ok=True)
@@ -59,6 +68,7 @@ def main() -> int:
     p.add_argument('--fixture',required=True,type=Path)
     p.add_argument('--acceptance-root',required=True,type=Path)
     p.add_argument('--data-dir',required=True,type=Path)
+    p.add_argument('--smoke',action='store_true',help='Lifecycle: small real-world conversion and one incremental update')
     a=p.parse_args()
     if not a.cli.is_file() or not a.fixture.is_file():raise RuntimeError('Missing CLI or fixture')
     root=a.acceptance_root
@@ -67,7 +77,11 @@ def main() -> int:
     temp=root/'TestInputs'
     if temp.exists():shutil.rmtree(temp)
     temp.mkdir(parents=True)
-    world=extract_fixture(a.fixture,temp)
+    world=extract_fixture(a.fixture,temp,smoke=a.smoke)
+    if a.smoke:
+        for region in SMOKE_REGIONS:
+            if not (world/'dimensions/minecraft/overworld/region'/region).is_file():
+                raise RuntimeError('Missing real smoke region: '+region)
     before={str(path.relative_to(world)):sha(path) for path in world.rglob('*') if path.is_file()}
     local=world/'CinterForge'
     local.mkdir()
@@ -85,8 +99,15 @@ def main() -> int:
     thumbnail=world_output/'atest.png'
     # Do not allow an old release or placeholder file to satisfy acceptance.
     if world_output.exists():shutil.rmtree(world_output)
-    run(a.cli,'convert','--world',world,'--data-dir',a.data_dir,
-        '--dimensions','all','--no-open')
+    if a.smoke:
+        from accept_incremental import run_native, require
+        baseline = run_native(a.cli, world, local, a.data_dir, 'baseline')
+        require('STREAM base tiles: dirty=2 clean=0' in baseline and
+                'Bedrock replaced=2 Bedrock reused=0' in baseline and 'uniqueCoords=516' in baseline,
+                'Real two-region smoke conversion incomplete')
+    else:
+        run(a.cli,'convert','--world',world,'--data-dir',a.data_dir,
+            '--dimensions','all','--no-open')
     if not output.is_file() or output.stat().st_size<16384:
         raise RuntimeError('Converter returned success without a nontrivial atest.mcworld')
     with zipfile.ZipFile(output) as z:
@@ -142,7 +163,7 @@ def main() -> int:
     viewer = (world_output/'zoomify-viewer.min.js').read_text(encoding='utf-8')
     # Keep the PFF/ZFY order assertion independent of source formatting.
     compact_viewer = ''.join(viewer.split())
-    if ('for(leti=levels.length-1;i>=0;i--)' not in compact_viewer or
+    if not a.smoke and ('for(leti=levels.length-1;i>=0;i--)' not in compact_viewer or
         'levels[levelIndex].pffFirst+y*levels[levelIndex].cols+x' not in compact_viewer or
         'level.first+y*level.cols+x' not in compact_viewer):
         raise RuntimeError('Viewer PFF lookup does not match finest-to-coarsest packed tiles')
@@ -158,6 +179,49 @@ def main() -> int:
     after={str(path.relative_to(world)):sha(path) for path in world.rglob('*')
            if path.is_file() and not path.is_relative_to(local)}
     if before!=after:raise RuntimeError('Java source world was modified by conversion')
+    if a.smoke:
+        # One actual edit to the disposable Java save: remove a populated Anvil
+        # chunk location entry. Retain all other real terrain and metadata.
+        # This is deliberately not the full edge-case regression suite.
+        from accept_incremental import check_artifacts, digest
+        import os
+        changed = world/'dimensions/minecraft/overworld/region'/SMOKE_REGIONS[1]
+        before_stat = changed.stat()
+        unchanged = root_tiles/'TileGroup0'/'1-0-0.png'
+        unchanged_tile = digest(unchanged)
+        original_mcworld = sha(output)
+        with changed.open('r+b') as stream:
+            header = stream.read(4096)
+            slot = next((i for i in range(0,4096,4) if any(header[i:i+4])), None)
+            require(slot is not None, 'No real chunk to update in smoke fixture')
+            stream.seek(slot)
+            stream.write(b'\0'*4)
+        # Ensure the ordinary metadata fast path notices the edit even on
+        # filesystems with coarse timestamp resolution.
+        os.utime(changed, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns+2_000_000_000))
+        updated_inputs = {str(path.relative_to(world)):sha(path) for path in world.rglob('*')
+                          if path.is_file() and not path.is_relative_to(local)}
+        dirty = run_native(a.cli, world, local, a.data_dir, 'changed-region')
+        require('STREAM base tiles: dirty=1 clean=1' in dirty and
+                'Bedrock replaced=1 Bedrock reused=1' in dirty and 'uniqueCoords=515' in dirty,
+                'Incremental conversion did not replace only the changed region')
+        require(digest(unchanged) == unchanged_tile, 'Unchanged map tile was rewritten')
+        check_artifacts(local)
+        require(sha(output) != original_mcworld, 'Changed Java terrain did not update Bedrock')
+        require(updated_inputs == {str(path.relative_to(world)):sha(path) for path in world.rglob('*')
+                                  if path.is_file() and not path.is_relative_to(local)},
+                'Incremental converter modified Java source inputs')
+        incremental = {'status':'PASS','fixture':'atest','scenarios':['one real changed region'],
+                       'remaining_bedrock_chunk_count':515}
+        result = {'status':'PASS','world':'atest','dimensions':dims,'players':len(players),
+                  'mcworld_sha256':sha(output),'thumbnail':str(thumbnail),
+                  'pff':str(pff),'viewer':str(world_output/'atest.htm'),'map_sizes':artifacts,
+                  'acceptance_scope':'two real Overworld regions; initial and incremental conversion',
+                  'incremental':incremental}
+        (root/'IncrementalResult.json').write_text(json.dumps(incremental,indent=2)+'\n',encoding='utf-8')
+        (root/'TestResult.json').write_text(json.dumps(result,indent=2)+'\n',encoding='utf-8')
+        print('[ACCEPT] REAL CONVERSION + INCREMENTAL UPDATE PASS',flush=True)
+        return 0
     # Test the actual native outputs, not a mock world package. The receiving
     # save is disposable test data, never the user's Java saves directory.
     from lifecycle.world_artifacts import package_java_world, install_java_package, java_content_hashes

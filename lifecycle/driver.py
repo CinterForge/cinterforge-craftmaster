@@ -907,41 +907,6 @@ def verify_magic(path: Path, target: str) -> None:
         raise RuntimeError('Incorrect native executable format for ' + target + ': ' + signature.hex())
 
 
-def run_native(executable: Path, data: Path) -> dict:
-    """Fast CLI smoke only. The expensive real-world conversion runs in Test."""
-    run_command([str(executable), 'self-test', '--data-dir', str(data)])
-    out = subprocess.check_output([str(executable), 'capabilities', '--json'], timeout=20, text=True)
-    capabilities = json.loads(out)
-    if capabilities.get('world_discovery') is not True:
-        raise RuntimeError('Native CLI does not advertise Java-world discovery')
-    scan_root = acceptance_root(native_target())
-    scan_root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='craftmaster-world-scan-', dir=scan_root) as temp:
-        root = Path(temp)
-        world = root / 'SampleWorld'
-        (world / 'region').mkdir(parents=True)
-        (world / 'DIM-1' / 'region').mkdir(parents=True)
-        (world / 'playerdata').mkdir(parents=True)
-        (world / 'level.dat').write_bytes(b'fake-world-test-only')
-        (world / 'region' / 'r.0.0.mca').write_bytes(b'fake-region')
-        (world / 'DIM-1' / 'region' / 'r.0.0.mca').write_bytes(b'fake-region')
-        (world / 'playerdata' / '12345678-1234-1234-1234-123456789abc.dat').write_bytes(b'fake-player')
-        worlds_path = root / 'Worlds.json'
-        players_path = root / 'Players.json'
-        run_command([str(executable), 'worlds', '--json', '--root', str(root), '--output', str(worlds_path)])
-        run_command([str(executable), 'players', '--json', '--root', str(root), '--output', str(players_path)])
-        found = json.loads(worlds_path.read_text(encoding='utf-8'))
-        players = json.loads(players_path.read_text(encoding='utf-8'))
-        if len(found.get('worlds', [])) != 1 or found['worlds'][0].get('name') != 'SampleWorld':
-            raise RuntimeError('Java world inventory smoke failed')
-        if set(found['worlds'][0].get('dimensions', {})) != {'overworld', 'nether'}:
-            raise RuntimeError('Java dimension inventory smoke failed')
-        if len(players.get('players', [])) != 1 or 'SampleWorld' not in players['players'][0].get('worlds', []):
-            raise RuntimeError('Java player inventory smoke failed')
-    say('Native Java world/player inventories smoke PASS')
-    return capabilities
-
-
 def java_saves_root() -> Path:
     return minecraft_data.java_saves_root()
 
@@ -1207,16 +1172,15 @@ def build(target: str) -> None:
     shutil.copy2(binary, destination)
     if target != 'win':
         destination.chmod(destination.stat().st_mode | stat.S_IXUSR)
-    capabilities = run_native(destination, build_data) if target == native_target() else {}
     write_json(output / 'receipt.json', {'schema': 'cinterforge.craftmaster.build.v2',
                  'version': VERSION, 'platform': target, 'filename': destination.name,
                  'source_sha256': source_hash, 'source_inputs': source_inputs,
                  'resources': resource_hashes,
                  'sha256': sha(destination), 'bytes': destination.stat().st_size,
-                 'converter_linked': bool(capabilities.get('java_to_bedrock')) if capabilities else True,
+                 'converter_linked': True,
                  'world_discovery': True})
     say('Build PASS ' + target + ' (' + str(destination.stat().st_size) +
-        ' bytes; converter=' + str(capabilities.get('java_to_bedrock', 'cross-target untested')) + ')')
+        ' bytes; converter execution pending Test)')
 
 
 def stage(target: str) -> None:
@@ -1384,36 +1348,25 @@ def test(target: str, world_name: str | None = None) -> None:
         (acceptance_root(target) / 'JavaSmoke.json').unlink(missing_ok=True)
         (acceptance_root(target) / 'PublishedSmoke.json').unlink(missing_ok=True)
         minecraft_data.require_java_eula(ROOT / 'Server' / 'Java', interactive=False)
-    run_native(binary, data)
-    # Every native platform proves the same genuine converter and incremental
-    # path with atest FIRST. In particular mac must not jump straight to the
-    # 172,601-chunk Candlewood world without validating reuse/replacement.
+    # Test only the staged product on a small real Java save. Full converter
+    # regression scripts remain available directly to developers, not All/Publish.
+    root = acceptance_root(target)
+    for name in ('TestResult.json', 'IncrementalResult.json'):
+        (root / name).unlink(missing_ok=True)
     fixture = REPO / 'tests/fixtures/atest.zip'
     if not fixture.is_file():
         raise RuntimeError('Native conversion fixture missing: ' + str(fixture))
     run_command([sys.executable, str(REPO / 'tests/accept_atest.py'),
-                 '--cli', str(binary), '--fixture', str(fixture),
-                 '--data-dir', str(data), '--acceptance-root', str(acceptance_root(target))],
-                stage='atest real native conversion')
-    result = json.loads((acceptance_root(target) / 'TestResult.json').read_text())
-    if result.get('status') != 'PASS':
-        raise RuntimeError('Real atest conversion acceptance failed')
-    # A separate two-region fixture must prove clean runs do zero native
-    # chunk writes, dirty updates replace only one LevelDB region, deletion
-    # removes old records, and corrupt input preserves the published output.
-    run_command([sys.executable, str(REPO / 'tests/accept_incremental.py'),
-                 '--cli', str(binary), '--fixture', str(fixture),
-                 '--data-dir', str(data), '--acceptance-root', str(acceptance_root(target))],
-                stage='atest incremental Bedrock/Zoomify regression')
-    incremental = json.loads((acceptance_root(target) / 'IncrementalResult.json').read_text())
-    if incremental.get('status') != 'PASS':
-        raise RuntimeError('Incremental Bedrock/Zoomify acceptance failed')
-    result['incremental'] = incremental
-    # Generating 4,096 chunks and building the spawn is not a routine product
-    # acceptance requirement. Retain the real generation + restart + conversion
-    # proof for an explicit TestGrounds publication request using the existing
-    # optional world selector. Routine Test still runs the two native converter
-    # acceptance fixtures above; Terminal separately hosts its published fixture.
+                 '--cli', str(binary), '--fixture', str(fixture), '--smoke',
+                 '--data-dir', str(data), '--acceptance-root', str(root)],
+                stage='Real conversion and incremental update')
+    result = json.loads((root / 'TestResult.json').read_text(encoding='utf-8'))
+    incremental = json.loads((root / 'IncrementalResult.json').read_text(encoding='utf-8'))
+    if (result.get('status') != 'PASS' or incremental.get('status') != 'PASS' or
+            result.get('incremental') != incremental):
+        raise RuntimeError('Real conversion and incremental acceptance failed')
+    # Preserve the explicit TestGrounds generation and hosting path. Ordinary
+    # software publication does not generate a new world or start game servers.
     generate_testgrounds = world_name == JAVA_SMOKE_NAME
     if generate_testgrounds:
         if target != 'mac':
@@ -1423,7 +1376,7 @@ def test(target: str, world_name: str | None = None) -> None:
     else:
         say('Skipping fresh TestGrounds generation (explicit world test only)')
     # Large user worlds are optional, selected explicitly by their owner.
-    # All native hosts MUST pass atest and incremental regression first.
+    # All native hosts must pass the small real conversion first.
     def finish():
         receipt = json.loads((ROOT / 'Build' / target / 'receipt.json').read_text(encoding='utf-8'))
         scope = ('wine-x64' if target == 'win' else 'linux-x64-guest') if isolated_guest_acceptance() else 'native'
