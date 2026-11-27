@@ -671,18 +671,37 @@ class HostedRuntimeTest(unittest.TestCase):
             html = viewer_html(name)
             (world/'World.htm').write_text(html, encoding='utf-8')
             (world/'World.pff').write_bytes(b'packed range fixture')
+            thumbnail = (driver.REPO/'docs/images/atlas-village.png').read_bytes()
+            (world/'World.png').write_bytes(thumbnail)
             maps = root/'Maps'/name; maps.mkdir(parents=True)
             uuid = '00000000-0000-0000-0000-000000000001'
             (maps/'MapPlayers.json').write_text(json.dumps({'players': [{'uuid':uuid}]}))
-            with TestPreview(root, name, name, browser=False, hosted=True) as preview:
+            with TestPreview(root, name, name, browser=False, hosted=True,
+                             hosted_name='Candlewood & <Friends>') as preview:
                 preview.complete()
                 self.assertEqual(preview.server.server_address[0], '0.0.0.0')
                 conn = http.client.HTTPConnection('127.0.0.1', preview.server.server_port, timeout=5)
                 def get(path, headers=None):
                     conn.request('GET', path, headers=headers or {})
                     response = conn.getresponse(); return response.status, response.read()
-                self.assertIn(b'Open Atlas', get('/')[1])
-                self.assertEqual(get('/World')[0], 302)
+                status, report = get('/')
+                self.assertEqual(status, 200)
+                self.assertIn('CraftMaster · Bedrock Worlds'.encode(), report)
+                self.assertIn(b'Current World', report)
+                self.assertIn(b'Candlewood &amp; &lt;Friends&gt;', report)
+                self.assertIn(b'href="/World"', report)
+                self.assertIn(b'src="/Worlds/World/World.png"', report)
+                self.assertIn(b'Open Atlas', report)
+                self.assertNotIn(b'Candlewood & <Friends>', report)
+                self.assertNotIn(str(root).encode(), report)
+                self.assertNotIn(b'<button', report)
+                self.assertNotIn(b'<script', report)
+                self.assertEqual(get('/Worlds/World/World.png'), (200, thumbnail))
+                conn.request('GET', '/World')
+                response = conn.getresponse()
+                self.assertEqual(response.status, 302)
+                self.assertEqual(response.getheader('Location'), '/Worlds/World/World.htm')
+                response.read()
                 self.assertEqual(get('/Worlds/World/World.htm'), (200, html.encode()))
                 self.assertEqual(get('/Worlds/World/World.pff', {'Range': 'bytes=0-5'}), (206, b'packed'))
                 self.assertEqual(json.loads(get('/Maps/World/MapCapabilities.json')[1]), {'editable': False})
@@ -710,7 +729,9 @@ class HostedRuntimeTest(unittest.TestCase):
                 if address and not address.startswith('127.') and address != '0.0.0.0':
                     with self.subTest(lan=address):
                         conn = http.client.HTTPConnection(address, port, timeout=5)
-                        self.assertIn(b'Open Atlas', get('/')[1])
+                        report = get('/')[1]
+                        self.assertIn(b'Open Atlas', report)
+                        self.assertIn(b'Candlewood &amp; &lt;Friends&gt;', report)
                         self.assertEqual(get('/Worlds/World/World.pff', {'Range': 'bytes=0-5'}), (206, b'packed'))
                         self.assertEqual(get('/', {'Host': f'untrusted.example:{port}'})[0], 403)
                         self.assertEqual(get('/Maps/Other/MapPlayers.json')[0], 404)
@@ -720,6 +741,20 @@ class HostedRuntimeTest(unittest.TestCase):
             self.assertFalse(preview.thread.is_alive())
             with TestPreview(root, name, name, browser=False) as preview:
                 self.assertEqual(preview.server.server_address[0], '127.0.0.1')
+                conn = http.client.HTTPConnection('127.0.0.1', preview.server.server_port, timeout=5)
+                self.assertIn(b'CraftMaster Test Preview', get('/')[1]); conn.close()
+            # A native Bedrock world without a completed map remains visible
+            # in the report, but no fabricated link or thumbnail is offered.
+            with TestPreview(root, 'Native', 'Native', browser=False, hosted=True,
+                             hosted_name='Native Bedrock') as preview:
+                conn = http.client.HTTPConnection('127.0.0.1', preview.server.server_port, timeout=5)
+                status, report = get('/')
+                self.assertEqual(status, 200)
+                self.assertIn(b'Native Bedrock', report)
+                self.assertIn(b'No completed Atlas', report)
+                self.assertNotIn(b'href="/Native"', report)
+                self.assertNotIn(b'<img', report)
+                self.assertEqual(get('/Native')[0], 404); conn.close()
 
 
 def test_published_standalone_host_without_owner_checkout(tmp_path, monkeypatch):

@@ -1776,7 +1776,7 @@ def hosted_runtime(archive: Path, target: str, data: Path, source: dict):
     cache = ROOT / 'Intermediates/Cache'; cache.mkdir(parents=True, exist_ok=True)
     env.update(TMPDIR=str(temp), TMP=str(temp), TEMP=str(temp), XDG_CACHE_HOME=str(cache))
     command = [str(python), '-B', '-I', str(preview), '--hosted-atlas', str(root),
-               '--hosted-world', world, '--hosted-export', export]
+               '--hosted-world', world, '--hosted-export', export, '--hosted-name=' + source['name']]
     log = scratch / 'atlas.log'
     with log.open('wb') as output:
         process = subprocess.Popen(command, cwd=scratch, env=env, stdin=subprocess.PIPE,
@@ -1790,13 +1790,13 @@ def hosted_runtime(archive: Path, target: str, data: Path, source: dict):
                     # Confirm actual HTTP response after the child bound its port.
                     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                     with opener.open('http://127.0.0.1:20330/', timeout=5) as response:
-                        if response.status != 200 or b'CraftMaster Atlas' not in response.read(65536):
+                        if response.status != 200 or b'CraftMaster \xc2\xb7 Bedrock Worlds' not in response.read(65536):
                             raise RuntimeError('Hosted Atlas returned an unexpected readiness response')
                     break
                 time.sleep(.1)
             else:
                 raise RuntimeError('Hosted Atlas startup timed out: ' + log.read_text('utf-8', errors='replace')[-4000:])
-            say('RuntimeEnv Atlas: http://127.0.0.1:20330/ (read-only, hosted world only; listening on all IPv4 interfaces)')
+            say('RuntimeEnv Bedrock report: http://127.0.0.1:20330/ (read-only, hosted world only; listening on all IPv4 interfaces)')
             # Same route-based address discovery used for Java LAN hosting.
             # UDP connect selects an interface without transmitting a packet.
             import socket
@@ -1805,7 +1805,7 @@ def hosted_runtime(archive: Path, target: str, data: Path, source: dict):
                     sock.connect(('224.0.2.60', 4445))
                     address = sock.getsockname()[0]
                 if not address.startswith('127.') and address != '0.0.0.0':
-                    say(f'RuntimeEnv Atlas LAN: http://{address}:20330/')
+                    say(f'RuntimeEnv Bedrock report LAN: http://{address}:20330/')
             except OSError:
                 pass
             yield process

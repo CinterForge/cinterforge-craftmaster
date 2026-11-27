@@ -12,6 +12,7 @@ import shutil
 import base64
 import urllib.request
 import io
+from html import escape
 import json
 import os
 import tempfile
@@ -368,12 +369,13 @@ class TestPreview:
     navigates to the native final HTML. Only the selected world's map assets
     and completed deliverables can be served; no Java or working LevelDB files.
     """
-    def __init__(self, root: Path, world: str, export: str, *, browser: bool = True, hosted=False, port=0):
+    def __init__(self, root: Path, world: str, export: str, *, browser: bool = True, hosted=False, port=0, hosted_name=None):
         self.root = root.resolve()
         self.world = world
         self.export = export
         self.browser = browser
         self.hosted = hosted
+        self.hosted_name = hosted_name if hosted_name is not None else export
         # Only the standalone read-only viewer is reachable from other hosts.
         self.bind_address = '0.0.0.0' if hosted else '127.0.0.1'
         self.port = port
@@ -437,6 +439,50 @@ class TestPreview:
             return False
         return not any(self.root.joinpath(*parts[:i]).is_symlink() for i in range(1, len(parts)+1))
 
+    def hosted_report(self) -> bytes:
+        """Read-only Bedrock report for the one actually hosted save.
+
+        Match the desktop Bedrock report's world-card presentation without
+        importing its privileged controls or requiring the Terminal checkout.
+        The existing authored Atlas and thumbnail remain the only map assets.
+        """
+        name = escape(self.hosted_name)
+        export = quote(self.export, safe='')
+        target = '/' + export
+        image_url = '/Worlds/' + export + '/' + quote(self.export + '.png', safe='')
+        thumbnail = self.root / 'Worlds' / self.export / (self.export + '.png')
+        image = '<div class="thumb fallback" aria-hidden="true">MC</div>'
+        ready = self.phase == 'complete'
+        if ready and self.allowed(image_url) and thumbnail.is_file():
+            image = ('<img class="thumb" src="' + escape(image_url, quote=True) +
+                     '" alt="' + name + ' world thumbnail">')
+        title = ('<a href="' + escape(target, quote=True) + '">' + name + '</a>' if ready else name)
+        action = ('<a class="map" href="' + escape(target, quote=True) + '">Map · Open Atlas</a>'
+                  if ready else '<span class="unavailable">No completed Atlas for this hosted world.</span>')
+        # This is a report, not a management API. No unhosted saves, pack
+        # selectors, Start/Stop controls or local paths are disclosed.
+        return ('''<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CinterForge Bedrock · Worlds</title><style>
+:root{color-scheme:dark;font-family:system-ui,-apple-system,sans-serif;background:#111c29;color:#edf4fb}
+*{box-sizing:border-box}body{margin:0}header{background:#172639;border-bottom:1px solid #4a637d;padding:16px 20px;box-shadow:0 3px 20px #080f1c90}
+h1{font-size:1.25rem;margin:0 0 12px}h2{font-size:1.03rem;margin:25px 0 12px}main{padding:0 20px 28px;max-width:1350px;margin:auto}
+.current{display:flex;flex-direction:column;gap:2px}.key{color:#a9c3d9;font-size:.79rem}.value{font-weight:600;overflow-wrap:anywhere}
+.group{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:12px}
+article{padding:14px;background:#1b2b3e;border:1px solid #7acd99;box-shadow:inset 0 0 0 1px #7acd99;border-radius:10px;display:grid;grid-template-columns:84px minmax(0,1fr);gap:10px 14px;align-content:start}
+.thumb{width:84px;height:84px;object-fit:cover;background:#2b4554;border:1px solid #527082;border-radius:5px}.fallback{display:grid;place-items:center;color:#a9c3d9}
+h3{font-size:1rem;margin:0;overflow-wrap:anywhere}h3 a{color:inherit}.state{font-size:.8rem;color:#bfe5be;margin-top:5px}
+.actions{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:6px}.map{font:inherit;border-radius:6px;background:#304f71;border:1px solid #6687a9;color:#fff;padding:7px 10px;text-decoration:none}.map:hover{background:#42688f}
+.unavailable,.note{color:#b0c6d7;font-size:.85rem}.note{margin:10px 0 0}
+@media(max-width:550px){header{padding:12px}main{padding:0 12px 18px}.group{grid-template-columns:1fr}}
+</style></head><body><header><h1>CraftMaster · Bedrock Worlds</h1>
+<div class="current"><span class="key">Current World</span><span class="value">''' + name +
+                '</span></div><p class="note">CraftMaster Atlas · Read-only hosted report</p></header>'
+                '<main><h2>Hosted Bedrock World</h2><section class="group" aria-label="Hosted Bedrock world">'
+                '<article>' + image + '<div><h3>' + title + '</h3><div class="state">' +
+                ('Current World · Atlas available' if ready else 'Current World · Atlas unavailable') +
+                '</div></div><div class="actions">' + action + '</div></article></section></main></body></html>').encode('utf-8')
+
     def hosted_host_allowed(self, header: str, local_address: str) -> bool:
         # Use the accepted socket's actual local IPv4 address, not a DNS lookup
         # of an untrusted Host header. Permit this machine's local names too.
@@ -480,11 +526,7 @@ class TestPreview:
                         self.send_header('Location', owner.state()['url'])
                         self.send_header('Content-Length', '0'); self.end_headers(); return None
                     if path == '/':
-                        from html import escape
-                        link = ('<a href="/' + quote(owner.export, safe='') + '">Open Atlas</a>'
-                                if owner.phase == 'complete' else '<p>No completed Atlas for this hosted world.</p>')
-                        body = ('<!doctype html><meta charset="utf-8"><title>CraftMaster Atlas</title>'
-                                '<h1>CraftMaster Atlas — ' + escape(owner.export) + '</h1>' + link).encode('utf-8')
+                        body = owner.hosted_report()
                         self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8')
                         self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
                     if unquote(path) == '/Maps/' + owner.world + '/MapCapabilities.json':
@@ -667,13 +709,13 @@ def serve(folder: Path, *, browser: bool = True,
             server.shutdown()
 
 
-def serve_hosted_atlas(root: Path, world: str, export: str, *, port=20330):
+def serve_hosted_atlas(root: Path, world: str, export: str, *, port=20330, hosted_name=None):
     """Serve the selected save read-only over host IPv4, including the LAN."""
     import sys
     if (not root.is_dir() or any(p.is_symlink() for p in (root, *root.parents)) or
             any(not value or value in ('.', '..') or '/' in value or '\\' in value for value in (world, export))):
         raise ValueError('Unsafe hosted Atlas source')
-    with TestPreview(root, world, export, browser=False, hosted=True, port=port) as preview:
+    with TestPreview(root, world, export, browser=False, hosted=True, port=port, hosted_name=hosted_name) as preview:
         result = root / 'Worlds' / export
         files = [result / (export + suffix) for suffix in ('.htm', '.pff')]
         if all(p.is_file() and not any(q.is_symlink() for q in (p, *p.parents)) for p in files):
@@ -691,11 +733,12 @@ if __name__ == '__main__':
     source.add_argument('--hosted-atlas', type=Path)
     parser.add_argument('--hosted-world')
     parser.add_argument('--hosted-export')
+    parser.add_argument('--hosted-name')
     parser.add_argument('--refresh-seconds', type=int, default=5)
     parser.add_argument('--no-browser', action='store_true')
     args = parser.parse_args()
     if args.hosted_atlas is not None:
-        serve_hosted_atlas(args.hosted_atlas, args.hosted_world, args.hosted_export)
+        serve_hosted_atlas(args.hosted_atlas, args.hosted_world, args.hosted_export, hosted_name=args.hosted_name)
     else:
         serve(args.map_dir or args.world_dir, browser=not args.no_browser,
               live=args.map_dir is not None, refresh_seconds=args.refresh_seconds)
