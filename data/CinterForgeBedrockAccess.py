@@ -895,6 +895,8 @@ def _quote(name: str) -> str:
 # Official server compatibility, download transport and LAN discovery.
 MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
 DOWNLOAD_URL = "https://www.minecraft.net/en-us/download/server/bedrock"
+# Mojang CDN public download request pattern (also works for historical ZIPs).
+BDS_DOWNLOAD_USER_AGENT = "Mozilla/5.0"
 
 # Endstone 0.11.16's supported BDS release. Pin the actual official archive
 # as recorded in EndstoneMC/bedrock-server-data v2/release/1.26.65/metadata.json.
@@ -1069,7 +1071,7 @@ def _checked_url(url: str) -> str:
 
 
 def _curl_download(url: str, archive: Path, report: Callable[[str], None]) -> None:
-    """Fallback when Python's connection to Mojang stalls or is rejected.
+    """Native official-download transport (also supports existing partials).
 
     curl writes only into the selected installation staging directory. The caller
     still compares the complete archive against independently obtained SHA-256
@@ -1077,21 +1079,22 @@ def _curl_download(url: str, archive: Path, report: Callable[[str], None]) -> No
     """
     binary = shutil.which('curl')
     if not binary:
-        raise RuntimeError('curl is unavailable; official download cannot use fallback transport')
+        raise RuntimeError('curl is unavailable for official download')
     _checked_url(url)
     diagnostic = archive.with_suffix('.curl.log')
     initial_size = archive.stat().st_size if archive.exists() else 0
-    report(f'Python download stalled; trying curl from {initial_size / 1048576:.2f} MiB...')
+    report(f'Official curl GET from {initial_size / 1048576:.2f} MiB: {url}')
     # Partial responses are handled by curl's -C -, and --fail ensures HTTP
     # errors (including a 403) are treated as failures, not ZIP content.
-    command = [binary, '--fail', '--location', '--proto', '=https',
+    command = [binary, '--disable', '--fail', '--location', '--proto', '=https',
                '--proto-redir', '=https', '--max-redirs', '4',
                '--connect-timeout', '15', '--max-time', '300',
                '--speed-limit', '1024', '--speed-time', '25',
-               '--retry', '2', '--retry-delay', '2', '--retry-all-errors',
-               '--user-agent', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15',
-               '--referer', DOWNLOAD_URL,
-               '--silent', '--show-error', '--continue-at', '-',
+               '--retry', '2', '--retry-delay', '2',
+               '--user-agent', BDS_DOWNLOAD_USER_AGENT,
+               '--header', 'Accept-Encoding: identity',
+               '--silent', '--show-error',
+               *(['--continue-at', '-'] if initial_size else []),
                '--output', str(archive), '--write-out', '\nHTTP %{http_code} final=%{url_effective} bytes=%{size_download}\n',
                url]
     with diagnostic.open('wb') as errors:
@@ -1216,17 +1219,17 @@ def _zip_header(path: Path) -> bytes:
         return stream.read(4)
 
 
-def download_official_bedrock(url: str, archive: Path, attempts: int = 3):
-    """Acquire official bytes using the existing HTTP/curl transports.
+def download_official_bedrock(url: str, archive: Path, attempts: int = 3, *,
+                              progress: Callable[[str], None] | None = None):
+    """One consent-gated caller-owned official acquisition transport.
 
-    The caller owns the pinned SHA-256 and platform executable checks. Keep
-    failed partials and diagnostics in the caller's Builds acquisition folder.
+    Prefer the native curl GET used by upstream installers, with the minimal
+    documented public CDN user agent. Fresh requests do not send a Range or
+    Referer header. Fall back to Python's independent HTTP stack on failure.
+    The caller must verify the pinned SHA-256 before installation.
     """
     _checked_url(url)
-    headers = {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/140 Safari/537.36',
-               'Accept': 'application/zip,application/octet-stream;q=0.9,*/*;q=0.8',
-               'Accept-Encoding': 'identity', 'Referer': DOWNLOAD_URL,
-               'Accept-Language': 'en-US,en;q=0.9', 'Connection': 'close'}
+    headers = {'User-Agent': BDS_DOWNLOAD_USER_AGENT, 'Accept-Encoding': 'identity'}
     part = archive.with_suffix(archive.suffix + '.part')
 
     class OfficialRedirect(urllib.request.HTTPRedirectHandler):
@@ -1235,7 +1238,14 @@ def download_official_bedrock(url: str, archive: Path, attempts: int = 3):
             return super().redirect_request(request, fp, code, msg, headers, newurl)
 
     def report(message):
-        print('[BEDROCK SETUP] ' + message, flush=True)
+        if progress is not None:
+            progress(message)
+        else:
+            print('[BEDROCK SETUP] ' + message, flush=True)
+
+    def retain_partial():
+        if part.exists():
+            part.rename(part.with_name(part.name + '.' + uuid.uuid4().hex))
 
     def validate():
         if not part.is_file() or not 4 <= part.stat().st_size <= MAX_DOWNLOAD_BYTES or _zip_header(part) != b'PK\x03\x04':
@@ -1247,52 +1257,59 @@ def download_official_bedrock(url: str, archive: Path, attempts: int = 3):
         os.replace(part, archive)
 
     errors = []
-    opener = urllib.request.build_opener(OfficialRedirect())
-    for attempt in range(1, attempts + 1):
+    if shutil.which('curl'):
+        # Do not inherit a possibly machine-specific range, proxy or header
+        # option from .curlrc; normal system proxy/TLS configuration remains.
+        retain_partial()
         try:
-            if part.exists():
-                # Preserve an earlier attempt rather than overwrite its bytes.
-                part.rename(part.with_name(part.name + '.' + uuid.uuid4().hex))
+            _curl_download(url, part, report)
+            validate()
+            return
+        except Exception as exc:
+            errors.append(f'curl: {exc}')
+            report(errors[-1])
+    opener = urllib.request.build_opener(OfficialRedirect())
+    for attempt in range(1, max(1, attempts) + 1):
+        try:
+            retain_partial()
             req = urllib.request.Request(url, headers=headers)
-            with opener.open(req, timeout=90) as response, part.open('wb') as out:
+            report(f'Official Python GET (attempt {attempt}): {url}')
+            with opener.open(req, timeout=25) as response, part.open('wb') as out:
                 _checked_url(response.geturl())
                 if getattr(response, 'status', 200) != 200:
                     raise RuntimeError(f'HTTP {response.status}')
                 expected = response.headers.get('Content-Length')
-                total = 0
+                if expected is not None and int(expected) > MAX_DOWNLOAD_BYTES:
+                    raise RuntimeError('BDS download exceeds size limit')
+                total = last_notice = 0
                 while True:
-                    chunk = response.read(1024 * 1024)
+                    chunk = response.read(64 * 1024)
                     if not chunk:
                         break
                     total += len(chunk)
                     if total > MAX_DOWNLOAD_BYTES:
                         raise RuntimeError('BDS download exceeds size limit')
                     out.write(chunk)
+                    if total - last_notice >= 8 * 1024 * 1024:
+                        report(f'Python download: {total / 1048576:.1f} MiB received')
+                        last_notice = total
                 out.flush()
                 os.fsync(out.fileno())
             if expected is not None and total != int(expected):
                 raise RuntimeError(f'truncated response bytes={total} expected={expected}')
             validate()
             return
+        except urllib.error.HTTPError as exc:
+            fields = {key: exc.headers.get(key) for key in ('Server', 'Via', 'X-Cache', 'X-Ms-Request-Id', 'CF-Ray', 'Retry-After') if exc.headers and exc.headers.get(key)}
+            errors.append(f'Python HTTP {exc.code} {exc.reason}: {exc.geturl()} {fields}')
+            report(errors[-1])
+            exc.close()
+            if 400 <= exc.code < 500 and exc.code not in (408, 429):
+                break  # Do not repeatedly request a URL that explicitly denied access.
         except Exception as exc:
             errors.append(f'Python attempt {attempt}: {exc}')
-            report(f'{errors[-1]} ({url})')
-            if shutil.which('curl'):
-                # Resume only a plausible ZIP prefix; keep invalid responses
-                # for diagnosis rather than appending to an HTML error page.
-                if part.exists() and _zip_header(part) != b'PK\x03\x04':
-                    part.rename(part.with_name(part.name + '.' + uuid.uuid4().hex))
-                try:
-                    _curl_download(url, part, report)
-                    validate()
-                    return
-                except Exception as fallback:
-                    errors.append(f'curl: {fallback}')
-                    report(errors[-1])
-                # curl already performs bounded retries. Do not repeat a
-                # blocked request several more times with the same settings.
-                break
-            if attempt < attempts:
-                time.sleep(attempt * 2)
+            report(errors[-1])
+        if attempt < attempts:
+            time.sleep(attempt * 2)
     raise RuntimeError(f'Official BDS download failed: {url}; ' + '; '.join(errors)
                        + f'; retained acquisition folder: {archive.parent}')

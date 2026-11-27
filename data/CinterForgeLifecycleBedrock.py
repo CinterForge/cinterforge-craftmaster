@@ -26,7 +26,7 @@ import time
 import uuid
 from typing import Callable
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen, HTTPRedirectHandler, build_opener
+from urllib.request import urlopen
 import zipfile
 
 EULA_URL = 'https://www.minecraft.net/en-us/eula'
@@ -47,11 +47,11 @@ def _sha256(path: Path) -> str:
 # used by the lifecycle consumer and the staged runtime data closure.
 if __package__:
     from .CinterForgeBedrockAccess import (MAX_DOWNLOAD_BYTES, DOWNLOAD_URL,
-        _checked_url, _curl_download, discover_lan_bedrock, extract_bedrock_archive, copy_managed_world, sync_package_run_tree,
+        _checked_url, discover_lan_bedrock, extract_bedrock_archive, copy_managed_world, sync_package_run_tree,
         compatible_bds_entry, verified_bds_receipt, download_official_bedrock, mac_bedrock_run_command)
 else:
     from CinterForgeBedrockAccess import (MAX_DOWNLOAD_BYTES, DOWNLOAD_URL,
-        _checked_url, _curl_download, discover_lan_bedrock, extract_bedrock_archive, copy_managed_world, sync_package_run_tree,
+        _checked_url, discover_lan_bedrock, extract_bedrock_archive, copy_managed_world, sync_package_run_tree,
         compatible_bds_entry, verified_bds_receipt, download_official_bedrock, mac_bedrock_run_command)
 
 
@@ -703,89 +703,14 @@ class CinterForgeLifecycleBedrock:
         entry = self._manifest()
         self.package_dir.mkdir(parents=True, exist_ok=True)
         self.run_root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='bedrock-stage-', dir=self.package_dir) as temp:
-            root = Path(temp)
-            archive = root / 'server.zip'
-            source_url = _checked_url(entry['url'])
-            # Bedrock is an on-demand official download, not an IF/Builds archive lookup.
-            # Reuse only a fully installed server with its own receipt.
-            report('Downloading official Minecraft Bedrock server: ' + source_url)
-            # Allow redirects only to official Minecraft CDN endpoints.
-            from urllib.request import HTTPRedirectHandler, build_opener
-            class OfficialRedirect(HTTPRedirectHandler):
-                def redirect_request(self, request, fp, code, msg, headers, newurl):
-                    _checked_url(newurl)
-                    return super().redirect_request(request, fp, code, msg, headers, newurl)
-            opener = build_opener(OfficialRedirect())
-            # Mojang downloads can stall without sending a single full MiB.
-            # Use smaller reads, bounded retries and HTTP byte-range resume,
-            # preserving the verified digest requirement before extraction.
-            import socket
-            copied = 0
-            total = None
-            last_report = time.monotonic()
-            last_notice = 0
-            for attempt in range(1, 5):
-                try:
-                    headers = {'Range': f'bytes={copied}-'} if copied else {}
-                    with opener.open(Request(source_url, headers=headers) if headers else source_url, timeout=20) as response:
-                        _checked_url(response.geturl())
-                        code = getattr(response, 'status', None)
-                        if code is None:
-                            code = response.getcode() if hasattr(response, 'getcode') else 200
-                        if copied:
-                            content_range = getattr(response, 'headers', {}).get('Content-Range', '')
-                            if code != 206 or not content_range.startswith(f'bytes {copied}-'):
-                                # A server that ignores Range cannot append to
-                                # an existing partial ZIP. Restart it safely.
-                                copied = 0
-                                archive.unlink(missing_ok=True)
-                                raise RuntimeError('Official download server did not honor resume range')
-                        if getattr(response, 'headers', {}).get('Content-Length', '').isdigit():
-                            total = copied + int(response.headers['Content-Length'])
-                            if total > MAX_DOWNLOAD_BYTES:
-                                raise RuntimeError('Bedrock download exceeds size limit')
-                        with archive.open('ab') as output:
-                            while True:
-                                try:
-                                    chunk = response.read(64 * 1024)
-                                except (TimeoutError, socket.timeout) as exc:
-                                    raise TimeoutError(f'No response data for 20 seconds after {copied / 1048576:.2f} MiB') from exc
-                                if not chunk:
-                                    break
-                                copied += len(chunk)
-                                if copied > MAX_DOWNLOAD_BYTES:
-                                    raise RuntimeError('Bedrock download exceeds size limit')
-                                output.write(chunk)
-                                now = time.monotonic()
-                                if copied - last_notice >= 1024 * 1024 or now - last_report >= 4:
-                                    size = f'/{total / 1048576:.1f}' if total else ''
-                                    report(f'Downloaded {copied / 1048576:.1f}{size} MiB (attempt {attempt}/4)')
-                                    last_notice = copied
-                                    last_report = now
-                        if total is not None and copied != total:
-                            raise RuntimeError(f'Incomplete download: {copied}/{total} bytes')
-                    break
-                except (OSError, RuntimeError) as exc:
-                    report(f'Python HTTP attempt {attempt}/4 failed at {copied / 1048576:.2f} MiB: '
-                           f'{type(exc).__name__}: {exc}')
-                    # Repeating four identical zero-byte urllib requests only
-                    # burns a minute. Try the native HTTP stack immediately.
-                    if copied == 0 and shutil.which('curl'):
-                        _curl_download(source_url, archive, report)
-                        copied = archive.stat().st_size
-                        break
-                    if attempt == 4:
-                        if shutil.which('curl'):
-                            _curl_download(source_url, archive, report)
-                            copied = archive.stat().st_size
-                            break
-                        raise RuntimeError(f'Official Bedrock download failed after 4 attempts: {exc}') from exc
-                    report(f'Bedrock download interrupted; retrying {attempt + 1}/4 at {copied / 1048576:.2f} MiB')
-                    time.sleep(min(2 * attempt, 6))
-            copied = archive.stat().st_size
-            report(f'Archive ready ({copied / (1024 * 1024):.1f} MiB); verifying SHA-256...')
-            self._install_archive_payload(archive, root, entry, report)
+        # Retain acquisitions and failed extraction diagnostics under Builds.
+        root = Path(tempfile.mkdtemp(prefix='bedrock-stage-', dir=self.package_dir))
+        archive = root / 'server.zip'
+        source_url = _checked_url(entry['url'])
+        report('Downloading official Minecraft Bedrock server: ' + source_url)
+        download_official_bedrock(source_url, archive, progress=report)
+        report(f'Archive ready ({archive.stat().st_size / 1048576:.1f} MiB); verifying SHA-256...')
+        self._install_archive_payload(archive, root, entry, report)
         # The immutable receipt inside the installed tree pins these bytes;
         # there is no separate package manifest for users to create or maintain.
         report('Bedrock installed at ' + str(self.package))

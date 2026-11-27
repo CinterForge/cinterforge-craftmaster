@@ -486,7 +486,7 @@ if __name__ == '__main__':
 
 
 class BedrockOwnershipTest(unittest.TestCase):
-    def test_official_setup_download_403_uses_existing_curl_and_checks_pin(self):
+    def test_official_setup_download_native_first_and_checks_pin(self):
         from data import CinterForgeBedrockAccess as a, CinterForgeLifecycleBedrock as b
         from urllib.error import HTTPError
         from zipfile import ZipFile
@@ -498,7 +498,7 @@ class BedrockOwnershipTest(unittest.TestCase):
             with ZipFile(fixture, 'w') as package:
                 package.writestr('bedrock_server', b'fixture; not an executable')
             entry = dict(b.compatible_bds_entry('linux'), sha256=b._sha256(fixture))
-            error = HTTPError(entry['url'], 403, 'Forbidden', {}, None)
+            error = HTTPError(entry['url'], 403, 'Forbidden', {'Server': 'fixture'}, None)
             def curl(url, partial, report):
                 self.assertEqual(url, entry['url'])
                 self.assertTrue(partial.is_relative_to(root))
@@ -506,24 +506,78 @@ class BedrockOwnershipTest(unittest.TestCase):
             with (patch.object(b, 'compatible_bds_entry', return_value=entry),
                   patch.object(a.urllib.request, 'build_opener') as opener,
                   patch.object(a.shutil, 'which', return_value='/usr/bin/curl'),
-                  patch.object(a, '_curl_download', side_effect=curl) as fallback):
+                  patch.object(a, '_curl_download', side_effect=curl) as native):
                 opener.return_value.open.side_effect = error
                 archive = b.prepare_official_bedrock_archive(root, 'linux', system='mac', app=manager.app)
                 self.assertEqual(archive.read_bytes(), fixture.read_bytes())
-                fallback.assert_called_once()
-                opener.return_value.open.assert_called_once()
+                native.assert_called_once()
+                opener.assert_not_called()
                 b.prepare_official_bedrock_archive(root, 'linux', system='mac', app=manager.app)
-                fallback.assert_called_once()
+                native.assert_called_once()
                 archive.unlink()
                 def denied(url, partial, report):
                     partial.write_bytes(b'partial diagnostic bytes')
                     raise RuntimeError('HTTP 403')
-                fallback.side_effect = denied
+                native.side_effect = denied
                 with self.assertRaisesRegex(RuntimeError, 'retained acquisition folder'):
                     b.prepare_official_bedrock_archive(root, 'linux', system='mac', app=manager.app)
                 self.assertFalse(archive.exists())
+                opener.return_value.open.assert_called_once()  # no loop on a permanent denial
+                request = opener.return_value.open.call_args.args[0]
+                self.assertEqual(request.get_header('User-agent'), 'Mozilla/5.0')
+                self.assertIsNone(request.get_header('Referer'))
+                self.assertIsNone(request.get_header('Range'))
                 self.assertTrue(any(path.read_bytes() == b'partial diagnostic bytes'
-                                    for path in archive.parent.glob('bedrock-download-*/*.part')))
+                                    for path in archive.parent.glob('bedrock-download-*/*.part*')))
+
+    def test_official_curl_get_uses_clean_request_without_range(self):
+        from data import CinterForgeBedrockAccess as a
+        from unittest.mock import Mock
+        url = a.compatible_bds_entry('linux')['url']
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / 'server.zip.part'
+            def launch(command, stdout, stderr):
+                self.assertEqual(command[:2], ['/usr/bin/curl', '--disable'])
+                self.assertEqual(command[command.index('--user-agent') + 1], 'Mozilla/5.0')
+                self.assertNotIn('--referer', command)
+                self.assertNotIn('--continue-at', command)
+                self.assertNotIn('--retry-all-errors', command)
+                self.assertEqual(command[-1], url)
+                archive.write_bytes(b'PK\x03\x04')
+                stdout.write(f'HTTP 200 final={url} bytes=4\n'.encode())
+                stdout.flush()
+                proc = Mock()
+                proc.poll.return_value = 0
+                proc.wait.return_value = 0
+                return proc
+            with (patch.object(a.shutil, 'which', return_value='/usr/bin/curl'),
+                  patch.object(a.subprocess, 'Popen', side_effect=launch)):
+                a._curl_download(url, archive, lambda _: None)
+            self.assertEqual(archive.read_bytes(), b'PK\x03\x04')
+
+    def test_official_download_falls_back_to_python_after_native_failure(self):
+        from data import CinterForgeBedrockAccess as a
+        from zipfile import ZipFile
+        from unittest.mock import Mock
+        url = a.compatible_bds_entry('linux')['url']
+        fixture = io.BytesIO()
+        with ZipFile(fixture, 'w') as package:
+            package.writestr('bedrock_server', b'fixture')
+        data = fixture.getvalue()
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / 'server.zip'
+            response = Mock()
+            response.geturl.return_value = url
+            response.status = 200
+            response.headers = {'Content-Length': str(len(data))}
+            response.read.side_effect = [data, b'']
+            with (patch.object(a.shutil, 'which', return_value='/usr/bin/curl'),
+                  patch.object(a, '_curl_download', side_effect=RuntimeError('transport failure')),
+                  patch.object(a.urllib.request, 'build_opener') as opener):
+                from contextlib import nullcontext
+                opener.return_value.open.return_value = nullcontext(response)
+                a.download_official_bedrock(url, archive)
+            self.assertEqual(archive.read_bytes(), data)
 
     def test_pinned_archive_requires_consent_and_reuses_verified_cache(self):
         from data import CinterForgeLifecycleBedrock as b
