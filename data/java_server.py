@@ -449,15 +449,28 @@ def announce_lan(name, address, port, stopped):
         log(f'LAN announcement unavailable: {error}; use Direct Connection on TCP port {port}')
 
 
-def host_foreground(command, root, name):
+def host_foreground(command, root, name, *, managed_console=False):
     # Keep the real foreground stdin (including Terminal's PTY), and observe
     # stdout only to detect readiness and the actual configured listen port.
     stopped = threading.Event()
     announcer = None
     endpoint = None
     proc = subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE,
+                            stdin=subprocess.PIPE if managed_console else None,
                             stderr=subprocess.STDOUT, text=True, encoding='utf-8',
                             errors='replace', bufsize=1)
+    if managed_console:
+        def relay():
+            try:
+                for line in sys.stdin:
+                    proc.stdin.write(line); proc.stdin.flush()
+                    if line.strip().lower() == 'stop': return
+            except (OSError, ValueError): return
+            finally:
+                if proc.poll() is None:
+                    try: proc.stdin.write('stop\n'); proc.stdin.flush()
+                    except (OSError, ValueError): pass
+        threading.Thread(target=relay, daemon=True).start()
     try:
         for line in proc.stdout:
             print(line, end='', flush=True)
@@ -503,6 +516,7 @@ def main(argv=None):
     parser.add_argument('--server-root', required=True, type=Path, help='Managed runtime directory under Builds or Steam installation')
     parser.add_argument('--java', type=Path, help='Managed native Java executable from Setup/install')
     parser.add_argument('--server-jar', type=Path, help='Override location, not the official JAR checksum')
+    parser.add_argument('--managed-console', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--check', action='store_true', help='Serve: verify readiness and stop cleanly')
     parser.add_argument('--verify-generated-spawn', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--native-cli', help=argparse.SUPPRESS)
@@ -561,7 +575,7 @@ def main(argv=None):
             else:
                 # Use the actual foreground console, including commands and
                 # live server output, rather than a second control service.
-                return host_foreground(command, root, world.name)
+                return host_foreground(command, root, world.name, managed_console=args.managed_console)
     except KeyboardInterrupt:
         log('Cancelled')
         return 130

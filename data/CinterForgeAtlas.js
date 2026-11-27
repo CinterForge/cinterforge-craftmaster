@@ -130,12 +130,36 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     let worldOrigin = null, places = [], people = [], annotations = {}, metadataBusy = false, metadataKey = '', mapRoot = '';
     const profiles = new Map();
     let editable = false, editing = false, selectedVillage = '', worldPOIs = [], searchKey = '', worldFolder = '';
+    const managedAtlas = /^\/atlas\/[0-9a-f]{24}\//.test(location.pathname);
+    const manageButton=document.createElement('button');manageButton.textContent='World Report';manageButton.hidden=true;
+    const managePanel=document.createElement('div');managePanel.hidden=true;managePanel.style.cssText='display:flex;flex-wrap:wrap;gap:5px;align-items:center';
+    const manageStatus=document.createElement('span');managePanel.append(manageStatus);
+    let managing=false;
+    async function manageAPI(action,payload){
+        const response=await fetch(action?'/api/craftmaster/manage/'+action:'/api/bedrock/report',{cache:'no-store',method:action?'POST':'GET',headers:action?{'Content-Type':'application/json'}:{},...(action?{body:JSON.stringify(payload)}:{})});
+        const result=await response.json().catch(()=>null);if(!response.ok||!result)throw Error(result?.error||'Management request failed (HTTP '+response.status+')');return result;
+    }
+    async function renderManagement(){
+        if(!managedAtlas||!editable||!editing||managing)return;
+        try{
+            const result=await manageAPI();if(!result.authorized)return;
+            const id=location.pathname.split('/')[2], current=result.java_worlds.some(w=>w.id===id&&w.current);
+            managePanel.replaceChildren(manageStatus);manageStatus.textContent='Java: '+result.java_status+' · Bedrock: '+result.bedrock_status;
+            const add=(label,action,payload,disabled=false)=>{const b=document.createElement('button');b.textContent=label;b.disabled=disabled;b.onclick=async()=>{if(managing)return;managing=true;for(const node of managePanel.querySelectorAll('button'))node.disabled=true;try{const r=await manageAPI(action,payload());msg(r.message||label+' completed');}catch(e){msg(e.message);}finally{managing=false;void renderManagement();}};managePanel.append(b);};
+            if(!current)add('Set Current','select',()=>({id}),result.running);
+            add('Update for Bedrock','convert',()=>({id,replace_gameplay:confirm('Replace the playable Bedrock save with this Java conversion? The previous Bedrock save will be backed up. Cancel only updates the conversion.') }),result.running);
+            for(const edition of ['java','bedrock','both']){const running=edition==='both'?result.running:['running','starting','external'].includes(result[edition+'_status']);add((running?'Stop ':'Start ')+(edition==='both'?'Server':edition==='java'?'Java':'Bedrock'),running?'stop':'start',()=>({edition}),!running&&!current);}
+        }catch(e){manageStatus.textContent=e.message;}
+    }
+    if(managedAtlas){document.querySelector('header')?.append(manageButton,managePanel);managePanel.style.display='none';}
+    manageButton.onclick=()=>location.assign('/');
     const editButton = document.createElement('button');
     editButton.textContent = 'Edit'; editButton.hidden = true;
     if (!standalone) document.querySelector('header')?.append(editButton);
     editButton.addEventListener('click', () => {
         if (!editable || activePlaceEditor || placeDrag || orderSaving || annotationWrites) return;
         editing = !editing; editButton.textContent = editing ? 'Done' : 'Edit';
+        manageButton.hidden=!(managedAtlas && editing);managePanel.style.display=managedAtlas&&editing?'flex':'none';managePanel.hidden=!(managedAtlas&&editing);if(editing)void renderManagement();
         metadataKey = ''; refreshLists(); refreshSearch(true); draw();
     });
     let activePlaceEditor = null, annotationRevision = 0;
@@ -813,7 +837,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             };
             const [geometry, po, players, edits, capability] = await Promise.all([json(new URL('LiveMap%20POIs.json', base)), json(new URL(encodeURIComponent(folder + ' POIs.json'), base)), json(new URL('MapPlayers.json', mapRoot)), json(new URL('MapAnnotations.json', mapRoot)), standalone ? null : json(new URL('MapCapabilities.json', mapRoot))]);
             editable = !standalone && capability?.editable === true;
-            editButton.hidden = !editable;
+            editButton.hidden = !editable;manageButton.hidden=!(managedAtlas&&editable&&editing);managePanel.style.display=managedAtlas&&editable&&editing?'flex':'none';managePanel.hidden=!(managedAtlas&&editable&&editing);if(editable&&editing)void renderManagement();
             if (!editable && editing) { editing = false; editButton.textContent = 'Edit'; metadataKey = ''; }
             const dimensions = ['Overworld','Nether','End'];
             const records = await Promise.all(dimensions.map(name => name.toLowerCase() === dimName ? po : json(new URL(name + '/' + encodeURIComponent(folder + ' POIs.json'), mapRoot))));

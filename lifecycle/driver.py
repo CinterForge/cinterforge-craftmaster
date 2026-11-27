@@ -39,6 +39,8 @@ VERSION = '0.2.0'
 SCHEMA = 'cinterforge.craftmaster.distribution.v1'
 DATA = ('Resources.json', 'Contours.json', 'MCTemplate.mcworld',
         'world-template.htm', 'zoomify-viewer.min.js', 'CinterForgeAtlas.js', 'TownNames.json', 'preview.py',
+        'BedrockReport/views/BedrockReport.html', 'BedrockReport/client/minecraft/CinterForgeBedrockReport.js',
+        'BedrockReport/css/card-frames.css', 'BedrockReport/cards/WorldCard.png',
         'java_server.py', 'JavaGenerate.mcfunction', 'CinterForgeJava.py',
         'CinterForgeBedrockAccess.py', 'CinterForgeBedrockProperties.py', 'CinterForgeLifecycleBedrock.py',
         *(path.relative_to(REPO / 'data').as_posix()
@@ -1558,12 +1560,12 @@ def install_converted_bedrock_world(archive: Path, name: str, *,
 
 
 def convert_selected_world(binary: Path, data: Path, world: Path,
-                           dimensions: list[str], export_name: str) -> dict:
+                           dimensions: list[str], export_name: str, *, source_locked=False) -> dict:
     root = world / 'CinterForge'
     if root.is_symlink():
         raise RuntimeError('Refusing linked world output: ' + str(root))
     from lifecycle.world_artifacts import require_closed_java_save
-    require_closed_java_save(world)
+    if not source_locked: require_closed_java_save(world)
     def inventory():
         files = {}
         for base, dirs, names in os.walk(world, followlinks=False):
@@ -1758,14 +1760,64 @@ def hosted_atlas_source(source: dict, scratch: Path) -> tuple[Path, str, str]:
     return empty, path.name, path.name
 
 
+def hosted_world_catalog(binary: Path, manager, source: dict | None, root: Path) -> dict:
+    """Snapshot real local inventories, without converting or changing any save."""
+    current_path = root.parent if root.name == 'CinterForge' else Path(source['path']) if source else None
+    current_edition = 'java' if root.name == 'CinterForge' else 'bedrock'
+    rows = []
+    errors = {}
+    for edition, discover in (('java', lambda: discover_java_worlds(binary)),
+                              ('bedrock', lambda: manager.list_worlds()['worlds'])):
+        try:
+            entries = discover()
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            say(f'Hosted {edition} world inventory unavailable: {exc}')
+            errors[edition] = f'{edition.title()} world inventory unavailable'
+            continue
+        for entry in entries:
+            path = Path(entry['path'])
+            if (not path.is_absolute() or not path.is_dir() or
+                    any(p.is_symlink() for p in (path, *path.parents)) or
+                    not _runtime_env_regular(path / 'level.dat')):
+                continue
+            if edition == 'java' and (path / 'db').is_dir():
+                continue
+            name = entry['name']
+            export = None
+            if edition == 'java':
+                # The same native export-name command used by conversion.
+                try:
+                    export = subprocess.check_output([str(binary), 'export-name', '--world-folder', path.name],
+                                                     text=True, timeout=20).strip()
+                    if (not export or export in ('.', '..') or export.startswith('.') or
+                            re.search(r'[\\/:*?"<>|\x00-\x1f]', export)):
+                        raise ValueError('Unsafe export name')
+                    name = export
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    say(f'Hosted Atlas export name unavailable for {name}: {exc}')
+                    export = None
+            current = edition == current_edition and path == current_path
+            rows.append({'id': hashlib.sha256((edition + ':' + str(path)).encode('utf-8')).hexdigest()[:24],
+                         'edition': edition, 'name': name, 'path': str(path),
+                         'export': export, 'current': current, 'dimensions': list(entry.get('dimensions', {}))})
+    # Private path-bearing catalog is passed only to the owned child, not HTTP.
+    return {'worlds': rows, 'errors': errors}
+
+
 @contextmanager
-def hosted_runtime(archive: Path, target: str, data: Path, source: dict):
+def hosted_runtime(archive: Path, target: str, data: Path, source: dict, binary: Path, manager):
     """Own the verified runtime process and its HTTP listener for the BDS lifetime."""
     import urllib.request
     sessions = ROOT / 'Intermediates/HostedSessions'; sessions.mkdir(parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix='hosted-runtime-', dir=sessions))
     python = cached_host_runtime(archive, target)
     root, world, export = hosted_atlas_source(source, scratch)
+    catalog = scratch / 'world-catalog.json'
+    inventory = hosted_world_catalog(binary, manager, source, root)
+    write_json(catalog, inventory)
+    say('Hosted report discovered: ' + ', '.join(
+        f'{sum(row["edition"] == edition for row in inventory["worlds"])} {edition} saves'
+        for edition in ('java', 'bedrock')))
     preview = data / 'preview.py'
     if not _runtime_env_regular(preview):
         raise RuntimeError('Missing verified staged Atlas service')
@@ -1776,7 +1828,9 @@ def hosted_runtime(archive: Path, target: str, data: Path, source: dict):
     cache = ROOT / 'Intermediates/Cache'; cache.mkdir(parents=True, exist_ok=True)
     env.update(TMPDIR=str(temp), TMP=str(temp), TEMP=str(temp), XDG_CACHE_HOME=str(cache))
     command = [str(python), '-B', '-I', str(preview), '--hosted-atlas', str(root),
-               '--hosted-world', world, '--hosted-export', export, '--hosted-name=' + source['name']]
+               '--hosted-world', world, '--hosted-export', export, '--hosted-name=' + source['name'],
+               '--hosted-edition', 'java' if root.name == 'CinterForge' else 'bedrock',
+               '--hosted-catalog', str(catalog)]
     log = scratch / 'atlas.log'
     with log.open('wb') as output:
         process = subprocess.Popen(command, cwd=scratch, env=env, stdin=subprocess.PIPE,
@@ -1796,7 +1850,7 @@ def hosted_runtime(archive: Path, target: str, data: Path, source: dict):
                 time.sleep(.1)
             else:
                 raise RuntimeError('Hosted Atlas startup timed out: ' + log.read_text('utf-8', errors='replace')[-4000:])
-            say('RuntimeEnv Bedrock report: http://127.0.0.1:20330/ (read-only, hosted world only; listening on all IPv4 interfaces)')
+            say('RuntimeEnv Bedrock report: http://127.0.0.1:20330/ (read-only, all discovered local worlds; listening on all IPv4 interfaces)')
             # Same route-based address discovery used for Java LAN hosting.
             # UDP connect selects an interface without transmitting a packet.
             import socket
@@ -1965,10 +2019,11 @@ def select_bedrock_source(manager, name: str, binary: Path, data: Path) -> dict:
     return {'name': export, 'folder': source.name, 'path': str(source), 'root': str(source.parent)}
 
 
-def start_bedrock_world(name: str) -> None:
-    """Serialize local CraftMaster hosting for the whole foreground lifetime."""
+@contextmanager
+def bedrock_host_lock(edition="Bedrock"):
+    """Serialize the selected direct hosting path and persistent supervisor."""
     ROOT.mkdir(parents=True, exist_ok=True)
-    lock = ROOT / 'Server/Bedrock/hosting.lock'
+    lock = ROOT / 'Server' / edition / 'hosting.lock'
     if lock.is_symlink() or any(p.is_symlink() for p in lock.parents):
         raise RuntimeError('Linked standalone Bedrock hosting lock')
     lock.parent.mkdir(parents=True, exist_ok=True)
@@ -1985,18 +2040,31 @@ def start_bedrock_world(name: str) -> None:
                 import fcntl
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            raise RuntimeError('A CraftMaster Bedrock hosting command is already active') from exc
+            raise RuntimeError('A CraftMaster ' + edition + ' hosting command is already active') from exc
+        yield
+
+
+def start_bedrock_world(name: str) -> None:
+    with bedrock_host_lock():
         _serve_standalone_bedrock(name)
 
 
-def _serve_standalone_bedrock(name: str) -> None:
-    """Run the existing Endstone display adapter without a desktop Terminal."""
-    import queue
-    import threading
+def standalone_manager(target):
     from data.CinterForgeLifecycleBedrock import CinterForgeLifecycleBedrock
     from data.CinterForgeBedrockAccess import mac_bedrock_run_command
 
     class Standalone(CinterForgeLifecycleBedrock):
+        def world_roots(self):
+            override = os.environ.get('CINTER_CRAFTMASTER_BEDROCK_SAVES_ROOT')
+            if override:
+                raw = Path(override).expanduser().absolute()
+                if any(p.is_symlink() for p in (raw, *raw.parents)):
+                    raise RuntimeError('Linked Bedrock saves root')
+                root = minecraft_data._outside_builds(raw)
+                if not root.is_dir(): raise RuntimeError('Configured Bedrock saves root unavailable')
+                return [root]
+            return super().world_roots()
+
         def _run_command(self):
             display = self.run_root / '.cinter/display-runtime'
             if not (display / 'enabled').is_file() or not (display / 'standalone.json').is_file():
@@ -2006,11 +2074,11 @@ def _serve_standalone_bedrock(name: str) -> None:
             python = display / 'python' / ('python.exe' if self.target == 'win' else 'bin/python3')
             return [str(python), '-B', '-s', str(display / 'launch.py')], {}
 
+    return Standalone(BUILDS, target, app='CinterForgeCraftMaster')
+
+
+def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=None):
     target = native_target()
-    binary, data = validate_staged(target)
-    runtime_env = verified_runtime_env(target)
-    say('Verified Server RuntimeEnv dependency: ' + str(runtime_env))
-    manager = Standalone(BUILDS, target, app='CinterForgeCraftMaster')
     if manager.status()['running']:
         raise RuntimeError('Stop the existing CraftMaster Bedrock session before launching another')
     if not manager.accepted():
@@ -2019,13 +2087,34 @@ def _serve_standalone_bedrock(name: str) -> None:
     with tempfile.TemporaryDirectory(prefix='standalone-bedrock-', dir=ROOT) as temp:
         deploy, provider, launcher, evidence = prepare_standalone_inputs(manager, Path(temp))
         manager.install_from_setup()
-        source = select_bedrock_source(manager, name, binary, data)
+        source = select_source()
         state = manager.run_world(source['folder'], launch=False, source_world=source)
         executable = 'bedrock_server.exe' if manager.target == 'win' else 'bedrock_server'
         if sha(manager.run_root / executable) != sha(manager.package / executable):
             raise RuntimeError('Managed Bedrock executable differs from the verified official package')
         install_standalone_adapter(manager, Path(state['active_world']), deploy, provider, launcher, evidence)
         # No runtime depends on the temporary preparation directory after launch.
+        from data.CinterForgeBedrockAccess import install_selected_world_pack, install_cinter_utility_pack
+        if pack_world is None:
+            path = Path(source['path'])
+            if path.parent.name == 'Bedrock' and path.parent.parent.name == 'CinterForge' and path.parent.parent.parent.parent == java_saves_root():
+                pack_world = {'path': str(path.parent.parent.parent)}
+        record, addon = selected_world_pack(pack_world or source)
+        install_selected_world_pack(manager.run_root, Path(state['active_world']), record, addon, report=say)
+        install_cinter_utility_pack(manager.run_root, Path(state['active_world']), report=say)
+    return source
+
+
+def _serve_standalone_bedrock(name: str) -> None:
+    """Run the existing Endstone display adapter without a desktop Terminal."""
+    import queue
+    import threading
+    target = native_target()
+    binary, data = validate_staged(target)
+    runtime_env = verified_runtime_env(target)
+    say('Verified Server RuntimeEnv dependency: ' + str(runtime_env))
+    manager = standalone_manager(target)
+    source = prepare_bedrock_world(manager, binary, data, lambda: select_bedrock_source(manager, name, binary, data))
     log = manager._log_path()
     offset = log.stat().st_size if log.is_file() else 0
     say('Starting standalone Bedrock world ' + source['name'] + '; type stop to save and shut down')
@@ -2040,7 +2129,7 @@ def _serve_standalone_bedrock(name: str) -> None:
                'CINTERFORGE_TERMINAL_MOUNT_READY', 'CINTERFORGE_RUNTIME_STANDALONE_READY'}
     seen = set(); tail = ''; ready = False
     decoder = codecs.getincrementaldecoder('utf-8')('replace')
-    with hosted_runtime(runtime_env, target, data, source) as runtime_service:
+    with hosted_runtime(runtime_env, target, data, source, binary, manager) as runtime_service:
         try:
             deadline = time.monotonic() + 180
             manager.start()
@@ -2076,6 +2165,440 @@ def _serve_standalone_bedrock(name: str) -> None:
             manager.stop()
 
 
+def pack_directory(world):
+    root = Path(world['path']) / 'CinterForge' / 'Packs'
+    if any(p.is_symlink() for p in (root, *root.parents)):
+        raise RuntimeError('Unsafe world pack directory')
+    return root
+
+
+def selected_world_pack(world):
+    root = pack_directory(world)
+    current = root / 'current.json'
+    if not current.exists() and not current.is_symlink():
+        return None, None
+    if not _runtime_env_regular(current):
+        raise RuntimeError('Unsafe current pack record')
+    record = json.loads(current.read_text('utf-8'))
+    if not isinstance(record, dict): raise RuntimeError('Invalid current pack record')
+    name = record.get('name')
+    if (record.get('schema') != 'cinterforge.terminal.current-pack.v1' or not safe_pack_name(name)
+            or type(record.get('bytes')) is not int or not 0 < record['bytes'] <= 2 * 1024**3
+            or not re.fullmatch(r'[0-9a-f]{64}', str(record.get('sha256')))):
+        raise RuntimeError('Invalid current pack record')
+    addon = root / 'Downloaded' / name / (name + '.mcaddon')
+    if not _runtime_env_regular(addon) or addon.stat().st_size != record['bytes']:
+        raise RuntimeError('Selected pack download unavailable')
+    return record, addon
+
+
+def safe_pack_name(name):
+    return (isinstance(name, str) and 0 < len(name) <= 160 and name.strip() == name
+            and not name.startswith('.') and not name.endswith('.')
+            and not re.search(r'[\\/:*?"<>|\x00-\x1f]', name))
+
+
+PACK_BETA = 'https://cinterforge.ucreg.io/cinterforge/assets/beta/'
+
+
+def pack_remote(relative):
+    from lifecycle.world_artifacts import public_request
+    from urllib.parse import quote, urlsplit
+    url = PACK_BETA + '/'.join(quote(p, safe='') for p in relative.split('/'))
+    response = urllib.request.urlopen(public_request(url), timeout=90)
+    actual = urlsplit(response.geturl()); expected = urlsplit(PACK_BETA)
+    if actual.scheme != 'https' or actual.netloc != expected.netloc or not actual.path.startswith(expected.path):
+        response.close(); raise RuntimeError('Pack redirected outside published beta Assets')
+    return response
+
+
+def pack_index():
+    with pack_remote('index.json') as stream:
+        raw = stream.read(32 * 1024**2 + 1)
+    if len(raw) > 32 * 1024**2:
+        raise RuntimeError('Published Assets index too large')
+    doc = json.loads(raw)
+    if doc.get('schema') != 'cinterforge.assets-files.v1' or not isinstance(doc.get('files'), dict):
+        raise RuntimeError('Invalid published Assets index')
+    return doc['files']
+
+
+def available_packs(*, remote=False):
+    root = BUILDS / 'Assets/MCAddons'
+    rows = {}
+    if root.is_dir() and not any(p.is_symlink() for p in (root, *root.parents)):
+        for folder in root.iterdir():
+            addon = folder / (folder.name + '.mcaddon')
+            if safe_pack_name(folder.name) and not folder.is_symlink() and _runtime_env_regular(addon):
+                rows[folder.name] = {'name': folder.name, 'source': 'local'}
+    if remote or not rows:
+        for relative in pack_index():
+            parts = relative.split('/')
+            if len(parts) == 3 and parts[0] == 'MCAddons' and safe_pack_name(parts[1]) and parts[2] == parts[1] + '.mcaddon':
+                rows.setdefault(parts[1], {'name': parts[1], 'source': 'beta'})
+    return sorted(rows.values(), key=lambda r: r['name'].casefold())
+
+
+def set_world_pack(world, name):
+    from data.CinterForgeBedrockAccess import install_selected_world_pack
+    root = pack_directory(world)
+    current = root / 'current.json'
+    if current.is_symlink(): raise RuntimeError('Unsafe current pack record')
+    if name is None:
+        current.unlink(missing_ok=True); return
+    if not safe_pack_name(name):
+        raise ValueError('Invalid pack name')
+    local = BUILDS / 'Assets/MCAddons' / name / (name + '.mcaddon')
+    relative = 'MCAddons/' + name + '/' + name + '.mcaddon'
+    expected = None
+    if _runtime_env_regular(local) and not any(p.is_symlink() for p in local.parents):
+        stream = local.open('rb'); origin = 'local'
+    else:
+        expected = pack_index().get(relative)
+        if (not isinstance(expected, dict) or type(expected.get('bytes')) is not int
+                or not 0 < expected['bytes'] <= 2 * 1024**3
+                or not re.fullmatch(r'[0-9a-f]{64}', str(expected.get('sha256')))):
+            raise RuntimeError('Pack missing from verified beta index')
+        stream = pack_remote(relative); origin = 'beta'
+    directory = root / 'Downloaded' / name
+    try:
+        if any(p.is_symlink() for p in (directory, *directory.parents)):
+            raise RuntimeError('Unsafe pack destination')
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=directory, prefix='pack-', delete=False) as output:
+            pending = Path(output.name)
+            size = 0; digest = hashlib.sha256()
+            try:
+                for chunk in iter(lambda: stream.read(1024**2), b''):
+                    size += len(chunk)
+                    if size > 2 * 1024**3: raise RuntimeError('Pack exceeds 2 GiB')
+                    digest.update(chunk); output.write(chunk)
+                output.flush(); os.fsync(output.fileno())
+            except BaseException:
+                output.close(); pending.unlink(missing_ok=True); raise
+        try:
+            record = {'schema': 'cinterforge.terminal.current-pack.v1', 'name': name, 'source': origin,
+                      'bytes': size, 'sha256': digest.hexdigest()}
+            if not size or expected and (size != expected['bytes'] or record['sha256'] != expected['sha256']):
+                raise RuntimeError('Pack failed beta index verification')
+            # Exercise the actual existing installer against disposable directories:
+            # verifies ZIP paths, modules, declared scripts and behavior closure.
+            with tempfile.TemporaryDirectory(prefix='pack-check-', dir=ROOT) as temp:
+                check = Path(temp); world_check = check / 'worlds' / 'world'; world_check.mkdir(parents=True)
+                install_selected_world_pack(check, world_check, record, pending, report=say)
+            destination = directory / (name + '.mcaddon')
+            if destination.is_symlink(): raise RuntimeError('Unsafe pack destination')
+            # Commit selected archive, then atomically write the existing selection receipt.
+            os.replace(pending, destination)
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=root, prefix='current-', delete=False) as receipt:
+                receipt_path = Path(receipt.name)
+                json.dump(record, receipt, indent=2); receipt.flush(); os.fsync(receipt.fileno())
+            try: os.replace(receipt_path, current)
+            finally: receipt_path.unlink(missing_ok=True)
+        finally:
+            pending.unlink(missing_ok=True)
+    finally:
+        stream.close()
+
+
+class CraftMasterManagement:
+    """One foreground owner for the real staged report and two game processes."""
+    def __init__(self, target, binary, data, manager):
+        import threading
+        self.target, self.binary, self.data, self.manager = target, binary, data, manager
+        self.lock = threading.RLock()
+        self.java = None; self.java_log = None; self.java_key = None
+        self.bedrock_key = None; self.bedrock_offset = 0; self.bedrock_started = 0
+        self.bedrock_markers = set(); self.java_ready = False
+        self.rows = {}; self.selected = manager._world_settings().get('management_selected')
+        self.preview = None; self.closing = False
+
+    def gallery(self, relative):
+        # Serve only authored gallery resources, never host paths or executable
+        # add-ons. Gallery documents run in a sandbox without same-origin privileges.
+        parts = relative.split('/')
+        if any(not safe_pack_name(part) for part in parts):
+            raise ValueError('Invalid gallery path')
+        suffix = Path(relative).suffix.lower()
+        types = {'.html': 'text/html', '.htm': 'text/html', '.js': 'text/javascript',
+                 '.css': 'text/css', '.json': 'application/json', '.png': 'image/png',
+                 '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
+                 '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json', '.bin': 'application/octet-stream'}
+        if suffix not in types: raise ValueError('Unsupported gallery resource')
+        path = BUILDS / 'Assets/MCAddons' / relative
+        maximum = 64 * 1024**2
+        if _runtime_env_regular(path) and not any(p.is_symlink() for p in path.parents):
+            if path.stat().st_size > maximum: raise ValueError('Oversized gallery resource')
+            body = path.read_bytes()
+        else:
+            name = 'MCAddons/' + relative
+            expected = pack_index().get(name)
+            if not isinstance(expected, dict) or type(expected.get('bytes')) is not int or not 0 <= expected['bytes'] <= maximum:
+                raise ValueError('Gallery resource not in beta manifest')
+            with pack_remote(name) as stream: body = stream.read(expected['bytes'] + 1)
+            if len(body) != expected['bytes'] or hashlib.sha256(body).hexdigest() != expected.get('sha256'):
+                raise RuntimeError('Gallery resource failed verification')
+            # Keep missing verified gallery resources in the existing library;
+            # do not overwrite authored local content.
+            if not any(p.is_symlink() for p in (path, *path.parents)):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=path.parent, prefix='gallery-', delete=False) as pending:
+                    pending.write(body); cached = Path(pending.name)
+                try:
+                    if not path.exists(): os.link(cached, path)
+                except FileExistsError: pass
+                finally: cached.unlink(missing_ok=True)
+        return body, types[suffix]
+
+    def refresh(self):
+        catalog = hosted_world_catalog(self.binary, self.manager, None, self.preview.root)
+        self.rows = {r['id']: r for r in catalog['worlds']}
+        if self.selected not in self.rows:
+            self.selected = None
+        self.preview.replace_management_catalog(catalog)
+
+    def java_status(self):
+        if self.java is None: return 'stopped'
+        code = self.java.poll()
+        if code is not None: return 'stopped' if code == 0 else 'failed'
+        try:
+            with self.java_log.open('rb') as f:
+                f.seek(max(0, f.seek(0, 2) - 512 * 1024)); tail = f.read()
+            if b'Done (' in tail and b'For help' in tail: self.java_ready = True
+        except OSError: pass
+        return 'running' if self.java_ready else 'starting'
+
+    def bedrock_status(self):
+        state = self.manager.status()
+        if not state['running']: return 'failed' if self.bedrock_key else 'stopped'
+        if state.get('externally_managed') and not self.bedrock_key: return 'external'
+        try:
+            with self.manager._log_path().open('rb') as f:
+                f.seek(max(self.bedrock_offset, f.seek(0, 2) - 512 * 1024)); raw = f.read()
+            self.bedrock_markers.update(m for m in ('Server started.', 'CINTERFORGE_DISPLAY_PROVIDER_READY',
+                'CINTERFORGE_TERMINAL_MOUNT_READY', 'CINTERFORGE_RUNTIME_STANDALONE_READY') if m.encode() in raw)
+        except OSError: pass
+        return 'running' if len(self.bedrock_markers) == 4 else 'starting'
+
+    def inventory(self):
+        row = self.rows.get(self.selected)
+        pack = None; pack_error = None
+        if row:
+            try: pack = (selected_world_pack(row)[0] or {}).get('name')
+            except (OSError, ValueError, RuntimeError): pack_error = 'Current pack record or download invalid'
+        java = self.java_status(); bedrock = self.bedrock_status()
+        return {'selected': self.selected, 'current_world': row['name'] if row else None,
+                'current_pack': pack, 'pack_error': pack_error, 'java_status': java, 'bedrock_status': bedrock,
+                'running': java in ('running','starting') or bedrock in ('running','starting','external')}
+
+    def require_stopped(self):
+        if self.inventory()['running'] or self.java_status() == 'failed' or self.bedrock_status() == 'failed':
+            raise RuntimeError('Stop both Minecraft servers before changing worlds, packs or converting')
+
+    def world(self, key=None):
+        row = self.rows.get(key if key is not None else self.selected)
+        if not row or not _runtime_env_regular(Path(row['path']) / 'level.dat') or any(p.is_symlink() for p in (Path(row['path']), *Path(row['path']).parents)):
+            raise ValueError('Select an available world first')
+        return row
+
+    def start_java(self, row):
+        if row['edition'] != 'java': raise ValueError('Java requires a Java world')
+        if self.java_status() in ('running','starting'): return
+        world = Path(row['path'])
+        from lifecycle.world_artifacts import require_closed_java_save
+        require_closed_java_save(world)
+        root = ROOT / 'Server/Java'; _, arch = java_runtime.native_target()
+        prepared = java_runtime.ensure_runtime(root, minecraft_data, target=self.target, arch=arch,
+            offline=True, execute=True, setup_mac_builds=BUILDS if self.target == 'mac' else None)
+        command = java_runtime.controller_command(self.binary, self.data, root, world, 'serve',
+            prepared=prepared, extra=('--memory-mib','2048','--managed-console'))
+        LOGS.mkdir(parents=True, exist_ok=True)
+        self.java_log = LOGS / ('managed-java-' + uuid.uuid4().hex + '.log')
+        with self.java_log.open('wb') as log:
+            self.java = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
+                start_new_session=(os.name != 'nt'))
+        self.java_key = row['id']; self.java_ready = False
+        say('Managed Java log: ' + str(self.java_log))
+
+    def stop_java(self):
+        if self.java is not None:
+            if self.java.poll() is None:
+                self.java.stdin.write(b'stop\n'); self.java.stdin.flush()
+                try: self.java.wait(timeout=180)
+                except subprocess.TimeoutExpired as exc: raise RuntimeError('Java did not finish saving; conversion blocked') from exc
+            if self.java.returncode != 0: raise RuntimeError('Java did not exit cleanly; inspect the server log')
+            self.java.stdin.close(); self.java = None; self.java_key = None
+
+    def start_bedrock(self, row):
+        if self.manager.status()['running']:
+            if self.bedrock_key == row['id']: return
+            raise RuntimeError('Bedrock is already running outside this selection')
+        verified_runtime_env(self.target)
+        def source():
+            path = Path(row['path'])
+            if row['edition'] == 'bedrock':
+                return {'path': str(path), 'name': row['name'], 'folder': path.name, 'root': str(path.parent)}
+            export = row['export']; root = path / 'CinterForge'
+            if not export: raise RuntimeError('Java export name unavailable')
+            result = verify_converted_world(root/'Maps', root/'Worlds', path.name, export, row['dimensions'])
+            path = install_converted_bedrock_world(Path(result['mcworld']), export)
+            return {'path': str(path), 'name': export, 'folder': path.name, 'root': str(path.parent)}
+        prepare_bedrock_world(self.manager, self.binary, self.data, source, pack_world=row)
+        log = self.manager._log_path(); self.bedrock_offset = log.stat().st_size if log.is_file() else 0
+        self.bedrock_markers = set(); self.bedrock_started = time.monotonic()
+        self.bedrock_key = row['id']
+        self.manager.start()
+
+    def stop_bedrock(self):
+        if self.manager.status()['running']:
+            if not self.bedrock_key: raise RuntimeError('External Bedrock session must be stopped by its owner')
+            if self.manager.stop(graceful_only=True)['running']: raise RuntimeError('Bedrock has not stopped')
+        elif self.bedrock_key:
+            raise RuntimeError('Bedrock exited unexpectedly; inspect its log before restarting management')
+        self.bedrock_key = None
+
+    def convert(self, row, *, replace_gameplay=False):
+        self.require_stopped()
+        if row['edition'] != 'java' or not row['export']: raise ValueError('Select a Java world to convert')
+        world = Path(row['path']); export = row['export']
+        # Keep the old conversion and any independent gameplay copy recoverable.
+        from data.preview import locked_java_save
+        with locked_java_save(world):
+            result = convert_selected_world(self.binary, self.data, world, row['dimensions'], export, source_locked=True)
+        cache = world / 'CinterForge/Bedrock' / export
+        backup = None
+        if cache.exists():
+            marker = cache / 'cinter-craftmaster-world.json'
+            if not _runtime_env_regular(marker) or any(p.is_symlink() for p in (cache, *cache.parents)):
+                raise RuntimeError('Unowned converted Bedrock cache; preserve it')
+            receipt = json.loads(marker.read_text('utf-8'))
+            if (receipt.get('schema') != 'cinterforge.terminal.craftmaster-world.v1' or
+                    receipt.get('source') != str(world.resolve()) or receipt.get('world') != export):
+                raise RuntimeError('Converted cache belongs to another source')
+            if receipt.get('archive_sha256') != sha(Path(result['mcworld'])):
+                backup = cache.with_name('world-backup-' + uuid.uuid4().hex); cache.rename(backup)
+        try: converted = install_converted_bedrock_world(Path(result['mcworld']), export)
+        except BaseException:
+            if backup and not cache.exists(): backup.rename(cache)
+            raise
+        if replace_gameplay:
+            # Use the existing manager's source identity and copy routine. The
+            # operator explicitly requested replacement; retain the old save.
+            key = hashlib.sha256(str(converted).encode('utf-8')).hexdigest()[:12]
+            destination = self.manager.run_root / 'worlds' / ('CinterForge-' + key)
+            if destination.exists() or destination.is_symlink():
+                if (any(p.is_symlink() for p in (destination, *destination.parents)) or
+                        not (destination / 'level.dat').is_file() or not (destination / 'db').is_dir()):
+                    raise RuntimeError('Managed Bedrock world is not a safe complete save')
+                saved = destination.with_name('world-backup-' + uuid.uuid4().hex)
+                destination.rename(saved)
+                try: self.manager._safe_world_copy(converted, destination)
+                except BaseException:
+                    if not destination.exists(): saved.rename(destination)
+                    raise
+                say('Previous managed Bedrock gameplay saved at ' + str(saved))
+                return 'Conversion updated and Bedrock gameplay replaced from Java; previous Bedrock save backed up.'
+        return 'Conversion updated; existing Bedrock gameplay save preserved (not merged or replaced).'
+
+    def action(self, action, payload):
+        with self.lock:
+            if self.closing: raise RuntimeError('Management service is shutting down')
+            if not isinstance(payload, dict): raise ValueError('Invalid management request')
+            result = {}
+            if action == 'refresh': self.refresh()
+            elif action == 'select':
+                if not isinstance(payload.get('id'), str): raise ValueError('World ID required')
+                self.require_stopped(); row = self.world(payload['id']); self.selected = row['id']
+                self.manager._save_world_settings({**self.manager._world_settings(), 'management_selected': self.selected})
+            elif action == 'start':
+                row = self.world(); edition = payload.get('edition')
+                if edition not in ('java','bedrock','both'): raise ValueError('Invalid server edition')
+                if edition == 'both' and row['edition'] != 'java': edition = 'bedrock'
+                if edition in ('bedrock','both'): self.start_bedrock(row)
+                if edition in ('java','both'): self.start_java(row)
+            elif action == 'stop':
+                edition = payload.get('edition')
+                if edition not in ('java','bedrock','both'): raise ValueError('Invalid server edition')
+                if edition == 'both':
+                    try: self.stop_java()
+                    finally: self.stop_bedrock()
+                elif edition == 'java': self.stop_java()
+                else: self.stop_bedrock()
+            elif action == 'convert':
+                if not isinstance(payload.get('id'), str): raise ValueError('World ID required')
+                self.require_stopped()
+                row = self.world(payload['id'])
+                live = self.preview.begin_live_conversion(row)
+                try:
+                    result['message'] = self.convert(row, replace_gameplay=payload.get('replace_gameplay') is True)
+                    self.refresh()
+                    if not live.completed_atlas(): raise RuntimeError('Completed Atlas unavailable')
+                    live.phase = 'complete'
+                except BaseException:
+                    live.phase = 'failed'
+                    raise
+            elif action == 'packs': result['packs'] = available_packs(remote=payload.get('remote') is True)
+            elif action == 'pack':
+                self.require_stopped()
+                if 'name' not in payload: raise ValueError('Pack name required')
+                set_world_pack(self.world(), payload['name'])
+            else: raise ValueError('Unknown management action')
+            return {**result, **self.inventory()}
+
+    def atlas_edit(self, key, kind, edit):
+        from data.preview import map_annotations, edit_map_player
+        with self.lock:
+            if self.closing: raise RuntimeError('Management service is shutting down')
+            row = self.world(key); world = Path(row['path'])
+            maps = world / 'CinterForge/Maps' / world.name
+            if row['edition'] != 'java': raise ValueError('Java Atlas required')
+            if kind == 'MapAnnotations.json': return map_annotations(maps, edit)
+            self.require_stopped(); return edit_map_player(world, maps, self.binary, edit)
+
+    def close(self):
+        with self.lock:
+            self.closing = True
+            try: self.stop_java()
+            finally: self.stop_bedrock()
+
+
+def start_craftmaster():
+    import importlib.util
+    import signal
+    import threading
+    target = native_target(); binary, data = validate_staged(target)
+    manager = standalone_manager(target)
+    with bedrock_host_lock(), bedrock_host_lock('Java'):
+        if manager.status()['running']: raise RuntimeError('Stop existing Bedrock hosting before starting CraftMaster')
+        # Use the actual staged viewer, with the same native inventory and map paths.
+        spec = importlib.util.spec_from_file_location('craftmaster_staged_preview', data/'preview.py')
+        preview_module = importlib.util.module_from_spec(spec); spec.loader.exec_module(preview_module)
+        scratch = ROOT / 'Intermediates/HostedSessions'; scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='management-', dir=scratch) as temp:
+            control = CraftMasterManagement(target, binary, data, manager)
+            preview = preview_module.TestPreview(Path(temp), 'NoAtlas', 'NoAtlas', browser=False,
+                hosted=True, port=20330, management=control)
+            control.preview = preview; control.refresh()
+            stop = threading.Event()
+            def terminate(signum, frame): stop.set()
+            previous = signal.signal(signal.SIGTERM, terminate)
+            try:
+                with preview:
+                    say('CraftMaster management: http://127.0.0.1:20330/ (local management; LAN read-only)')
+                    try:
+                        while not stop.wait(.5):
+                            if control.bedrock_key and control.bedrock_status() == 'starting' and time.monotonic() - control.bedrock_started > 180:
+                                with control.lock:
+                                    if control.bedrock_key and control.bedrock_status() == 'starting':
+                                        say('Bedrock display startup timed out; stopping owned instance')
+                                        try: control.stop_bedrock()
+                                        except (OSError, RuntimeError) as exc:
+                                            say('Bedrock stop failed; management remains active: ' + str(exc))
+                                            control.bedrock_started = time.monotonic()
+                    finally: control.close()
+            finally: signal.signal(signal.SIGTERM, previous)
+
+
 def start_world(arguments: list[str]) -> None:
     """Host an existing save with the staged, owner-controlled server launcher.
 
@@ -2085,6 +2608,8 @@ def start_world(arguments: list[str]) -> None:
     silently launches bare BDS.
     """
     parser = argparse.ArgumentParser(prog='./Cinter start', exit_on_error=False)
+    if arguments == ['craftmaster']:
+        return start_craftmaster()
     parser.add_argument('edition', choices=('java', 'bedrock'))
     parser.add_argument('world')
     parser.add_argument('--memory-mib', type=int, default=2048,
@@ -2122,7 +2647,8 @@ def start_world(arguments: list[str]) -> None:
         command.append('--check')
     else:
         say('Starting Java world ' + world.name + '; type stop in the server console to save and shut down')
-    run_command(command, stage='Java hosting: ' + world.name, shutdown_timeout=180)
+    with bedrock_host_lock('Java'):
+        run_command(command, stage='Java hosting: ' + world.name, shutdown_timeout=180)
 
 
 def cloudflare_config(bucket: str) -> dict:
@@ -2675,6 +3201,7 @@ def dispatch(args: list[str]) -> None:
               '       ./Cinter setup worlds [internal|beta|release ["<worldname>" [<sha256>]]]\n'
               '       ./Cinter worlds [internal|beta|release|local]\n'
               '       ./Cinter convert "<worldname>"\n'
+              '       ./Cinter start craftmaster (persistent management report on port 20330)\n'
               '       ./Cinter start java "<worldname>" [--memory-mib MIB] [--check]\n'
               '       ./Cinter start bedrock "<worldname>" (local standalone Endstone display candidate)\n'
               '       ./Cinter diagnostics list | diagnostics get <case-id>\n'
@@ -2718,6 +3245,8 @@ def dispatch(args: list[str]) -> None:
             raise ValueError('Usage: ./Cinter convert "<worldname>"')
         return convert_world(args[1])
     if action == 'start':
+        if args == ['start', 'craftmaster']:
+            return start_world(args[1:])
         if len(args) < 3:
             raise ValueError('Usage: ./Cinter start java "<worldname>" [--memory-mib MIB] [--check]')
         return start_world(args[1:])

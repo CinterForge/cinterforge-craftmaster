@@ -677,7 +677,7 @@ class HostedRuntimeTest(unittest.TestCase):
             uuid = '00000000-0000-0000-0000-000000000001'
             (maps/'MapPlayers.json').write_text(json.dumps({'players': [{'uuid':uuid}]}))
             with TestPreview(root, name, name, browser=False, hosted=True,
-                             hosted_name='Candlewood & <Friends>') as preview:
+                             hosted_name='Candlewood & <Friends>', hosted_edition='java') as preview:
                 preview.complete()
                 self.assertEqual(preview.server.server_address[0], '0.0.0.0')
                 conn = http.client.HTTPConnection('127.0.0.1', preview.server.server_port, timeout=5)
@@ -688,14 +688,31 @@ class HostedRuntimeTest(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertIn('CraftMaster · Bedrock Worlds'.encode(), report)
                 self.assertIn(b'Current World', report)
-                self.assertIn(b'Candlewood &amp; &lt;Friends&gt;', report)
-                self.assertIn(b'href="/World"', report)
-                self.assertIn(b'src="/Worlds/World/World.png"', report)
-                self.assertIn(b'Open Atlas', report)
-                self.assertNotIn(b'Candlewood & <Friends>', report)
+                self.assertIn(b'data-hosted', report)
+                self.assertIn(b'cf-world-grid', report)
                 self.assertNotIn(str(root).encode(), report)
-                self.assertNotIn(b'<button', report)
-                self.assertNotIn(b'<script', report)
+                assets = driver.REPO/'data/BedrockReport'
+                self.assertEqual(get('/css/card-frames.css'), (200, (assets/'css/card-frames.css').read_bytes()))
+                self.assertEqual(get('/cards/WorldCard.png'), (200, (assets/'cards/WorldCard.png').read_bytes()))
+                self.assertEqual(get('/client/minecraft/CinterForgeBedrockReport.js'),
+                                 (200, (assets/'client/minecraft/CinterForgeBedrockReport.js').read_bytes()))
+                status, raw = get('/api/bedrock/report')
+                self.assertEqual(status, 200)
+                inventory = json.loads(raw)
+                self.assertEqual(inventory['current_world'], 'Candlewood & <Friends>')
+                self.assertEqual(inventory['worlds'], [])
+                self.assertEqual(len(inventory['java_worlds']), 1)
+                self.assertEqual(inventory['java_worlds'][0]['atlas_url'], '/World')
+                self.assertTrue(inventory['java_worlds'][0]['thumbnail'])
+                self.assertNotIn(str(root).encode(), raw)
+                conn.request('GET', '/api/bedrock/world/icon?id=hosted')
+                response = conn.getresponse()
+                self.assertEqual(response.status, 302)
+                self.assertEqual(response.getheader('Location'), '/Worlds/World/World.png'); response.read()
+                self.assertEqual(get('/api/bedrock/world/icon?id=other')[0], 404)
+                self.assertEqual(get('/api/bedrock/world/download?id=hosted')[0], 404)
+                conn.request('POST', '/api/bedrock/stop', '{}')
+                response = conn.getresponse(); self.assertEqual(response.status, 405); response.read()
                 self.assertEqual(get('/Worlds/World/World.png'), (200, thumbnail))
                 conn.request('GET', '/World')
                 response = conn.getresponse()
@@ -730,8 +747,8 @@ class HostedRuntimeTest(unittest.TestCase):
                     with self.subTest(lan=address):
                         conn = http.client.HTTPConnection(address, port, timeout=5)
                         report = get('/')[1]
-                        self.assertIn(b'Open Atlas', report)
-                        self.assertIn(b'Candlewood &amp; &lt;Friends&gt;', report)
+                        self.assertIn(b'cf-world-grid', report)
+                        self.assertEqual(json.loads(get('/api/bedrock/report')[1])['current_world'], 'Candlewood & <Friends>')
                         self.assertEqual(get('/Worlds/World/World.pff', {'Range': 'bytes=0-5'}), (206, b'packed'))
                         self.assertEqual(get('/', {'Host': f'untrusted.example:{port}'})[0], 403)
                         self.assertEqual(get('/Maps/Other/MapPlayers.json')[0], 404)
@@ -750,11 +767,88 @@ class HostedRuntimeTest(unittest.TestCase):
                 conn = http.client.HTTPConnection('127.0.0.1', preview.server.server_port, timeout=5)
                 status, report = get('/')
                 self.assertEqual(status, 200)
-                self.assertIn(b'Native Bedrock', report)
-                self.assertIn(b'No completed Atlas', report)
-                self.assertNotIn(b'href="/Native"', report)
-                self.assertNotIn(b'<img', report)
+                self.assertIn(b'data-hosted', report)
+                inventory = json.loads(get('/api/bedrock/report')[1])
+                self.assertEqual(inventory['current_world'], 'Native Bedrock')
+                self.assertEqual(inventory['java_worlds'], [])
+                self.assertFalse(inventory['worlds'][0]['atlas_ready'])
+                self.assertFalse(inventory['worlds'][0]['thumbnail'])
+                self.assertIsNone(inventory['worlds'][0]['atlas_url'])
                 self.assertEqual(get('/Native')[0], 404); conn.close()
+
+    def test_hosted_report_all_worlds_and_scoped_atlases(self):
+        import http.client
+        import json
+        from types import SimpleNamespace
+        from data.preview import TestPreview
+        from lifecycle.world_artifacts import viewer_html
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            saves = root / 'saves'; saves.mkdir()
+            image = (driver.REPO/'docs/images/atlas-village.png').read_bytes()
+            def java(name, export=None):
+                save = saves / name; save.mkdir(); (save/'level.dat').touch()
+                (save/'icon.png').write_bytes(image)
+                if export:
+                    data = save/'CinterForge'; final = data/'Worlds'/export; final.mkdir(parents=True)
+                    (final/(export+'.htm')).write_text(viewer_html(export, folder=name))
+                    (final/(export+'.pff')).write_bytes(name.encode())
+                    (final/(export+'.png')).write_bytes(image)
+                    maps = data/'Maps'/name; maps.mkdir(parents=True)
+                    (maps/'MapPlayers.json').write_text('{"players":[]}')
+                return save
+            current = java('First (Same)', 'Same')
+            second = java('Second (Same)', 'Same')
+            third = java('Unconverted')
+            bedrock = root/'bedrock'/'opaque'; bedrock.mkdir(parents=True)
+            (bedrock/'level.dat').touch(); (bedrock/'db').mkdir(); (bedrock/'world_icon.png').write_bytes(image)
+            converted = current/'CinterForge/Bedrock/Same'; converted.mkdir(parents=True)
+            source = {'name':'Same', 'path':str(converted)}
+            manager = SimpleNamespace(list_worlds=lambda: {'worlds':[{'name':'Native save','path':str(bedrock)}]})
+            binary = root/'CraftMaster'
+            def native(command, **kwargs):
+                if command[1] == 'worlds':
+                    return json.dumps({'worlds':[{'name':p.name,'path':str(p)} for p in (current,second,third)]})
+                self.assertEqual(command[1:3], ['export-name','--world-folder'])
+                return 'Unconverted' if command[3] == third.name else 'Same'
+            with patch.object(driver, 'java_saves_root', return_value=saves), patch.object(driver.subprocess,'check_output',side_effect=native):
+                atlas_root, folder, export = driver.hosted_atlas_source(source, root)
+                catalog = driver.hosted_world_catalog(binary,manager,source,atlas_root)
+            self.assertEqual(len(catalog['worlds']),4)
+            self.assertEqual(sum(r['current'] for r in catalog['worlds']),1)
+            with TestPreview(atlas_root,folder,export,browser=False,hosted=True,hosted_name='Same',hosted_edition='java',hosted_catalog=catalog) as preview:
+                preview.complete()
+                conn = http.client.HTTPConnection('127.0.0.1', preview.server.server_port, timeout=5)
+                def request(path, method='GET', headers=None):
+                    conn.request(method,path,headers=headers or {})
+                    response=conn.getresponse(); return response.status,response.read()
+                status, raw = request('/api/bedrock/report'); self.assertEqual(status,200)
+                self.assertNotIn(str(root).encode(), raw)
+                report=json.loads(raw); self.assertEqual(len(report['java_worlds']),3); self.assertEqual(len(report['worlds']),1)
+                rows=report['java_worlds']+report['worlds']
+                self.assertEqual(sum(r['current'] for r in rows),1)
+                other=next(r for r in rows if r['command_name']=='Same' and not r['current'])
+                no_map=next(r for r in rows if r['command_name']=='Unconverted')
+                native_row=report['worlds'][0]
+                self.assertFalse(no_map['atlas_ready']); self.assertFalse(native_row['atlas_ready'])
+                for row in (other,no_map,native_row):
+                    self.assertEqual(request('/api/bedrock/world/icon?id='+row['id']),(200,image))
+                prefix='/atlas/'+other['id']
+                self.assertEqual(other['atlas_url'],prefix+'/Worlds/Same/Same.htm')
+                self.assertEqual(request(other['atlas_url']),(200,viewer_html('Same',folder=second.name).encode()))
+                self.assertEqual(request(prefix+'/Worlds/Same/Same.pff'),(200,second.name.encode()))
+                self.assertEqual(request(prefix+'/Worlds/Same/Same.pff',headers={'Range':'bytes=0-5'}),(206,b'Second'))
+                self.assertEqual(request('/Worlds/Same/Same.pff'),(200,current.name.encode()))
+                capability=prefix+'/Maps/Second%20%28Same%29/MapCapabilities.json'
+                self.assertEqual(request(capability),(200,b'{"editable":false}'))
+                self.assertEqual(request(prefix+'/Maps/First%20%28Same%29/MapPlayers.json')[0],404)
+                self.assertEqual(request(prefix+'/Worlds/Same/../../level.dat')[0],404)
+                self.assertEqual(request('/atlas/'+no_map['id']+'/Worlds/Same/Same.htm')[0],404)
+                self.assertEqual(request(prefix+'/api/bedrock/report')[0],404)
+                self.assertEqual(request(capability,'POST')[0],405)
+                self.assertEqual(request('/api/bedrock/world/download?id='+other['id'])[0],404)
+                conn.close()
+            self.assertFalse((third/'CinterForge').exists())
 
 
 def test_published_standalone_host_without_owner_checkout(tmp_path, monkeypatch):
@@ -911,3 +1005,151 @@ def test_hosting_tree_only_exempts_unlisted_regular_finder_sidecars(tmp_path):
         finder.symlink_to(launcher)
         with pytest.raises(RuntimeError, match='Unsafe Bedrock hosting cache member'):
             driver._hosting_tree(root, files)
+
+
+class CraftMasterManagementTest(unittest.TestCase):
+    def test_dispatch_and_authorized_http_lifetime(self):
+        import http.client
+        import json
+        import socket
+        from unittest.mock import Mock
+        from data.preview import TestPreview
+        from lifecycle.world_artifacts import viewer_html
+        with patch.object(driver, 'start_craftmaster') as start:
+            driver.dispatch(['start','craftmaster']); start.assert_called_once_with()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve(); world = root / 'Candlewood'; world.mkdir(); (world/'level.dat').touch()
+            maps = world/'CinterForge/Maps/Candlewood'; maps.mkdir(parents=True)
+            final = world/'CinterForge/Worlds/Candlewood'; final.mkdir(parents=True)
+            (final/'Candlewood.htm').write_text(viewer_html('Candlewood'))
+            (final/'Candlewood.pff').write_bytes(b'fixture')
+            key = 'a'*24
+            row = {'id':key,'edition':'java','name':'Candlewood','path':str(world),'export':'Candlewood','current':False,'dimensions':['overworld']}
+            manager = Mock(); manager._world_settings.return_value = {}; manager.status.return_value = {'running':False}
+            control = driver.CraftMasterManagement('linux',root/'binary',root,manager)
+            scratch = root/'service'; scratch.mkdir()
+            preview = TestPreview(scratch,'NoAtlas','NoAtlas',browser=False,hosted=True,management=control)
+            control.preview = preview
+            with patch.object(driver,'hosted_world_catalog',return_value={'worlds':[row],'errors':{}}): control.refresh()
+            with preview:
+                conn = http.client.HTTPConnection('127.0.0.1',preview.server.server_port,timeout=5)
+                auth = {'Origin':preview.url.rstrip('/'),'Content-Type':'application/json'}
+                lan_host = {'Host':socket.gethostname().split('.')[0]+':'+str(preview.server.server_port)}
+                forwarded = {'X-Forwarded-For':'192.0.2.10'}
+                def call(path, payload=None, headers=None):
+                    conn.request('GET' if payload is None else 'POST',path,body=None if payload is None else json.dumps(payload),headers=headers or {})
+                    response=conn.getresponse();return response.status,response.read()
+                status,raw=call('/api/bedrock/report'); self.assertEqual(status,200);self.assertTrue(json.loads(raw)['authorized']);self.assertNotIn(str(root).encode(),raw)
+                self.assertFalse(json.loads(call('/api/bedrock/report',headers=lan_host)[1])['authorized'])
+                self.assertFalse(json.loads(call('/api/bedrock/report',headers=forwarded)[1])['authorized'])
+                self.assertEqual(call('/')[0],200)
+                self.assertIn(b'data-management',call('/')[1])
+                path='/api/craftmaster/manage/select'
+                self.assertEqual(call(path,{'id':key},{'Content-Type':'application/json'})[0],403)
+                self.assertEqual(call(path,{'id':key},{**auth,'Origin':'https://example.invalid'})[0],403)
+                self.assertEqual(call(path,{'id':key},{**auth,**forwarded})[0],403)
+                self.assertEqual(call(path,{'id':key},{**auth,**lan_host,'Origin':'http://'+lan_host['Host']})[0],403)
+                status,raw=call(path,{'id':key},auth);self.assertEqual(status,200);self.assertEqual(json.loads(raw)['current_world'],'Candlewood')
+                self.assertTrue(json.loads(call('/api/bedrock/report',headers=auth)[1])['authorized'])
+                atlas='/atlas/'+key+'/Maps/Candlewood/'
+                self.assertEqual(call(atlas+'MapCapabilities.json',headers=lan_host)[1],b'{"editable":false}')
+                self.assertEqual(call(atlas+'MapCapabilities.json')[1],b'{"editable":true}')
+                self.assertEqual(call(atlas+'MapCapabilities.json',headers=auth)[1],b'{"editable":true}')
+                self.assertEqual(call(atlas+'MapAnnotations.json',{'key':'village:overworld:0:0','name':'Test'},auth)[0],200)
+                self.assertEqual(json.loads((maps/'MapAnnotations.json').read_text())['village:overworld:0:0']['name'],'Test')
+                with patch.object(control,'start_java') as java, patch.object(control,'start_bedrock') as bedrock:
+                    self.assertEqual(call('/api/craftmaster/manage/start',{'edition':'both'},auth)[0],200);java.assert_called_once_with(row);bedrock.assert_called_once_with(row)
+                manager.status.return_value={'running':True,'externally_managed':True}
+                with patch.object(control,'convert') as convert:
+                    # selection and pack changes are blocked while a server is running
+                    self.assertEqual(call(path,{'id':key},auth)[0],409)
+                    self.assertEqual(call('/api/craftmaster/manage/pack',{'name':None},auth)[0],409)
+                manager.status.return_value={'running':False}
+                self.assertEqual(call('/api/craftmaster/manage/stop',{'edition':'both'},auth)[0],200)
+                self.assertEqual(call('/api/bedrock/report')[0],200)
+                conn.close()
+
+    def test_management_live_preview_uses_existing_viewer_and_scoped_paths(self):
+        import http.client, json, os, time
+        from unittest.mock import Mock
+        from data.preview import TestPreview
+        from lifecycle.world_artifacts import viewer_html
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve(); world = root/'Candlewood'; world.mkdir(); (world/'level.dat').touch()
+            output = world/'CinterForge'; maps = output/'Maps/Candlewood'; dim = maps/'Overworld'; dim.mkdir(parents=True)
+            key = 'a'*24
+            row = {'id':key,'edition':'java','name':'Candlewood','path':str(world),'export':'Candlewood','current':False,'dimensions':['overworld']}
+            manager = Mock(); manager._world_settings.return_value = {}; manager.status.return_value = {'running':False}
+            control = driver.CraftMasterManagement('linux',root/'binary',root,manager)
+            scratch = root/'service'; scratch.mkdir()
+            preview = TestPreview(scratch,'NoAtlas','NoAtlas',browser=False,hosted=True,management=control)
+            control.preview = preview
+            catalog = {'worlds':[row],'errors':{}}
+            with patch.object(driver,'hosted_world_catalog',return_value=catalog): control.refresh()
+            manifest = maps/'LiveMap.json'; manifest.write_text(json.dumps({'dimensions':[{'name':'Overworld','state':'rendering'}]}))
+            (dim/'LiveMap.status').write_text('rendering'); (dim/'Live Map.htm').write_text('actual live map fixture')
+            old = time.time()-60; os.utime(manifest,(old,old))
+            live = preview.begin_live_conversion(row)
+            prefix = '/atlas/'+key+'/live/'
+            with preview:
+                conn = http.client.HTTPConnection('127.0.0.1',preview.server.server_port,timeout=5)
+                def get(path):
+                    conn.request('GET',path); response=conn.getresponse(); return response.status,response.read()
+                self.assertEqual(json.loads(get(prefix+'test-state')[1]),{'phase':'waiting'})
+                self.assertIn(b'Preparing live map',get(prefix)[1]); self.assertIn(b"fetch('test-state'",get(prefix)[1])
+                manifest.write_text(json.dumps({'dimensions':[{'name':'Overworld','state':'rendering'}]}))
+                state=json.loads(get(prefix+'test-state')[1]); self.assertEqual(state['phase'],'live')
+                self.assertTrue(state['url'].startswith(prefix+'Maps/')); self.assertEqual(get(state['url']),(200,b'actual live map fixture'))
+                self.assertEqual(get(prefix+'Maps/Candlewood/MapCapabilities.json')[1],b'{"editable":false}')
+                self.assertEqual(get(prefix+'Maps/Candlewood/Overworld/../../level.dat')[0],404)
+                self.assertEqual(get('/atlas/'+'b'*24+'/live/test-state')[0],404)
+                live.phase='failed'; self.assertEqual(json.loads(get(prefix+'test-state')[1]),{'phase':'failed'})
+                final=output/'Worlds/Candlewood'; final.mkdir(parents=True)
+                (final/'Candlewood.htm').write_text(viewer_html('Candlewood')); (final/'Candlewood.pff').write_bytes(b'fixture')
+                with patch.object(driver,'hosted_world_catalog',return_value=catalog),patch.object(control,'convert',return_value='Updated'):
+                    control.action('convert',{'id':key})
+                state=json.loads(get(prefix+'test-state')[1]); self.assertEqual(state['phase'],'complete')
+                self.assertEqual(state['url'],'/atlas/'+key+'/Worlds/Candlewood/Candlewood.htm'); self.assertEqual(get(state['url'])[0],200)
+                self.assertEqual(get('/api/bedrock/report')[0],200); conn.close()
+
+    def test_per_world_pack_selection_verifies_existing_installer_and_beta_digest(self):
+        import io, json, hashlib
+        from zipfile import ZipFile
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); builds=root/'Builds'; folder=builds/'Assets/MCAddons/Pack';folder.mkdir(parents=True)
+            work=builds/'CinterForgeCraftMaster';work.mkdir(); world=root/'world';world.mkdir(); other=root/'other';other.mkdir()
+            inner=io.BytesIO()
+            with ZipFile(inner,'w') as zip:
+                zip.writestr('manifest.json',json.dumps({'header':{'uuid':'11111111-1111-1111-1111-111111111111','version':[1,0,0]},'modules':[{'type':'data'}]}))
+            with ZipFile(folder/'Pack.mcaddon','w') as zip:zip.writestr('behavior.mcpack',inner.getvalue())
+            raw=(folder/'Pack.mcaddon').read_bytes(); one={'path':str(world)};two={'path':str(other)}
+            with patch.object(driver,'BUILDS',builds),patch.object(driver,'ROOT',work):
+                self.assertEqual(driver.available_packs(),[{'name':'Pack','source':'local'}]);driver.set_world_pack(one,'Pack')
+                record, addon=driver.selected_world_pack(one);self.assertEqual(record['sha256'],hashlib.sha256(raw).hexdigest());self.assertEqual(addon.read_bytes(),raw)
+                self.assertEqual(driver.selected_world_pack(two),(None,None))
+                remote={'MCAddons/Remote/Remote.mcaddon':{'bytes':len(raw),'sha256':'f'*64}}
+                with patch.object(driver,'pack_index',return_value=remote),patch.object(driver,'pack_remote',return_value=io.BytesIO(raw)):
+                    with self.assertRaisesRegex(RuntimeError,'failed beta index'):driver.set_world_pack(one,'Remote')
+                self.assertEqual(driver.selected_world_pack(one)[0]['name'],'Pack')
+                remote['MCAddons/Remote/Remote.mcaddon']['sha256']=hashlib.sha256(raw).hexdigest()
+                with patch.object(driver,'pack_index',return_value=remote),patch.object(driver,'pack_remote',return_value=io.BytesIO(raw)):
+                    driver.set_world_pack(two,'Remote')
+                self.assertEqual(driver.selected_world_pack(two)[0]['source'],'beta')
+                driver.set_world_pack(one,None);self.assertEqual(driver.selected_world_pack(one),(None,None));self.assertEqual(driver.selected_world_pack(two)[0]['name'],'Remote')
+
+    def test_supervisor_requires_clean_java_exit(self):
+        import subprocess, sys
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);manager=Mock();manager._world_settings.return_value={};manager.status.return_value={'running':False}
+            control=driver.CraftMasterManagement('linux',root/'binary',root,manager)
+            control.java_log=root/'java.log'
+            with control.java_log.open('wb') as log:
+                control.java=subprocess.Popen([sys.executable,'-c','import sys; print("Done (fixture) For help",flush=True); sys.exit(0 if sys.stdin.readline().strip()=="stop" else 1)'],stdin=subprocess.PIPE,stdout=log)
+            try:
+                self.assertIn(control.java_status(),('starting','running'))
+                with self.assertRaisesRegex(RuntimeError,'Stop both'):control.require_stopped()
+                control.stop_java();self.assertEqual(control.java_status(),'stopped');control.require_stopped()
+            finally:
+                if control.java is not None:
+                    control.java.kill();control.java.wait();control.java.stdin.close()

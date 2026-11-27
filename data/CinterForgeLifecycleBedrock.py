@@ -463,7 +463,7 @@ class CinterForgeLifecycleBedrock:
             finally:
                 temp.unlink(missing_ok=True)
             self._save_world_settings({'root': self._world_settings().get('root'),
-                                       'selected': world})
+                                       'selected': world, 'management_selected': self._world_settings().get('management_selected')})
             # The desktop API prepares the managed copy first, then starts the
             # EXACT Setup-tested launcher in its own visible PTY Session.
             # Keep launch=True for existing non-UI callers of run_world().
@@ -990,7 +990,7 @@ class CinterForgeLifecycleBedrock:
         if not self._wait_for_mac_vm_exit_locked(pid, 4):
             raise RuntimeError('Bedrock VM still running after explicit stop; refusing to start another VM')
 
-    def stop(self) -> dict:
+    def stop(self, *, graceful_only=False) -> dict:
         with self._lock:
             pid, owned, attachable = self._live_session_locked()
             if pid is not None:
@@ -1001,14 +1001,17 @@ class CinterForgeLifecycleBedrock:
                         try:
                             self._send_console_locked('stop', pid=pid, own=owned, attachable=True)
                         except OSError:
+                            if graceful_only: raise
                             pass  # Explicit stop can fall back to VM shutdown.
-                        if not self._wait_for_mac_vm_exit_locked(pid, 12):
+                        if not self._wait_for_mac_vm_exit_locked(pid, 180 if graceful_only else 12):
+                            if graceful_only: raise RuntimeError('Bedrock did not finish saving; conversion blocked')
                             current = self._external_vm_pid()
                             if current is None and self._launcher_pid_matches(pid):
                                 current = pid
                             if current is not None:
                                 self._stop_mac_vm_without_console_locked(current)
                     else:
+                        if graceful_only: raise RuntimeError('Bedrock console unavailable; cannot confirm clean shutdown')
                         # The old launch cannot receive stdin; the operator's
                         # explicit 'bedrock stop' is authority to shut it down.
                         self._stop_mac_vm_without_console_locked(pid)
@@ -1018,8 +1021,11 @@ class CinterForgeLifecycleBedrock:
                     self._send_console_locked('stop', pid=pid, own=owned, attachable=attachable)
                     if owned and self._process:
                         try:
-                            self._process.wait(timeout=12)
+                            self._process.wait(timeout=180 if graceful_only else 12)
+                            if graceful_only and self._process.returncode != 0:
+                                raise RuntimeError('Bedrock did not exit cleanly; conversion blocked')
                         except subprocess.TimeoutExpired:
+                            if graceful_only: raise RuntimeError('Bedrock did not finish saving; conversion blocked')
                             self._process.terminate()
                             try: self._process.wait(timeout=4)
                             except subprocess.TimeoutExpired:

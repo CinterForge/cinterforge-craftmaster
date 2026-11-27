@@ -24,7 +24,8 @@ from pathlib import Path
 import re
 import socket
 import webbrowser
-from urllib.parse import quote, unquote, urlsplit
+import zipfile
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 
 class RangeHandler(SimpleHTTPRequestHandler):
@@ -368,14 +369,17 @@ class TestPreview:
     No separate renderer: the waiting shell embeds the native live map and then
     navigates to the native final HTML. Only the selected world's map assets
     and completed deliverables can be served; no Java or working LevelDB files.
+    Hosted reports register other discovered worlds under scoped Atlas URLs.
     """
-    def __init__(self, root: Path, world: str, export: str, *, browser: bool = True, hosted=False, port=0, hosted_name=None):
+    def __init__(self, root: Path, world: str, export: str, *, browser: bool = True, hosted=False, port=0, hosted_name=None, hosted_edition='bedrock', hosted_catalog=None, management=None):
+        self.management = management
         self.root = root.resolve()
         self.world = world
         self.export = export
         self.browser = browser
         self.hosted = hosted
         self.hosted_name = hosted_name if hosted_name is not None else export
+        self.hosted_edition = hosted_edition
         # Only the standalone read-only viewer is reachable from other hosts.
         self.bind_address = '0.0.0.0' if hosted else '127.0.0.1'
         self.port = port
@@ -384,6 +388,12 @@ class TestPreview:
         self.server = None
         self.thread = None
         self.maps = self.root / 'Maps' / world
+        self.catalog = {}
+        self.live_conversions = {}
+        self.catalog_errors = {}
+        self.current_icon = None
+        if hosted_catalog is not None:
+            self.register_hosted_worlds(hosted_catalog)
 
     def state(self) -> dict:
         if self.phase == 'complete':
@@ -439,49 +449,121 @@ class TestPreview:
             return False
         return not any(self.root.joinpath(*parts[:i]).is_symlink() for i in range(1, len(parts)+1))
 
-    def hosted_report(self) -> bytes:
-        """Read-only Bedrock report for the one actually hosted save.
+    def hosted_report_asset(self, name: str) -> bytes:
+        # Only fixed, staged report resources, never a caller-supplied path.
+        report = Path(__file__).resolve().parent / 'BedrockReport'
+        asset = report / name
+        if not asset.is_file() or any(p.is_symlink() for p in (asset, *asset.parents)):
+            raise OSError('Missing staged Bedrock report asset: ' + name)
+        return asset.read_bytes()
 
-        Match the desktop Bedrock report's world-card presentation without
-        importing its privileged controls or requiring the Terminal checkout.
-        The existing authored Atlas and thumbnail remain the only map assets.
-        """
-        name = escape(self.hosted_name)
+    def hosted_report(self) -> bytes:
+        # Actual desktop report with read-only mode enabled before paint.
+        return self.hosted_report_asset('views/BedrockReport.html').replace(
+            b'<html lang="en">', b'<html lang="en" data-hosted data-management>' if self.management else b'<html lang="en" data-hosted>', 1)
+
+    def hosted_thumbnail(self) -> str | None:
         export = quote(self.export, safe='')
-        target = '/' + export
         image_url = '/Worlds/' + export + '/' + quote(self.export + '.png', safe='')
         thumbnail = self.root / 'Worlds' / self.export / (self.export + '.png')
-        image = '<div class="thumb fallback" aria-hidden="true">MC</div>'
-        ready = self.phase == 'complete'
-        if ready and self.allowed(image_url) and thumbnail.is_file():
-            image = ('<img class="thumb" src="' + escape(image_url, quote=True) +
-                     '" alt="' + name + ' world thumbnail">')
-        title = ('<a href="' + escape(target, quote=True) + '">' + name + '</a>' if ready else name)
-        action = ('<a class="map" href="' + escape(target, quote=True) + '">Map · Open Atlas</a>'
-                  if ready else '<span class="unavailable">No completed Atlas for this hosted world.</span>')
-        # This is a report, not a management API. No unhosted saves, pack
-        # selectors, Start/Stop controls or local paths are disclosed.
-        return ('''<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>CinterForge Bedrock · Worlds</title><style>
-:root{color-scheme:dark;font-family:system-ui,-apple-system,sans-serif;background:#111c29;color:#edf4fb}
-*{box-sizing:border-box}body{margin:0}header{background:#172639;border-bottom:1px solid #4a637d;padding:16px 20px;box-shadow:0 3px 20px #080f1c90}
-h1{font-size:1.25rem;margin:0 0 12px}h2{font-size:1.03rem;margin:25px 0 12px}main{padding:0 20px 28px;max-width:1350px;margin:auto}
-.current{display:flex;flex-direction:column;gap:2px}.key{color:#a9c3d9;font-size:.79rem}.value{font-weight:600;overflow-wrap:anywhere}
-.group{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:12px}
-article{padding:14px;background:#1b2b3e;border:1px solid #7acd99;box-shadow:inset 0 0 0 1px #7acd99;border-radius:10px;display:grid;grid-template-columns:84px minmax(0,1fr);gap:10px 14px;align-content:start}
-.thumb{width:84px;height:84px;object-fit:cover;background:#2b4554;border:1px solid #527082;border-radius:5px}.fallback{display:grid;place-items:center;color:#a9c3d9}
-h3{font-size:1rem;margin:0;overflow-wrap:anywhere}h3 a{color:inherit}.state{font-size:.8rem;color:#bfe5be;margin-top:5px}
-.actions{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:6px}.map{font:inherit;border-radius:6px;background:#304f71;border:1px solid #6687a9;color:#fff;padding:7px 10px;text-decoration:none}.map:hover{background:#42688f}
-.unavailable,.note{color:#b0c6d7;font-size:.85rem}.note{margin:10px 0 0}
-@media(max-width:550px){header{padding:12px}main{padding:0 12px 18px}.group{grid-template-columns:1fr}}
-</style></head><body><header><h1>CraftMaster · Bedrock Worlds</h1>
-<div class="current"><span class="key">Current World</span><span class="value">''' + name +
-                '</span></div><p class="note">CraftMaster Atlas · Read-only hosted report</p></header>'
-                '<main><h2>Hosted Bedrock World</h2><section class="group" aria-label="Hosted Bedrock world">'
-                '<article>' + image + '<div><h3>' + title + '</h3><div class="state">' +
-                ('Current World · Atlas available' if ready else 'Current World · Atlas unavailable') +
-                '</div></div><div class="actions">' + action + '</div></article></section></main></body></html>').encode('utf-8')
+        if self.phase == 'complete' and self.allowed(image_url) and thumbnail.is_file():
+            return image_url
+        return None
+
+    @staticmethod
+    def safe_file(path: Path) -> bool:
+        return path.is_file() and not any(p.is_symlink() for p in (path, *path.parents))
+
+    @staticmethod
+    def safe_component(value):
+        return (isinstance(value, str) and bool(value) and not value.startswith('.') and
+                '/' not in value and '\\' not in value and not any(ord(c) < 32 for c in value))
+
+    def completed_atlas(self):
+        return all(self.safe_file(self.root / 'Worlds' / self.export / (self.export + suffix))
+                   for suffix in ('.htm', '.pff'))
+
+    def register_hosted_worlds(self, catalog):
+        """Keep private paths in the server; expose only opaque IDs and public fields."""
+        self.catalog_errors = catalog.get('errors', {})
+        for record in catalog['worlds']:
+            key, edition = record['id'], record['edition']
+            if not re.fullmatch(r'[0-9a-f]{24}', key) or edition not in ('java', 'bedrock') or key in self.catalog:
+                raise ValueError('Invalid hosted world inventory identity')
+            path = Path(record['path'])
+            if not path.is_absolute() or not self.safe_file(path / 'level.dat'):
+                continue
+            candidates = ('icon.png',) if edition == 'java' else ('world_icon.jpeg', 'world_icon.jpg', 'world_icon.png')
+            icon = next((path / name for name in candidates if self.safe_file(path / name)
+                         and (path / name).stat().st_size <= 4 * 1024 * 1024), None)
+            if record['current']:
+                self.current_icon = icon
+                continue
+            atlas = None
+            root = path / 'CinterForge'
+            export = record['export']
+            if (edition == 'java' and self.safe_component(path.name) and self.safe_component(export)
+                    and root.is_dir() and not any(p.is_symlink() for p in (root, *root.parents))):
+                candidate = TestPreview(root, path.name, export, browser=False, hosted=True)
+                if candidate.completed_atlas():
+                    candidate.phase = 'complete'
+                    atlas = candidate
+            self.catalog[key] = {'name': record['name'], 'edition': edition, 'icon': icon, 'atlas': atlas}
+
+    def replace_management_catalog(self, catalog):
+        snapshot = TestPreview(self.root, self.world, self.export, browser=False, hosted=True,
+                               hosted_catalog=catalog)
+        self.catalog = snapshot.catalog
+        self.catalog_errors = snapshot.catalog_errors
+
+    def begin_live_conversion(self, row):
+        path = Path(row['path'])
+        root = path / 'CinterForge'
+        if (row['edition'] != 'java' or not self.safe_component(path.name) or
+                not self.safe_component(row['export']) or not self.safe_file(path / 'level.dat') or
+                any(p.is_symlink() for p in (root, *root.parents))):
+            raise ValueError('Unsafe live conversion source')
+        candidate = TestPreview(root, path.name, row['export'], browser=False, hosted=True)
+        self.live_conversions[row['id']] = candidate
+        return candidate
+
+    def management_authorized(self, handler, *, write=False):
+        # Local management follows the existing local preview trust boundary.
+        # Remote/forwarded requests must not inherit local browser privileges.
+        if not self.management or handler.client_address[0] != '127.0.0.1':
+            return False
+        if any(name.lower() == 'forwarded' or name.lower().startswith('x-forwarded-')
+               or name.lower() == 'x-real-ip' for name in handler.headers):
+            return False
+        hosts = handler.headers.get_all('Host', [])
+        if len(hosts) != 1:
+            return False
+        host = hosts[0].lower()
+        if host not in (f'localhost:{self.server.server_port}', f'127.0.0.1:{self.server.server_port}'):
+            return False
+        return not write or handler.headers.get_all('Origin', []) == ['http://' + host]
+
+    def hosted_inventory(self) -> dict:
+        row = {'id': 'hosted', 'command_name': self.hosted_name, 'name': self.hosted_name,
+               'edition': self.hosted_edition, 'current': True,
+               'thumbnail': self.hosted_thumbnail() is not None or self.current_icon is not None,
+               'atlas_ready': self.phase == 'complete', 'downloadable': False,
+               'atlas_url': '/' + quote(self.export, safe='') if self.phase == 'complete' else None}
+        rows = [] if self.management else [row]
+        selected = self.management.inventory() if self.management else {}
+        for key, entry in self.catalog.items():
+            atlas = entry['atlas']
+            rows.append({'id': key, 'command_name': entry['name'], 'name': entry['name'],
+                         'edition': entry['edition'], 'current': key == selected.get('selected'), 'downloadable': False,
+                         'thumbnail': entry['icon'] is not None or bool(atlas and atlas.hosted_thumbnail()),
+                         'atlas_ready': atlas is not None,
+                         'atlas_url': '/atlas/' + key + atlas.state()['url'] if atlas else None})
+        rows.sort(key=lambda row: (row['command_name'].casefold(), row['id']))
+        return {'worlds': [r for r in rows if r['edition'] == 'bedrock'],
+                'java_worlds': [r for r in rows if r['edition'] == 'java'],
+                'current_world': self.hosted_name, 'current_pack': 'Not reported',
+                'running': True, 'java_error': self.catalog_errors.get('java'),
+                'bedrock_error': self.catalog_errors.get('bedrock'), **selected}
 
     def hosted_host_allowed(self, header: str, local_address: str) -> bool:
         # Use the accepted socket's actual local IPv4 address, not a DNS lookup
@@ -492,15 +574,42 @@ h3{font-size:1rem;margin:0;overflow-wrap:anywhere}h3 a{color:inherit}.state{font
         return header.lower() in {f'{name}:{self.server.server_port}' for name in names if name}
 
     def __enter__(self):
-        owner = self
+        listener = self
         class Handler(RangeHandler):
             def log_message(self, *args):
                 # Tile polling must not drown out the native conversion log.
                 pass
 
             def do_POST(self):
+                owner = listener
                 if owner.hosted:
-                    self.send_error(405, 'Hosted Atlas is read-only'); return
+                    if not owner.management:
+                        self.send_error(405, 'Hosted Atlas is read-only'); return
+                    if (not owner.hosted_host_allowed(self.headers.get('Host', ''), self.connection.getsockname()[0]) or
+                            not owner.management_authorized(self, write=True)):
+                        self.send_error(403, 'Management authorization required'); return
+                    try:
+                        n = int(self.headers.get('Content-Length', '0'))
+                        if not 1 <= n <= MAP_ANNOTATION_MAX_REQUEST or self.headers.get_content_type() != 'application/json':
+                            raise ValueError('Invalid management request length or type')
+                        payload = json.loads(self.rfile.read(n))
+                        match = re.fullmatch(r'/api/craftmaster/manage/([a-z]+)', self.path)
+                        atlas = re.fullmatch(r'/atlas/([0-9a-f]{24})/Maps/([^/]+)/(MapAnnotations.json|MapPlayers.json)', self.path)
+                        if match:
+                            result = owner.management.action(match.group(1), payload)
+                        elif atlas:
+                            entry = owner.catalog.get(atlas.group(1), {})
+                            viewer = entry.get('atlas')
+                            if not viewer or unquote(atlas.group(2)) != viewer.world:
+                                raise ValueError('Unknown Atlas context')
+                            result = owner.management.atlas_edit(atlas.group(1), atlas.group(3), payload)
+                        else:
+                            self.send_error(404); return
+                        body = json.dumps(result).encode('utf-8'); status = 200
+                    except (ValueError, OSError, RuntimeError, TypeError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
+                        body = json.dumps({'error': str(exc)}).encode('utf-8'); status = 409
+                    self.send_response(status); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+                    return
                 target = '/Maps/' + quote(owner.world, safe='') + '/MapAnnotations.json'
                 if self.path != target or self.headers.get('Origin') != 'http://' + self.headers.get('Host', ''):
                     self.send_error(403); return
@@ -515,7 +624,10 @@ h3{font-size:1rem;margin:0;overflow-wrap:anywhere}h3 a{color:inherit}.state{font
 
             def send_head(self):
                 self.byte_range = None
+                owner = listener
+                self.directory = str(owner.root)
                 path = urlsplit(self.path).path
+                live_scope = None
                 if owner.hosted:
                     # Accept the host interface IP and machine names, not arbitrary
                     # external Host headers. Authoring stays disabled on the LAN.
@@ -525,21 +637,110 @@ h3{font-size:1rem;margin:0;overflow-wrap:anywhere}h3 a{color:inherit}.state{font
                         self.send_response(302)
                         self.send_header('Location', owner.state()['url'])
                         self.send_header('Content-Length', '0'); self.end_headers(); return None
-                    if path == '/':
-                        body = owner.hosted_report()
-                        self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    report_assets = {
+                        '/css/card-frames.css': ('css/card-frames.css', 'text/css; charset=utf-8'),
+                        '/cards/WorldCard.png': ('cards/WorldCard.png', 'image/png'),
+                        '/client/minecraft/CinterForgeBedrockReport.js': ('client/minecraft/CinterForgeBedrockReport.js', 'text/javascript; charset=utf-8'),
+                    }
+                    if path in ('/', '/bedrock-report/index.html', '/api/bedrock/report') or path in report_assets:
+                        try:
+                            if path == '/api/bedrock/report':
+                                report = owner.hosted_inventory()
+                                if owner.management: report['authorized'] = owner.management_authorized(self)
+                                body = json.dumps(report).encode('utf-8'); ctype = 'application/json'
+                            elif path in report_assets:
+                                asset, ctype = report_assets[path]; body = owner.hosted_report_asset(asset)
+                            else:
+                                body = owner.hosted_report(); ctype = 'text/html; charset=utf-8'
+                        except OSError:
+                            self.send_error(404, 'Bedrock report resource unavailable'); return None
+                        self.send_response(200); self.send_header('Content-Type', ctype)
                         self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
+                    if owner.management and path.startswith('/packs/'):
+                        try:
+                            body, ctype = owner.management.gallery(unquote(path[len('/packs/'):]))
+                        except (OSError, ValueError, RuntimeError):
+                            self.send_error(404, 'Pack gallery resource unavailable'); return None
+                        self.send_response(200); self.send_header('Content-Type', ctype)
+                        self.send_header('X-Content-Type-Options', 'nosniff')
+                        self.send_header('Access-Control-Allow-Origin', 'null')
+                        if ctype.startswith('text/html'):
+                            self.send_header('Content-Security-Policy', "sandbox allow-scripts; form-action 'none'; base-uri 'none'")
+                        self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
+                    if path == '/api/bedrock/world/icon':
+                        query = parse_qs(urlsplit(self.path).query)
+                        key = query.get('id', [''])[0]
+                        if query != {'id': [key]} or (key not in owner.catalog and (key != 'hosted' or owner.management)):
+                            self.send_error(404); return None
+                        entry = owner.catalog.get(key, {})
+                        atlas = owner if key == 'hosted' else entry.get('atlas')
+                        thumbnail = atlas.hosted_thumbnail() if atlas else None
+                        icon = owner.current_icon if key == 'hosted' else entry.get('icon')
+                        # Keep the current Atlas thumbnail; other worlds use the
+                        # same save icons as the desktop report when available.
+                        if icon is not None and (key != 'hosted' or not thumbnail) and owner.safe_file(icon):
+                            try:
+                                if icon.stat().st_size > 4 * 1024 * 1024:
+                                    raise OSError('Oversized world icon')
+                                body = icon.read_bytes()
+                            except OSError:
+                                self.send_error(404); return None
+                            self.send_response(200); self.send_header('Content-Type', 'image/png' if icon.suffix == '.png' else 'image/jpeg')
+                            self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
+                        if thumbnail is None:
+                            self.send_error(404); return None
+                        self.send_response(302)
+                        self.send_header('Location', thumbnail if key == 'hosted' else '/atlas/' + key + thumbnail)
+                        self.send_header('Content-Length', '0'); self.end_headers(); return None
+                    if listener.management and path.startswith('/atlas/'):
+                        live_match = re.fullmatch(r'/atlas/([0-9a-f]{24})/live(/(?:test-state|Maps/.+)?)', path)
+                        if live_match:
+                            key, path = live_match.groups()
+                            atlas = listener.live_conversions.get(key)
+                            if atlas is None or any(p.is_symlink() for p in (atlas.root, *atlas.root.parents)):
+                                self.send_error(404); return None
+                            live_scope = '/atlas/' + key + '/live'
+                            owner = atlas
+                            self.directory = str(owner.root)
+                            query = urlsplit(self.path).query
+                            self.path = path + ('?' + query if query else '')
+                            if path == '/test-state':
+                                state = owner.state()
+                                if 'url' in state:
+                                    prefix = '/atlas/' + key if state['phase'] == 'complete' else live_scope
+                                    state['url'] = prefix + state['url']
+                                body = json.dumps(state).encode('utf-8')
+                                self.send_response(200); self.send_header('Content-Type', 'application/json')
+                                self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
+                    if live_scope is None and path.startswith('/atlas/'):
+                        match = re.fullmatch(r'/atlas/([0-9a-f]{24})(/(?:Worlds|Maps)/.+)', path)
+                        entry = owner.catalog.get(match.group(1)) if match else None
+                        atlas = entry.get('atlas') if entry else None
+                        if atlas is None or any(p.is_symlink() for p in (atlas.root, *atlas.root.parents)):
+                            self.send_error(404); return None
+                        # Preserve the native relative URL layout, with a distinct
+                        # root for each save. Never change listener-wide state.
+                        owner = atlas
+                        self.directory = str(owner.root)
+                        path = match.group(2)
+                        query = urlsplit(self.path).query
+                        self.path = path + ('?' + query if query else '')
                     if unquote(path) == '/Maps/' + owner.world + '/MapCapabilities.json':
-                        body = b'{"editable":false}'
+                        body = b'{"editable":true}' if live_scope is None and listener.management_authorized(self) and owner is not listener else b'{"editable":false}'
                         self.send_response(200); self.send_header('Content-Type', 'application/json')
                         self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
-                    if owner.phase != 'complete':
+                    if live_scope is None and owner.phase != 'complete':
                         self.send_error(404, 'Atlas not available'); return None
+                    if listener.management and path.endswith('/CinterForgeAtlas.js') and owner.allowed(path):
+                        body = (Path(__file__).resolve().parent / 'CinterForgeAtlas.js').read_bytes()
+                        self.send_response(200); self.send_header('Content-Type', 'text/javascript; charset=utf-8')
+                        self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
+
                 if path == '/':
                     body = b'''<!doctype html><html><head><meta charset="utf-8"><title>CraftMaster Test Preview</title>
 <style>html,body{margin:0;height:100%;background:#101927;color:white;font:16px system-ui}iframe{width:100%;height:100%;border:0}p{padding:20px}</style></head>
 <body><p id="status">Preparing live map... the conversion will appear here.</p><iframe id="map" hidden title="CraftMaster live map"></iframe>
-<script>const frame=document.querySelector('#map'),status=document.querySelector('#status');let loaded=false,busy=false;async function poll(){if(busy)return;busy=true;try{const r=await fetch('/test-state',{cache:'no-store'}),s=await r.json();if(s.phase==='live'&&!loaded){loaded=true;frame.src=s.url;frame.hidden=false;status.hidden=true;}if(s.phase==='complete'){let dim='';try{const path=frame.contentWindow.location.pathname;dim=path.includes('/Nether/')?'nether':path.includes('/End/')?'end':'';}catch(_){}location.replace(s.url+(dim?'?dimension='+dim:''));}if(s.phase==='failed'){status.hidden=false;status.textContent='Conversion failed; see the Test console.';frame.hidden=true;}}catch(e){if(!loaded)status.textContent='Waiting for the CraftMaster test preview server...';}finally{busy=false;}}setInterval(poll,1000);poll();</script></body></html>'''
+<script>const frame=document.querySelector('#map'),status=document.querySelector('#status');let loaded=false,busy=false;async function poll(){if(busy)return;busy=true;try{const r=await fetch('test-state',{cache:'no-store'}),s=await r.json();if(s.phase==='live'&&!loaded){loaded=true;frame.src=s.url;frame.hidden=false;status.hidden=true;}if(s.phase==='complete'){let dim='';try{const path=frame.contentWindow.location.pathname;dim=path.includes('/Nether/')?'nether':path.includes('/End/')?'end':'';}catch(_){}location.replace(s.url+(dim?'?dimension='+dim:''));}if(s.phase==='failed'){status.hidden=false;status.textContent='Conversion failed; see the Test console.';frame.hidden=true;}}catch(e){if(!loaded)status.textContent='Waiting for the CraftMaster test preview server...';}finally{busy=false;}}setInterval(poll,1000);poll();</script></body></html>'''
                     ctype = 'text/html; charset=utf-8'
                 elif unquote(path) == '/Maps/' + owner.world + '/MapPlayers.json':
                     try: body=json.dumps(map_players(owner.maps, persist=not owner.hosted)).encode('utf-8')
@@ -709,16 +910,14 @@ def serve(folder: Path, *, browser: bool = True,
             server.shutdown()
 
 
-def serve_hosted_atlas(root: Path, world: str, export: str, *, port=20330, hosted_name=None):
-    """Serve the selected save read-only over host IPv4, including the LAN."""
+def serve_hosted_atlas(root: Path, world: str, export: str, *, port=20330, hosted_name=None, hosted_edition='bedrock', hosted_catalog=None):
+    """Serve the local inventory and completed maps read-only over host IPv4."""
     import sys
     if (not root.is_dir() or any(p.is_symlink() for p in (root, *root.parents)) or
             any(not value or value in ('.', '..') or '/' in value or '\\' in value for value in (world, export))):
         raise ValueError('Unsafe hosted Atlas source')
-    with TestPreview(root, world, export, browser=False, hosted=True, port=port, hosted_name=hosted_name) as preview:
-        result = root / 'Worlds' / export
-        files = [result / (export + suffix) for suffix in ('.htm', '.pff')]
-        if all(p.is_file() and not any(q.is_symlink() for q in (p, *p.parents)) for p in files):
+    with TestPreview(root, world, export, browser=False, hosted=True, port=port, hosted_name=hosted_name, hosted_edition=hosted_edition, hosted_catalog=hosted_catalog) as preview:
+        if preview.completed_atlas():
             preview.complete()
         print('CINTERFORGE_HOSTED_ATLAS_READY', flush=True)
         # A parent-owned stdin pipe supplies the lifetime, including parent death.
@@ -734,11 +933,14 @@ if __name__ == '__main__':
     parser.add_argument('--hosted-world')
     parser.add_argument('--hosted-export')
     parser.add_argument('--hosted-name')
+    parser.add_argument('--hosted-catalog', type=Path)
+    parser.add_argument('--hosted-edition', choices=('java', 'bedrock'), default='bedrock')
     parser.add_argument('--refresh-seconds', type=int, default=5)
     parser.add_argument('--no-browser', action='store_true')
     args = parser.parse_args()
     if args.hosted_atlas is not None:
-        serve_hosted_atlas(args.hosted_atlas, args.hosted_world, args.hosted_export, hosted_name=args.hosted_name)
+        serve_hosted_atlas(args.hosted_atlas, args.hosted_world, args.hosted_export, hosted_name=args.hosted_name, hosted_edition=args.hosted_edition,
+                           hosted_catalog=json.loads(args.hosted_catalog.read_text('utf-8')) if args.hosted_catalog else None)
     else:
         serve(args.map_dir or args.world_dir, browser=not args.no_browser,
               live=args.map_dir is not None, refresh_seconds=args.refresh_seconds)
