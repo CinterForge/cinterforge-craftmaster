@@ -3390,6 +3390,8 @@ def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
                 'artifacts': artifacts, 'worlds': worlds, 'worlds_prefix': world_prefix}
     write_json(root / 'manifest.json', manifest)
     from lifecycle import r2_transport as r2
+    from lifecycle.world_artifacts import public_request, public_http_error
+    from urllib.parse import quote
 
     def config(bucket: str) -> dict:
         path = Path(os.environ.get('CINTERFORGE_CLOUDFLARE_CONFIG') or
@@ -3432,14 +3434,21 @@ def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
         if channel in ('beta', 'release'):
             r2.purge_bucket_cache(cfg)
             for source, key, details in jobs:
-                url = 'https://cinterforge.ucreg.io/' + key
+                url = 'https://cinterforge.ucreg.io/' + quote(key, safe='/')
                 say('Public verification ' + url)
                 digest = hashlib.sha256()
                 size = 0
-                with urllib.request.urlopen(url, timeout=90) as stream:
-                    for block in iter(lambda: stream.read(1024 * 1024), b''):
-                        digest.update(block)
-                        size += len(block)
+                try:
+                    with urllib.request.urlopen(public_request(url), timeout=90) as stream:
+                        for block in iter(lambda: stream.read(1024 * 1024), b''):
+                            digest.update(block)
+                            size += len(block)
+                            if size > details['bytes']:
+                                raise RuntimeError('Unexpected public build length: ' + url)
+                except urllib.error.HTTPError as error:
+                    raise RuntimeError(public_http_error(error, url) +
+                                       '; authenticated R2 verification passed; manifest not updated. '
+                                       'Check custom-domain access rules; retry Publish.') from error
                 if size != details['bytes'] or digest.hexdigest() != details['sha256']:
                     raise RuntimeError('Public CDN file not yet verifiable: ' + url)
             say('Public builds and Worlds HTTP verification PASS')
@@ -3451,12 +3460,18 @@ def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
             raise RuntimeError('R2 manifest roundtrip mismatch')
     r2.purge_bucket_cache(cfg)
     if channel in ('beta', 'release'):
-        url = 'https://cinterforge.ucreg.io/' + prefix + '/manifest.json'
-        with urllib.request.urlopen(url, timeout=90) as stream:
-            published_manifest = stream.read(1024 * 1024)
-        if hashlib.sha256(published_manifest).hexdigest() != sha(root / 'manifest.json'):
+        url = 'https://cinterforge.ucreg.io/' + quote(prefix + '/manifest.json', safe='/')
+        say('Public verification ' + url)
+        expected_manifest = (root / 'manifest.json').read_bytes()
+        try:
+            with urllib.request.urlopen(public_request(url), timeout=90) as stream:
+                published_manifest = stream.read(len(expected_manifest) + 1)
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(public_http_error(error, url) +
+                               '; authenticated manifest upload verified; public verification failed. '
+                               'Check custom-domain access rules; retry Publish.') from error
+        if published_manifest != expected_manifest:
             raise RuntimeError('Public CDN manifest not yet verifiable: ' + url)
-    from urllib.parse import quote
     for name in worlds:
         if channel in ('beta', 'release'):
             say('World viewer: https://cinterforge.ucreg.io/' + world_prefix + '/' +
