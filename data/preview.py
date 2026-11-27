@@ -380,7 +380,7 @@ class TestPreview:
         self.hosted = hosted
         self.hosted_name = hosted_name if hosted_name is not None else export
         self.hosted_edition = hosted_edition
-        # Only the standalone read-only viewer is reachable from other hosts.
+        # Hosted reports and management are reachable from other hosts.
         self.bind_address = '0.0.0.0' if hosted else '127.0.0.1'
         self.port = port
         self.phase = 'waiting'
@@ -458,7 +458,7 @@ class TestPreview:
         return asset.read_bytes()
 
     def hosted_report(self) -> bytes:
-        # Actual desktop report with read-only mode enabled before paint.
+        # Actual desktop report; management controls enabled for the service.
         return self.hosted_report_asset('views/BedrockReport.html').replace(
             b'<html lang="en">', b'<html lang="en" data-hosted data-management>' if self.management else b'<html lang="en" data-hosted>', 1)
 
@@ -528,20 +528,19 @@ class TestPreview:
         return candidate
 
     def management_authorized(self, handler, *, write=False):
-        # Local management follows the existing local preview trust boundary.
-        # Remote/forwarded requests must not inherit local browser privileges.
-        if not self.management or handler.client_address[0] != '127.0.0.1':
+        # Management is available on LAN and through the deployment proxy.
+        # Deployment access control is external; this is not authentication.
+        if not self.management:
             return False
-        if any(name.lower() == 'forwarded' or name.lower().startswith('x-forwarded-')
-               or name.lower() == 'x-real-ip' for name in handler.headers):
-            return False
+        if not write:
+            return True
+        # Preserve same-origin browser writes, including TLS termination at
+        # a proxy which preserves the public Host header.
         hosts = handler.headers.get_all('Host', [])
-        if len(hosts) != 1:
-            return False
-        host = hosts[0].lower()
-        if host not in (f'localhost:{self.server.server_port}', f'127.0.0.1:{self.server.server_port}'):
-            return False
-        return not write or handler.headers.get_all('Origin', []) == ['http://' + host]
+        origins = handler.headers.get_all('Origin', [])
+        return (len(hosts) == 1 and len(origins) == 1 and
+                origins[0].lower() in ('http://' + hosts[0].lower(),
+                                       'https://' + hosts[0].lower()))
 
     def hosted_inventory(self) -> dict:
         row = {'id': 'hosted', 'command_name': self.hosted_name, 'name': self.hosted_name,
@@ -585,9 +584,8 @@ class TestPreview:
                 if owner.hosted:
                     if not owner.management:
                         self.send_error(405, 'Hosted Atlas is read-only'); return
-                    if (not owner.hosted_host_allowed(self.headers.get('Host', ''), self.connection.getsockname()[0]) or
-                            not owner.management_authorized(self, write=True)):
-                        self.send_error(403, 'Management authorization required'); return
+                    if not owner.management_authorized(self, write=True):
+                        self.send_error(403, 'Cross-origin management request'); return
                     try:
                         n = int(self.headers.get('Content-Length', '0'))
                         if not 1 <= n <= MAP_ANNOTATION_MAX_REQUEST or self.headers.get_content_type() != 'application/json':
@@ -629,9 +627,9 @@ class TestPreview:
                 path = urlsplit(self.path).path
                 live_scope = None
                 if owner.hosted:
-                    # Accept the host interface IP and machine names, not arbitrary
-                    # external Host headers. Authoring stays disabled on the LAN.
-                    if not owner.hosted_host_allowed(self.headers.get('Host', ''), self.connection.getsockname()[0]):
+                    # Preserve the existing host check for direct read-only shares.
+                    # Management also accepts deployer/public hostnames.
+                    if not owner.management and not owner.hosted_host_allowed(self.headers.get('Host', ''), self.connection.getsockname()[0]):
                         self.send_error(403); return None
                     if unquote(path) == '/' + owner.export and owner.phase == 'complete':
                         self.send_response(302)

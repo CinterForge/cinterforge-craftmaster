@@ -2584,7 +2584,7 @@ def start_craftmaster():
             previous = signal.signal(signal.SIGTERM, terminate)
             try:
                 with preview:
-                    say('CraftMaster management: http://127.0.0.1:20330/ (local management; LAN read-only)')
+                    say('CraftMaster management: http://127.0.0.1:20330/ (management available on all IPv4 interfaces)')
                     try:
                         while not stop.wait(.5):
                             if control.bedrock_key and control.bedrock_status() == 'starting' and time.monotonic() - control.bedrock_started > 180:

@@ -1008,7 +1008,7 @@ def test_hosting_tree_only_exempts_unlisted_regular_finder_sidecars(tmp_path):
 
 
 class CraftMasterManagementTest(unittest.TestCase):
-    def test_dispatch_and_authorized_http_lifetime(self):
+    def test_dispatch_and_remote_management_http_lifetime(self):
         import http.client
         import json
         import socket
@@ -1040,25 +1040,30 @@ class CraftMasterManagementTest(unittest.TestCase):
                     conn.request('GET' if payload is None else 'POST',path,body=None if payload is None else json.dumps(payload),headers=headers or {})
                     response=conn.getresponse();return response.status,response.read()
                 status,raw=call('/api/bedrock/report'); self.assertEqual(status,200);self.assertTrue(json.loads(raw)['authorized']);self.assertNotIn(str(root).encode(),raw)
-                self.assertFalse(json.loads(call('/api/bedrock/report',headers=lan_host)[1])['authorized'])
-                self.assertFalse(json.loads(call('/api/bedrock/report',headers=forwarded)[1])['authorized'])
+                self.assertTrue(json.loads(call('/api/bedrock/report',headers=lan_host)[1])['authorized'])
+                self.assertTrue(json.loads(call('/api/bedrock/report',headers=forwarded)[1])['authorized'])
                 self.assertEqual(call('/')[0],200)
                 self.assertIn(b'data-management',call('/')[1])
                 path='/api/craftmaster/manage/select'
                 self.assertEqual(call(path,{'id':key},{'Content-Type':'application/json'})[0],403)
                 self.assertEqual(call(path,{'id':key},{**auth,'Origin':'https://example.invalid'})[0],403)
-                self.assertEqual(call(path,{'id':key},{**auth,**forwarded})[0],403)
-                self.assertEqual(call(path,{'id':key},{**auth,**lan_host,'Origin':'http://'+lan_host['Host']})[0],403)
+                self.assertEqual(call(path,{'id':key},{**auth,**forwarded})[0],200)
+                self.assertEqual(call(path,{'id':key},{**auth,**lan_host,'Origin':'http://'+lan_host['Host']})[0],200)
+                cloud = {'Host':'craftmaster.example.test','Origin':'https://craftmaster.example.test','Content-Type':'application/json','X-Forwarded-Proto':'https',**forwarded}
+                self.assertEqual(call('/',headers=cloud)[0],200)
+                self.assertTrue(json.loads(call('/api/bedrock/report',headers=cloud)[1])['authorized'])
+                self.assertEqual(call(path,{'id':key},cloud)[0],200)
                 status,raw=call(path,{'id':key},auth);self.assertEqual(status,200);self.assertEqual(json.loads(raw)['current_world'],'Candlewood')
                 self.assertTrue(json.loads(call('/api/bedrock/report',headers=auth)[1])['authorized'])
                 atlas='/atlas/'+key+'/Maps/Candlewood/'
-                self.assertEqual(call(atlas+'MapCapabilities.json',headers=lan_host)[1],b'{"editable":false}')
+                self.assertEqual(call(atlas+'MapCapabilities.json',headers=lan_host)[1],b'{"editable":true}')
+                self.assertEqual(call(atlas+'MapCapabilities.json',headers=cloud)[1],b'{"editable":true}')
                 self.assertEqual(call(atlas+'MapCapabilities.json')[1],b'{"editable":true}')
                 self.assertEqual(call(atlas+'MapCapabilities.json',headers=auth)[1],b'{"editable":true}')
-                self.assertEqual(call(atlas+'MapAnnotations.json',{'key':'village:overworld:0:0','name':'Test'},auth)[0],200)
+                self.assertEqual(call(atlas+'MapAnnotations.json',{'key':'village:overworld:0:0','name':'Test'},cloud)[0],200)
                 self.assertEqual(json.loads((maps/'MapAnnotations.json').read_text())['village:overworld:0:0']['name'],'Test')
                 with patch.object(control,'start_java') as java, patch.object(control,'start_bedrock') as bedrock:
-                    self.assertEqual(call('/api/craftmaster/manage/start',{'edition':'both'},auth)[0],200);java.assert_called_once_with(row);bedrock.assert_called_once_with(row)
+                    self.assertEqual(call('/api/craftmaster/manage/start',{'edition':'both'},cloud)[0],200);java.assert_called_once_with(row);bedrock.assert_called_once_with(row)
                 manager.status.return_value={'running':True,'externally_managed':True}
                 with patch.object(control,'convert') as convert:
                     # selection and pack changes are blocked while a server is running
@@ -1068,6 +1073,21 @@ class CraftMasterManagementTest(unittest.TestCase):
                 self.assertEqual(call('/api/craftmaster/manage/stop',{'edition':'both'},auth)[0],200)
                 self.assertEqual(call('/api/bedrock/report')[0],200)
                 conn.close()
+                # Exercise an actual non-loopback socket as well as Host overrides.
+                try:
+                    addresses = {info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
+                except socket.gaierror:
+                    addresses = set()
+                for address in sorted(a for a in addresses if not a.startswith('127.')):
+                    with self.subTest(lan=address):
+                        conn = http.client.HTTPConnection(address,preview.server.server_port,timeout=5)
+                        lan = {'Origin':f'http://{address}:{preview.server.server_port}','Content-Type':'application/json'}
+                        self.assertTrue(json.loads(call('/api/bedrock/report')[1])['authorized'])
+                        self.assertEqual(call(path,{'id':key},lan)[0],200)
+                        self.assertEqual(call(atlas+'MapCapabilities.json')[1],b'{"editable":true}')
+                        self.assertEqual(call(atlas+'MapAnnotations.json',{'key':'village:overworld:0:0','name':'LAN'},lan)[0],200)
+                        self.assertEqual(call('/api/craftmaster/manage/stop',{'edition':'both'},lan)[0],200)
+                        conn.close()
 
     def test_management_live_preview_uses_existing_viewer_and_scoped_paths(self):
         import http.client, json, os, time
