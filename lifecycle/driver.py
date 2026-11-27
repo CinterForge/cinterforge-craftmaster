@@ -601,7 +601,15 @@ def _hosting_archive(path, target, arch, entry):
                     not (name in ('deployment.zip', 'launch.py') or name.startswith('provider/') or
                          (target == 'mac' and name.startswith('guest/')))):
                 raise RuntimeError('Invalid Server Bedrock hosting member: ' + name)
-    return files
+        # Old provider receipts included Finder sidecars as package members.
+        # Verify their original archived bytes, but never install mutable Finder
+        # metadata. Keep the original ZIP and provider receipt byte-for-byte.
+        metadata = {name for name in files if PurePosixPath(name).name == '.DS_Store'}
+        for name in metadata:
+            with archive.open(members[name]) as stream:
+                if hashlib.file_digest(stream, 'sha256').hexdigest() != files[name]['sha256']:
+                    raise RuntimeError('Bedrock hosting archive metadata SHA mismatch: ' + name)
+    return {name: record for name, record in files.items() if name not in metadata}
 
 
 def _hosting_tree(root, files):

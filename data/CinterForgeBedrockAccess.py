@@ -966,7 +966,7 @@ def _display_provider_members(root: Path, meta: dict, target: str) -> None:
     plugin = 'endstone_mediaplayer.dll' if target == 'win' else 'endstone_mediaplayer.so'
     python = 'python/python.exe' if target == 'win' else 'python/bin/python3'
     if not isinstance(files, dict) or not {plugin, python} <= files.keys() or not any(
-            isinstance(name, str) and name.startswith('site/') for name in files):
+            isinstance(name, str) and name.startswith('site/') and Path(name).name != '.DS_Store' for name in files):
         raise RuntimeError('Incomplete Bedrock display dependency receipt')
     for name, digest in files.items():
         if (not isinstance(name, str) or not name or '\\' in name or ':' in name or
@@ -975,9 +975,18 @@ def _display_provider_members(root: Path, meta: dict, target: str) -> None:
                 not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)):
             raise RuntimeError('Invalid Bedrock display dependency member: ' + repr(name))
         path = root / name
-        if (path.is_symlink() or not path.is_file() or
+        if (path.is_symlink() or
                 any(parent.is_symlink() for parent in path.parents if parent != root and parent.is_relative_to(root)) or
                 not path.resolve().is_relative_to(root.resolve())):
+            raise RuntimeError('Missing or linked Bedrock display dependency: ' + str(path))
+        # Legacy receipts may declare mutable Finder sidecars. The published
+        # archive verifier checks their original bytes before excluding them;
+        # local provider installations must not depend on their presence/hash.
+        if path.name == '.DS_Store':
+            if path.exists() and not path.is_file():
+                raise RuntimeError('Unsafe Bedrock display metadata: ' + str(path))
+            continue
+        if not path.is_file():
             raise RuntimeError('Missing or linked Bedrock display dependency: ' + str(path))
         if _pack_sha256(path) != digest:
             raise RuntimeError('Corrupt Bedrock display dependency: ' + str(path))
@@ -1022,6 +1031,8 @@ def prepare_display_provider(source: Path, run_root: Path, target: str) -> Path:
         stage.mkdir()
         # Copy exactly the receipt inventory, never unrelated source entries.
         for name in meta['files']:
+            if Path(name).name == '.DS_Store':
+                continue
             destination = stage / name
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source / name, destination)

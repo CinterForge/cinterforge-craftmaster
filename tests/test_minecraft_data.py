@@ -672,6 +672,11 @@ class BedrockOwnershipTest(unittest.TestCase):
                         path.write_bytes(data)
                     meta = {'schema': 'cinterforge.terminal.bedrock-display.v1', 'target': target,
                             'files': {name: a._pack_sha256(source / name) for name in files}}
+                    # Legacy producer receipt includes metadata which Finder
+                    # may rewrite or remove after the receipt was issued.
+                    meta['files']['python/.DS_Store'] = '0'*64
+                    meta['files']['python/lib/.DS_Store'] = '1'*64
+                    (source/'python/.DS_Store').write_bytes(b'changed metadata')
                     (source / 'receipt.json').write_text(json.dumps(meta))
                     (source / 'unreceipted').write_text('not part of the provider')
                     world = run / 'worlds/play/level.dat'
@@ -683,6 +688,14 @@ class BedrockOwnershipTest(unittest.TestCase):
                     root = a.prepare_display_provider(source, run, target)
                     self.assertFalse((root / 'enabled').exists())
                     self.assertFalse((root / 'unreceipted').exists())
+                    self.assertFalse((root/'python/.DS_Store').exists())
+                    self.assertEqual((root/'receipt.json').read_bytes(), (source/'receipt.json').read_bytes())
+                    if os.name != 'nt':
+                        metadata = source/'python/.DS_Store'
+                        metadata.unlink(); metadata.symlink_to(source/python)
+                        with self.assertRaisesRegex(RuntimeError, 'Missing or linked Bedrock display dependency'):
+                            a._display_provider_members(source, meta, target)
+                        metadata.unlink()
                     self.assertEqual((root / python).read_bytes(), files[python])
                     (root / 'launch.py').write_text('application adapter')
                     (root / 'enabled').touch()

@@ -695,6 +695,10 @@ def test_published_standalone_host_without_owner_checkout(tmp_path, monkeypatch)
         provider = {('endstone_mediaplayer.dll' if target=='win' else 'endstone_mediaplayer.so'): b'plugin',
                     ('python/python.exe' if target=='win' else 'python/bin/python3'): b'python',
                     'site/endstone.py': b'fixture'}
+        if host == 'mac':
+            # Real legacy producer receipt included nested Finder sidecars.
+            provider.update({'python/.DS_Store': b'producer metadata',
+                             'python/lib/.DS_Store': b'other producer metadata'})
         meta = {'schema':'cinterforge.terminal.bedrock-display.v1','target':target,'endstone':'0.11.16',
                 'mediaplayer':'2.3.1','wheel_sha256':'a'*64,'provider_sha256':'b'*64,'sdk_sha256':'c'*64,
                 'files':{name:digest(data) for name,data in provider.items()}}
@@ -720,6 +724,17 @@ def test_published_standalone_host_without_owner_checkout(tmp_path, monkeypatch)
         entry = {'sha256':digest(binary),'bytes':len(binary),
                  'key':f'{driver.SERVER_RUNTIME_PREFIX}/Bedrock/{host}/{arch}/{digest(binary)}/{driver.HOSTING_NAME}'}
         doc = {**fields,'artifact':entry}
+        if host == 'mac':
+            # The archive digest can be valid while an individual declared
+            # metadata digest is not. Reject before projecting the inventory.
+            import pytest
+            bad_files = {**files, 'provider/python/.DS_Store': {
+                **files['provider/python/.DS_Store'], 'sha256': '0'*64}}
+            bad_binary = package(payload, bad_files)
+            bad_archive = builds / 'bad-hosting.zip'; bad_archive.write_bytes(bad_binary)
+            with pytest.raises(RuntimeError, match='archive metadata SHA mismatch'):
+                driver._hosting_archive(bad_archive, host, arch,
+                    {'sha256': digest(bad_binary), 'bytes': len(bad_binary)})
         urls = []
         def fetch(request, **kwargs):
             urls.append(request.full_url)
@@ -733,6 +748,10 @@ def test_published_standalone_host_without_owner_checkout(tmp_path, monkeypatch)
             if host == 'mac' and root.name.startswith('extracted-pending-'):
                 (root/'.DS_Store').write_bytes(b'Finder metadata')
                 (root/'guest'/'.DS_Store').write_bytes(b'Finder metadata')
+                assert not (root/'provider/python/.DS_Store').exists()
+                assert not (root/'provider/python/lib/.DS_Store').exists()
+                (root/'provider/python/lib').mkdir(exist_ok=True)
+                (root/'provider/python/lib/.DS_Store').write_bytes(b'Finder changed archived metadata')
             verify(root, records)
         with patch.object(driver, '_hosting_tree', side_effect=verify_with_finder):
             saved = driver.setup_standalone_host(host,offline=False)
@@ -755,6 +774,13 @@ def test_published_standalone_host_without_owner_checkout(tmp_path, monkeypatch)
             assert (guest/'CinterBDSVM').stat().st_mode & 0o777 == 0o755
             assert (guest/'CinterBDSVM').read_bytes()==b'CinterBDSVM'
             assert (cache/'guest/.DS_Store').is_file()
+            assert not (cache/'provider/python/.DS_Store').exists()
+            assert (cache/'provider/python/lib/.DS_Store').read_bytes() == b'Finder changed archived metadata'
+            assert (source/'receipt.json').read_bytes() == payload['provider/receipt.json']
+            from data.CinterForgeBedrockAccess import prepare_display_provider
+            installed = prepare_display_provider(source, scratch/'run', target)
+            assert not list(installed.rglob('.DS_Store'))
+            assert (installed/'receipt.json').read_bytes() == payload['provider/receipt.json']
             assert not (guest/'.DS_Store').exists()
             (guest/'.DS_Store').write_bytes(b'local Finder metadata')
             assert driver.setup_standalone_host(host,offline=True)==saved
