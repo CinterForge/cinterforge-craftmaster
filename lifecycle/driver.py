@@ -546,6 +546,202 @@ def verified_runtime_env(target: str) -> Path:
     return archive
 
 
+
+HOSTING_SCHEMA = 'cinterforge.bedrock-hosting.distribution.v1'
+HOSTING_SCOPE = 'standalone Bedrock deployment candidate; native client acceptance pending'
+HOSTING_NAME = 'BedrockHosting.zip'
+
+
+def _hosting_fields(target, arch):
+    return {'schema': HOSTING_SCHEMA, 'version': SERVER_RUNTIME_VERSION, 'platform': target,
+            'arch': arch, 'scope': HOSTING_SCOPE, 'standalone_endstone_accepted': False}
+
+
+def _hosting_publication(doc, target, arch):
+    if not isinstance(doc, dict) or any(doc.get(k) != v for k,v in _hosting_fields(target, arch).items()):
+        raise RuntimeError('Wrong Server Bedrock hosting beta manifest')
+    entry = doc.get('artifact', {})
+    if not isinstance(entry, dict):
+        raise RuntimeError('Wrong Server Bedrock hosting artifact identity')
+    digest, size = entry.get('sha256'), entry.get('bytes')
+    if (not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest) or
+            type(size) is not int or not 0 < size <= 8 * 1024**3 or
+            entry.get('key') != f'{SERVER_RUNTIME_PREFIX}/Bedrock/{target}/{arch}/{digest}/{HOSTING_NAME}'):
+        raise RuntimeError('Wrong Server Bedrock hosting artifact identity')
+    return entry
+
+
+def _hosting_archive(path, target, arch, entry):
+    if not _runtime_env_regular(path) or path.stat().st_size != entry['bytes'] or sha(path) != entry['sha256']:
+        raise RuntimeError('Server Bedrock hosting archive size/SHA mismatch: ' + str(path))
+    with ZipFile(path) as archive:
+        members = _deployment_members(archive, limit=8 * 1024**3)
+        doc = json.loads(archive.read('manifest.json'))
+        files = doc.get('files')
+        if (any(doc.get(k) != v for k,v in _hosting_fields(target, arch).items()) or
+                not isinstance(files, dict) or set(members) != set(files) | {'manifest.json'}):
+            raise RuntimeError('Wrong Server Bedrock hosting bundle inventory')
+        provider = 'win' if target == 'win' else 'linux'
+        required = {'deployment.zip', 'launch.py', 'provider/receipt.json',
+                    'provider/' + ('endstone_mediaplayer.dll' if provider == 'win' else 'endstone_mediaplayer.so'),
+                    'provider/' + ('python/python.exe' if provider == 'win' else 'python/bin/python3')}
+        if target == 'mac':
+            required |= {'guest/' + n for n in ('run-mac-bds.sh', 'CinterBDSVM', 'CinterBDSNetRelay',
+                'cinter-bds-kernel', 'cinter-bds-initrd.img', 'cinter-bds-cmdline',
+                'GuestRuntime/glibc-x86_64/ld-linux-x86-64.so.2', 'GuestRuntime/cinter-nethernet-probe')}
+        if not required <= set(files):
+            raise RuntimeError('Server Bedrock hosting bundle incomplete')
+        for name, record in files.items():
+            info = members[name]; mode = info.external_attr >> 16
+            base = PurePosixPath(name).name.lower()
+            if (not isinstance(record, dict) or record.get('size') != info.file_size or
+                    not stat.S_ISREG(mode) or record.get('mode') != mode & 0o777 or
+                    not re.fullmatch(r'[0-9a-f]{64}', str(record.get('sha256',''))) or
+                    base in ('bedrock_server', 'bedrock_server.exe') or base.startswith('bedrock-server-') or
+                    not (name in ('deployment.zip', 'launch.py') or name.startswith('provider/') or
+                         (target == 'mac' and name.startswith('guest/')))):
+                raise RuntimeError('Invalid Server Bedrock hosting member: ' + name)
+    return files
+
+
+def _hosting_tree(root, files):
+    if root.is_symlink() or not root.is_dir() or any(p.is_symlink() for p in root.parents):
+        raise RuntimeError('Missing or linked Bedrock hosting cache: ' + str(root))
+    actual = set()
+    for path in root.rglob('*'):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise RuntimeError('Unsafe Bedrock hosting cache member: ' + str(path))
+        if path.is_file():
+            name = path.relative_to(root).as_posix(); expected = files.get(name)
+            if (not expected or path.stat().st_size != expected['size'] or sha(path) != expected['sha256'] or
+                    (os.name != 'nt' and path.stat().st_mode & 0o777 != expected['mode'])):
+                raise RuntimeError('Bedrock hosting cache member differs: ' + name)
+            actual.add(name)
+    if actual != set(files):
+        raise RuntimeError('Bedrock hosting cache inventory mismatch')
+
+
+def _hosting_paths(target, arch, digest=None):
+    local = BUILDS / 'CinterForgeServer/Distribution/beta/Bedrock' / target / arch
+    if digest is None:
+        return local / 'manifest.json'
+    root = local / digest
+    return root / HOSTING_NAME, root / 'extracted'
+
+
+def setup_standalone_host(target, *, offline):
+    """Acquire the entire beta hosting closure in Setup, never at Start."""
+    owner = REPO.parent / 'CinterForgeServer'
+    if owner.exists() or owner.is_symlink():
+        # Existing local development uses owner Build/Stage, provider and launcher.
+        # Do not download or modify another active owner checkout.
+        candidate, built, provider, launcher, origin = _standalone_sources(target)
+        _verify_standalone_payload(candidate, provider, launcher, 'win' if target == 'win' else 'linux')
+        return {'origin': 'local-server'}
+    from lifecycle.world_artifacts import public_request, public_http_error
+    arch = _runtime_env_arch(target)
+    publication = _hosting_paths(target, arch)
+    if any(p.is_symlink() for p in (publication, *publication.parents)):
+        raise RuntimeError('Linked Bedrock hosting publication path')
+    if offline:
+        if not _runtime_env_regular(publication):
+            raise RuntimeError('Missing cached Server Bedrock hosting manifest; run online Setup')
+        doc = json.loads(publication.read_text('utf-8'))
+    else:
+        url = f'{SERVER_RUNTIME_CDN}{SERVER_RUNTIME_PREFIX}/Bedrock/{target}/{arch}/manifest.json'
+        say('Acquiring published Server Bedrock hosting manifest: ' + url)
+        try:
+            with urllib.request.urlopen(public_request(url), timeout=90) as response:
+                raw = response.read(1024*1024 + 1)
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(public_http_error(exc, url)) from exc
+        if len(raw) > 1024*1024:
+            raise RuntimeError('Bedrock hosting manifest exceeds size limit')
+        doc = json.loads(raw)
+    entry = _hosting_publication(doc, target, arch)
+    archive, cache = _hosting_paths(target, arch, entry['sha256'])
+    if any(p.is_symlink() for p in (archive, cache, *archive.parents)):
+        raise RuntimeError('Linked Bedrock hosting cache path')
+    if not offline:
+        url = SERVER_RUNTIME_CDN + entry['key']
+        try:
+            minecraft_data._download(url, archive, say, validator=lambda path: _hosting_archive(path, target, arch, entry),
+                                     request=public_request(url))
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(public_http_error(exc, url)) from exc
+    files = _hosting_archive(archive, target, arch, entry)
+    if cache.exists():
+        try:
+            _hosting_tree(cache, files)
+        except (OSError, RuntimeError, ValueError) as exc:
+            rejected = cache.with_name('extracted-rejected-' + uuid.uuid4().hex)
+            cache.replace(rejected); say(f'Bedrock hosting cache rejected ({exc}); retained at {rejected}')
+    if not cache.exists():
+        pending = Path(tempfile.mkdtemp(prefix='extracted-pending-', dir=archive.parent))
+        with ZipFile(archive) as package:
+            for name, record in files.items():
+                output = pending.joinpath(*PurePosixPath(name).parts); output.parent.mkdir(parents=True, exist_ok=True)
+                with package.open(name) as src, output.open('xb') as dest:
+                    shutil.copyfileobj(src, dest)
+                if os.name != 'nt':
+                    output.chmod(record['mode'])
+        _hosting_tree(pending, files)
+        pending.replace(cache)
+    _verify_standalone_payload(cache / 'deployment.zip', cache / 'provider', cache / 'launch.py',
+                               'win' if target == 'win' else 'linux')
+    if target == 'mac':
+        # Existing guest launch and watchdog contract uses the canonical
+        # Terminal dependency directory. Install only if absent; never replace
+        # an existing owner's guest or a running VM's files.
+        guest = BUILDS / 'CinterForgeTerminal/Dependencies/LinuxKit/mac/arm64'
+        guest_files = {name.removeprefix('guest/'): value for name,value in files.items() if name.startswith('guest/')}
+        if any(p.is_symlink() for p in (guest, *guest.parents)):
+            raise RuntimeError('Linked Mac Bedrock guest dependency path')
+        if not guest.exists():
+            guest.parent.mkdir(parents=True, exist_ok=True)
+            pending = Path(tempfile.mkdtemp(prefix='arm64-pending-', dir=guest.parent))
+            shutil.copytree(cache / 'guest', pending, dirs_exist_ok=True)
+            _hosting_tree(pending, guest_files)
+            pending.rename(guest)
+        _hosting_tree(guest, guest_files)
+    write_json(publication, doc)
+    say('Server Bedrock hosting candidate verified: ' + str(cache))
+    return {'origin': 'published-beta', 'artifact': entry}
+
+
+def _standalone_sources(target):
+    """Resolve exact local owner inputs or the Setup-bound published closure."""
+    server = BUILDS / 'CinterForgeServer'
+    owner = REPO.parent / 'CinterForgeServer'
+    provider_target = 'win' if target == 'win' else 'linux'
+    if owner.exists() or owner.is_symlink():
+        candidate = server / 'Staged/0.1.0/CinterForgeRuntime-0.1.0.zip'
+        built = server / candidate.name
+        if not all(_runtime_env_regular(p) for p in (candidate, built)):
+            raise RuntimeError('Missing local Server deployment candidate; finish Server Build and Stage first')
+        if sha(built) != sha(candidate):
+            raise RuntimeError('Server deployment Build and Stage differ; finish the active Server lifecycle')
+        return (candidate, built, BUILDS / 'CinterForgeTerminal/Dependencies/BedrockDisplay' / provider_target,
+                REPO.parent / 'CinterForgeTerminal/webapp/bedrock_display/launch.py', 'local-server')
+    setup = read_setup_receipt(target).get('server_bedrock_hosting')
+    if not isinstance(setup, dict) or setup.get('origin') != 'published-beta':
+        raise RuntimeError(f'Missing published Bedrock hosting Setup receipt; run ./Cinter setup {target}')
+    arch = _runtime_env_arch(target)
+    publication = _hosting_paths(target, arch)
+    if not _runtime_env_regular(publication):
+        raise RuntimeError('Missing or linked published Bedrock hosting manifest')
+    doc = json.loads(publication.read_text('utf-8'))
+    entry = _hosting_publication(doc, target, arch)
+    if entry != setup.get('artifact'):
+        raise RuntimeError('Bedrock hosting publication differs from Setup receipt')
+    archive, cache = _hosting_paths(target, arch, entry['sha256'])
+    files = _hosting_archive(archive, target, arch, entry)
+    _hosting_tree(cache, files)
+    if target == 'mac':
+        _hosting_tree(BUILDS / 'CinterForgeTerminal/Dependencies/LinuxKit/mac/arm64',
+                      {name.removeprefix('guest/'): value for name,value in files.items() if name.startswith('guest/')})
+    return cache / 'deployment.zip', cache / 'deployment.zip', cache / 'provider', cache / 'launch.py', 'published-beta'
+
 def setup(target: str) -> None:
     # An unsuccessful Setup must not leave a previously successful receipt.
     (ROOT / 'Setup' / (target + '.json')).unlink(missing_ok=True)
@@ -589,6 +785,7 @@ def setup(target: str) -> None:
     libarchive = provision_mac_libarchive() if target == 'mac' and native else None
     bedrock = setup_bedrock_host(target, offline=offline)
     runtime_env = setup_runtime_env(target, offline=offline)
+    hosting = setup_standalone_host(target, offline=offline) if runtime_env is not None else None
     stamp = {'schema': 'cinterforge.craftmaster.setup.v1', 'target': target,
              'version': VERSION, 'cmake': cmake, 'cmake_version': version,
              'compiler': compiler, 'cross_toolchain': str(tc) if tc else None,
@@ -599,6 +796,8 @@ def setup(target: str) -> None:
         stamp['bedrock_archive'] = bedrock
     if runtime_env is not None:
         stamp['server_runtime_env'] = runtime_env
+    if hosting is not None:
+        stamp['server_bedrock_hosting'] = hosting
     write_json(ROOT / 'Setup' / (target + '.json'), stamp)
     say('Setup PASS ' + target + ' (native compiler, resource data, and real LevelDB source verified)')
 
@@ -1577,22 +1776,9 @@ def hosted_runtime(archive: Path, target: str, data: Path, source: dict):
                     process.kill(); process.wait()
 
 
-def prepare_standalone_inputs(manager, scratch: Path) -> tuple[Path, Path, Path, dict]:
-    """Local developer acceptance only: consume the actual staged Server candidate.
-
-    Endstone publication/clean-machine provider acquisition is a separate gate.
-    No Server source import, desktop launch or network download occurs here.
-    """
+def _verify_standalone_payload(candidate, provider, launcher, target, deploy=None):
+    """Verify exact Server and provider pins before either Setup or Start succeeds."""
     from data.CinterForgeBedrockAccess import compatible_bds_entry, _display_provider_members
-    server = BUILDS / 'CinterForgeServer'
-    candidate = server / 'Staged/0.1.0/CinterForgeRuntime-0.1.0.zip'
-    built = server / candidate.name
-    if any(p.is_symlink() or not p.is_file() for p in (candidate, built)):
-        raise RuntimeError('Missing local Server deployment candidate; finish Server Build and Stage first')
-    digest = sha(candidate)
-    if sha(built) != digest:
-        raise RuntimeError('Server deployment Build and Stage differ; finish the active Server lifecycle')
-    deploy = scratch / 'deployment'; deploy.mkdir()
     with ZipFile(candidate) as archive:
         members = _deployment_members(archive)
         manifest = json.loads(archive.read('manifest.json'))
@@ -1611,37 +1797,42 @@ def prepare_standalone_inputs(manager, scratch: Path) -> tuple[Path, Path, Path,
             content = archive.read(name)
             if hashlib.sha256(content).hexdigest() != expected:
                 raise RuntimeError('Server deployment member SHA mismatch: ' + name)
-            output = deploy / name
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_bytes(content)
-    if sha(candidate) != digest or sha(built) != digest:
-        raise RuntimeError('Server deployment changed during preparation; retry after lifecycle completes')
+            if deploy is not None:
+                output = deploy / name
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_bytes(content)
     pins = manifest['provider_pins']
-    expected_bds = compatible_bds_entry(manager.target)['sha256']
-    if pins['bds_archive_sha256'][manager.target] != expected_bds:
+    expected_bds = compatible_bds_entry(target)['sha256']
+    if pins['bds_archive_sha256'][target] != expected_bds:
         raise RuntimeError('Server and CraftMaster official Bedrock pins differ')
-    provider = BUILDS / 'CinterForgeTerminal/Dependencies/BedrockDisplay' / manager.target
     receipt = provider / 'receipt.json'
     if receipt.is_symlink() or not receipt.is_file() or provider.is_symlink():
-        raise RuntimeError('Missing existing Bedrock display provider; local development requires Terminal Setup dependencies')
+        raise RuntimeError('Missing verified Bedrock display provider: ' + str(provider))
     meta = json.loads(receipt.read_text('utf-8'))
-    pin = pins['endstone_and_mediaplayer'][manager.target]
-    expected = {'schema': 'cinterforge.terminal.bedrock-display.v1', 'target': manager.target,
+    pin = pins['endstone_and_mediaplayer'][target]
+    expected = {'schema': 'cinterforge.terminal.bedrock-display.v1', 'target': target,
                 'endstone': manifest['endstone'], 'mediaplayer': manifest['mediaplayer'],
                 'wheel_sha256': pin[1], 'provider_sha256': pin[3], 'sdk_sha256': pins['sdk_archive'][1]}
     if any(meta.get(k) != v for k, v in expected.items()):
         raise RuntimeError('Bedrock provider does not match the staged Server pins')
-    _display_provider_members(provider, meta, manager.target)
-    # This is the exact existing local launch adapter used for Endstone. It is
-    # not yet included in the Server deployment candidate. Declare the local
-    # source dependency rather than reconstructing the upstream launcher.
-    launcher = REPO.parent / 'CinterForgeTerminal/webapp/bedrock_display/launch.py'
-    if launcher.is_symlink() or not launcher.is_file():
-        raise RuntimeError('Local Terminal Endstone launcher source required for this development milestone')
+    _display_provider_members(provider, meta, target)
+    if not _runtime_env_regular(launcher):
+        raise RuntimeError('Missing verified Endstone launcher: ' + str(launcher))
+    return sha(receipt)
+
+
+def prepare_standalone_inputs(manager, scratch: Path) -> tuple[Path, Path, Path, dict]:
+    """Use the actual local or Setup-acquired Server deployment without downloads."""
+    candidate, built, provider, launcher, origin = _standalone_sources(manager.platform)
+    digest = sha(candidate)
+    deploy = scratch / 'deployment'; deploy.mkdir()
+    provider_digest = _verify_standalone_payload(candidate, provider, launcher, manager.target, deploy)
+    if sha(candidate) != digest or sha(built) != digest:
+        raise RuntimeError('Server deployment changed during preparation; retry after lifecycle completes')
     snapshot = scratch / 'launch.py'; shutil.copy2(launcher, snapshot)
-    evidence = {'deployment_sha256': digest, 'provider_receipt_sha256': sha(receipt),
-                'launcher_sha256': sha(snapshot), 'scope': 'local standalone display candidate'}
-    say('Verified local standalone deployment and provider ' + digest)
+    evidence = {'deployment_sha256': digest, 'provider_receipt_sha256': provider_digest,
+                'launcher_sha256': sha(snapshot), 'scope': 'standalone display candidate', 'origin': origin}
+    say(f'Verified {origin} standalone deployment and provider ' + digest)
     return deploy, provider, snapshot, evidence
 
 
