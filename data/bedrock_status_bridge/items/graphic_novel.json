@@ -13,7 +13,12 @@
           "default": "cinter_graphic_novel"
         }
       },
-      "minecraft:max_stack_size": 16
+      "minecraft:max_stack_size": 16,
+      "minecraft:tags": {
+        "tags": [
+          "minecraft:bookshelf_books"
+        ]
+      }
     }
   }
 }

@@ -49,7 +49,17 @@ host-acquired and host-generated data; it never downloads Minecraft data.
   It retains original rule/default data; duplicate IDs follow the original native
   last-row-wins behavior, recorded in MappingCoverage.json. No recovered visual
   attributes or block indices replace the current Resources.json. Name-only mappings
-  do not invent visual indices. ReferenceCoverage.json reports remaining gaps.
+  do not invent visual indices. `ReferenceCoverage.json` now inventories every
+  block in the verified Java registry, each legal property value, syntactically
+  applicable explicit rules, native special handling (bookshelf occupancy,
+  shulker facing and secondary water storage), unaccounted values, ignored rule
+  indices, recovered state-domain mismatches and Bedrock target IDs absent from
+  the recovered Wiki inventory. Its totals are **rule applicability**, not a
+  percentage of successful native conversions. Default assignments are not
+  counted as property translations. The recovered Bedrock data is not a live
+  registry; a missing ID or mismatched value requires review, and a matching
+  ID/value still requires native acceptance. The existing offline guest compares
+  the generated report against the host report; no new command or download.
 * Build generates the per-target resource closure under
   `saves/CinterForge/ReferenceData/Runtime/<target>/data/`. Stage copies those
   verified resources beside the executable in the software distribution so installed
@@ -83,8 +93,33 @@ The five original generators remain under `lifecycle/mappings/`. Normal Build us
  `ReferenceData/DraftMappings/`. The optional network scraper writes to
  `ReferenceData/WikiMappings/`. No network scraping runs during ordinary Build.
 
-Native state serialization, waterlogging, block entities, entities and
-cross-version conversion fidelity still need native parity acceptance.
+Drop 109 corrects source mappings for flowing fluid depth, redstone power,
+pressure plates, piston and sign orientation, persistent leaves, furnace and
+redstone variants, snow and candle counts, bamboo growth and other state rules.
+The native v9 subchunk writer emits a separate air/source-water palette only
+where explicit Java `waterlogged=true` voxels occur; the primary terrain layer
+remains intact and the existing Bedrock map reader retains primary solids.
+Implicit aquatic-block water, edition-specific physics, extended pistons and
+other unaccounted states still need review. Native state serialization, the new
+water layer, block entities, entities and cross-version conversion fidelity
+still need native parity acceptance. No successful whole-registry coverage
+measurement can be inferred from the offline tests.
+
+Drop 110 extends the existing common Java item reader and Bedrock NBT writer
+for all currently supported item holders. It translates explicit durability
+and repair cost, visible custom names and lore, named enchantments (including
+stored enchantments), standard potion/tipped-arrow variants, and supported
+written-book copy generations. Bedrock root `Damage` selects the variant;
+`tag.Damage` holds durability. Unknown components, invalid values and partial
+text conversion have specific counted `ENTITY CONVERSION WARNING` keys in
+the existing conversion log. These counts cover rewritten chunks only, not
+whole-world completeness. Collection retains the native placement-compatible
+name and existing recursive storage; regular Bundles, full item ID/variant
+and block-item data, custom potion effects, rich text, other metadata and
+player inventory migration remain incomplete. Java remains the source of
+truth. The Bedrock conversion fingerprint is v11; terrain tiles and Atlas
+POI cache formats are unchanged. Native Bedrock item reload and gameplay are
+still required to establish acceptance.
 
 ## Server project
 

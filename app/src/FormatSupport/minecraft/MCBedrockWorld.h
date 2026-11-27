@@ -204,6 +204,9 @@ protected:
                                const BedrockPaletteEntry& block,
                                int32_t versionTag) const;
     std::string MakeBedrockPaletteKey(const BedrockPaletteEntry& entry) const;
+    bool AppendSubchunkStorage(std::string& out,
+                               const std::vector<BedrockPaletteEntry>& palette,
+                               const std::vector<uint32_t>& indices) const;
     int ComputeBedrockBitsPerBlock(size_t paletteSize) const;
     void DecodeJavaVoxelIndex(int voxelIndex,
                               int& localX,

@@ -2,7 +2,10 @@
   "format_version": "1.21.100",
   "minecraft:block": {
     "description": {
-      "identifier": "cinter:magazine_rack"
+      "identifier": "cinter:magazine_rack",
+      "menu_category": {
+        "category": "construction"
+      }
     },
     "components": {
       "minecraft:geometry": "minecraft:geometry.full_block",

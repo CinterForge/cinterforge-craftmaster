@@ -857,6 +857,7 @@ def test_published_standalone_host_without_owner_checkout(tmp_path, monkeypatch)
     from zipfile import ZipFile, ZipInfo
     from types import SimpleNamespace
     from data.CinterForgeBedrockAccess import BDS_ARCHIVE_SHA256
+    authored_data = driver.REPO / 'data'
     repo = tmp_path / 'craftmaster'; repo.mkdir()
     builds = tmp_path / 'Builds'; builds.mkdir()
     monkeypatch.setattr(driver, 'REPO', repo)
@@ -869,7 +870,7 @@ def test_published_standalone_host_without_owner_checkout(tmp_path, monkeypatch)
         def digest(data): return hashlib.sha256(data).hexdigest()
         deployment = {'endstone_cinterforge_runtime-0.1.0-py3-none-any.whl': b'wheel fixture',
                       'prepare.py': b'prepare', 'terminal_mount.py': b'mount', 'CinterForgeBedrockAccess.py': b'access',
-                      **{name + '/manifest.json': b'{}' for name in ('bedrock_status_bridge','bedrock_terminal_resources','bedrock_testgrounds')}}
+                      **{name + '/manifest.json': (authored_data / name / 'manifest.json').read_bytes() for name in ('bedrock_status_bridge','bedrock_terminal_resources','bedrock_testgrounds')}}
         pins = {'endstone_and_mediaplayer': {target: ['platform', 'a'*64, 'provider', 'b'*64, 'plugin']},
                 'sdk_archive': ['sdk', 'c'*64], 'bds_archive_sha256': BDS_ARCHIVE_SHA256}
         manifest = {'schema':'cinterforge.runtime.deployment.v1','version':'0.1.0','bds':'1.26.65.1',
@@ -1539,3 +1540,58 @@ def test_compiler_receipt_unicode_path_roundtrip_and_missing_diagnostic(tmp_path
             driver.build_source_sha256(input_names=recorded)
         assert r'\u2013' in str(error.value)
         assert str(error.value).isascii()
+
+
+def test_current_essentials_deployment_rejects_stale_verified_pack(tmp_path):
+    """A valid old archive cannot silently satisfy current local pack sources."""
+    import json
+    import pytest
+    from zipfile import ZipFile
+    data = driver.REPO / 'data'
+    files = driver._essentials_members(data)
+    candidate = tmp_path / 'deployment.zip'
+    def seal(inventory):
+        with ZipFile(candidate, 'w') as archive:
+            archive.writestr('manifest.json', json.dumps({'files': inventory}))
+    seal(files)
+    driver._verify_local_essentials(candidate, data)
+    changed = dict(files)
+    changed['bedrock_status_bridge/entities/cinter.json'] = '0' * 64
+    seal(changed)
+    with pytest.raises(RuntimeError, match='Stale local Server Essentials deployment.*entities/cinter.json'):
+        driver._verify_local_essentials(candidate, data)
+    del changed['bedrock_status_bridge/entities/cinter.json']
+    seal(changed)
+    with pytest.raises(RuntimeError, match='Stale local Server Essentials deployment'):
+        driver._verify_local_essentials(candidate, data)
+
+
+def test_installed_essentials_rejects_active_cinter_conflict(tmp_path, capsys):
+    import json
+    import pytest
+    from data.CinterForgeBedrockAccess import install_world_status_bridge
+    data = driver.REPO / 'data'
+    world = tmp_path / 'worlds/fixture'; world.mkdir(parents=True)
+    install_world_status_bridge(tmp_path, world, data / 'bedrock_status_bridge')
+    driver.verify_installed_essentials(tmp_path, world, data)
+    output = capsys.readouterr().out
+    assert 'movement=0.17 ' in output and 'scale=1.0' in output and 'geometry_height_units=32' in output
+    assert 'geometry_id=geometry.cinterforge.cinter.character.v2' in output
+    # Active selected Add-On with a different pack UUID but the same entity ID.
+    other = tmp_path / 'behavior_packs/selected'; (other / 'entities').mkdir(parents=True)
+    header = {'uuid': '12345678-1234-1234-1234-123456789abc', 'version': [1,0,0]}
+    (other / 'manifest.json').write_text(json.dumps({'header': header}))
+    shutil.copy2(data / 'bedrock_status_bridge/entities/cinter.json', other / 'entities/cinter.json')
+    driver.verify_installed_essentials(tmp_path, world, data)  # inactive packs are harmless
+    registry = world / 'world_behavior_packs.json'
+    rows = json.loads(registry.read_text()); rows.append({'pack_id': header['uuid'], 'version': header['version']})
+    registry.write_text(json.dumps(rows)); before = registry.read_bytes()
+    with pytest.raises(RuntimeError, match='Conflicting active cinter:cinter definition'):
+        driver.verify_installed_essentials(tmp_path, world, data)
+    assert registry.read_bytes() == before
+    assert (other / 'entities/cinter.json').is_file()
+    rows.pop(); registry.write_text(json.dumps(rows))
+    entity = tmp_path / 'behavior_packs/cinterforge-status-bridge/entities/cinter.json'
+    entity.write_text('{}')
+    with pytest.raises(RuntimeError, match='Installed Essentials member differs'):
+        driver.verify_installed_essentials(tmp_path, world, data)

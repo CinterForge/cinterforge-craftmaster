@@ -136,6 +136,36 @@ TERMINAL_RESOURCE_PACK_MEMBERS = (
 )
 
 
+def validate_pack_dependency(manifest: dict, required: dict,
+                             manifest_path: Path, dependency_path: Path) -> None:
+    """Require the exact dependency UUID/version and diagnose mixed pack inputs."""
+    expected = {'uuid': required['uuid'], 'version': required['version']}
+    dependencies = manifest.get('dependencies', [])
+    matches = [entry for entry in dependencies if isinstance(entry, dict)
+               and entry.get('uuid') == required['uuid']]
+    if matches != [expected]:
+        raise RuntimeError(
+            f"CinterForge pack dependency mismatch: {manifest_path} "
+            f"(version={manifest['header']['version']}) declares {matches!r}; "
+            f"{dependency_path} requires {expected!r}. "
+            "Restore the matching authored pack set; rebuild/stage Server before "
+            "CraftMaster Setup/Build/Stage. No world deletion or purge needed.")
+
+
+def validate_essentials_dependencies(data: Path) -> None:
+    """Preflight all three authored or extracted manifests, without world writes."""
+    behavior = data / 'bedrock_status_bridge/manifest.json'
+    resource = data / 'bedrock_terminal_resources/manifest.json'
+    fixture = data / 'bedrock_testgrounds/manifest.json'
+    def load(path):
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError('Missing or linked pack manifest: ' + str(path))
+        return json.loads(path.read_text('utf-8'))
+    bp, rp, tp = load(behavior), load(resource), load(fixture)
+    validate_pack_dependency(bp, rp['header'], behavior, resource)
+    validate_pack_dependency(tp, bp['header'], fixture, behavior)
+
+
 def install_world_status_bridge(server_root: Path, target: Path, authored: Path) -> None:
     """Install the same packaged communications assets into an isolated managed world."""
     # Validate the full authored resource pack before changing either world registry.
@@ -151,8 +181,7 @@ def install_world_status_bridge(server_root: Path, target: Path, authored: Path)
     if any(not (authored / name).is_file() or (authored / name).is_symlink() for name in assets):
         raise RuntimeError('Packaged CinterForge Minecraft status bridge is missing')
     manifest = json.loads(manifest_file.read_text('utf-8'))
-    if {'uuid': resource_manifest['uuid'], 'version': resource_manifest['version']} not in manifest.get('dependencies', []):
-        raise RuntimeError('CinterForge Essentials resource dependency does not match the installed pack')
+    validate_pack_dependency(manifest, resource_manifest, manifest_file, resources / 'manifest.json')
     if tuple(manifest['header']['version']) >= (1, 0, 21):
         assets += ('items/graphic_novel.json', 'items/card.json', 'items/binder.json',
                    'blocks/collection.json', 'blocks/magazine_rack.json')
@@ -163,14 +192,40 @@ def install_world_status_bridge(server_root: Path, target: Path, authored: Path)
             raise RuntimeError('Incomplete CinterForge Essentials object definitions')
         if any(not (resources / name).is_file() or (resources / name).is_symlink() for name in extra_resources):
             raise RuntimeError('Incomplete CinterForge Essentials object textures')
+    if tuple(manifest['header']['version']) >= (1, 0, 25):
+        assets += ('items/cinter_spawn_egg.json', 'items/cinterforge.json', 'entities/cinter.json', 'trading/economy_trades/cinter.json')
+    if tuple(manifest['header']['version']) >= (1, 0, 26):
+        assets += ('scripts/storage.js', 'entities/collection_visual.json', 'entities/magazine_rack_visual.json')
+        for name in ('entity/collection_visual.entity.json', 'entity/magazine_rack_visual.entity.json',
+                     'models/entity/cinter_storage.geo.json', 'animations/cinter_storage.animation.json',
+                     'render_controllers/cinter_storage.render_controllers.json', 'textures/entity/cinter_storage.png'):
+            if not (resources / name).is_file() or (resources / name).is_symlink():
+                raise RuntimeError('Missing CinterForge storage resource: ' + name)
+    if tuple(manifest['header']['version']) >= (1, 0, 27):
+        assets += ('entities/cinterforge_visual.json', 'blocks/cinterforge_upper.json')
+        for name in ('entity/cinterforge_visual.entity.json', 'textures/entity/cinter_arcade.png', 'textures/blocks/cinter_arcade_upper.png'):
+            if not (resources / name).is_file() or (resources / name).is_symlink():
+                raise RuntimeError('Missing CinterForge Arcade resource: ' + name)
+    if any(not (authored / name).is_file() or (authored / name).is_symlink() for name in assets):
+        raise RuntimeError('Incomplete CinterForge Essentials pack')
+    # The behavior pack has more than the original Terminal items. Copy its
+    # complete authored tree, just as the resource pack installer already does.
+    all_assets = []
+    for member in authored.rglob('*'):
+        if member.is_symlink(): raise RuntimeError('Linked authored Essentials member: ' + str(member))
+        relative = member.relative_to(authored)
+        if member.is_file() and not any(part.startswith('.') or part == '__pycache__' for part in relative.parts):
+            all_assets.append(relative.as_posix())
+    assets = tuple(sorted(all_assets))
     pack_id = manifest['header']['uuid']
     version = manifest['header']['version']
     destination = server_root / 'behavior_packs' / 'cinterforge-status-bridge'
     if destination.parent.is_symlink():
         raise RuntimeError('Refusing symlinked Bedrock behavior-packs root')
     for folder in (destination, *(destination / name for name in sorted({str(Path(asset).parent) for asset in assets if Path(asset).parent != Path('.')}))):
-        if folder.is_symlink():
-            raise RuntimeError('Refusing symlinked Bedrock status bridge directory')
+        for parent in (folder, *folder.parents):
+            if parent == destination.parent: break
+            if parent.is_symlink(): raise RuntimeError('Refusing symlinked Bedrock status bridge directory')
         folder.mkdir(parents=True, exist_ok=True)
     for name in assets:
         source, output = authored / name, destination / name
@@ -234,9 +289,9 @@ def install_testgrounds_pack(server_root: Path, target: Path, authored: Path) ->
     manifest = json.loads(manifest_path.read_text('utf-8'))
     essentials = json.loads(essentials_path.read_text('utf-8'))['header']
     header = manifest['header']
-    required = {'uuid': essentials['uuid'], 'version': essentials['version']}
-    if header['name'] != 'CinterForge Test Grounds' or required not in manifest['dependencies']:
-        raise RuntimeError('Test Grounds must depend on the installed Essentials version')
+    if header['name'] != 'CinterForge Test Grounds':
+        raise RuntimeError('Unexpected Test Grounds pack name: ' + str(header['name']))
+    validate_pack_dependency(manifest, essentials, manifest_path, essentials_path)
     registry = target / 'world_behavior_packs.json'
     if registry.is_symlink() or not registry.is_file():
         raise RuntimeError('Install CinterForge Essentials before Test Grounds')

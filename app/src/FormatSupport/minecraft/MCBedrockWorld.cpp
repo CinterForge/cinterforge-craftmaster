@@ -1229,6 +1229,7 @@ bool MCBedrockWorld::WriteChunkFromJavaChunk(MCChunk *chunk, MCDimension dim)
         maxSectionY = 20;
 
     int writtenSubchunks = 0;
+    std::map<std::array<int,3>,int> shulkerFacing;
 
     for (int sectionY = minSectionY; sectionY <= maxSectionY; ++sectionY)
     {
@@ -1252,9 +1253,13 @@ bool MCBedrockWorld::WriteChunkFromJavaChunk(MCChunk *chunk, MCDimension dim)
 
         std::vector<BedrockPaletteEntry> bedrockPalette;
         std::map<std::string, uint32_t> bedrockPaletteLookup;
+        std::vector<int> javaPaletteShulkerFacing(javaPaletteSize, -1);
         std::vector<uint32_t> javaPaletteToBedrock(javaPaletteSize, 0);
         std::vector<uint8_t> javaPaletteIsAir(javaPaletteSize, 0);
+        std::vector<uint8_t> javaPaletteWaterlogged(javaPaletteSize, 0);
         std::vector<uint32_t> bedrockIndices(4096, 0);
+        std::vector<uint32_t> waterIndices(4096, 0);
+        bool hasWaterloggedVoxels = false;
         std::vector<uint8_t> javaPaletteLightEmission(javaPaletteSize, 0);
         std::vector<uint8_t> javaPaletteLightRequiresLitState(javaPaletteSize, 0);
 
@@ -1267,6 +1272,15 @@ bool MCBedrockWorld::WriteChunkFromJavaChunk(MCChunk *chunk, MCDimension dim)
         {
             const MCPaletteEntry &srcEntry = section.palette[paletteIdx];
 
+            const auto& name=srcEntry.shortName;
+            if(name=="shulker_box" || name.find("_shulker_box")!=std::string::npos || srcEntry.fullName.find("shulker_box")!=std::string::npos) {
+                static const std::map<std::string,int> directions={{"down",0},{"up",1},{"north",2},{"south",3},{"west",4},{"east",5}};
+                std::string facing;
+                if(GetJavaStateString(srcEntry,"facing",facing)) {
+                    const auto it=directions.find(facing);
+                    if(it!=directions.end()) javaPaletteShulkerFacing[paletteIdx]=it->second;
+                }
+            }
             if (srcEntry.isAir)
             {
                 javaPaletteToBedrock[paletteIdx] = 0;
@@ -1343,6 +1357,13 @@ bool MCBedrockWorld::WriteChunkFromJavaChunk(MCChunk *chunk, MCDimension dim)
             }
 
             ApplyJavaStatesToBedrockEntry(srcEntry, exportEntry);
+            // Java stores waterlogged in the primary block's properties.
+            // Bedrock stores the source water in a second paletted layer.
+            std::string waterlogged;
+            if (exportEntry.name != "minecraft:water" && exportEntry.name != "minecraft:flowing_water" &&
+                GetJavaStateString(srcEntry, "waterlogged", waterlogged) &&
+                MCBedrockStateValueIsTrue(waterlogged))
+                javaPaletteWaterlogged[paletteIdx] = 1;
 
             if (shouldTrace)
             {
@@ -1415,6 +1436,13 @@ bool MCBedrockWorld::WriteChunkFromJavaChunk(MCChunk *chunk, MCDimension dim)
 
             const int rawIndex = localY + localZ * 16 + localX * 256;
             bedrockIndices[(size_t)rawIndex] = javaPaletteToBedrock[(size_t)paletteIndex];
+            if (javaPaletteWaterlogged[(size_t)paletteIndex])
+            {
+                waterIndices[(size_t)rawIndex] = 1;
+                hasWaterloggedVoxels = true;
+            }
+            const int facing=javaPaletteShulkerFacing[(size_t)paletteIndex];
+            if(facing>=0) shulkerFacing[{chunk->xPos*16+localX,section.sectionY*16+localY,chunk->zPos*16+localZ}]=facing;
 
             if (!javaPaletteIsAir[(size_t)paletteIndex])
             {
@@ -1428,48 +1456,22 @@ bool MCBedrockWorld::WriteChunkFromJavaChunk(MCChunk *chunk, MCDimension dim)
             }
         }
 
-        const int bitsPerBlock = ComputeBedrockBitsPerBlock(bedrockPalette.size());
-
         std::string value;
         value.reserve(8192);
-
         value.push_back((char)9);
-        value.push_back((char)1);
+        value.push_back((char)(hasWaterloggedVoxels ? 2 : 1));
         value.push_back((char)((signed char)section.sectionY));
-
-        const unsigned char storageHeader = (unsigned char)(bitsPerBlock << 1);
-        value.push_back((char)storageHeader);
-
-        const int valuesPerWord = 32 / bitsPerBlock;
-        if (valuesPerWord <= 0)
+        if (!AppendSubchunkStorage(value, bedrockPalette, bedrockIndices))
             return false;
-
-        const uint32_t mask = (bitsPerBlock == 32)
-                                  ? 0xffffffffu
-                                  : (uint32_t)((1u << bitsPerBlock) - 1u);
-        const int wordCount = (4096 + valuesPerWord - 1) / valuesPerWord;
-
-        for (int wordIndex = 0; wordIndex < wordCount; ++wordIndex)
+        if (hasWaterloggedVoxels)
         {
-            uint32_t packedWord = 0;
-            for (int valueIndex = 0; valueIndex < valuesPerWord; ++valueIndex)
-            {
-                const int globalIndex = wordIndex * valuesPerWord + valueIndex;
-                if (globalIndex >= 4096)
-                    break;
-
-                const uint32_t packedIndex = bedrockIndices[(size_t)globalIndex] & mask;
-                packedWord |= (packedIndex << (valueIndex * bitsPerBlock));
-            }
-
-            AppendLE32(value, packedWord);
+            BedrockPaletteEntry waterEntry;
+            waterEntry.name = "minecraft:water";
+            waterEntry.states["liquid_depth"] = "0";
+            const std::vector<BedrockPaletteEntry> waterPalette{airEntry, waterEntry};
+            if (!AppendSubchunkStorage(value, waterPalette, waterIndices))
+                return false;
         }
-
-        AppendLE32(value, (uint32_t)bedrockPalette.size());
-
-        const int32_t blockVersion = 17959425;
-        for (size_t palIdx = 0; palIdx < bedrockPalette.size(); ++palIdx)
-            AppendPaletteEntryNBT(value, bedrockPalette[palIdx], blockVersion);
 
         std::string key = prefix;
         key.push_back((char)kSubchunkTag);
@@ -1563,7 +1565,7 @@ bool MCBedrockWorld::WriteChunkFromJavaChunk(MCChunk *chunk, MCDimension dim)
     }
 
     MCBedrockEntityRecords records;
-    if (!MCEncodeBedrockEntities(chunk->GetRawBlockEntities(),chunk->GetRawActors(),bx,bz,GetBedrockDimensionID(dim),records)) {
+    if (!MCEncodeBedrockEntities(chunk->GetRawBlockEntities(),chunk->GetRawActors(),bx,bz,GetBedrockDimensionID(dim),records,shulkerFacing)) {
         MCLog("Entity conversion failed for chunk "+std::to_string(bx)+","+std::to_string(bz),statePath); return false;
     }
     leveldb::WriteBatch entities;
@@ -1764,6 +1766,14 @@ void MCBedrockWorld::ApplyJavaStatesToBedrockEntry(const MCPaletteEntry &srcEntr
     ApplyDataDrivenJavaStateRulesToBedrockEntry(srcEntry, ioEntry, def, hasDef);
     StripJavaOnlyStatesFromBedrockEntry(ioEntry, def);
     PruneInvalidStatesForBlock(ioEntry);
+    if(ioEntry.name=="minecraft:chiseled_bookshelf") {
+        int occupied=0;
+        for(int slot=0;slot<6;++slot) {
+            std::string value;
+            if(GetJavaStateString(srcEntry,"slot_"+std::to_string(slot)+"_occupied",value) && MCBedrockStateValueIsTrue(value)) occupied|=1<<slot;
+        }
+        ioEntry.states["books_stored"]=std::to_string(occupied);
+    }
 }
 void MCBedrockWorld::ApplyDataDrivenJavaStateRulesToBedrockEntry(const MCPaletteEntry &srcEntry,
                                                                  BedrockPaletteEntry &ioEntry,
@@ -2015,10 +2025,12 @@ void MCBedrockWorld::AppendStatePayload(std::string &out, const std::string &key
         if ((hasIntrinsicInfo && intrinsicInfo.type == "int") ||
             key == "direction" ||
             key == "facing_direction" ||
+            key == "books_stored" ||
             key == "rail_direction" ||
             key == "weirdo_direction" ||
             key == "ground_sign_direction" ||
             key == "redstone_signal" ||
+            key == "liquid_depth" ||
             key == "repeater_delay" ||
             key == "growth" ||
             key == "age" ||
@@ -2094,6 +2106,42 @@ std::string MCBedrockWorld::MakeBedrockPaletteKey(const BedrockPaletteEntry &ent
         key += it->second;
     }
     return key;
+}
+
+// Encode one persistent, non-runtime Bedrock storage layer. Both primary
+// terrain and secondary water share the exact palette encoding and XYZ order.
+bool MCBedrockWorld::AppendSubchunkStorage(std::string &out,
+                                             const std::vector<BedrockPaletteEntry> &palette,
+                                             const std::vector<uint32_t> &indices) const
+{
+    if (palette.empty() || indices.size() != 4096 || palette.size() > 65536)
+        return false;
+    for (const uint32_t index : indices)
+        if (index >= palette.size())
+            return false;
+    const int bitsPerBlock = ComputeBedrockBitsPerBlock(palette.size());
+    if (bitsPerBlock <= 0 || bitsPerBlock > 16)
+        return false;
+    out.push_back((char)(bitsPerBlock << 1));
+    const int valuesPerWord = 32 / bitsPerBlock;
+    const int wordCount = (4096 + valuesPerWord - 1) / valuesPerWord;
+    for (int wordIndex = 0; wordIndex < wordCount; ++wordIndex)
+    {
+        uint32_t packedWord = 0;
+        for (int valueIndex = 0; valueIndex < valuesPerWord; ++valueIndex)
+        {
+            const int globalIndex = wordIndex * valuesPerWord + valueIndex;
+            if (globalIndex >= 4096)
+                break;
+            packedWord |= indices[(size_t)globalIndex] << (valueIndex * bitsPerBlock);
+        }
+        AppendLE32(out, packedWord);
+    }
+    AppendLE32(out, (uint32_t)palette.size());
+    const int32_t blockVersion = 17959425;
+    for (const auto &entry : palette)
+        AppendPaletteEntryNBT(out, entry, blockVersion);
+    return true;
 }
 
 int MCBedrockWorld::ComputeBedrockBitsPerBlock(size_t paletteSize) const

@@ -817,7 +817,7 @@ static bool MCStreamCurrentBedrockSnapshot(MCBedrockSnapshotLocal& state)
     state.sourceID=MCStreamHashText(source.filename().generic_string());
     state.levelHash=MCHexStream(MCHashFileStream((source/"level.dat").string(),valid));
     if (!valid) return false;
-    state.signature="craftmaster-bedrock-incremental-v5";
+    state.signature="craftmaster-bedrock-incremental-v12";
     for (const char* file : {"Resources.json","ResourcesNew.json",
                              "AuxValueToBlockStateMap.md","IntrinsicBlockStatesList.md",
                              "BlockStateAndTraitListings.md"})

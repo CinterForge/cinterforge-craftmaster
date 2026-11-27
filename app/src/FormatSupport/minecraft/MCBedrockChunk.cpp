@@ -504,6 +504,12 @@ bool MCBedrockChunk::ParseSubchunkLayer26(const std::string& blob,
                 continue;
             }
 
+            // A secondary water layer is not a replacement for the primary
+            // waterlogged terrain. Keep the solid primary block for map rendering.
+            if (layer > 0 && (entry.blockName == "minecraft:water" ||
+                              entry.blockName == "minecraft:flowing_water") &&
+                resolvedEntries[(size_t)i].blockName != "minecraft:air")
+                continue;
             resolvedEntries[(size_t)i] = entry;
         }
     }

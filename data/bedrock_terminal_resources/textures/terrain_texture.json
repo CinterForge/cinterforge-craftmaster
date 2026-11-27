@@ -15,6 +15,9 @@
     },
     "cinter_magazine_rack_side": {
       "textures": "textures/blocks/cinter_magazine_rack_side"
+    },
+    "cinter_arcade_upper": {
+      "textures": "textures/blocks/cinter_arcade_upper"
     }
   }
 }

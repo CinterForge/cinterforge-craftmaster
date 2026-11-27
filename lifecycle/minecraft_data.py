@@ -9,6 +9,7 @@ reference directory, independently of their native Java world discovery.
 """
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import os
@@ -500,6 +501,123 @@ def setup_data(builds: Path, log, run, *, offline=False) -> dict:
             'mapping_inputs': recovered_inputs(mapping_source().parent)}
 
 
+def reference_state_coverage(blocks: dict, overlay: dict, bedrock_ids: set[str]) -> dict:
+    """Inventory all registry property values against the authored native rule dialect.
+
+    A covered value has a syntactically applicable rule, not a proven equivalent
+    Bedrock state. The recovered Bedrock Wiki inventory is older than the Java
+    registry; absence from it is a review signal, not evidence of invalidity.
+    Do not execute a second converter here or infer coverage from default values.
+    """
+    mapping = {b['minecraft_id']: b for b in overlay['blocks']}
+    result = {}
+    totals = dict(java_blocks=len(blocks), java_states=0, properties=0,
+                  property_values=0, rule_accounted_values=0,
+                  native_special_values=0, unaccounted_values=0,
+                  missing_mapping_ids=0, targets_not_in_recovered_inventory=0)
+    for name, block in sorted(blocks.items()):
+        row = mapping.get(name)
+        export = row['export'] if row else {}
+        rules = export.get('state_rules', [])
+        allowed = {a['name'] for a in export.get('allowed_bedrock_states', [])}
+        domains = {}
+        for entry in export.get('allowed_bedrock_states', []):
+            raw = entry.get('valid_values', '').strip()
+            if not raw:
+                continue
+            # The recovered table uses newline-delimited enumerations and
+            # occasionally an inclusive integer range. Ambiguous prose is
+            # left unvalidated, never assumed to be an exhaustive domain.
+            match = re.fullmatch(r'(-?\d+)\s*-\s*(-?\d+)', raw)
+            if match and 0 <= int(match[2]) - int(match[1]) <= 4096:
+                domain = {str(i) for i in range(int(match[1]), int(match[2]) + 1)}
+            elif all(re.fullmatch(r'[\w:-]+', part) for part in raw.splitlines()):
+                domain = set(raw.splitlines())
+            else:
+                continue
+            domains.setdefault(entry['name'], set()).update(domain)
+        stripped = set(export.get('strip_java_states', []))
+        targets = {row['bedrock_id']} if row else set()
+        properties = block.get('properties', {})
+        ignored_rules = []
+        domain_mismatches = []
+        covered = {prop: set() for prop in properties}
+        for index, rule in enumerate(rules):
+            when = rule.get('when')
+            if when is not None:
+                prop, value = when.get('java_state'), when.get('equals')
+                changes = rule.get('set_bedrock_states', {})
+                removes = rule.get('remove_bedrock_states', [])
+                target = rule.get('bedrock_id')
+                # The C++ rule reader only supports an exact condition and a
+                # literal replacement ID; templates and wildcards are not rules.
+                surviving = {key: v for key, v in changes.items()
+                             if key not in stripped and (not allowed or key in allowed)}
+                if prop not in properties or value not in properties[prop] or not (
+                    target or surviving or removes
+                ) or 'bedrock_id_template' in rule:
+                    ignored_rules.append(index)
+                    continue
+                if target:
+                    targets.add(target)
+                invalid = {key: v for key, v in surviving.items()
+                           if key in domains and str(v) not in domains[key]}
+                if invalid:
+                    domain_mismatches.append({'rule': index, 'java_value': value,
+                                              'invalid_target_values': invalid})
+                    continue
+                covered[prop].add(value)
+            else:
+                prop, key = rule.get('java_state'), rule.get('bedrock_state')
+                if prop not in properties or not key or key in stripped or (allowed and key not in allowed):
+                    ignored_rules.append(index)
+                    continue
+                value_map = rule.get('value_map', {})
+                for value in properties[prop]:
+                    if value_map and value not in value_map:
+                        continue
+                    mapped = str(value_map.get(value, value))
+                    if key in domains and mapped not in domains[key]:
+                        domain_mismatches.append({'rule': index, 'java_value': value,
+                                                  'invalid_target_values': {key: mapped}})
+                        continue
+                    covered[prop].add(value)
+        property_report = {}
+        for prop, values in sorted(properties.items()):
+            native = set()
+            # Existing native C++ postprocessing, separate from generic state rules.
+            if row and name == 'minecraft:chiseled_bookshelf' and re.fullmatch(r'slot_[0-5]_occupied', prop):
+                native.update(values)
+            if row and (name == 'minecraft:shulker_box' or name.endswith('_shulker_box')) and prop == 'facing':
+                native.update(values)
+            if row and prop == 'waterlogged':
+                native.update(v for v in values if v in ('false', 'true'))
+            rule_values = covered[prop] - native
+            missing = set(values) - rule_values - native
+            property_report[prop] = {'legal_values': sorted(values),
+                                     'rule_accounted': sorted(rule_values),
+                                     'native_special': sorted(native),
+                                     'unaccounted': sorted(missing)}
+            totals['properties'] += 1
+            totals['property_values'] += len(values)
+            totals['rule_accounted_values'] += len(rule_values)
+            totals['native_special_values'] += len(native)
+            totals['unaccounted_values'] += len(missing)
+        absent = sorted(targets - bedrock_ids)
+        state_count = len(block['states'])
+        totals['java_states'] += state_count
+        totals['missing_mapping_ids'] += row is None
+        totals['targets_not_in_recovered_inventory'] += bool(absent)
+        result[name] = {'mapping_present': row is not None, 'java_state_count': state_count,
+                        'bedrock_targets': sorted(targets), 'targets_not_in_recovered_inventory': absent,
+                        'ignored_rule_indices': ignored_rules, 'rule_domain_mismatches': domain_mismatches,
+                        'properties': property_report}
+    return {'schema': 'cinterforge.block-state-coverage.v1', 'totals': totals, 'blocks': result,
+            'note': 'Rule applicability inventory, not semantic or native conversion acceptance. '
+                    'Unaccounted values include derived/edition-only properties. '
+                    'Target IDs checked against recovered 26.1 Wiki inventory, not a live Bedrock registry.'}
+
+
 def build_data(builds: Path, authored_data: Path, log) -> dict:
     """Build offline inventories and copy only actual runtime data, not raw JARs."""
     java = verify_java(builds)
@@ -509,12 +627,20 @@ def build_data(builds: Path, authored_data: Path, log) -> dict:
     existing = {b['minecraft_id'] for b in base['blocks'] if b.get('minecraft_id')}
     host_build = os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') != '1'
     overlay = compiled_overlay(authored_data, log, write=host_build)
-    explicit = {b['minecraft_id'] for b in json_read(overlay)['blocks']}
+    mapping = json_read(overlay)
+    explicit = {b['minecraft_id'] for b in mapping['blocks']}
+    ids_path = authored_data / 'mappings/minecraft_wiki_block_ids_flat.csv'
+    with ids_path.open(encoding='utf-8-sig', newline='') as stream:
+        bedrock_ids = {r['FullIdentifier'] for r in csv.DictReader(stream)
+                       if r['Edition'] == 'bedrock' and r['IsLikelyBlockID'] == 'True'}
+    state_coverage = reference_state_coverage(blocks, mapping, bedrock_ids)
+    state_coverage['recovered_id_inventory_sha256'] = digest(ids_path)
     report = {'java': java, 'bedrock_references': references,
               'java_ids_missing_from_base': sorted(set(blocks) - existing),
               'java_ids_without_explicit_overlay': sorted(set(blocks) - explicit),
               'explicit_overlay_ids': len(explicit & set(blocks)),
-              'note': 'Identity inventory only; does not establish state or entity conversion parity.'}
+              'block_state_coverage': state_coverage,
+              'note': 'Identity and rule-applicability inventory only; does not establish native conversion parity.'}
     if host_build:
         json_write(data_root() / 'ReferenceCoverage.json', report)
     elif json_read(data_root() / 'ReferenceCoverage.json') != report:
@@ -522,6 +648,10 @@ def build_data(builds: Path, authored_data: Path, log) -> dict:
     log(f"Reference inventory: {java['blocks']} Java blocks, {java['states']} states; "
         f"{len(report['java_ids_missing_from_base'])} missing from Resources.json; "
         f"{report['explicit_overlay_ids']} explicit overlay IDs")
+    counts = state_coverage['totals']
+    log(f"Block-state coverage: {counts['property_values']} legal property values, "
+        f"{counts['rule_accounted_values']} rule-accounted, {counts['native_special_values']} native-special, "
+        f"{counts['unaccounted_values']} unaccounted (not a native acceptance result)")
     return report
 
 

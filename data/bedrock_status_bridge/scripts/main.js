@@ -1,5 +1,6 @@
 // Minecraft Script API → the existing Bedrock console → the existing Terminal host.
 // CinterForge Essentials: item definitions, commands and communications only.
+import './storage.js';
 import { world, system, ScriptEventSource, ItemStack, CommandPermissionLevel,
   CustomCommandParamType, CustomCommandStatus, InputPermissionCategory } from '@minecraft/server';
 

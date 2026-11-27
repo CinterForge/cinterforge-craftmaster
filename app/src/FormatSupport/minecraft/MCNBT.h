@@ -17,6 +17,7 @@
 
 #include <stdio.h>
 #include <map>
+#include <array>
 #include <string>
 #include <vector>
 #include <cstring>
@@ -352,6 +353,13 @@ public:
     std::string objectKind, objectSize, slotPath;
     std::vector<MCSlot> nested;
     std::vector<std::string> bookPages;
+    // Java item metadata, shared by all native item holders. Negative means absent.
+    int durabilityDamage=-1, repairCost=-1, potionVariant=-1, bookGeneration=-1;
+    bool hasCustomName=false, hasLore=false;
+    std::string customName;
+    std::vector<std::string> lore;
+    std::map<int,int> enchantments;
+    std::vector<std::string> itemDiagnostics;
 	
 };
 class MCTileEntity {
@@ -393,7 +401,7 @@ struct MCBedrockEntityRecords {
     std::vector<std::pair<std::string,std::string>> actors;
     std::map<std::string,size_t> diagnostics;
 };
-bool MCEncodeBedrockEntities(MCNodeList* blocks, MCNodeList* actors, int chunkX, int chunkZ, int dimension, MCBedrockEntityRecords& out);
+bool MCEncodeBedrockEntities(MCNodeList* blocks, MCNodeList* actors, int chunkX, int chunkZ, int dimension, MCBedrockEntityRecords& out, const std::map<std::array<int,3>,int>& shulkerFacing = {});
 
 class MCChest : public MCTileEntity {
     public:

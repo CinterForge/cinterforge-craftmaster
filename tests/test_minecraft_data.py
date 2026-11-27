@@ -28,6 +28,7 @@ class ReferenceDataTest(unittest.TestCase):
         self.assertIn('minecraft:bundle_interaction',item)
         novel=json.loads((root/'bedrock_status_bridge/items/graphic_novel.json').read_text())
         self.assertEqual(novel['minecraft:item']['components']['minecraft:max_stack_size'],16)
+        self.assertIn('minecraft:bookshelf_books',novel['minecraft:item']['components']['minecraft:tags']['tags'])
         resource=root/'bedrock_terminal_resources'
         textures=json.loads((resource/'textures/textures_list.json').read_text())
         for suffix in ('','_open_front','_open_back'):
@@ -39,6 +40,179 @@ class ReferenceDataTest(unittest.TestCase):
         dep=next(d for d in behavior['dependencies'] if d.get('uuid')==resources['header']['uuid'])
         self.assertEqual(dep['version'],resources['header']['version'])
         self.assertGreaterEqual(behavior['header']['min_engine_version'],[1,21,110])
+
+    def test_cinter_native_character_pack_closure(self):
+        root=driver.REPO/'data'
+        bp=root/'bedrock_status_bridge'; rp=root/'bedrock_terminal_resources'
+        load=lambda path: json.loads(path.read_text())
+        entity=load(bp/'entities/cinter.json')['minecraft:entity']
+        client=load(rp/'entity/cinter.entity.json')['minecraft:client_entity']['description']
+        egg=load(bp/'items/cinter_spawn_egg.json')['minecraft:item']
+        self.assertEqual(entity['description']['identifier'],client['identifier'])
+        self.assertEqual(egg['description']['identifier'],'cinter:cinter_spawn_egg')
+        self.assertEqual(egg['components']['minecraft:entity_placer']['entity'],client['identifier'])
+        geometry=load(rp/'models/entity/cinter_character.geo.json')['minecraft:geometry'][0]
+        self.assertEqual(client['geometry']['default'],geometry['description']['identifier'])
+        cubes=[cube for bone in geometry['bones'] for cube in bone.get('cubes',[])]
+        bounds=[max(c['origin'][i]+c['size'][i] for c in cubes)-min(c['origin'][i] for c in cubes) for i in range(3)]
+        self.assertEqual(bounds,[28,32,10])
+        self.assertEqual(entity['components']['minecraft:collision_box'],{'width':1.75,'height':2.0})
+        self.assertTrue((rp/(client['textures']['default']+'.png')).is_file())
+        animations=load(rp/'animations/cinter.animation.json')['animations']
+        controllers=load(rp/'animation_controllers/cinter.animation_controllers.json')['animation_controllers']
+        self.assertTrue(set(client['animations'].values())<=set(animations)|set(controllers))
+        render=load(rp/'render_controllers/cinter.render_controllers.json')['render_controllers']
+        self.assertTrue(set(client['render_controllers'])<=set(render))
+        trades=load(bp/entity['components']['minecraft:economy_trade_table']['table'])['tiers'][0]['trades']
+        self.assertEqual(len(trades),15)
+        self.assertTrue(entity['components']['minecraft:economy_trade_table']['persist_trades'])
+        goal=entity['components']['minecraft:behavior.move_to_block']
+        self.assertEqual(goal['on_stay_completed'],[{'event':'cinter:work_completed','target':'self'}])
+        for name in ('work_completed','resupplying'):
+            self.assertEqual(entity['description']['properties']['cinter:'+name],
+                             {'type':'bool','default':False,'client_sync':False})
+        self.assertEqual(entity['component_groups']['cinter:trade_resupply'],{'minecraft:trade_resupply':{}})
+        self.assertEqual(entity['events']['cinter:work_completed']['set_property'],{'cinter:work_completed':True})
+        self.assertEqual(entity['events']['cinter:resupply_trades']['add']['component_groups'],['cinter:trade_resupply'])
+        self.assertEqual(entity['events']['cinter:clear_resupply']['remove']['component_groups'],['cinter:trade_resupply'])
+        self.assertTrue(all('minecraft:economy_trade_table' not in group for group in entity['component_groups'].values()))
+        self.assertEqual(entity['components']['minecraft:movement'],{'value':0.17})
+        self.assertEqual(entity['components']['minecraft:behavior.random_stroll']['speed_multiplier'],1.0)
+        self.assertEqual(goal['speed_multiplier'],1.0)
+        self.assertNotIn('minecraft:timer',entity['components'])
+        self.assertEqual(entity['components']['minecraft:scale'],{'value':1.0})
+        self.assertEqual(entity['component_groups']['cinter:body_v118'],
+                         {k:entity['components'][k] for k in ('minecraft:movement','minecraft:scale','minecraft:collision_box')})
+        self.assertEqual(entity['events']['cinter:normalize_body_v118'],{'add':{'component_groups':['cinter:body_v118']}})
+        self.assertEqual([name for name,group in entity['component_groups'].items() if 'minecraft:movement' in group],['cinter:body_v118'])
+        self.assertEqual(client['geometry']['default'],'geometry.cinterforge.cinter.character.v2')
+        cycle=controllers[client['animations']['cycle_controller']]['states']
+        self.assertEqual(cycle['clip_0']['transitions'],[{'clip_1':'query.ground_speed > 0.01'}])
+        self.assertEqual(cycle['clip_1']['transitions'],[{'clip_0':'query.ground_speed <= 0.01'}])
+        self.assertTrue(all(clip['loop'] is True for clip in animations.values()))
+        java=(root/'java_object_datapack/data/cinterforge/function/cinter/init.mcfunction').read_text().splitlines()[0]
+        import re
+        prices=[int(v) for v in re.findall(r'buy:\{id:"minecraft:emerald",count:(\d+)\}',java)]
+        self.assertEqual([t['wants'][0]['quantity'] for t in trades],prices)
+        items={load(p)['minecraft:item']['description']['identifier'] for p in (bp/'items').glob('*.json')}
+        for trade in trades:
+            name=trade['gives'][0]['item']
+            self.assertTrue(name in items or name in {'minecraft:undyed_shulker_box','cinter:magazine_rack'})
+        import struct
+        for name in ('cinter_spawn_egg','cinter_arcade'):
+            tex=load(rp/'textures/item_texture.json')['texture_data'][name]['textures']
+            artwork=(rp/(tex+'.png')).read_bytes()
+            self.assertEqual(artwork[:8],b'\x89PNG\r\n\x1a\n')
+            self.assertEqual(struct.unpack('>IIBB',artwork[16:26]),(32,32,8,6))
+        java_egg=root/'java_object_resources/assets/cinterforge/textures/object/cinter_spawn_egg.png'
+        self.assertEqual(java_egg.read_bytes(),(rp/'textures/items/cinter_spawn_egg.png').read_bytes())
+
+    def test_storage_pack_and_installed_closure(self):
+        import runpy
+        root=driver.REPO/'data'; bp=root/'bedrock_status_bridge'; rp=root/'bedrock_terminal_resources'
+        load=lambda path: json.loads(path.read_text())
+        geometries={g['description']['identifier']:g for g in load(rp/'models/entity/cinter_storage.geo.json')['minecraft:geometry']}
+        controllers=load(rp/'render_controllers/cinter_storage.render_controllers.json')['render_controllers']
+        animations=load(rp/'animations/cinter_storage.animation.json')['animations']
+        for kind,limit,slots in (('collection',4,4),('magazine_rack',63,6)):
+            entity=load(bp/f'entities/{kind}_visual.json')['minecraft:entity']
+            client=load(rp/f'entity/{kind}_visual.entity.json')['minecraft:client_entity']['description']
+            self.assertEqual(entity['description']['identifier'],client['identifier'])
+            self.assertEqual(entity['description']['properties']['cinter:contents']['range'],[0,limit])
+            self.assertTrue(entity['description']['properties']['cinter:contents']['client_sync'])
+            self.assertEqual(entity['components']['minecraft:collision_box'],{'width':0,'height':0})
+            geo=geometries[client['geometry']['default']]
+            self.assertEqual([bone['name'] for bone in geo['bones']],['body']+[f'slot{i}' for i in range(slots)])
+            self.assertEqual(len(controllers[client['render_controllers'][0]]['part_visibility']),slots)
+            self.assertTrue(set(client['animations'].values())<=set(animations))
+            self.assertTrue((rp/(client['textures']['default']+'.png')).is_file())
+        rack=geometries['geometry.cinterforge.magazine_rack']
+        self.assertEqual(rack['description']['visible_bounds_offset'],[0,-0.5,0])
+        self.assertEqual(animations['animation.cinterforge.storage.rack_anchor']['bones']['body']['position'],[0,-16,0])
+        self.assertEqual(animations['animation.cinterforge.storage.orientation']['bones']['body']['rotation'][1],"query.property('cinter:orientation') * 90")
+        # The two-block Arcade is the Java-authored librarian workstation,
+        # not a new game engine. Keep its native Lectern and reserve a distinct
+        # upper cell so Cinter's AI does not target unrelated Lecterns.
+        arcade=load(bp/'entities/cinterforge_visual.json')['minecraft:entity']
+        client=load(rp/'entity/cinterforge_visual.entity.json')['minecraft:client_entity']['description']
+        upper=load(bp/'blocks/cinterforge_upper.json')['minecraft:block']
+        self.assertEqual(arcade['description']['identifier'],client['identifier'])
+        self.assertTrue(arcade['description']['properties']['cinter:ready']['client_sync'])
+        self.assertEqual(arcade['components']['minecraft:collision_box'],{'width':0,'height':0})
+        self.assertEqual(upper['description']['identifier'],'cinter:cinterforge_upper')
+        self.assertNotIn('menu_category',upper['description'])
+        self.assertTrue(upper['components']['minecraft:collision_box'])
+        self.assertFalse(upper['components']['minecraft:selection_box'])
+        self.assertFalse(upper['components']['minecraft:destructible_by_mining'])
+        self.assertFalse(upper['components']['minecraft:destructible_by_explosion'])
+        goal=load(bp/'entities/cinter.json')['minecraft:entity']['components']['minecraft:behavior.move_to_block']
+        self.assertEqual(goal['target_blocks'],[upper['description']['identifier']])
+        self.assertEqual(load(bp/'items/cinterforge.json')['minecraft:item']['components']['minecraft:block_placer']['block'],'minecraft:lectern')
+        java=root/'java_object_resources/assets/cinterforge'
+        cabinet=load(java/'models/object/cinterforge.json')
+        cubes=geometries[client['geometry']['default']]['bones'][0]['cubes']
+        self.assertEqual(len(cubes),len(cabinet['elements']))
+        self.assertEqual(max(c['origin'][1]+c['size'][1] for c in cubes),32)
+        self.assertEqual(sum('rotation' in c for c in cubes),sum('rotation' in e for e in cabinet['elements']))
+        self.assertEqual(controllers[client['render_controllers'][0]]['part_visibility'],[{'body':"query.property('cinter:ready')"}])
+        self.assertTrue(set(client['animations'].values())<=set(animations))
+        self.assertTrue((rp/(client['textures']['default']+'.png')).is_file())
+        texture=load(rp/'textures/terrain_texture.json')['texture_data']['cinter_arcade_upper']['textures']
+        self.assertTrue((rp/(texture+'.png')).is_file())
+        self.assertEqual(load(bp/'blocks/magazine_rack.json')['minecraft:block']['description']['identifier'],'cinter:magazine_rack')
+        self.assertIn("import './storage.js'",(bp/'scripts/main.js').read_text())
+        driver.asset_check(root)
+        install=runpy.run_path(str(root/'CinterForgeBedrockAccess.py'))['install_world_status_bridge']
+        # Real installer, actual authored files, disposable offline filesystem.
+        # Not a BDS acceptance test or playable world.
+        with tempfile.TemporaryDirectory(dir=os.environ.get('CINTER_TEST_TMPDIR')) as temp:
+            server=Path(temp); world=server/'worlds/fixture'; world.mkdir(parents=True)
+            existing={'pack_id':'existing','version':[1,0,0]}
+            for name in ('world_behavior_packs.json','world_resource_packs.json'):
+                (world/name).write_text(json.dumps([existing]))
+            install(server,world,bp)
+            for source,dest in ((bp,server/'behavior_packs/cinterforge-status-bridge'),(rp,server/'resource_packs/cinterforge-terminal-resources')):
+                for member in source.rglob('*'):
+                    if member.is_file():
+                        self.assertEqual((dest/member.relative_to(source)).read_bytes(),member.read_bytes(),str(member))
+            registries=[world/'world_behavior_packs.json',world/'world_resource_packs.json']
+            before=[p.read_bytes() for p in registries]
+            install(server,world,bp)
+            self.assertEqual([p.read_bytes() for p in registries],before)
+            self.assertTrue(all(existing in json.loads(p.read_text()) for p in registries))
+
+    def test_mixed_essentials_manifest_dependencies_rejected_before_install(self):
+        import shutil
+        from data.CinterForgeBedrockAccess import (install_world_status_bridge,
+                                                  validate_essentials_dependencies)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data = root / 'data'
+            for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds'):
+                shutil.copytree(driver.REPO / 'data' / pack, data / pack)
+            validate_essentials_dependencies(data)
+            resource = data / 'bedrock_terminal_resources/manifest.json'
+            original = resource.read_bytes()
+            changed = json.loads(original)
+            changed['header']['version'] = [1, 0, 12]
+            resource.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(RuntimeError, r'pack dependency mismatch:.*1, 0, 13.*1, 0, 12'):
+                validate_essentials_dependencies(data)
+            with self.assertRaisesRegex(RuntimeError, 'pack dependency mismatch'):
+                driver.asset_check(data)
+            world = root / 'worlds/fixture'; world.mkdir(parents=True)
+            with self.assertRaisesRegex(RuntimeError, 'pack dependency mismatch'):
+                install_world_status_bridge(root, world, data / 'bedrock_status_bridge')
+            self.assertEqual(list(world.iterdir()), [])
+            self.assertFalse((root / 'behavior_packs').exists())
+            self.assertFalse((root / 'resource_packs').exists())
+            resource.write_bytes(original)
+            fixture = data / 'bedrock_testgrounds/manifest.json'
+            changed = json.loads(fixture.read_text())
+            next(dep for dep in changed['dependencies'] if 'uuid' in dep)['version'] = [1, 0, 32]
+            fixture.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(RuntimeError, r'pack dependency mismatch:.*bedrock_testgrounds.*1, 0, 32.*1, 0, 33'):
+                validate_essentials_dependencies(data)
 
     def test_converted_terminal_seed_manifest(self):
         from unittest.mock import Mock
@@ -245,11 +419,82 @@ class ReferenceDataTest(unittest.TestCase):
             self.assertNotIn('color', block)
         self.assertEqual(actual['minecraft:nether_portal']['bedrock_id'], 'minecraft:portal')
         self.assertTrue(actual['minecraft:oak_door']['export']['state_rules'])
+        for name in ('chest','trapped_chest','lectern','chiseled_bookshelf'):
+            export=actual['minecraft:'+name]['export']
+            rule=next(r for r in export['state_rules'] if r.get('java_state')=='facing')
+            self.assertEqual(set(rule['value_map']),{'north','south','east','west'})
+            if name=='chiseled_bookshelf':
+                self.assertEqual(rule['value_map'],{'south':'0','west':'1','north':'2','east':'3'})
+                self.assertEqual(export['defaults']['books_stored'],'0')
+            else:
+                self.assertEqual(rule['bedrock_state'],'minecraft:cardinal_direction')
+                self.assertEqual(rule['value_map'],{v:v for v in ('north','south','east','west')})
         path = m.compiled_overlay(authored, print, write=True)
         self.assertEqual(m.compiled_overlay(authored, print), path)
         path.write_text('{}')
         with self.assertRaisesRegex(RuntimeError, 'stale'):
             m.compiled_overlay(authored, print)
+
+    def test_recovered_block_state_corrections(self):
+        authored = driver.REPO / 'data'
+        restored, _ = m.recovered_overlay(authored, authored / 'mappings/RecoveredResources.json')
+        blocks = {b['minecraft_id']: b for b in restored['blocks']}
+        def mapping(name, prop, target):
+            rules = blocks['minecraft:'+name]['export']['state_rules']
+            return next(r['value_map'] for r in rules
+                        if r.get('java_state') == prop and r.get('bedrock_state') == target)
+        for name, prop, target in (('water','level','liquid_depth'),('lava','level','liquid_depth'),
+                                   ('redstone_wire','power','redstone_signal'),
+                                   ('light_weighted_pressure_plate','power','redstone_signal'),
+                                   ('heavy_weighted_pressure_plate','power','redstone_signal'),
+                                   ('oak_sign','rotation','ground_sign_direction')):
+            self.assertEqual(mapping(name,prop,target), {str(i):str(i) for i in range(16)})
+        self.assertEqual(mapping('piston','facing','facing_direction'),
+                         {'north':'3','south':'2','east':'4','west':'5','up':'1','down':'0'})
+        self.assertEqual(mapping('oak_wall_sign','facing','facing_direction'),
+                         {'north':'2','south':'3','east':'5','west':'4'})
+        self.assertEqual(mapping('snow','layers','height'), {str(i):str(i-1) for i in range(1,9)})
+        self.assertEqual(mapping('red_candle','candles','candles'), {str(i):str(i-1) for i in range(1,5)})
+        self.assertEqual(mapping('bamboo','age','bamboo_stalk_thickness'), {'0':'thin','1':'thick'})
+        self.assertEqual(mapping('bamboo','stage','age_bit'), {'0':'false','1':'true'})
+        self.assertEqual(mapping('hopper','enabled','toggle_bit'), {'false':'true','true':'false'})
+        for name in ('furnace','blast_furnace','smoker'):
+            rules = blocks['minecraft:'+name]['export']['state_rules']
+            self.assertIn({'when':{'java_state':'lit','equals':'true'},'bedrock_id':'minecraft:lit_'+name},rules)
+        for block in blocks.values():
+            self.assertFalse(any('bedrock_id_template' in r for r in block['export'].get('state_rules',[])))
+        light = blocks['minecraft:light']['export']['state_rules']
+        self.assertEqual({r['when']['equals']:r['bedrock_id'] for r in light},
+                         {str(i):'minecraft:light_block_'+str(i) for i in range(16)})
+        for name in ('light_weighted_pressure_plate','light_blue_carpet','light_gray_carpet',
+                     'light_blue_candle','light_gray_candle','light_blue_candle_cake','light_gray_candle_cake'):
+            self.assertEqual(blocks['minecraft:'+name]['bedrock_id'],'minecraft:'+name)
+
+    def test_block_state_coverage_reports_missing_values_and_rules(self):
+        # Small registry-shaped fixture checks reporting, not native conversion.
+        blocks = {'minecraft:test': {'properties': {'level':['0','1','2','3'],
+                  'waterlogged':['false','true']},'states':[{}]*8},
+                  'minecraft:missing': {'states':[{}]},
+                  'minecraft:chiseled_bookshelf': {'properties': {'slot_0_occupied':['false','true']},'states':[{},{}]}}
+        overlay = {'blocks': [{'minecraft_id':'minecraft:test','bedrock_id':'minecraft:base',
+            'export': {'defaults':{'count':'0'},'allowed_bedrock_states':[{'name':'count','valid_values':'0 - 2'}],
+                       'state_rules':[{'java_state':'level','bedrock_state':'count','value_map':{'0':'0','1':'9'}},
+                                      {'when':{'java_state':'level','equals':'2'},'bedrock_id':'minecraft:variant'},
+                                      {'when':{'java_state':'level','equals':'*'},'bedrock_id_template':'minecraft:light_block_{level}'}]}},
+            {'minecraft_id':'minecraft:chiseled_bookshelf','bedrock_id':'minecraft:chiseled_bookshelf','export':{}}]}
+        report = m.reference_state_coverage(blocks,overlay,{'minecraft:base','minecraft:chiseled_bookshelf'})
+        row = report['blocks']['minecraft:test']
+        self.assertEqual(row['properties']['level']['rule_accounted'],['0','2'])
+        self.assertEqual(row['properties']['level']['unaccounted'],['1','3'])
+        self.assertEqual(row['ignored_rule_indices'],[2])
+        self.assertEqual(row['rule_domain_mismatches'][0]['invalid_target_values'],{'count':'9'})
+        self.assertEqual(row['targets_not_in_recovered_inventory'],['minecraft:variant'])
+        self.assertEqual(row['properties']['waterlogged']['native_special'],['false','true'])
+        self.assertEqual(row['properties']['waterlogged']['unaccounted'],[])
+        self.assertEqual(report['totals']['missing_mapping_ids'],1)
+        self.assertEqual(report['totals']['native_special_values'],4)
+        self.assertEqual(report['totals']['property_values'],8)
+        self.assertEqual(report['totals']['unaccounted_values'],2)
 
     def test_java_eula_explicit_consent_and_persistent_receipt(self):
         with tempfile.TemporaryDirectory() as temp:

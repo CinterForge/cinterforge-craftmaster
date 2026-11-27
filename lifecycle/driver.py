@@ -142,6 +142,8 @@ def asset_check(root: Path) -> None:
     for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds'):
         if not (root / pack / 'manifest.json').is_file():
             raise RuntimeError('Missing required CraftMaster pack: ' + pack)
+    from data.CinterForgeBedrockAccess import validate_essentials_dependencies
+    validate_essentials_dependencies(root)
     # A recursive inventory alone cannot detect omitted authored pack files:
     # an incremental source overlay may have replaced a directory instead of
     # merging it. Check the required gameplay entrypoints independently.
@@ -149,8 +151,8 @@ def asset_check(root: Path) -> None:
     objects = ('graphic_novel', 'card', 'binder', 'collection', 'magazine_rack')
     items = (*objects, *('terminal_' + size for size in sizes))
     required = {
-        'bedrock_status_bridge': ('items/binder.json',),
-        'bedrock_terminal_resources': ('textures/textures_list.json', 'textures/items/cinter_binder.png', 'textures/items/cinter_binder_open_front.png', 'textures/items/cinter_binder_open_back.png'),
+        'bedrock_status_bridge': ('entities/cinterforge_visual.json', 'blocks/cinterforge_upper.json', 'scripts/storage.js', 'entities/collection_visual.json', 'entities/magazine_rack_visual.json', 'items/binder.json', 'items/cinter_spawn_egg.json', 'items/cinterforge.json', 'entities/cinter.json', 'trading/economy_trades/cinter.json'),
+        'bedrock_terminal_resources': ('entity/cinterforge_visual.entity.json', 'textures/entity/cinter_arcade.png', 'textures/blocks/cinter_arcade_upper.png', 'models/entity/cinter_storage.geo.json', 'entity/collection_visual.entity.json', 'entity/magazine_rack_visual.entity.json', 'animations/cinter_storage.animation.json', 'render_controllers/cinter_storage.render_controllers.json', 'textures/entity/cinter_storage.png', 'models/entity/cinter_character.geo.json', 'entity/cinter.entity.json', 'animations/cinter.animation.json', 'animation_controllers/cinter.animation_controllers.json', 'render_controllers/cinter.render_controllers.json', 'textures/entity/cinterforge_cinter.png', 'textures/items/cinter_spawn_egg.png', 'textures/items/cinter_arcade.png', 'textures/textures_list.json', 'textures/items/cinter_binder.png', 'textures/items/cinter_binder_open_front.png', 'textures/items/cinter_binder_open_back.png'),
         'java_object_datapack': (
             'pack.mcmeta', 'data/minecraft/tags/function/load.json',
             'data/cinterforge/function/load.mcfunction',
@@ -799,6 +801,40 @@ def setup_standalone_host(target, *, offline):
     return {'origin': 'published-beta', 'artifact': entry}
 
 
+def _essentials_members(data: Path) -> dict:
+    """The same authored pack inventory sealed by the Server producer."""
+    result = {}
+    for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds'):
+        root = data / pack
+        if not _runtime_env_regular(root / 'manifest.json'):
+            raise RuntimeError('Missing authored Essentials manifest: ' + str(root))
+        for member in root.rglob('*'):
+            if member.is_symlink():
+                raise RuntimeError('Linked Essentials input: ' + str(member))
+            relative = member.relative_to(data)
+            if member.is_file() and not any(part.startswith('.') or part == '__pycache__' for part in relative.parts):
+                result[relative.as_posix()] = sha(member)
+    return result
+
+
+def _verify_local_essentials(candidate: Path, data: Path) -> None:
+    """An internally verified old deployment must not satisfy current source."""
+    from data.CinterForgeBedrockAccess import validate_essentials_dependencies
+    validate_essentials_dependencies(data)
+    expected = _essentials_members(data)
+    with ZipFile(candidate) as archive:
+        files = json.loads(archive.read('manifest.json'))['files']
+        actual = {name: digest for name, digest in files.items()
+                  if name.split('/', 1)[0] in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds')}
+    differences = sorted(name for name in expected.keys() | actual.keys()
+                         if expected.get(name) != actual.get(name))
+    if differences:
+        raise RuntimeError('Stale local Server Essentials deployment (' + str(len(differences)) +
+                           ' differing members: ' + ', '.join(differences[:8]) +
+                           '). Inspect the Server Build log for Separate Endstone candidate FAILED; '
+                           'rebuild and stage Server before CraftMaster Setup/Start. Candidate: ' + str(candidate))
+
+
 def _standalone_sources(target):
     """Resolve exact local owner inputs or the Setup-bound published closure."""
     server = BUILDS / 'CinterForgeServer'
@@ -811,6 +847,7 @@ def _standalone_sources(target):
             raise RuntimeError('Missing local Server deployment candidate; finish Server Build and Stage first')
         if sha(built) != sha(candidate):
             raise RuntimeError('Server deployment Build and Stage differ; finish the active Server lifecycle')
+        _verify_local_essentials(candidate, REPO / 'data')
         return (candidate, built, BUILDS / 'CinterForgeTerminal/Dependencies/BedrockDisplay' / provider_target,
                 REPO.parent / 'CinterForgeTerminal/webapp/bedrock_display/launch.py', 'local-server')
     setup = read_setup_receipt(target).get('server_bedrock_hosting')
@@ -1952,7 +1989,7 @@ def hosted_runtime(archive: Path, target: str, data: Path, source: dict, binary:
 
 def _verify_standalone_payload(candidate, provider, launcher, target, deploy=None):
     """Verify exact Server and provider pins before either Setup or Start succeeds."""
-    from data.CinterForgeBedrockAccess import compatible_bds_entry, _display_provider_members
+    from data.CinterForgeBedrockAccess import compatible_bds_entry, _display_provider_members, validate_pack_dependency
     with ZipFile(candidate) as archive:
         members = _deployment_members(archive)
         manifest = json.loads(archive.read('manifest.json'))
@@ -1975,6 +2012,12 @@ def _verify_standalone_payload(candidate, provider, launcher, target, deploy=Non
                 output = deploy / name
                 output.parent.mkdir(parents=True, exist_ok=True)
                 output.write_bytes(content)
+        behavior = 'bedrock_status_bridge/manifest.json'
+        resource = 'bedrock_terminal_resources/manifest.json'
+        fixture = 'bedrock_testgrounds/manifest.json'
+        bp, rp, tp = (json.loads(archive.read(name)) for name in (behavior, resource, fixture))
+        validate_pack_dependency(bp, rp['header'], candidate / behavior, candidate / resource)
+        validate_pack_dependency(tp, bp['header'], candidate / fixture, candidate / behavior)
     pins = manifest['provider_pins']
     expected_bds = compatible_bds_entry(target)['sha256']
     if pins['bds_archive_sha256'][target] != expected_bds:
@@ -2197,6 +2240,81 @@ def register_converted_terminals(manager, records):
     if records: say(f'Submitted {len(records)} converted Terminal anchors; click a backing wall as operator to mount. Check CINTERFORGE_TERMINAL_IMPORT_READY in the Bedrock log.')
 
 
+def verify_installed_essentials(server: Path, world: Path, deployment: Path) -> None:
+    """Verify the actual Run bytes and registration after selected Add-Ons.
+
+    Do not delete or change other packs. Conflicting active definitions must
+    be reported, not silently allowed to shadow the canonical Cinter.
+    """
+    for kind, pack, folder, subdir, key, definition in (
+        ('behavior', 'bedrock_status_bridge', 'cinterforge-status-bridge', 'entities',
+         'minecraft:entity', 'entities/cinter.json'),
+        ('resource', 'bedrock_terminal_resources', 'cinterforge-terminal-resources', 'entity',
+         'minecraft:client_entity', 'entity/cinter.entity.json')):
+        authored = deployment / pack
+        installed = server / (kind + '_packs') / folder
+        header = json.loads((authored / 'manifest.json').read_text('utf-8'))['header']
+        active = json.loads((world / ('world_' + kind + '_packs.json')).read_text('utf-8'))
+        canonical = {'pack_id': header['uuid'], 'version': header['version']}
+        entries = [row for row in active if row.get('pack_id', '').lower() == header['uuid'].lower()]
+        if entries != [canonical]:
+            raise RuntimeError('Active Essentials ' + kind + ' registration differs from deployment: ' + str(entries))
+        for source in authored.rglob('*'):
+            if not source.is_file() or any(part.startswith('.') or part == '__pycache__' for part in source.relative_to(authored).parts): continue
+            member = installed / source.relative_to(authored)
+            if not _runtime_env_regular(member) or sha(member) != sha(source):
+                raise RuntimeError('Installed Essentials member differs from deployment: ' + str(member))
+        # Older deployments predate Cinter. Do not invent a character for them.
+        if not (authored / definition).is_file(): continue
+        def is_active(other_header):
+            return any(str(row.get('pack_id', '')).lower() == str(other_header.get('uuid', '')).lower()
+                       and row.get('version') == other_header.get('version') for row in active)
+        for root in (server / (kind + '_packs'), server / ('development_' + kind + '_packs'),
+                     world / (kind + '_packs')):
+            if not root.is_dir(): continue
+            for other in root.iterdir():
+                manifest = other / 'manifest.json'
+                if not manifest.is_file(): continue
+                try:
+                    other_header = json.loads(manifest.read_text('utf-8'))['header']
+                    identifier = other_header['uuid'].lower()
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    continue  # Not a resolvable active pack.
+                if not is_active(other_header): continue
+                if identifier == header['uuid'].lower() and other != installed:
+                    raise RuntimeError('Duplicate active Essentials pack UUID: ' + str(other))
+                # Check other registered packs and stale extra definitions in
+                # the canonical directory. Ignore unrelated inactive packs.
+                for path in (other / subdir).rglob('*.json'):
+                    if path == installed / definition: continue
+                    try:
+                        entity = json.loads(path.read_text('utf-8')).get(key, {})
+                        entity_id = entity.get('description', {}).get('identifier')
+                    except (OSError, ValueError, AttributeError):
+                        continue
+                    if entity_id == 'cinter:cinter':
+                        raise RuntimeError('Conflicting active cinter:cinter definition: ' + str(path) +
+                                           '; remove the conflicting selected Add-On or world pack registration, not the world')
+        message = 'CINTER_PACK_VERIFIED ' + kind + ' version=' + '.'.join(map(str, header['version']))
+        if kind == 'behavior':
+            components = json.loads((installed / definition).read_text('utf-8'))[key]['components']
+            message += ' movement=' + str(components.get('minecraft:movement', {}).get('value'))
+            message += ' scale=' + str(components.get('minecraft:scale', {}).get('value', 1.0))
+            message += ' collision=' + json.dumps(components.get('minecraft:collision_box', {}), separators=(',', ':'))
+        else:
+            model = installed / 'models/entity/cinter_character.geo.json'
+            geometry = json.loads(model.read_text('utf-8'))['minecraft:geometry'][0]
+            binding = json.loads((installed / definition).read_text('utf-8'))[key]['description']['geometry']['default']
+            if geometry['description']['identifier'] != binding:
+                raise RuntimeError('Installed Cinter client geometry binding differs from model: ' + str(binding))
+            message += ' geometry_id=' + binding
+            cubes = [cube for bone in geometry['bones'] for cube in bone.get('cubes', [])]
+            if cubes:
+                height = max(c['origin'][1] + c['size'][1] for c in cubes) - min(c['origin'][1] for c in cubes)
+                message += ' geometry_height_units=' + str(height) + ' geometry_sha256=' + sha(model)
+        say(message + ' path=' + str(installed))
+
+
 def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=None):
     target = native_target()
     if manager.status()['running']:
@@ -2213,6 +2331,7 @@ def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=No
         if sha(manager.run_root / executable) != sha(manager.package / executable):
             raise RuntimeError('Managed Bedrock executable differs from the verified official package')
         active = Path(state['active_world'])
+        say('CINTER_WORLD_SELECTED source=' + str(state['source_world']) + ' active=' + str(active))
         seeds = converted_terminal_seeds(active)
         if seeds:
             pack_version = json.loads((deploy/'bedrock_status_bridge/manifest.json').read_text('utf-8'))['header']['version']
@@ -2230,6 +2349,7 @@ def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=No
         install_selected_world_pack(manager.run_root, Path(state['active_world']), record, addon, report=say)
         configure_testgrounds(manager.run_root, Path(state['active_world']), deploy, pack_world or source)
         install_cinter_utility_pack(manager.run_root, Path(state['active_world']), report=say)
+        verify_installed_essentials(manager.run_root, active, deploy)
     return source
 
 
