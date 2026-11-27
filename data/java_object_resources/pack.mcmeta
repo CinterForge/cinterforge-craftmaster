@@ -1,0 +1,13 @@
+{
+  "pack": {
+    "description": "CinterForge Essentials \u2014 Java object artwork",
+    "min_format": [
+      97,
+      1
+    ],
+    "max_format": [
+      97,
+      1
+    ]
+  }
+}

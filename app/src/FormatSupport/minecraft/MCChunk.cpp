@@ -1,3 +1,4 @@
+#include <cmath>
 //
 //  CraftMaster
 //
@@ -21,6 +22,7 @@ MCChunk::MCChunk()
 
 MCChunk::~MCChunk()
 {
+    for (auto* entity : tileEntityList) delete entity;
     // The flat NBT reader's TAG_END sentinels are not children of the root
     // compound (the owning MCListNode tree owns all the other nodes). Release
     // these standalone sentinels before destroying the root. Large modern
@@ -150,11 +152,7 @@ void MCChunk::SetNodes(MCNodeMap &nodeMap, MCNodeList &nodeListi)
             entityNode = new MCStructure(entityNodeMap);
         }
         // Storage we want counted like chests
-        else if (id == "Chest" ||
-                 id == "minecraft:chest" ||
-                 id == "minecraft:trapped_chest" ||
-                 id == "minecraft:barrel" ||
-                 id == "minecraft:lectern")
+        else if (MCJavaStorageEntity(entityNodeMap))
         {
             entityNode = new MCChest(entityNodeMap);
         }
@@ -192,6 +190,16 @@ void MCChunk::GetSignsList(std::vector<MCSign *> &signs)
         }
     }
 }
+MCNodeList* MCChunk::GetRawBlockEntities()
+{
+    auto* n=FindNodeAny(chunkNodeMap,"block_entities","TileEntities");
+    return n && n->GetType()==TAG_LIST ? &static_cast<MCListNode*>(n)->GetValue() : nullptr;
+}
+MCNodeList* MCChunk::GetRawActors()
+{
+    auto* n=FindNodeAny(chunkNodeMap,"entities","Entities");
+    return n && n->GetType()==TAG_LIST ? &static_cast<MCListNode*>(n)->GetValue() : nullptr;
+}
 void MCChunk::GetChestList(std::vector<MCChest *> &chests)
 {
     for (size_t i = 0; i < tileEntityList.size(); i++)
@@ -199,17 +207,24 @@ void MCChunk::GetChestList(std::vector<MCChest *> &chests)
         if (!tileEntityList[i])
             continue;
 
-        const std::string &id = tileEntityList[i]->entityID;
-
-        if (id == "Chest" ||
-            id == "minecraft:chest" ||
-            id == "minecraft:trapped_chest" ||
-            id == "minecraft:barrel" ||
-                 id == "minecraft:lectern")
-        {
-            MCChest *newChest = new MCChest(*(MCChest*)tileEntityList[i]);
-            chests.push_back(newChest);
-        }
+        if(auto* storage=dynamic_cast<MCChest*>(tileEntityList[i]))
+            chests.push_back(new MCChest(*storage));
+    }
+    auto* list=FindNodeAny(chunkNodeMap,"entities","Entities");
+    if(!list || list->GetType()!=TAG_LIST) return;
+    for(auto* node:static_cast<MCListNode*>(list)->GetValue()) {
+        if(!node || node->GetType()!=TAG_COMPOUND) continue;
+        auto& fields=static_cast<MCCompoundNode*>(node)->GetNodeMap();
+        if(MCNBTString(fields["id"])!="minecraft:item_display") continue;
+        std::string size; int x=0,y=0,z=0,dx=0,dz=0;
+        if(!MCJavaTerminalPlacement(fields,size,x,y,z,dx,dz)) continue;
+        auto* terminal=new MCChest();
+        terminal->entityID="minecraft:item_display"; terminal->ordinaryChest=false;
+        terminal->objectKind="terminal"; terminal->objectSize=size;
+        terminal->x=x; terminal->y=y; terminal->z=z;
+        terminal->objectDX=dx; terminal->objectDZ=dz;
+        terminal->villageName="None";
+        chests.push_back(terminal);
     }
 }
 

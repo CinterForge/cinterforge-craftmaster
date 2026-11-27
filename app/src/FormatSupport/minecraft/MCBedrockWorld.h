@@ -136,6 +136,7 @@ public:
                              int64_t seed = 0);
 
     bool ExportRenderableChunk(MCChunk* chunk, MCDimension dim);
+    void ReportEntityDiagnostics(const std::string& logPath) const;
     // Remove only converter-owned chunk keys within one Java region.
     // Used on a single archive-derived working database before reinsertion.
     bool RemoveExportedRegion(int regionX, int regionZ, MCDimension dim,
@@ -184,6 +185,7 @@ protected:
                             std::string& outValue);
     void ApplyJavaStatesToBedrockEntry(const MCPaletteEntry& srcEntry,
                                                        BedrockPaletteEntry& ioEntry);
+    std::map<std::string,size_t> fEntityDiagnostics;
     leveldb::DB* fDB;
     std::string fDBPath;
     std::string fWorldFolderPath;
@@ -202,6 +204,9 @@ protected:
                                const BedrockPaletteEntry& block,
                                int32_t versionTag) const;
     std::string MakeBedrockPaletteKey(const BedrockPaletteEntry& entry) const;
+    bool AppendSubchunkStorage(std::string& out,
+                               const std::vector<BedrockPaletteEntry>& palette,
+                               const std::vector<uint32_t>& indices) const;
     int ComputeBedrockBitsPerBlock(size_t paletteSize) const;
     void DecodeJavaVoxelIndex(int voxelIndex,
                               int& localX,

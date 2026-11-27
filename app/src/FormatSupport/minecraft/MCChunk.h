@@ -108,6 +108,8 @@ public:
                                 std::vector<MCVillageEntityPoint> &ironGolems);
 
     void MergeEntityDataFrom(MCChunk *entityChunk);
+    MCNodeList* GetRawBlockEntities();
+    MCNodeList* GetRawActors();
     int ResolveCMBlockIndexForPaletteName(const std::string& shortName, MCBlock*& outBlock);
     bool GetDecodedSections(std::vector<MCDecodedSection>& outSections);
     bool HasNoTerrainSections() const;

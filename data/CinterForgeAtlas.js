@@ -104,9 +104,15 @@ main{height:100%;min-height:0;overflow:hidden}main>header,main>footer{flex:none}
 .atlas-right{display:flex;flex-direction:column;flex:0 0 auto;min-width:0;min-height:0;overflow:hidden;box-sizing:border-box;padding:10px 12px;background:linear-gradient(115deg,#e9d7ac,#f4e7c6 48%,#e6d1a0)}
 .atlas-right>*{flex-shrink:0;min-width:0}
 .atlas-right>.atlas-village-map{display:block;flex:none;width:100%;height:auto;min-height:0;max-height: min(25vh,260px);object-fit:contain;background:#e8d6a9}
-.atlas-right button[aria-pressed=true]{background:#cbb180!important;border-color:#795b36!important;box-shadow:inset 0 0 0 1px #795b36}
+.atlas-right button[aria-pressed=true],.atlas-overlay-bar button[aria-pressed=true]{background:#cbb180!important;border-color:#795b36!important;box-shadow:inset 0 0 0 1px #795b36}
 .atlas-right button{padding:3px 6px;line-height:1.2}
 .atlas-right .atlas-controls{margin:3px 0!important;flex-wrap:wrap}
+.atlas-overlay-bar{display:flex;align-items:center;flex-wrap:wrap;gap:4px;flex:none;min-width:0;padding:5px 14px;background:#e6d2a6;border-top:1px solid #b69b6a;box-sizing:border-box}
+.atlas-overlay-bar button{font-size:12px;padding:3px 6px;line-height:1.2;white-space:nowrap}
+.atlas-map-controller{display:flex;align-items:center;gap:4px;flex-wrap:wrap;flex:none;max-width:100%;padding-right:8px;margin-right:4px;border-right:1px solid #b69b6a;box-sizing:border-box}
+.atlas-map-controller button{min-width:27px;min-height:26px;font-size:15px;font-weight:bold;text-align:center}
+.atlas-map-controller button:last-child{font-size:12px;font-weight:normal}
+.atlas-layer-controls{display:flex;align-items:center;flex:1 1 240px;flex-wrap:wrap;gap:4px;min-width:0}
 .atlas-right .atlas-results{flex:1 1 0;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding-right:6px;box-sizing:border-box}
 .atlas-result{display:flex;align-items:center;gap:6px;min-width:0;padding:4px 0;border-bottom:1px solid #c6b18a}
 .atlas-result-text{flex:1 1 0;min-width:0;overflow-wrap:anywhere}
@@ -157,13 +163,13 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     editButton.textContent = 'Edit'; editButton.hidden = true;
     if (!standalone) document.querySelector('header')?.append(editButton);
     editButton.addEventListener('click', () => {
-        if (!editable || activePlaceEditor || placeDrag || orderSaving || annotationWrites) return;
+        if (!editable || activePlaceEditor || placeDrag || boundsDrag || orderSaving || annotationWrites) return;
         editing = !editing; editButton.textContent = editing ? 'Done' : 'Edit';
         manageButton.hidden=!(managedAtlas && editing);managePanel.style.display=managedAtlas&&editing?'flex':'none';managePanel.hidden=!(managedAtlas&&editing);if(editing)void renderManagement();
         metadataKey = ''; refreshLists(); refreshSearch(true); draw();
     });
     let activePlaceEditor = null, annotationRevision = 0;
-    let placeDrag = null, orderSaving = false, annotationWrites = 0;
+    let placeDrag = null, orderSaving = false, annotationWrites = 0, boundsDrag = null;
     let annotationQueue = Promise.resolve();
     const sidebar = document.createElement('aside'), body = document.createElement('div'), coords = document.createElement('span');
     body.className = 'atlas-body';
@@ -385,7 +391,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     function resolveTown(v, signs, key) {
         const candidates = [];
         for (const sign of signs) {
-            if (!sign || ![sign.x, sign.z].every(Number.isFinite) || sign.x < v.minX || sign.x > v.maxX || sign.z < v.minZ || sign.z > v.maxZ)
+            if (!sign || !inVillage(sign, v))
                 continue;
             const name = signTownName(sign.text);
             if (name)
@@ -469,6 +475,8 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             if (name && x1 >= 0 && y1 >= 0 && x <= cv.clientWidth && y <= cv.clientHeight)
                 labels.push({ x, y, right: x1, bottom: y1, name, color });
         });
+        drawContentMarkers(ctx, point, cv.clientWidth, cv.clientHeight, contentMarkers);
+        drawBoundsHandles();
         orderedPeople().forEach(({ p, seed }, i) => {
             if (!visiblePlayer(p))
                 return;
@@ -890,27 +898,85 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     right.append(villageTitle,villageCanvas,villageStats);
     const scopeRow = row(right), tabRow = row(right), searchRow = row(right), filterRow = row(right);
     for(const controls of [scopeRow,tabRow,searchRow,filterRow])controls.className='atlas-controls';
+    const overlayRow = document.createElement('div');
+    overlayRow.className='atlas-overlay-bar';
+    overlayRow.setAttribute('role','group');
+    overlayRow.setAttribute('aria-label','Map navigation and content overlays');
+    const controller=document.createElement('div'), layerControls=document.createElement('div');
+    controller.className='atlas-map-controller';controller.setAttribute('role','group');controller.setAttribute('aria-label','Map navigation');
+    layerControls.className='atlas-layer-controls';layerControls.setAttribute('role','group');layerControls.setAttribute('aria-label','Map content overlays');
+    overlayRow.append(controller,layerControls);
+    body.after(overlayRow);
     const resultPane = document.createElement('div'), pageRow = row(document.createElement('div'));
     pageRow.className='atlas-pages';
     resultPane.className = 'atlas-results'; right.append(resultPane,pageRow);
     pageRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:3px;margin-top:8px';
-    let scope = 'world', searchTab = 'chests';
-    const searchStates = Object.fromEntries(['chests','signs','books'].map(k=>[k,{query:'',page:0,dimension:'all',minCount:0,nonempty:false,author:''}]));
+    let scope = 'world', searchTab = 'chests', contentMarkers = [];
+    // Future portable objects join the existing dimension POI feed when their owners
+    // implement indexing. Missing arrays mean no index, never invented locations.
+    const contentKinds = {chests:{label:'Chests',color:'#ffd24a'},signs:{label:'Signs',color:'#55e8ff'},books:{label:'Books',color:'#f78bd4'},terminals:{label:'Terminals',color:'#83f28e'},binders:{label:'Binders',color:'#ff9b51'},cards:{label:'Cards',color:'#bca4ff'},graphic_novels:{label:'Graphic Novels',color:'#ff8fa5'},collections:{label:'Collections',color:'#6ab0ef'},magazine_racks:{label:'Magazine Racks',color:'#c9ab78'},arcades:{label:'CinterForge Arcades',color:'#ff783b'}};
+    const enabledContentKinds = new Set();
+    const searchStates = Object.fromEntries(Object.keys(contentKinds).map(k=>[k,{query:'',page:0,dimension:'all',minCount:0,nonempty:false,author:''}]));
     function smallButton(text, fn) { const b=document.createElement('button'); b.type='button'; b.textContent=text; b.onclick=fn; return b; }
+    function panMap(dx,dz) {
+        const {w,h,px,py,scale}=map.viewport();
+        if(!w||!h||!scale||!cv.clientWidth||!cv.clientHeight)return;
+        map.center((cv.clientWidth/2-px+dx*cv.clientWidth/4)/scale,(cv.clientHeight/2-py+dz*cv.clientHeight/4)/scale);
+    }
+    for(const [text,label,action] of [
+        ['←','Pan west',()=>panMap(-1,0)],['↑','Pan north',()=>panMap(0,-1)],
+        ['↓','Pan south',()=>panMap(0,1)],['→','Pan east',()=>panMap(1,0)],
+        ['+','Zoom in',()=>map.zoom(1.3)],['−','Zoom out',()=>map.zoom(1/1.3)],
+        ['Home','Fit entire dimension',()=>map.fit()]
+    ]) {
+        const b=smallButton(text,action);b.title=label;b.setAttribute('aria-label',label);controller.append(b);
+    }
     function updateSearchControls() {
         for (const [k,b] of scopeButtons) b.setAttribute('aria-pressed',String(scope===k));
         for (const [k,b] of tabButtons) b.setAttribute('aria-pressed',String(searchTab===k));
-        searchInput.placeholder = {chests:'Search item names…',signs:'Search sign text…',books:'Search book text…'}[searchTab];
+        searchInput.placeholder = {chests:'Search item names…',signs:'Search sign text…',books:'Search book text…'}[searchTab]||`Search ${contentKinds[searchTab].label.toLowerCase()}…`; 
         searchInput.value=searchStates[searchTab].query;
         const state=searchStates[searchTab];dimensionFilter.value=state.dimension;
         minCount.hidden=searchTab!=='chests';minCount.value=String(state.minCount||'');
         signFilter.hidden=searchTab!=='signs';signFilter.value=state.nonempty?'nonempty':'all';
-        authorFilter.hidden=searchTab!=='books';authorFilter.value=state.author;
+        authorFilter.hidden=searchTab!=='books'&&searchTab!=='graphic_novels';authorFilter.value=state.author;
     }
-    const scopeButtons = ['village','world'].map(k=>[k,smallButton(k==='village'?'Village':'World',()=>{scope=k;searchStates[searchTab].page=0;updateSearchControls();refreshSearch(true);})]);
+    const scopeButtons = ['village','world'].map(k=>[k,smallButton(k==='village'?'Village':'World',()=>{scope=k;searchStates[searchTab].page=0;updateSearchControls();refreshSearch(true);draw();})]);
     for (const [,b] of scopeButtons) {b.style.flex='1';scopeRow.append(b);}
-    const tabButtons = ['chests','signs','books'].map(k=>[k,smallButton(k[0].toUpperCase()+k.slice(1),()=>{searchTab=k;updateSearchControls();refreshSearch(true);})]);
-    for (const [,b] of tabButtons) {b.style.flex='1';tabRow.append(b);}
+    const overlayButton = smallButton('Show all',()=>{
+        const all=enabledContentKinds.size===Object.keys(contentKinds).length;
+        enabledContentKinds.clear();
+        if(!all)Object.keys(contentKinds).forEach(kind=>enabledContentKinds.add(kind));
+        updateOverlayControls();refreshContentMarkers();draw();
+    });
+    overlayButton.setAttribute('aria-label','Show all content overlays');
+    overlayButton.title='Toggle all content overlays at every height in the selected scope';
+    layerControls.append(overlayButton);
+    const overlayButtons=Object.entries(contentKinds).map(([kind,{label,color}])=>{
+        const entry=smallButton(label,()=>{
+            if(enabledContentKinds.has(kind))enabledContentKinds.delete(kind);else enabledContentKinds.add(kind);
+            updateOverlayControls();refreshContentMarkers();draw();
+        });
+        entry.setAttribute('aria-label',label+' overlay');
+        const dot=document.createElement('span');dot.style.cssText=`display:inline-block;width:7px;height:7px;background:${color};border:1px solid #352719;margin-right:3px`;entry.prepend(dot);layerControls.append(entry);return [kind,entry];
+    });
+    function updateOverlayControls(){
+        const all=enabledContentKinds.size===Object.keys(contentKinds).length;
+        overlayButton.textContent=all?'Hide all':'Show all';
+        overlayButton.setAttribute('aria-label',all?'Hide all content overlays':'Show all content overlays');
+        overlayButton.setAttribute('aria-pressed',all?'true':enabledContentKinds.size?'mixed':'false');
+        const record=worldPOIs.find(p=>p.dimension===dimName)?.record;
+        for(const [kind,b] of overlayButtons){
+            const available=Array.isArray(record?.[kind]);
+            b.setAttribute('aria-pressed',String(enabledContentKinds.has(kind)));
+            b.title=available?`Toggle ${contentKinds[kind].label.toLowerCase()} locations`:`${contentKinds[kind].label} not indexed in this dimension yet`;
+            b.style.opacity=available?'1':'.65';
+        }
+    }
+    updateOverlayControls();
+    const tabButtons = Object.keys(contentKinds).map(k=>[k,smallButton(contentKinds[k].label,()=>{searchTab=k;updateSearchControls();refreshSearch(true);})]);
+    tabRow.style.flexWrap='wrap';
+    for (const [,b] of tabButtons) {b.style.flex='1 0 auto';tabRow.append(b);}
     const searchInput = document.createElement('input'); searchInput.type='search'; searchInput.style.cssText='min-width:0;flex:1;padding:6px';
     searchInput.addEventListener('input',()=>{const state=searchStates[searchTab];state.query=searchInput.value;state.page=0;refreshSearch(true);});
     const filtersButton=smallButton('Filter',()=>{filterRow.hidden=!filterRow.hidden;filterRow.style.display=filterRow.hidden?'none':'flex';});
@@ -934,9 +1000,58 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         if (!v || !worldOrigin || !map.viewport().w || !map.paintRegion) {c.fillStyle='#e8d6a9';c.fillRect(0,0,villageCanvas.width,villageCanvas.height);return;}
         const p=map.paintRegion(c,villageCanvas.width,villageCanvas.height,v.v.minX-worldOrigin.x,v.v.minZ-worldOrigin.z,v.v.maxX+1-worldOrigin.x,v.v.maxZ+1-worldOrigin.z);
         c.strokeStyle='#352719';c.lineWidth=7;c.strokeRect(p.x,p.y,p.w,p.h);c.strokeStyle=colorFor(placeKey(v.v),v.i);c.lineWidth=4;c.strokeRect(p.x,p.y,p.w,p.h);
+        const ratio=p.w/(v.v.maxX-v.v.minX+1);
+        drawContentMarkers(c,(x,z)=>[p.x+(x-v.v.minX)*ratio,p.y+(z-v.v.minZ)*ratio],villageCanvas.width,villageCanvas.height,contentMarkers.filter(m=>inVillage(m,v.v)),villageCanvas.width/Math.max(1,villageCanvas.clientWidth));
     }
-    function itemName(id) {return String(id||'').replace(/^minecraft:/,'').replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase());}
-    function inVillage(p,v) {return p.x>=v.minX&&p.x<=v.maxX&&p.z>=v.minZ&&p.z<=v.maxZ;}
+    function itemName(id) {
+        const value=String(id||'');
+        const sizes={'1':'1 × 1','2':'2 × 2','3':'3 × 3','4':'4 × 4',sm:'2 × 1',med:'3 × 2',lg:'4 × 3',xl:'5 × 4'};
+        const terminal=value.match(/^cinter:terminal_(1|2|3|4|sm|med|lg|xl)$/);
+        if(terminal)return 'CinterForge Terminal '+sizes[terminal[1]];
+        const names={'cinter:card':'Card','cinter:binder':'Binder','cinter:graphic_novel':'Graphic Novel','cinter:collection':'Collection','cinter:magazine_rack':'Magazine Rack','cinter:cinterforge':'CinterForge Arcade','cinter:cinter_spawn_egg':'Cinter Spawn Egg'};
+        return names[value]||value.replace(/^minecraft:/,'').replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase());
+    }
+    // A village is an inclusive horizontal footprint through the entire dimension.
+    // Never compare a POI's Y against the terrain height or a villager's elevation.
+    function inVillage(p,v) {return Number.isFinite(p.x)&&Number.isFinite(p.z)&&p.x>=v.minX&&p.x<=v.maxX&&p.z>=v.minZ&&p.z<=v.maxZ;}
+    function inContentScope(p,villages) {
+        if (!p || ![p.x,p.y,p.z].every(Number.isFinite)) return false;
+        if (!editing&&villages.some(v=>hiddenPlace(v)&&inVillage(p,v))) return false;
+        return scope==='world'||villages.some(v=>shownPlace(v)&&placeKey(v)===selectedVillage&&inVillage(p,v));
+    }
+    function refreshContentMarkers() {
+        contentMarkers=[];
+        if (!enabledContentKinds.size) return;
+        const record=worldPOIs.find(p=>p.dimension===dimName)?.record;
+        if (!record) return;
+        // All indexed locations, not the paginated or text-filtered search results.
+        // A book and its chest may share a block; retain both types in one marker.
+        const positions=new Map();
+        for (const kind of enabledContentKinds) for (const p of Array.isArray(record[kind])?record[kind]:[]) {
+            if (!inContentScope(p,places)) continue;
+            const key=`${p.x}:${p.z}`;
+            if (!positions.has(key)) positions.set(key,{x:p.x,z:p.z,kinds:new Set()});
+            positions.get(key).kinds.add(kind);
+        }
+        contentMarkers=[...positions.values()];
+    }
+    function drawContentMarkers(c,project,width,height,markers,pixelScale=1) {
+        if (!enabledContentKinds.size) return;
+        c.save();
+        const size=4*pixelScale;
+        c.lineWidth=pixelScale;c.strokeStyle='#352719';
+        for (const {x,z,kinds} of markers) {
+            const [sx,sy]=project(x+.5,z+.5);
+            if (sx < -size*2 || sx > width+size*2 || sy < -size*2 || sy > height+size*2) continue;
+            let index=0;
+            for (const kind of kinds) {
+                // Tiny adjacent squares only when multiple categories share X/Z.
+                const left=sx+(index++-(kinds.size-1)/2)*(size+pixelScale)-size/2,top=sy-size/2;
+                c.fillStyle=contentKinds[kind].color;c.fillRect(left,top,size,size);c.strokeRect(left,top,size,size);
+            }
+        }
+        c.restore();
+    }
     function dimensionVillages(record,dimension) {
         if (dimension===dimName) return places;
         return (record.villages||[]).filter(v=>[v.bellX,v.bellZ,v.minX,v.minZ,v.maxX,v.maxZ].every(Number.isFinite)).map(raw=>{const v=effectiveVillage(raw,dimension);return {...v,autoName:resolveTown(v,record.signs||[],dimension+':'+placeKey(v)).name};});
@@ -949,19 +1064,18 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             const villages=dimensionVillages(record,dimension);
             const visible=villages.filter(shownPlace);
             for (const p of record[searchTab]||[]) {
-                if (![p.x,p.y,p.z].every(Number.isFinite)) continue;
-                if (!editing&&villages.some(v=>hiddenPlace(v)&&inVillage(p,v))) continue;
-                if (scope==='village'&&!visible.some(v=>placeKey(v)===selectedVillage&&inVillage(p,v))) continue;
-                const nearest=closestVillage(p,visible.filter(v=>inVillage(p,v)))||closestVillage(p,visible), town=nearest?townName(nearest):'No village';
+                if (!inContentScope(p,villages)) continue;
+                const member=scope==='village'?visible.find(v=>placeKey(v)===selectedVillage):closestVillage(p,visible.filter(v=>inVillage(p,v)));
+                const nearest=member||closestVillage(p,visible), town=member?townName(member):nearest?'Near '+townName(nearest):'No village';
                 if (searchTab==='chests') {
                     // Combine matching stacks in this chest, not across locations.
                     const counts=new Map();for(const slot of p.contents||[]){if(typeof slot.item!=='string'||!Number.isFinite(slot.count))continue;counts.set(slot.item,(counts.get(slot.item)||0)+slot.count);}
                     for (const [item,count] of counts) if (count>=state.minCount&&(itemName(item)+' '+item).toLowerCase().includes(query)) results.push({x:p.x,y:p.y,z:p.z,dimension,town,item,count});
                 } else if (searchTab==='signs') {
                     const text=Array.isArray(p.lines)?p.lines.join('\n'):String(p.text||'');if((!state.nonempty||text.trim())&&text.toLowerCase().includes(query))results.push({...p,dimension,town});
-                } else {
+                } else if(searchTab==='books'||searchTab==='graphic_novels') {
                     const text=(Array.isArray(p.pages)?p.pages.join('\n'):String(p.text||''));if((text+' '+(p.title||'')).toLowerCase().includes(query)&&String(p.author||'').toLowerCase().includes(state.author.trim().toLowerCase()))results.push({...p,dimension,town});
-                }
+                } else if(`${contentKinds[searchTab].label} ${p.size||''} ${p.title||''} ${p.placed?'placed':'stored'} ${p.path||''}`.toLowerCase().includes(query)) results.push({...p,dimension,town});
             }
         }
         return results;
@@ -983,14 +1097,14 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     function showBook(p) {
         const dialog=document.createElement('dialog'), title=document.createElement('h2'), content=document.createElement('div');title.textContent=p.title||'Untitled book';content.style.cssText='white-space:pre-wrap;overflow:auto;max-height:55vh;max-width:520px';content.textContent=(p.author?'By '+p.author+'\n\n':'')+(Array.isArray(p.pages)?p.pages.join('\n\n'):p.text||'');dialog.append(title,content,smallButton('Close',()=>dialog.close()));dialog.addEventListener('close',()=>dialog.remove());document.body.append(dialog);dialog.showModal();
     }
-    function editVillageBounds(v) {
+    function editVillageBounds(v, draft=v) {
         if (!editable || !editing || annotationWrites) return;
         const key=placeKey(v), dialog=document.createElement('dialog'), form=document.createElement('form');
         const title=document.createElement('h2');title.textContent='Village bounds — '+townName(v);
         const inputs={}, fields=document.createElement('div');fields.style.cssText='display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px';
         for(const [label,k] of boundFields){
             const field=document.createElement('label'), input=document.createElement('input');
-            field.textContent=label;input.type='number';input.step='1';input.min='-30000000';input.max='30000000';input.required=true;input.value=String(v[k]);input.style.cssText='display:block;width:100%;box-sizing:border-box';
+            field.textContent=label;input.type='number';input.step='1';input.min='-30000000';input.max='30000000';input.required=true;input.value=String(draft[k]);input.style.cssText='display:block;width:100%;box-sizing:border-box';
             field.append(input);fields.append(field);inputs[k]=input;
         }
         const status=document.createElement('div');status.setAttribute('role','status');status.style.cssText='margin:8px 0;color:#8c3024';
@@ -1020,13 +1134,14 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     }
     function refreshSearch(force=false) {
         const selected=activeVillage(), v=selected?.v;
+        updateOverlayControls();refreshContentMarkers();
         villageTitle.textContent=v?townName(v):'No village selected';
         villageStats.textContent=v?`Population: ${v.villagerCount} · Area: ${((v.maxX-v.minX+1)*(v.maxZ-v.minZ+1)).toLocaleString()} m²`:'Select a village to view its information.';
         if(v){
             const date=document.createElement('div');date.textContent='Discovered: '+(v.firstSeen||'Unknown');villageStats.append(date);
             const bounds=document.createElement('div');bounds.textContent=`N (Z): ${v.minZ} · S (Z): ${v.maxZ} · W (X): ${v.minX} · E (X): ${v.maxX}`;bounds.style.cssText='font-size:12px;overflow-wrap:anywhere';villageStats.append(bounds);
             if(validBounds(annotations[placeKey(v)]?.bounds)){const note=document.createElement('span');note.textContent='Manual bounds ';villageStats.append(note);}
-            if(editable&&editing)villageStats.append(smallButton('Edit bounds',()=>editVillageBounds(v)));
+            if(editable&&editing){villageStats.append(smallButton('Edit bounds',()=>editVillageBounds(v)));const hint=document.createElement('div');hint.style.fontSize='11px';hint.textContent='Or drag a boundary edge or corner on the main map, then save.';villageStats.append(hint);}
         }
         const state=searchStates[searchTab], results=searchResults(), pages=Math.max(1,Math.ceil(results.length/20));state.page=Math.max(0,Math.min(state.page,pages-1));
         const key=JSON.stringify([scope,searchTab,state,selectedVillage,editing,results.length,results.slice(state.page*20,state.page*20+20)]);if(!force&&key===searchKey)return;searchKey=key;
@@ -1034,13 +1149,75 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         for(const p of results.slice(state.page*20,state.page*20+20)){
             const entry=document.createElement('div'),text=document.createElement('div');entry.className='atlas-result';text.className='atlas-result-text';entry.append(text);resultPane.append(entry);
             if(searchTab==='signs'){const sign=document.createElement('div');sign.className='atlas-sign';const lines=Array.isArray(p.lines)?p.lines:[p.text||''];for(let i=0;i<4;i++){const line=document.createElement('span');line.textContent=lines[i]||'';sign.append(line);}text.append(sign);}
-            else if(searchTab==='books'){text.append(labelButton(p.title||'Untitled book',()=>showBook(p)));}
-            else{const title=document.createElement('strong');title.textContent=`${itemName(p.item)} × ${p.count}`;text.append(title);}
+            else if(searchTab==='books'||searchTab==='graphic_novels'){text.append(labelButton(p.title||'Untitled book',()=>showBook(p)));}
+            else{const title=document.createElement('strong');title.textContent=searchTab==='chests'?`${itemName(p.item)} × ${p.count}`:`${contentKinds[searchTab].label}${p.size?' '+p.size:''} × ${p.count} · ${p.placed?'Placed':'Stored '+(p.path||'')}`;text.append(title);}
             addLocation(entry,text,p);
         }
         if(!results.length){const e=document.createElement('p');e.textContent=searchTab==='books'&&!worldPOIs.some(({record})=>Array.isArray(record.books))?'Book index unavailable; update this world with a book-capable converter.':'No matching results';resultPane.append(e);}
         pageRow.replaceChildren();const prev=smallButton('‹',()=>{state.page--;refreshSearch(true);}),next=smallButton('›',()=>{state.page++;refreshSearch(true);}),first=smallButton('«',()=>{state.page=0;refreshSearch(true);}),last=smallButton('»',()=>{state.page=pages-1;refreshSearch(true);});first.disabled=prev.disabled=state.page===0;last.disabled=next.disabled=state.page===pages-1;const indicator=document.createElement('span');indicator.style.fontSize='11px';indicator.textContent=`${results.length?state.page*20+1:0}–${Math.min(results.length,(state.page+1)*20)} of ${results.length} · ${state.page+1}/${pages}`;pageRow.append(first,prev,indicator,next,last);resultPane.scrollTop=0;
     }
+    function boundsHandles() {
+        if (!editable||!editing||!worldOrigin||!map.viewport().w||annotationWrites) return null;
+        const v=activeVillage()?.v;
+        if (!v) return null;
+        const b=boundsDrag?.draft||v;
+        const [left,top]=point(b.minX,b.minZ),[right,bottom]=point(b.maxX+1,b.maxZ+1);
+        return {v,b,left,top,right,bottom};
+    }
+    function drawBoundsHandles() {
+        const h=boundsHandles();if(!h)return;
+        const {left,top,right,bottom}=h;
+        ctx.save();ctx.strokeStyle='#fff6da';ctx.lineWidth=1;ctx.setLineDash([5,3]);
+        ctx.strokeRect(left,top,right-left,bottom-top);ctx.setLineDash([]);
+        ctx.fillStyle='#fff6da';ctx.strokeStyle='#352719';
+        for(const x of [left,(left+right)/2,right])for(const y of [top,(top+bottom)/2,bottom]){
+            if(x===(left+right)/2&&y===(top+bottom)/2)continue;
+            ctx.fillRect(x-3,y-3,6,6);ctx.strokeRect(x-3,y-3,6,6);
+        }
+        ctx.restore();
+    }
+    function boundsHit(e) {
+        const h=boundsHandles();if(!h)return null;
+        const rect=cv.getBoundingClientRect(),x=e.clientX-rect.left,y=e.clientY-rect.top,tolerance=7;
+        const {left,top,right,bottom}=h;
+        if(x<left-tolerance||x>right+tolerance||y<top-tolerance||y>bottom+tolerance)return null;
+        const dx=Math.abs(x-left)<=Math.abs(x-right)?'minX':'maxX',dz=Math.abs(y-top)<=Math.abs(y-bottom)?'minZ':'maxZ';
+        const edgeX=Math.min(Math.abs(x-left),Math.abs(x-right))<=tolerance?dx:null;
+        const edgeZ=Math.min(Math.abs(y-top),Math.abs(y-bottom))<=tolerance?dz:null;
+        return edgeX||edgeZ?{v:h.v,edgeX,edgeZ}:null;
+    }
+    cv.addEventListener('pointerdown',e=>{
+        if(boundsDrag){e.preventDefault();e.stopImmediatePropagation();return;}
+        if(e.button!==0)return;
+        const hit=boundsHit(e);if(!hit)return;
+        e.preventDefault();e.stopImmediatePropagation();
+        // Recenter at the existing center to stop any camera flight without moving the viewport.
+        const {px,py,scale}=map.viewport();map.center((cv.clientWidth/2-px)/scale,(cv.clientHeight/2-py)/scale);
+        const original=Object.fromEntries(boundFields.map(([,k])=>[k,hit.v[k]]));
+        boundsDrag={...hit,id:e.pointerId,startX:e.clientX,startY:e.clientY,scale:map.viewport().scale,original,draft:{...original}};
+        cv.setPointerCapture(e.pointerId);draw();
+    },true);
+    cv.addEventListener('pointermove',e=>{
+        if(!boundsDrag){const hit=boundsHit(e);cv.style.cursor=hit?(hit.edgeX&&hit.edgeZ?((hit.edgeX==='minX')===(hit.edgeZ==='minZ')?'nwse-resize':'nesw-resize'):hit.edgeX?'ew-resize':'ns-resize'):'';return;}
+        const d=boundsDrag;e.preventDefault();e.stopImmediatePropagation();if(d.id!==e.pointerId)return;
+        const clamp=n=>Math.max(-30000000,Math.min(30000000,n));
+        const {original,draft,edgeX,edgeZ}=d;
+        if(edgeX){const x=clamp(original[edgeX]+Math.round((e.clientX-d.startX)/d.scale));draft[edgeX]=edgeX==='minX'?Math.min(x,original.maxX):Math.max(x,original.minX);}
+        if(edgeZ){const z=clamp(original[edgeZ]+Math.round((e.clientY-d.startY)/d.scale));draft[edgeZ]=edgeZ==='minZ'?Math.min(z,original.maxZ):Math.max(z,original.minZ);}
+        draw();
+    },true);
+    function endBoundsDrag(e,commit) {
+        const d=boundsDrag;if(!d||d.id!==e.pointerId)return;
+        e.preventDefault();e.stopImmediatePropagation();boundsDrag=null;cv.style.cursor='';
+        if(cv.hasPointerCapture(d.id))cv.releasePointerCapture(d.id);
+        draw();
+        const current=activeVillage()?.v;
+        if(commit&&editable&&editing&&current&&placeKey(current)===placeKey(d.v)&&boundFields.every(([,k])=>current[k]===d.original[k])&&boundFields.some(([,k])=>d.draft[k]!==d.original[k]))editVillageBounds(current,d.draft);
+    }
+    cv.addEventListener('pointerup',e=>endBoundsDrag(e,true),true);
+    for(const type of ['pointercancel','lostpointercapture'])cv.addEventListener(type,e=>endBoundsDrag(e,false),true);
+    cv.addEventListener('wheel',e=>{if(boundsDrag){e.preventDefault();e.stopImmediatePropagation();}},{capture:true,passive:false});
+    window.addEventListener('keydown',e=>{if(e.key==='Escape'&&boundsDrag){e.preventDefault();e.stopImmediatePropagation();const id=boundsDrag.id;boundsDrag=null;cv.style.cursor='';if(cv.hasPointerCapture(id))cv.releasePointerCapture(id);draw();}},true);
     let pendingFocus=new URLSearchParams(location.search).get('focus');
     function focusFromURL() {if(!pendingFocus||!worldOrigin||!map.viewport().w)return;const coords=pendingFocus.split(',').map(Number);pendingFocus=null;if(coords.length===2&&coords.every(Number.isFinite))frame(coords[0]-16,coords[1]-16,coords[0]+17,coords[1]+17);}
     function worldPoint(e) {

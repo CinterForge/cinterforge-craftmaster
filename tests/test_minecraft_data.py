@@ -20,6 +20,249 @@ class ReferenceDataTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_bedrock_binder_storage_pack(self):
+        root=Path(driver.REPO) / 'data'
+        item=json.loads((root/'bedrock_status_bridge/items/binder.json').read_text())['minecraft:item']['components']
+        self.assertEqual(item['minecraft:storage_item']['allowed_items'], ['cinter:card'])
+        self.assertEqual(item['minecraft:storage_item']['max_slots'],64)
+        self.assertIn('minecraft:bundle_interaction',item)
+        novel=json.loads((root/'bedrock_status_bridge/items/graphic_novel.json').read_text())
+        self.assertEqual(novel['minecraft:item']['components']['minecraft:max_stack_size'],16)
+        self.assertIn('minecraft:bookshelf_books',novel['minecraft:item']['components']['minecraft:tags']['tags'])
+        resource=root/'bedrock_terminal_resources'
+        textures=json.loads((resource/'textures/textures_list.json').read_text())
+        for suffix in ('','_open_front','_open_back'):
+            name='textures/items/cinter_binder'+suffix
+            self.assertIn(name,textures)
+            self.assertTrue((resource/(name+'.png')).is_file())
+        behavior=json.loads((root/'bedrock_status_bridge/manifest.json').read_text())
+        resources=json.loads((resource/'manifest.json').read_text())
+        dep=next(d for d in behavior['dependencies'] if d.get('uuid')==resources['header']['uuid'])
+        self.assertEqual(dep['version'],resources['header']['version'])
+        self.assertGreaterEqual(behavior['header']['min_engine_version'],[1,21,110])
+
+    def test_cinter_native_character_pack_closure(self):
+        root=driver.REPO/'data'
+        bp=root/'bedrock_status_bridge'; rp=root/'bedrock_terminal_resources'
+        load=lambda path: json.loads(path.read_text())
+        entity=load(bp/'entities/cinter.json')['minecraft:entity']
+        client=load(rp/'entity/cinter.entity.json')['minecraft:client_entity']['description']
+        egg=load(bp/'items/cinter_spawn_egg.json')['minecraft:item']
+        self.assertEqual(entity['description']['identifier'],client['identifier'])
+        self.assertEqual(egg['description']['identifier'],'cinter:cinter_spawn_egg')
+        self.assertEqual(egg['components']['minecraft:entity_placer']['entity'],client['identifier'])
+        geometry=load(rp/'models/entity/cinter_character.geo.json')['minecraft:geometry'][0]
+        self.assertEqual(client['geometry']['default'],geometry['description']['identifier'])
+        cubes=[cube for bone in geometry['bones'] for cube in bone.get('cubes',[])]
+        bounds=[max(c['origin'][i]+c['size'][i] for c in cubes)-min(c['origin'][i] for c in cubes) for i in range(3)]
+        self.assertEqual(bounds,[28,32,10])
+        self.assertEqual(entity['components']['minecraft:collision_box'],{'width':1.75,'height':2.0})
+        self.assertTrue((rp/(client['textures']['default']+'.png')).is_file())
+        animations=load(rp/'animations/cinter.animation.json')['animations']
+        controllers=load(rp/'animation_controllers/cinter.animation_controllers.json')['animation_controllers']
+        self.assertTrue(set(client['animations'].values())<=set(animations)|set(controllers))
+        render=load(rp/'render_controllers/cinter.render_controllers.json')['render_controllers']
+        self.assertTrue(set(client['render_controllers'])<=set(render))
+        trades=load(bp/entity['components']['minecraft:economy_trade_table']['table'])['tiers'][0]['trades']
+        self.assertEqual(len(trades),15)
+        self.assertTrue(entity['components']['minecraft:economy_trade_table']['persist_trades'])
+        goal=entity['components']['minecraft:behavior.move_to_block']
+        self.assertEqual(goal['on_stay_completed'],[{'event':'cinter:work_completed','target':'self'}])
+        for name in ('work_completed','resupplying'):
+            self.assertEqual(entity['description']['properties']['cinter:'+name],
+                             {'type':'bool','default':False,'client_sync':False})
+        self.assertEqual(entity['component_groups']['cinter:trade_resupply'],{'minecraft:trade_resupply':{}})
+        self.assertEqual(entity['events']['cinter:work_completed']['set_property'],{'cinter:work_completed':True})
+        self.assertEqual(entity['events']['cinter:resupply_trades']['add']['component_groups'],['cinter:trade_resupply'])
+        self.assertEqual(entity['events']['cinter:clear_resupply']['remove']['component_groups'],['cinter:trade_resupply'])
+        self.assertTrue(all('minecraft:economy_trade_table' not in group for group in entity['component_groups'].values()))
+        self.assertEqual(entity['components']['minecraft:movement'],{'value':0.17})
+        self.assertEqual(entity['components']['minecraft:behavior.random_stroll']['speed_multiplier'],1.0)
+        self.assertEqual(goal['speed_multiplier'],1.0)
+        self.assertNotIn('minecraft:timer',entity['components'])
+        self.assertEqual(entity['components']['minecraft:scale'],{'value':1.0})
+        self.assertEqual(entity['component_groups']['cinter:body_v118'],
+                         {k:entity['components'][k] for k in ('minecraft:movement','minecraft:scale','minecraft:collision_box')})
+        self.assertEqual(entity['events']['cinter:normalize_body_v118'],{'add':{'component_groups':['cinter:body_v118']}})
+        self.assertEqual([name for name,group in entity['component_groups'].items() if 'minecraft:movement' in group],['cinter:body_v118'])
+        self.assertEqual(client['geometry']['default'],'geometry.cinterforge.cinter.character.v2')
+        cycle=controllers[client['animations']['cycle_controller']]['states']
+        self.assertEqual(cycle['clip_0']['transitions'],[{'clip_1':'query.ground_speed > 0.01'}])
+        self.assertEqual(cycle['clip_1']['transitions'],[{'clip_0':'query.ground_speed <= 0.01'}])
+        self.assertTrue(all(clip['loop'] is True for clip in animations.values()))
+        java=(root/'java_object_datapack/data/cinterforge/function/cinter/init.mcfunction').read_text().splitlines()[0]
+        import re
+        prices=[int(v) for v in re.findall(r'buy:\{id:"minecraft:emerald",count:(\d+)\}',java)]
+        self.assertEqual([t['wants'][0]['quantity'] for t in trades],prices)
+        items={load(p)['minecraft:item']['description']['identifier'] for p in (bp/'items').glob('*.json')}
+        for trade in trades:
+            name=trade['gives'][0]['item']
+            self.assertTrue(name in items or name in {'minecraft:undyed_shulker_box','cinter:magazine_rack'})
+        import struct
+        for name in ('cinter_spawn_egg','cinter_arcade'):
+            tex=load(rp/'textures/item_texture.json')['texture_data'][name]['textures']
+            artwork=(rp/(tex+'.png')).read_bytes()
+            self.assertEqual(artwork[:8],b'\x89PNG\r\n\x1a\n')
+            self.assertEqual(struct.unpack('>IIBB',artwork[16:26]),(32,32,8,6))
+        java_egg=root/'java_object_resources/assets/cinterforge/textures/object/cinter_spawn_egg.png'
+        self.assertEqual(java_egg.read_bytes(),(rp/'textures/items/cinter_spawn_egg.png').read_bytes())
+
+    def test_storage_pack_and_installed_closure(self):
+        import runpy
+        root=driver.REPO/'data'; bp=root/'bedrock_status_bridge'; rp=root/'bedrock_terminal_resources'
+        load=lambda path: json.loads(path.read_text())
+        geometries={g['description']['identifier']:g for g in load(rp/'models/entity/cinter_storage.geo.json')['minecraft:geometry']}
+        controllers=load(rp/'render_controllers/cinter_storage.render_controllers.json')['render_controllers']
+        animations=load(rp/'animations/cinter_storage.animation.json')['animations']
+        for kind,limit,slots in (('collection',4,4),('magazine_rack',63,6)):
+            entity=load(bp/f'entities/{kind}_visual.json')['minecraft:entity']
+            client=load(rp/f'entity/{kind}_visual.entity.json')['minecraft:client_entity']['description']
+            self.assertEqual(entity['description']['identifier'],client['identifier'])
+            self.assertEqual(entity['description']['properties']['cinter:contents']['range'],[0,limit])
+            self.assertTrue(entity['description']['properties']['cinter:contents']['client_sync'])
+            self.assertEqual(entity['components']['minecraft:collision_box'],{'width':0,'height':0})
+            geo=geometries[client['geometry']['default']]
+            self.assertEqual([bone['name'] for bone in geo['bones']],['body']+[f'slot{i}' for i in range(slots)])
+            self.assertEqual(len(controllers[client['render_controllers'][0]]['part_visibility']),slots)
+            self.assertTrue(set(client['animations'].values())<=set(animations))
+            self.assertTrue((rp/(client['textures']['default']+'.png')).is_file())
+        rack=geometries['geometry.cinterforge.magazine_rack']
+        self.assertEqual(rack['description']['visible_bounds_offset'],[0,-0.5,0])
+        self.assertEqual(animations['animation.cinterforge.storage.rack_anchor']['bones']['body']['position'],[0,-16,0])
+        self.assertEqual(animations['animation.cinterforge.storage.orientation']['bones']['body']['rotation'][1],"query.property('cinter:orientation') * 90")
+        # The two-block Arcade is the Java-authored librarian workstation,
+        # not a new game engine. Keep its native Lectern and reserve a distinct
+        # upper cell so Cinter's AI does not target unrelated Lecterns.
+        arcade=load(bp/'entities/cinterforge_visual.json')['minecraft:entity']
+        client=load(rp/'entity/cinterforge_visual.entity.json')['minecraft:client_entity']['description']
+        upper=load(bp/'blocks/cinterforge_upper.json')['minecraft:block']
+        self.assertEqual(arcade['description']['identifier'],client['identifier'])
+        self.assertTrue(arcade['description']['properties']['cinter:ready']['client_sync'])
+        self.assertEqual(arcade['components']['minecraft:collision_box'],{'width':0,'height':0})
+        self.assertEqual(upper['description']['identifier'],'cinter:cinterforge_upper')
+        self.assertNotIn('menu_category',upper['description'])
+        self.assertTrue(upper['components']['minecraft:collision_box'])
+        self.assertFalse(upper['components']['minecraft:selection_box'])
+        self.assertFalse(upper['components']['minecraft:destructible_by_mining'])
+        self.assertFalse(upper['components']['minecraft:destructible_by_explosion'])
+        goal=load(bp/'entities/cinter.json')['minecraft:entity']['components']['minecraft:behavior.move_to_block']
+        self.assertEqual(goal['target_blocks'],[upper['description']['identifier']])
+        self.assertEqual(load(bp/'items/cinterforge.json')['minecraft:item']['components']['minecraft:block_placer']['block'],'minecraft:lectern')
+        java=root/'java_object_resources/assets/cinterforge'
+        cabinet=load(java/'models/object/cinterforge.json')
+        cubes=geometries[client['geometry']['default']]['bones'][0]['cubes']
+        self.assertEqual(len(cubes),len(cabinet['elements']))
+        self.assertEqual(max(c['origin'][1]+c['size'][1] for c in cubes),32)
+        self.assertEqual(sum('rotation' in c for c in cubes),sum('rotation' in e for e in cabinet['elements']))
+        self.assertEqual(controllers[client['render_controllers'][0]]['part_visibility'],[{'body':"query.property('cinter:ready')"}])
+        self.assertTrue(set(client['animations'].values())<=set(animations))
+        self.assertTrue((rp/(client['textures']['default']+'.png')).is_file())
+        texture=load(rp/'textures/terrain_texture.json')['texture_data']['cinter_arcade_upper']['textures']
+        self.assertTrue((rp/(texture+'.png')).is_file())
+        self.assertEqual(load(bp/'blocks/magazine_rack.json')['minecraft:block']['description']['identifier'],'cinter:magazine_rack')
+        self.assertIn("import './storage.js'",(bp/'scripts/main.js').read_text())
+        driver.asset_check(root)
+        install=runpy.run_path(str(root/'CinterForgeBedrockAccess.py'))['install_world_status_bridge']
+        # Real installer, actual authored files, disposable offline filesystem.
+        # Not a BDS acceptance test or playable world.
+        with tempfile.TemporaryDirectory(dir=os.environ.get('CINTER_TEST_TMPDIR')) as temp:
+            server=Path(temp); world=server/'worlds/fixture'; world.mkdir(parents=True)
+            existing={'pack_id':'existing','version':[1,0,0]}
+            for name in ('world_behavior_packs.json','world_resource_packs.json'):
+                (world/name).write_text(json.dumps([existing]))
+            install(server,world,bp)
+            for source,dest in ((bp,server/'behavior_packs/cinterforge-status-bridge'),(rp,server/'resource_packs/cinterforge-terminal-resources')):
+                for member in source.rglob('*'):
+                    if member.is_file():
+                        self.assertEqual((dest/member.relative_to(source)).read_bytes(),member.read_bytes(),str(member))
+            registries=[world/'world_behavior_packs.json',world/'world_resource_packs.json']
+            before=[p.read_bytes() for p in registries]
+            install(server,world,bp)
+            self.assertEqual([p.read_bytes() for p in registries],before)
+            self.assertTrue(all(existing in json.loads(p.read_text()) for p in registries))
+
+    def test_mixed_essentials_manifest_dependencies_rejected_before_install(self):
+        import shutil
+        from data.CinterForgeBedrockAccess import (install_world_status_bridge,
+                                                  validate_essentials_dependencies)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data = root / 'data'
+            for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds'):
+                shutil.copytree(driver.REPO / 'data' / pack, data / pack)
+            validate_essentials_dependencies(data)
+            resource = data / 'bedrock_terminal_resources/manifest.json'
+            original = resource.read_bytes()
+            changed = json.loads(original)
+            changed['header']['version'] = [1, 0, 12]
+            resource.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(RuntimeError, r'pack dependency mismatch:.*1, 0, 13.*1, 0, 12'):
+                validate_essentials_dependencies(data)
+            with self.assertRaisesRegex(RuntimeError, 'pack dependency mismatch'):
+                driver.asset_check(data)
+            world = root / 'worlds/fixture'; world.mkdir(parents=True)
+            with self.assertRaisesRegex(RuntimeError, 'pack dependency mismatch'):
+                install_world_status_bridge(root, world, data / 'bedrock_status_bridge')
+            self.assertEqual(list(world.iterdir()), [])
+            self.assertFalse((root / 'behavior_packs').exists())
+            self.assertFalse((root / 'resource_packs').exists())
+            resource.write_bytes(original)
+            fixture = data / 'bedrock_testgrounds/manifest.json'
+            changed = json.loads(fixture.read_text())
+            next(dep for dep in changed['dependencies'] if 'uuid' in dep)['version'] = [1, 0, 32]
+            fixture.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(RuntimeError, r'pack dependency mismatch:.*bedrock_testgrounds.*1, 0, 32.*1, 0, 33'):
+                validate_essentials_dependencies(data)
+
+    def test_converted_terminal_seed_manifest(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            row={'size':'xl','x':-2,'y':64,'z':16,'dx':0,'dz':1}
+            path=root/'cinterforge-terminal-import-0.json'
+            path.write_text(json.dumps([row,row]))
+            records=driver.converted_terminal_seeds(root)
+            self.assertEqual(len(records),1)
+            self.assertEqual(records[0]['dimension'],'minecraft:overworld')
+            self.assertEqual(len(records[0]['key']),32)
+            self.assertEqual(records,driver.converted_terminal_seeds(root))
+            manager=Mock();driver.register_converted_terminals(manager,records)
+            command=manager.console_command.call_args.args[0]
+            self.assertTrue(command.startswith('scriptevent cinter:terminal_import '))
+            self.assertEqual(json.loads(command.split(' ',2)[2]),records[0])
+            path.write_text(json.dumps([{**row,'dx':1}]))
+            with self.assertRaises(RuntimeError):driver.converted_terminal_seeds(root)
+
+    def test_java_op_management_http_route(self):
+        # Exercise the real HTTP handler and action dispatch; the captured
+        # console stream is not evidence of native Minecraft permissions.
+        import urllib.request
+        import urllib.error
+        from unittest.mock import Mock
+        from data.preview import TestPreview
+        manager = Mock()
+        manager._world_settings.return_value = {'management_selected': 'test-world'}
+        control = driver.CraftMasterManagement('mac', None, None, manager)
+        control.java_key = 'test-world'
+        control.java = Mock()
+        control.java.stdin = io.BytesIO()
+        with patch.object(control, 'java_status', return_value='running'), patch.object(control, 'inventory', return_value={}):
+            with TestPreview(Path(os.environ['CINTER_CRAFTMASTER_SAVES_ROOT']), 'NoAtlas', 'NoAtlas',
+                             browser=False, hosted=True, management=control) as viewer:
+                def request(player, origin=None):
+                    return urllib.request.Request(viewer.url + 'api/craftmaster/manage/java-op',
+                        data=json.dumps({'player': player}).encode(),
+                        headers={'Content-Type': 'application/json', 'Origin': origin or viewer.url.rstrip('/')})
+                with urllib.request.urlopen(request('Tester'), timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertIn('submitted for Tester', json.load(response)['message'])
+                self.assertEqual(control.java.stdin.getvalue(), b'op Tester\n')
+                for player, origin, status in (('@a', None, 409), ('Tester', 'https://invalid.example', 403)):
+                    with self.assertRaises(urllib.error.HTTPError) as raised:
+                        urllib.request.urlopen(request(player, origin), timeout=5)
+                    self.assertEqual(raised.exception.code, status)
+                self.assertEqual(control.java.stdin.getvalue(), b'op Tester\n')
+
     def test_native_saves_paths_are_platform_specific(self):
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp) / 'home'
@@ -176,11 +419,82 @@ class ReferenceDataTest(unittest.TestCase):
             self.assertNotIn('color', block)
         self.assertEqual(actual['minecraft:nether_portal']['bedrock_id'], 'minecraft:portal')
         self.assertTrue(actual['minecraft:oak_door']['export']['state_rules'])
+        for name in ('chest','trapped_chest','lectern','chiseled_bookshelf'):
+            export=actual['minecraft:'+name]['export']
+            rule=next(r for r in export['state_rules'] if r.get('java_state')=='facing')
+            self.assertEqual(set(rule['value_map']),{'north','south','east','west'})
+            if name=='chiseled_bookshelf':
+                self.assertEqual(rule['value_map'],{'south':'0','west':'1','north':'2','east':'3'})
+                self.assertEqual(export['defaults']['books_stored'],'0')
+            else:
+                self.assertEqual(rule['bedrock_state'],'minecraft:cardinal_direction')
+                self.assertEqual(rule['value_map'],{v:v for v in ('north','south','east','west')})
         path = m.compiled_overlay(authored, print, write=True)
         self.assertEqual(m.compiled_overlay(authored, print), path)
         path.write_text('{}')
         with self.assertRaisesRegex(RuntimeError, 'stale'):
             m.compiled_overlay(authored, print)
+
+    def test_recovered_block_state_corrections(self):
+        authored = driver.REPO / 'data'
+        restored, _ = m.recovered_overlay(authored, authored / 'mappings/RecoveredResources.json')
+        blocks = {b['minecraft_id']: b for b in restored['blocks']}
+        def mapping(name, prop, target):
+            rules = blocks['minecraft:'+name]['export']['state_rules']
+            return next(r['value_map'] for r in rules
+                        if r.get('java_state') == prop and r.get('bedrock_state') == target)
+        for name, prop, target in (('water','level','liquid_depth'),('lava','level','liquid_depth'),
+                                   ('redstone_wire','power','redstone_signal'),
+                                   ('light_weighted_pressure_plate','power','redstone_signal'),
+                                   ('heavy_weighted_pressure_plate','power','redstone_signal'),
+                                   ('oak_sign','rotation','ground_sign_direction')):
+            self.assertEqual(mapping(name,prop,target), {str(i):str(i) for i in range(16)})
+        self.assertEqual(mapping('piston','facing','facing_direction'),
+                         {'north':'3','south':'2','east':'4','west':'5','up':'1','down':'0'})
+        self.assertEqual(mapping('oak_wall_sign','facing','facing_direction'),
+                         {'north':'2','south':'3','east':'5','west':'4'})
+        self.assertEqual(mapping('snow','layers','height'), {str(i):str(i-1) for i in range(1,9)})
+        self.assertEqual(mapping('red_candle','candles','candles'), {str(i):str(i-1) for i in range(1,5)})
+        self.assertEqual(mapping('bamboo','age','bamboo_stalk_thickness'), {'0':'thin','1':'thick'})
+        self.assertEqual(mapping('bamboo','stage','age_bit'), {'0':'false','1':'true'})
+        self.assertEqual(mapping('hopper','enabled','toggle_bit'), {'false':'true','true':'false'})
+        for name in ('furnace','blast_furnace','smoker'):
+            rules = blocks['minecraft:'+name]['export']['state_rules']
+            self.assertIn({'when':{'java_state':'lit','equals':'true'},'bedrock_id':'minecraft:lit_'+name},rules)
+        for block in blocks.values():
+            self.assertFalse(any('bedrock_id_template' in r for r in block['export'].get('state_rules',[])))
+        light = blocks['minecraft:light']['export']['state_rules']
+        self.assertEqual({r['when']['equals']:r['bedrock_id'] for r in light},
+                         {str(i):'minecraft:light_block_'+str(i) for i in range(16)})
+        for name in ('light_weighted_pressure_plate','light_blue_carpet','light_gray_carpet',
+                     'light_blue_candle','light_gray_candle','light_blue_candle_cake','light_gray_candle_cake'):
+            self.assertEqual(blocks['minecraft:'+name]['bedrock_id'],'minecraft:'+name)
+
+    def test_block_state_coverage_reports_missing_values_and_rules(self):
+        # Small registry-shaped fixture checks reporting, not native conversion.
+        blocks = {'minecraft:test': {'properties': {'level':['0','1','2','3'],
+                  'waterlogged':['false','true']},'states':[{}]*8},
+                  'minecraft:missing': {'states':[{}]},
+                  'minecraft:chiseled_bookshelf': {'properties': {'slot_0_occupied':['false','true']},'states':[{},{}]}}
+        overlay = {'blocks': [{'minecraft_id':'minecraft:test','bedrock_id':'minecraft:base',
+            'export': {'defaults':{'count':'0'},'allowed_bedrock_states':[{'name':'count','valid_values':'0 - 2'}],
+                       'state_rules':[{'java_state':'level','bedrock_state':'count','value_map':{'0':'0','1':'9'}},
+                                      {'when':{'java_state':'level','equals':'2'},'bedrock_id':'minecraft:variant'},
+                                      {'when':{'java_state':'level','equals':'*'},'bedrock_id_template':'minecraft:light_block_{level}'}]}},
+            {'minecraft_id':'minecraft:chiseled_bookshelf','bedrock_id':'minecraft:chiseled_bookshelf','export':{}}]}
+        report = m.reference_state_coverage(blocks,overlay,{'minecraft:base','minecraft:chiseled_bookshelf'})
+        row = report['blocks']['minecraft:test']
+        self.assertEqual(row['properties']['level']['rule_accounted'],['0','2'])
+        self.assertEqual(row['properties']['level']['unaccounted'],['1','3'])
+        self.assertEqual(row['ignored_rule_indices'],[2])
+        self.assertEqual(row['rule_domain_mismatches'][0]['invalid_target_values'],{'count':'9'})
+        self.assertEqual(row['targets_not_in_recovered_inventory'],['minecraft:variant'])
+        self.assertEqual(row['properties']['waterlogged']['native_special'],['false','true'])
+        self.assertEqual(row['properties']['waterlogged']['unaccounted'],[])
+        self.assertEqual(report['totals']['missing_mapping_ids'],1)
+        self.assertEqual(report['totals']['native_special_values'],4)
+        self.assertEqual(report['totals']['property_values'],8)
+        self.assertEqual(report['totals']['unaccounted_values'],2)
 
     def test_java_eula_explicit_consent_and_persistent_receipt(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -350,6 +664,335 @@ class ReferenceDataTest(unittest.TestCase):
             # Hosting preserves a previously authored server configuration.
             runtime['java_properties'](root, args, generating=False)
             self.assertEqual((root/'server.properties').read_text().splitlines(), properties)
+
+    def test_java_testgrounds_creative_session_preserves_normal_settings(self):
+        import runpy
+        import sys
+        from lifecycle import world_artifacts
+        with patch.dict(sys.modules, {'minecraft_data': m, 'world_artifacts': world_artifacts}):
+            runtime = runpy.run_path(str(driver.REPO/'data/java_server.py'))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            world = root/'CinterForge TestGrounds'; world.mkdir()
+            row = {'path':str(world), 'edition':'java'}
+            props = root/'server.properties'
+            original = 'gamemode=survival\nforce-gamemode=false\nspawn-protection=16\nonline-mode=true\n'
+            props.write_text(original)
+            self.assertFalse(runtime['testgrounds_enabled'](world))
+            with runtime['java_testgrounds_mode'](root, False):
+                self.assertEqual(props.read_text(), original)
+            driver.set_testgrounds_selection(row, True)
+            self.assertTrue(runtime['testgrounds_enabled'](world))
+            with runtime['java_testgrounds_mode'](root, runtime['testgrounds_enabled'](world)):
+                lines = props.read_text().splitlines()
+                self.assertIn('gamemode=creative', lines)
+                self.assertIn('force-gamemode=true', lines)
+                self.assertIn('spawn-protection=0', lines)
+                self.assertIn('online-mode=true', lines)
+                self.assertNotIn('gamemode=survival', lines)
+                with props.open('a') as f: f.write('motd=Test\n')
+            self.assertEqual(set(props.read_text().splitlines()), set((original+'motd=Test\n').splitlines()))
+            with self.assertRaisesRegex(RuntimeError, 'startup failed'):
+                with runtime['java_testgrounds_mode'](root, True):
+                    raise RuntimeError('startup failed')
+            self.assertIn('gamemode=survival', props.read_text().splitlines())
+            driver.set_testgrounds_selection(row, False)
+            self.assertFalse(runtime['testgrounds_enabled'](world))
+
+    def test_java_essentials_pack_install_and_http_download(self):
+        import runpy
+        import sys
+        import hashlib
+        import zipfile
+        from urllib.request import urlopen, Request
+        from urllib.error import HTTPError
+        from lifecycle import world_artifacts
+        with patch.dict(sys.modules, {'minecraft_data': m, 'world_artifacts': world_artifacts}):
+            runtime = runpy.run_path(str(driver.REPO/'data/java_server.py'))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            world = root/'world'; world.mkdir()
+            (world/'datapacks').mkdir()
+            other = world/'datapacks/Unrelated.zip'; other.write_bytes(b'keep')
+            data = driver.REPO/'data'
+            runtime['install_addon_data'](world, data)
+            target = world/'datapacks'/runtime['PACK_NAME']
+            first = target.read_bytes()
+            with zipfile.ZipFile(target) as archive:
+                self.assertIsNone(archive.testzip())
+                self.assertIn('data/cinterforge/function/give/all.mcfunction', archive.namelist())
+                self.assertEqual(len([n for n in archive.namelist() if '/terminal/place/' in n]),8)
+                fixture = archive.read('data/cinterforge/function/testgrounds/prepare.mcfunction').decode().splitlines()
+                self.assertEqual(sum(line.startswith('summon minecraft:item_display ') for line in fixture), 9)
+                stock = [line for line in fixture if line.startswith('item replace block ~4 ~ ~-5 container.')]
+                self.assertEqual(len(stock), 16)
+                self.assertTrue(stock[15].endswith("minecraft:emerald 64"))
+                self.assertIn("NoAI:0b", stock[13])
+                self.assertNotIn("NoAI:1b", stock[13])
+                self.assertIn('minecraft:villager_spawn_egg', stock[13])
+                self.assertIn('minecraft:lectern', stock[14])
+                self.assertIn('minecraft:entity_data=', stock[13])
+                offers = archive.read('data/cinterforge/function/cinter/init.mcfunction').decode()
+                self.assertEqual(offers.count('sell:{id:'), 15)
+                self.assertNotIn('Offers:', stock[13])
+                self.assertIn('cinterforge:cinter_spawn_egg', offers)
+                self.assertIn('cinterforge:cinterforge', offers)
+                self.assertTrue(stock[13].endswith(' 64'))
+                self.assertNotIn('CINTERFORGE_JAVA_TESTGROUNDS_EXISTING', '\n'.join(fixture))
+                self.assertIn('data/minecraft/tags/function/tick.json', archive.namelist())
+                self.assertIn('data/cinterforge/advancement/place_magazine_rack.json', archive.namelist())
+                self.assertEqual(json.loads(archive.read('data/cinterforge/advancement/place_magazine_rack.json'))['criteria']['place']['conditions']['location']['type'], 'minecraft:match_tool')
+                function = lambda name: archive.read(f'data/cinterforge/function/{name}.mcfunction').decode()
+                self.assertIn('NoAI:0b', function('cinter/spawn'))
+                self.assertIn('NoAI:0b', offers)
+                self.assertIn('NoAI:0b,Xp:250', function('cinter/sync'))
+                self.assertIn('teleport_duration:1', function('cinter/init_visual'))
+                self.assertIn('rotated as @s rotated ~ 0', function('cinter/sync'))
+                self.assertNotIn('rotated ~180', function('cinter/sync'))
+                self.assertIn('Rotation:[0f,0f]', function('visual/update_collection'))
+                self.assertIn('profession:"minecraft:librarian"', function('cinter/spawn'))
+                self.assertIn('sell:{id:"minecraft:lectern"', offers)
+                self.assertIn('minecraft:lectern[', function('give/cinterforge'))
+                self.assertIn('].sell.id set value "minecraft:lectern"', function('cinter/sync'))
+                self.assertNotIn('Brain.memories', function('cinter/sync'))
+                advancement = json.loads(archive.read('data/cinterforge/advancement/place_cinterforge.json'))
+                self.assertEqual(advancement['criteria']['place']['conditions']['location']['predicate']['items'], ['minecraft:lectern', 'minecraft:dropper'])
+                self.assertIn('minecraft:lectern if data block', function('visual/ray'))
+                upgrade = function('visual/upgrade_cinterforge')
+                self.assertIn('execute if data block ~ ~ ~ Items[0] run return 0', upgrade)
+                self.assertIn('execute if items block ~ ~ ~ container.* * run return 0', upgrade)
+                self.assertIn('execute if data block ~ ~ ~ LootTable run return 0', upgrade)
+                self.assertIn('components."minecraft:custom_data".cinterforge{kind:"cinterforge"} run return 0', upgrade)
+                self.assertIn('components set from storage cinterforge:visual legacy_components', upgrade)
+                self.assertIn('run function cinterforge:visual/upgrade_cinterforge', function('visual/update_cinterforge'))
+                for facing in ('north', 'south', 'east', 'west'):
+                    self.assertIn(f'minecraft:lectern[facing={facing}]', upgrade)
+                for kind in ('magazine_rack', 'cinterforge'):
+                    self.assertIn('tag @s add cinterforge.visual_pending', function(f'visual/placed_{kind}'))
+                    self.assertIn('translation:[0f,-1f,0f]', function(f'visual/attach_{kind}'))
+                    self.assertIn('facing=north] unless data entity @s {Rotation:[180f,0f]}', function(f'visual/update_{kind}'))
+                    self.assertIn('facing=south] unless data entity @s {Rotation:[0f,0f]}', function(f'visual/update_{kind}'))
+                for name, callee, count in [('attach','scan_row',13),('scan_row','scan_column',13),('scan_column','ray',13)]:
+                    self.assertEqual(function('visual/'+name).count('function cinterforge:visual/'+callee),count)
+                self.assertIn('as @a[tag=cinterforge.visual_pending]', function('tick'))
+                self.assertIn('tp @s ~ ~1 ~', function('visual/lift'))
+                collection = [line for line in fixture if line.startswith('item replace block ~5 ~ ~-5 container.')]
+                self.assertEqual(len(collection), 27)
+                self.assertTrue(all('minecraft:bundle_contents=[{id:"minecraft:paper",count:64,' in line for line in collection))
+                self.assertEqual(sum(line.startswith('item replace block ~6 ~ ~-5 container.') for line in fixture), 6)
+                # The integer console positioned 0 Y 0 centers X/Z at .5.
+                # Resolve the actual packaged commands, not a duplicate layout.
+                import math
+                for kind, block_id in (('collection', 'shulker_box'),
+                                       ('magazine_rack', 'chiseled_bookshelf'),
+                                       ('cinterforge', 'lectern')):
+                    block = next(line for line in fixture if line.startswith('setblock ') and
+                                 f'minecraft:{block_id}[' in line)
+                    relative = lambda base, tokens: tuple(v + float(t[1:] or 0) for v,t in zip(base,tokens))
+                    for origin in ((0.5, 64, 0.5), (0, 64, 0), (-10.5, 80, -12.5)):
+                        backing = tuple(math.floor(v) for v in relative(origin, block.split()[1:4]))
+                        related = [line for line in fixture if line.startswith('execute positioned ') and
+                                   (f'visual/attach_{kind}' in line or f'tag=cinterforge.visual.{kind},' in line)]
+                        self.assertEqual(len(related), 4)
+                        for command in related:
+                            words = command.split()
+                            self.assertEqual(words[5:8], ['align', 'xyz', 'positioned'])
+                            center = relative(tuple(math.floor(v) for v in relative(origin, words[2:5])), words[8:11])
+                            expected = tuple(v + 0.5 for v in backing)
+                            if kind != "collection" and "tag=cinterforge.visual." in command:
+                                expected = (expected[0], expected[1]+1, expected[2])
+                            self.assertEqual(center, expected)
+                # Java 26.3 renamed the loot function discriminator to type.
+                modifier = json.loads(archive.read('data/cinterforge/item_modifier/consume_one.json'))
+                self.assertEqual(modifier, {'type': 'minecraft:set_count', 'count': -1, 'add': True})
+                self.assertIn('data modify storage cinterforge:testgrounds prepared set value 1b', fixture)
+                failures = [line.rsplit('BLOCKED_', 1)[1] for line in fixture if ' run say CINTERFORGE_JAVA_TESTGROUNDS_BLOCKED_' in line]
+                self.assertEqual(len(failures), 69)
+                self.assertEqual(len(set(failures)), 69)
+                self.assertIn('CHEST_SLOT_13', failures)
+                self.assertIn('CHEST_EMERALDS', failures)
+                self.assertIn('COLLECTION_SLOT_26', failures)
+                self.assertIn('RACK_OCCUPANCY', failures)
+                self.assertIn('CINTER_TRADES', failures)
+                self.assertIn('CINTER_VISUAL', failures)
+                self.assertIn('WORKBENCH_UPPER', failures)
+                attach = function('visual/attach_cinterforge')
+                update = function('visual/update_cinterforge')
+                remove = function('visual/remove_cinterforge')
+                self.assertIn('unless block ~ ~1 ~ minecraft:air run return 0', attach)
+                self.assertIn('if block ~ ~1 ~ minecraft:air run setblock ~ ~1 ~ minecraft:barrier', update)
+                self.assertIn('unless entity @s[tag=cinterforge.arcade_upper] unless block ~ ~1 ~ minecraft:air run return run kill @s', update)
+                self.assertIn('if entity @s[tag=cinterforge.arcade_upper] if block ~ ~1 ~ minecraft:barrier run setblock ~ ~1 ~ minecraft:air', remove)
+                self.assertEqual(remove.splitlines()[-1], 'kill @s')
+                checks = [line for line in fixture if ' run scoreboard players add #cf_fixture_fail cf_place 1' in line]
+                self.assertEqual(len(checks), len(failures))
+                for check in checks:
+                    i = fixture.index(check)
+                    self.assertEqual(check.split(' run scoreboard')[0], fixture[i+1].split(' run say')[0])
+                self.assertLess(fixture.index('execute if score #cf_fixture_fail cf_place matches 1.. run return 0'), fixture.index('data modify storage cinterforge:testgrounds prepared set value 1b'))
+                verify = runtime['verify_testgrounds_fixtures']
+                said = runtime['Console'].said
+                verify(['[Server] CINTERFORGE_JAVA_TESTGROUNDS_READY'], said)
+                with self.assertRaisesRegex(RuntimeError, 'CHEST_SLOT_13, CINTER_VISUAL'):
+                    verify(['[Server] CINTERFORGE_JAVA_TESTGROUNDS_BLOCKED_CHEST_SLOT_13', '[Server] CINTERFORGE_JAVA_TESTGROUNDS_BLOCKED_CINTER_VISUAL', '[Server] CINTERFORGE_JAVA_TESTGROUNDS_READY'], said)
+                with self.assertRaisesRegex(RuntimeError, 'without completion marker'):
+                    verify(['[Server] CINTERFORGE_JAVA_TESTGROUNDS_BLOCKED'], said)
+
+
+            # Simulate a previously installed Essentials archive with the old schema.
+            with zipfile.ZipFile(io.BytesIO(first)) as source:
+                with zipfile.ZipFile(target, 'w') as stale:
+                    for name in source.namelist():
+                        payload = source.read(name)
+                        if name == 'data/cinterforge/item_modifier/consume_one.json':
+                            payload = json.dumps({'function': 'minecraft:set_count', 'count': -1, 'add': True}).encode()
+                        stale.writestr(name, payload)
+            runtime['install_addon_data'](world, data)
+            self.assertEqual(target.read_bytes(), first)
+            runtime['install_addon_data'](world, data)
+            self.assertEqual(target.read_bytes(), first)
+            self.assertEqual(other.read_bytes(), b'keep')
+            props = root/'server.properties'; props.write_text('server-port=25565\nmotd=Keep Me\n')
+            with runtime['java_resource_pack'](root, data, isolated=True) as url:
+                with urlopen(url, timeout=5) as response:
+                    payload = response.read()
+                with urlopen(Request(url, method='HEAD'),timeout=5) as response:
+                    self.assertEqual(int(response.headers['Content-Length']), len(payload))
+                with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                    self.assertIsNone(archive.testzip())
+                    self.assertIn('pack.mcmeta', archive.namelist())
+                    self.assertIn('assets/cinterforge/items/terminal_xl.json', archive.namelist())
+                    self.assertEqual(len([n for n in archive.namelist() if n.startswith('assets/cinterforge/items/magazine_rack_placed_')]),64)
+                    self.assertIn('assets/cinterforge/items/cinter_spawn_egg.json', archive.namelist())
+                    arcade = json.loads(archive.read('assets/cinterforge/models/object/cinterforge.json'))
+                    self.assertEqual(max(e['to'][1] for e in arcade['elements']), 32)
+                    self.assertEqual(min(e['from'][1] for e in arcade['elements']), 0)
+                    self.assertTrue(any(e.get('rotation', {}).get('angle') == 22.5 and e['faces']['north']['texture'] == '#screen' for e in arcade['elements']))
+                    self.assertTrue(any(e['faces']['north']['texture'] == '#marquee' for e in arcade['elements']))
+                    cinter = json.loads(archive.read('assets/cinterforge/models/object/cinter.json'))
+                    for cloth in ('robe', 'trim', 'belt'):
+                        self.assertTrue(any(e['faces']['north']['texture'] == '#'+cloth for e in cinter['elements']))
+                    # All authored item/display model textures are custom sprite IDs.
+                    # Java does not discover textures/object automatically. Verify the
+                    # actual served archive has a single, complete items atlas mapping.
+                    atlas = json.loads(archive.read('assets/minecraft/atlases/items.json'))
+                    sprites = set()
+                    for entry in atlas['sources']:
+                        self.assertEqual(entry['type'], 'minecraft:single')
+                        namespace, path = entry['resource'].split(':', 1)
+                        self.assertEqual(namespace, 'cinterforge')
+                        self.assertTrue(path.startswith('object/'))
+                        self.assertIn(f'assets/{namespace}/textures/{path}.png', archive.namelist())
+                        sprite = entry.get('sprite', entry['resource'])
+                        self.assertNotIn(sprite, sprites)
+                        sprites.add(sprite)
+                    for name in archive.namelist():
+                        if name.startswith('assets/cinterforge/models/') and name.endswith('.json'):
+                            model = json.loads(archive.read(name))
+                            for texture in model.get('textures', {}).values():
+                                if texture.startswith('cinterforge:'):
+                                    self.assertIn(texture, sprites, name)
+                    self.assertEqual(sprites, {
+                        'cinterforge:' + name.removeprefix('assets/cinterforge/textures/').removesuffix('.png')
+                        for name in archive.namelist()
+                        if name.startswith('assets/cinterforge/textures/object/') and name.endswith('.png')})
+                    self.assertNotIn('assets/minecraft/atlases/blocks.json', archive.namelist())
+                    self.assertFalse(any(n.startswith('Artwork/') for n in archive.namelist()))
+                self.assertIn('resource-pack-sha1='+hashlib.sha1(payload).hexdigest(), props.read_text())
+                self.assertIn('require-resource-pack=true', props.read_text())
+                self.assertIn('motd=Keep Me', props.read_text())
+                with self.assertRaises(HTTPError) as caught:
+                    urlopen(url.rsplit('/',1)[0]+'/../server.properties',timeout=5)
+                self.assertEqual(caught.exception.code, 404)
+            with runtime['java_resource_pack'](root, data, isolated=True) as second:
+                self.assertEqual(second.rsplit('/',1)[1],url.rsplit('/',1)[1])
+            props.write_text('resource-pack=https://example.org/other.zip\n')
+            with self.assertRaisesRegex(RuntimeError,'unrelated'):
+                with runtime['java_resource_pack'](root, data, isolated=True): pass
+            self.assertEqual(props.read_text(),'resource-pack=https://example.org/other.zip\n')
+
+    def test_java_resource_pack_normal_hosting_blank_bind(self):
+        import runpy
+        import sys
+        from urllib.parse import urlsplit
+        from urllib.request import urlopen
+        from lifecycle import world_artifacts
+        with patch.dict(sys.modules, {'minecraft_data': m, 'world_artifacts': world_artifacts}):
+            runtime = runpy.run_path(str(driver.REPO/'data/java_server.py'))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            props = root/'server.properties'
+            for text in ('server-ip=\nonline-mode=true\n',
+                         'server-ip=  \r\nonline-mode=true\r\n',
+                         'server-ip=0.0.0.0\nonline-mode=true\n',
+                         'online-mode=true\n'):
+                props.write_bytes(text.encode('utf-8'))
+                bind, address = runtime['pack_address'](props, False)
+                self.assertEqual(bind, '0.0.0.0')
+                import ipaddress
+                self.assertFalse(ipaddress.IPv4Address(address).is_unspecified)
+            props.write_text('server-ip=127.0.0.1\nonline-mode=true\n')
+            self.assertEqual(runtime['pack_address'](props, False), ('127.0.0.1', '127.0.0.1'))
+            props.write_text('server-ip=\nonline-mode=true\n')
+            with runtime['java_resource_pack'](root, driver.REPO/'data', isolated=False) as url:
+                parsed = urlsplit(url)
+                # Real HTTP request to the wildcard listener without relying on LAN routing.
+                with urlopen(f'http://127.0.0.1:{parsed.port}{parsed.path}', timeout=5) as response:
+                    self.assertEqual(response.read(), runtime['addon_archive'](driver.REPO/'data', 'java_object_resources', 'assets'))
+                self.assertIn('server-ip=\nonline-mode=true\n', props.read_text())
+                self.assertIn('resource-pack='+url, props.read_text())
+
+    def test_disposable_testgrounds_reset_commands(self):
+        import runpy, sys
+        from lifecycle import world_artifacts
+        with patch.dict(sys.modules, {'minecraft_data': m, 'world_artifacts': world_artifacts}):
+            runtime = runpy.run_path(str(driver.REPO/'data/java_server.py'))
+        self.assertTrue(runtime['is_testgrounds_save']('CinterForge TestGrounds'))
+        self.assertTrue(runtime['is_testgrounds_save']('CinterForge TestGrounds 2'))
+        self.assertFalse(runtime['is_testgrounds_save']('Candlewood'))
+        clear, rebuild = runtime['reset_testgrounds_commands'](64, driver.REPO/'data')
+        self.assertEqual(len(clear), 130)
+        self.assertEqual(clear[32], 'fill -32 60 0 32 319 0 minecraft:air')
+        self.assertTrue(all('type=!minecraft:player' in c for c in clear[65:]))
+        self.assertIn('fill -32 63 0 32 63 0 minecraft:grass_block', rebuild)
+        self.assertNotIn('defaultgamemode survival', rebuild)
+        self.assertTrue(any('minecraft:cobblestone' in c for c in rebuild))
+        with tempfile.TemporaryDirectory() as temp:
+            world=Path(temp)/'Candlewood'; world.mkdir()
+            flag=world/'CinterForge/Packs/testgrounds.json'; flag.parent.mkdir(parents=True)
+            flag.write_text('{"enabled":true,"edition":"java"}')
+            self.assertFalse(runtime['testgrounds_enabled'](world))
+            with self.assertRaisesRegex(RuntimeError,'non-test save'):
+                runtime['prepare_testgrounds'](None,None,None,'Candlewood')
+
+    def test_verify_spawn_radius_java_26_3_console(self):
+        import runpy, sys
+        from lifecycle import world_artifacts
+        with patch.dict(sys.modules, {'minecraft_data': m, 'world_artifacts': world_artifacts}):
+            runtime = runpy.run_path(str(driver.REPO/'data/java_server.py'))
+        # Actual 26.3 response from Drop 90 native run; retain legacy colon form.
+        class ConsoleFixture:
+            def __init__(self, response):
+                self.response = response
+                self.block_batches = 0
+            def batch(self, commands):
+                if commands == ['gamerule respawn_radius']:
+                    return [self.response]
+                self.block_batches += 1
+                return ['[Server] ' + commands[0].rsplit(' run say ', 1)[1]]
+            said = staticmethod(runtime['Console'].said)
+        for response in ('[11:49:55] [Server thread/INFO]: System chat: Game rule respawn_radius is currently set to 0',
+                         'Game rule respawn_radius: 0'):
+            server = ConsoleFixture(response)
+            runtime['verify_default_spawn'](server, 64)
+            self.assertEqual(server.block_batches, 101)
+        for response in ('Game rule respawn_radius is currently set to 10',
+                         'Game rule respawn_radius is currently set to 1',
+                         'Game rule respawn_radius: 10', 'unrelated: 0'):
+            server = ConsoleFixture(response)
+            with self.assertRaisesRegex(RuntimeError, 'Spawn radius is not verified as zero'):
+                runtime['verify_default_spawn'](server, 64)
+            self.assertEqual(server.block_batches, 0)
 
     def test_default_spawn_command_geometry(self):
         import runpy

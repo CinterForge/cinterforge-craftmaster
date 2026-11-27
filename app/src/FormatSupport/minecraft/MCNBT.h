@@ -17,6 +17,7 @@
 
 #include <stdio.h>
 #include <map>
+#include <array>
 #include <string>
 #include <vector>
 #include <cstring>
@@ -349,14 +350,23 @@ public:
 	int fSlot;
 	int fCount;
     std::string bookTitle, bookAuthor;
+    std::string objectKind, objectSize, slotPath;
+    std::vector<MCSlot> nested;
     std::vector<std::string> bookPages;
+    // Java item metadata, shared by all native item holders. Negative means absent.
+    int durabilityDamage=-1, repairCost=-1, potionVariant=-1, bookGeneration=-1;
+    bool hasCustomName=false, hasLore=false;
+    std::string customName;
+    std::vector<std::string> lore;
+    std::map<int,int> enchantments;
+    std::vector<std::string> itemDiagnostics;
 	
 };
 class MCTileEntity {
     public:
         MCTileEntity() {}
 		MCTileEntity(MCNodeMap &entityNodeMap);
-        ~MCTileEntity() {}
+        virtual ~MCTileEntity() {}
     
     std::string             entityID;
     int                     x,y,z;
@@ -377,6 +387,22 @@ class MCSign : public MCTileEntity {
     std::string             villageName;
 };
 
+// Shared typed Java NBT inspection for Atlas and conversion.
+std::string MCJavaObjectKind(MCNodeMap& fields, std::string* size = nullptr);
+bool MCJavaTerminalPlacement(MCNodeMap& fields, std::string& size, int& x, int& y, int& z, int& dx, int& dz);
+std::string MCObjectItemIdentifier(const MCSlot& slot);
+std::string MCNBTString(MCNode* node);
+double MCNBTNumber(MCNode* node);
+bool MCJavaStorageEntity(MCNodeMap& fields);
+// Native little-endian NBT conversion; unrepresented source data is counted
+// by type instead of being silently copied as incompatible Java NBT.
+struct MCBedrockEntityRecords {
+    std::string blockEntities;
+    std::vector<std::pair<std::string,std::string>> actors;
+    std::map<std::string,size_t> diagnostics;
+};
+bool MCEncodeBedrockEntities(MCNodeList* blocks, MCNodeList* actors, int chunkX, int chunkZ, int dimension, MCBedrockEntityRecords& out, const std::map<std::array<int,3>,int>& shulkerFacing = {});
+
 class MCChest : public MCTileEntity {
     public:
         MCChest(MCChest &other);
@@ -385,6 +411,9 @@ class MCChest : public MCTileEntity {
         ~MCChest() {}
     
     std::vector<MCSlot> contents;
+    std::string objectKind, objectSize;
+    int objectDX=0, objectDZ=0;
+    bool ordinaryChest = true;
     std::string             villageName;
 	
 };

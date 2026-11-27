@@ -1264,7 +1264,7 @@ void MCWorld::AssignPOIsToVillages(std::vector<MCVillageInfo *> &villages,
         {
             MCVillageInfo *village = villages[bestIndex];
             c->villageName = village->nameForSorting;
-            if (c->entityID != "minecraft:lectern") village->AddChest((int)c->contents.size());
+            if (c->ordinaryChest) village->AddChest((int)c->contents.size());
         }
     }
 }
@@ -2557,7 +2557,8 @@ bool MCWorld::WritePOIsJSON(std::string partialPath)
         if (!chest)
             continue;
 
-        if (chest->entityID == "minecraft:lectern" || !chest->contents.size())
+        // Empty storage locations also belong in the Atlas content overlay.
+        if (!chest->ordinaryChest)
             continue;
 
         if (!firstChest)
@@ -2586,28 +2587,37 @@ bool MCWorld::WritePOIsJSON(std::string partialPath)
                     "{\"slot\": %d, \"count\": %d, \"item\": \"%s\"}",
                     slot.fSlot,
                     slot.fCount,
-                    JSONEscape(slot.fBlockName).c_str());
+                    JSONEscape(MCObjectItemIdentifier(slot)).c_str());
         }
 
         fprintf(f, "]}");
     }
     fprintf(f, "\n  ]");
 
-    // Indexed written/writable books from the existing chest inventory.
-    fprintf(f, ",\n  \"books\": [\n");
-    bool firstBook = true;
-    for (const auto* chest : fChests) {
-        if (!chest) continue;
-        for (const auto& slot : chest->contents) {
-            if (slot.fBlockName!="minecraft:written_book" && slot.fBlockName!="minecraft:writable_book") continue;
-            if (!firstBook) fprintf(f,",\n");
-            firstBook=false;
-            fprintf(f,"    {\"x\": %d, \"y\": %d, \"z\": %d, \"slot\": %d, \"title\": \"%s\", \"author\": \"%s\", \"pages\": [",chest->x,chest->y,chest->z,slot.fSlot,JSONEscape(slot.bookTitle).c_str(),JSONEscape(slot.bookAuthor).c_str());
-            for(size_t i=0;i<slot.bookPages.size();++i) fprintf(f,"%s\"%s\"",i?",":"",JSONEscape(ExtractTextComponentString(slot.bookPages[i])).c_str());
-            fprintf(f,"]}");
+    // Object identities are the authored custom_data, never visual guesses.
+    const std::pair<const char*,const char*> layers[]={{"books",""},{"terminals","terminal"},{"cards","card"},{"binders","binder"},{"graphic_novels","graphic_novel"},{"collections","collection"},{"magazine_racks","magazine_rack"},{"arcades","cinterforge"}};
+    for(const auto& layer:layers) {
+        fprintf(f, ",\n  \"%s\": [\n",layer.first);
+        bool first=true;
+        for(const auto* chest:fChests) {
+            if(!chest) continue;
+            auto emit=[&](const std::string& kind,const std::string& size,const std::string& path,int count,const MCSlot* slot){
+                if(!first) fprintf(f,",\n"); first=false;
+                std::string title=slot?slot->bookTitle:std::string();
+                fprintf(f,"    {\"x\":%d,\"y\":%d,\"z\":%d,\"dx\":%d,\"dz\":%d,\"kind\":\"%s\",\"size\":\"%s\",\"path\":\"%s\",\"slot\":%d,\"count\":%d,\"placed\":%s,\"title\":\"%s\",\"author\":\"%s\",\"pages\":[",chest->x,chest->y,chest->z,chest->objectDX,chest->objectDZ,JSONEscape(kind).c_str(),JSONEscape(size).c_str(),JSONEscape(path).c_str(),slot?slot->fSlot:-1,count,slot?"false":"true",JSONEscape(title).c_str(),JSONEscape(slot?slot->bookAuthor:std::string()).c_str());
+                if(slot) for(size_t i=0;i<slot->bookPages.size();++i) fprintf(f,"%s\"%s\"",i?",":"",JSONEscape(ExtractTextComponentString(slot->bookPages[i])).c_str());
+                fprintf(f,"]}");
+            };
+            if(*layer.second && chest->objectKind==layer.second) emit(chest->objectKind,chest->objectSize,"",1,nullptr);
+            auto visit=[&](auto&& self,const MCSlot& slot)->void {
+                bool ordinaryBook=slot.objectKind.empty() && (slot.fBlockName=="minecraft:written_book" || slot.fBlockName=="minecraft:writable_book");
+                if((*layer.second && slot.objectKind==layer.second ) || (!*layer.second && ordinaryBook)) emit(slot.objectKind,slot.objectSize,slot.slotPath,slot.fCount,&slot);
+                for(const auto& child:slot.nested) self(self,child);
+            };
+            for(const auto& slot:chest->contents) visit(visit,slot);
         }
+        fprintf(f,"\n  ]");
     }
-    fprintf(f,"\n  ]");
 
     /****************************************
      * STRUCTURES
@@ -3421,7 +3431,7 @@ std::string MCWorld::EncodeRegionPOIs(MCRegion& region,const std::string& finger
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::setprecision(std::numeric_limits<float>::max_digits10);
-    out << "CraftMasterPOI/2 " << fingerprint << '\n';
+    out << "CraftMasterPOI/4 " << fingerprint << '\n';
     auto pos=[&](char kind,const MCTileEntity* p) {
         out << kind << ' ' << p->x << ' ' << p->y << ' ' << p->z;
     };
@@ -3431,12 +3441,16 @@ std::string MCWorld::EncodeRegionPOIs(MCRegion& region,const std::string& finger
         out << '\n';
     }
     for (const auto* p : raw.fChests) {
-        pos('C',p); out << ' ' << std::quoted(p->entityID) << ' ' << p->contents.size();
-        for (const auto& slot:p->contents) {
+        pos('C',p); out << ' ' << std::quoted(p->entityID) << ' ' << std::quoted(p->objectKind) << ' ' << std::quoted(p->objectSize) << ' ' << p->objectDX << ' ' << p->objectDZ << ' ' << p->ordinaryChest << ' ' << p->contents.size();
+        auto writeSlot=[&](auto&& self,const MCSlot& slot)->void {
             out << ' ' << slot.fSlot << ' ' << slot.fCount << ' ' << std::quoted(slot.fBlockName)
+                << ' ' << std::quoted(slot.objectKind) << ' ' << std::quoted(slot.objectSize) << ' ' << std::quoted(slot.slotPath)
                 << ' ' << std::quoted(slot.bookTitle) << ' ' << std::quoted(slot.bookAuthor) << ' ' << slot.bookPages.size();
             for (const auto& page:slot.bookPages) out << ' ' << std::quoted(page);
-        }
+            out << ' ' << slot.nested.size();
+            for(const auto& child:slot.nested) self(self,child);
+        };
+        for(const auto& slot:p->contents) writeSlot(writeSlot,slot);
         out << '\n';
     }
     for (const auto* p : raw.fStructures) {
@@ -3471,7 +3485,7 @@ bool MCWorld::AppendRegionPOIs(const std::string& encoded,const std::string& fin
     std::istringstream in(encoded);
     in.imbue(std::locale::classic());
     std::string header,kind;
-    if (!std::getline(in,header) || header!="CraftMasterPOI/2 "+fingerprint) return false;
+    if (!std::getline(in,header) || header!="CraftMasterPOI/4 "+fingerprint) return false;
     auto pos=[&](MCTileEntity* p) { return bool(in >> p->x >> p->y >> p->z); };
     size_t records=0;
     while (in >> kind) {
@@ -3495,15 +3509,20 @@ bool MCWorld::AppendRegionPOIs(const std::string& encoded,const std::string& fin
         } else if (kind=="C") {
             auto p=std::make_unique<MCChest>();
             size_t count=0;
-            if (!pos(p.get()) || !(in >> std::quoted(p->entityID) >> count) || count>100000) return false;
-            for (size_t i=0;i<count;++i) {
-                int slot=0,n=0; std::string item;
-                if (!(in >> slot >> n >> std::quoted(item))) return false;
-                p->contents.emplace_back(item,slot,n);
-                auto& book=p->contents.back(); size_t pages=0;
-                if (!(in >> std::quoted(book.bookTitle) >> std::quoted(book.bookAuthor) >> pages) || pages>10000) return false;
-                for(size_t page=0;page<pages;++page) {std::string text;if(!(in>>std::quoted(text)))return false;book.bookPages.push_back(std::move(text));}
-            }
+            if (!pos(p.get()) || !(in >> std::quoted(p->entityID) >> std::quoted(p->objectKind) >> std::quoted(p->objectSize) >> p->objectDX >> p->objectDZ >> p->ordinaryChest >> count) || count>100000) return false;
+            size_t total=0;
+            auto readSlot=[&](auto&& self,std::vector<MCSlot>& dest,unsigned depth)->bool {
+                if(depth>32 || ++total>1000000) return false;
+                int slot=0,n=0;std::string item;
+                if(!(in>>slot>>n>>std::quoted(item))) return false;
+                MCSlot book(item,slot,n);size_t pages=0,children=0;
+                if(!(in>>std::quoted(book.objectKind)>>std::quoted(book.objectSize)>>std::quoted(book.slotPath)>>std::quoted(book.bookTitle)>>std::quoted(book.bookAuthor)>>pages)||pages>10000) return false;
+                for(size_t page=0;page<pages;++page){std::string text;if(!(in>>std::quoted(text)))return false;book.bookPages.push_back(std::move(text));}
+                if(!(in>>children)||children>100000) return false;
+                for(size_t j=0;j<children;++j) if(!self(self,book.nested,depth+1)) return false;
+                dest.push_back(std::move(book));return true;
+            };
+            for(size_t i=0;i<count;++i) if(!readSlot(readSlot,p->contents,0)) return false;
             raw.fChests.push_back(p.release());
         } else if (kind=="T") {
             auto p=std::make_unique<MCStructure>();

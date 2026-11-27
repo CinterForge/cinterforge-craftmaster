@@ -1,0 +1,25 @@
+{
+  "criteria": {
+    "place": {
+      "trigger": "minecraft:placed_block",
+      "conditions": {
+        "location": {
+          "type": "minecraft:match_tool",
+          "predicate": {
+            "items": "minecraft:shulker_box",
+            "predicates": {
+              "minecraft:custom_data": {
+                "cinterforge": {
+                  "kind": "collection"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "rewards": {
+    "function": "cinterforge:visual/placed_collection"
+  }
+}

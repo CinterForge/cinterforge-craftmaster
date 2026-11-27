@@ -2,6 +2,8 @@
 
 **[Explore your world — CraftMaster Atlas User Guide](docs/AtlasUserGuide.md)**
 
+**[Build and play — Minecraft Add-On User Guide](docs/MinecraftAddOnUserGuide.md)**
+
 Standalone native C++ command-line Minecraft world scanner, terrain mapper, and Java-to-Bedrock exporter. The actual CraftMaster `MCWorld` / `MCMapRenderJob` / `MCBedrockWorld` sources perform the combined render and Bedrock chunk export. **No diagnostic map renderer or placeholder exporter is included.** A foreground-only local preview server is available on demand; it is not a separate conversion API or background daemon. Terminal and the hosted Linux deployment will consume the same CraftMaster-owned hosting and conversion products. The full hosting migration is in progress.
 
 ## Source dependencies
@@ -47,7 +49,17 @@ host-acquired and host-generated data; it never downloads Minecraft data.
   It retains original rule/default data; duplicate IDs follow the original native
   last-row-wins behavior, recorded in MappingCoverage.json. No recovered visual
   attributes or block indices replace the current Resources.json. Name-only mappings
-  do not invent visual indices. ReferenceCoverage.json reports remaining gaps.
+  do not invent visual indices. `ReferenceCoverage.json` now inventories every
+  block in the verified Java registry, each legal property value, syntactically
+  applicable explicit rules, native special handling (bookshelf occupancy,
+  shulker facing and secondary water storage), unaccounted values, ignored rule
+  indices, recovered state-domain mismatches and Bedrock target IDs absent from
+  the recovered Wiki inventory. Its totals are **rule applicability**, not a
+  percentage of successful native conversions. Default assignments are not
+  counted as property translations. The recovered Bedrock data is not a live
+  registry; a missing ID or mismatched value requires review, and a matching
+  ID/value still requires native acceptance. The existing offline guest compares
+  the generated report against the host report; no new command or download.
 * Build generates the per-target resource closure under
   `saves/CinterForge/ReferenceData/Runtime/<target>/data/`. Stage copies those
   verified resources beside the executable in the software distribution so installed
@@ -81,8 +93,33 @@ The five original generators remain under `lifecycle/mappings/`. Normal Build us
  `ReferenceData/DraftMappings/`. The optional network scraper writes to
  `ReferenceData/WikiMappings/`. No network scraping runs during ordinary Build.
 
-Native state serialization, waterlogging, block entities, entities and
-cross-version conversion fidelity still need native parity acceptance.
+Drop 109 corrects source mappings for flowing fluid depth, redstone power,
+pressure plates, piston and sign orientation, persistent leaves, furnace and
+redstone variants, snow and candle counts, bamboo growth and other state rules.
+The native v9 subchunk writer emits a separate air/source-water palette only
+where explicit Java `waterlogged=true` voxels occur; the primary terrain layer
+remains intact and the existing Bedrock map reader retains primary solids.
+Implicit aquatic-block water, edition-specific physics, extended pistons and
+other unaccounted states still need review. Native state serialization, the new
+water layer, block entities, entities and cross-version conversion fidelity
+still need native parity acceptance. No successful whole-registry coverage
+measurement can be inferred from the offline tests.
+
+Drop 110 extends the existing common Java item reader and Bedrock NBT writer
+for all currently supported item holders. It translates explicit durability
+and repair cost, visible custom names and lore, named enchantments (including
+stored enchantments), standard potion/tipped-arrow variants, and supported
+written-book copy generations. Bedrock root `Damage` selects the variant;
+`tag.Damage` holds durability. Unknown components, invalid values and partial
+text conversion have specific counted `ENTITY CONVERSION WARNING` keys in
+the existing conversion log. These counts cover rewritten chunks only, not
+whole-world completeness. Collection retains the native placement-compatible
+name and existing recursive storage; regular Bundles, full item ID/variant
+and block-item data, custom potion effects, rich text, other metadata and
+player inventory migration remain incomplete. Java remains the source of
+truth. The Bedrock conversion fingerprint is v11; terrain tiles and Atlas
+POI cache formats are unchanged. Native Bedrock item reload and gameplay are
+still required to establish acceptance.
 
 ## Server project
 
@@ -246,7 +283,7 @@ After a current native Build and Stage, use the existing lifecycle entry point:
 
 A world name must match the native discovery inventory uniquely. Setup owns Java acquisition and EULA acceptance. Existing Java datapack settings are preserved. The report is read-only, Java-only for now, and closes with Ctrl-C. Standalone Bedrock local development launch is implemented using the Server deployment candidate and existing migrated host controller (see below); explicit pack selection and release acceptance remain pending. It never falls back to bare BDS. Native macOS Java 26.2 readiness and clean shutdown were user-verified; 26.3 and LAN client discovery remain pending. Normal Java hosting announces the ready server using Minecraft LAN multicast and prints the connection address; isolated checks do not announce. Back up saves before upgrading to 26.3.
 
-CraftMaster now authors the CinterForge Essentials behavior/resource pair and the optional CinterForge Test Grounds behavior pack in `data/`. Terminal packages the exact verified CraftMaster Stage copies. Essentials combines the existing communications and Terminal item implementations; future Book/Card/Binder items belong here. Test Grounds depends on Essentials, is not enabled by normal Essentials installation, and only generates fixtures on explicit operator request. It requires suitable loaded clear grass terrain. No legacy fixture relocation or restocking migration; use a fresh test world. The eventual CLI/container both consume the same installation/hosting code. Direct standalone DevTools acquisition, full portable CLI distribution, all native tests and hosted container remain release gates.
+CraftMaster owns the CinterForge Essentials behavior/resource pair for Bedrock and the Java resource/data pack in `data/`. Terminal packages the exact verified CraftMaster Stage copies. Test Grounds is now an optional Java-only fixture in the CraftMaster management report, not a selectable Bedrock add-on. The Java fixture clears and rebuilds the original radius-32 grass plane, cobblestone perimeter and showroom on every enabled start of a designated disposable TestGrounds save. See the [Minecraft Add-On User Guide](docs/MinecraftAddOnUserGuide.md#try-the-objects-in-test-grounds) for its showroom and stocked containers. The older Bedrock fixture source remains for legacy consumers during migration; standalone CraftMaster removes its registration rather than running it. No migration is necessary; the test area is disposable. Ordinary saves, including Candlewood, cannot enable this reset. Direct standalone DevTools acquisition, full portable CLI distribution, all native tests and hosted container remain release gates.
 
 ### Official Bedrock server prerequisites
 
@@ -304,11 +341,20 @@ After ordinary native Setup, Build and Stage, stop existing Terminal/direct Java
 
 The existing report stays on port 20330 even when both game servers are stopped. Open `http://localhost:20330/` on the host or `http://<host-address>:20330/` from another machine. The same management controls and Atlas Edit are available immediately, without a login or token, including through a cloud HTTPS proxy that preserves the public Host header. Browser writes retain same-origin JSON request checks. CraftMaster does not authenticate visitors; restrict access to the management listener using deployment infrastructure before exposing it to untrusted networks. Existing direct Bedrock hosting and published read-only Atlas shares are unchanged. The selected world is persisted in existing Bedrock manager settings. Use Refresh to discover additional worlds. Existing cards, Atlas and direct `start java` / `start bedrock` remain available. Stop both owned servers before world selection, pack changes or conversion. For a Java world, convert before Bedrock start if no verified conversion exists. Update for Bedrock opens the existing live Zoomify preview in a browser tab on port 20330 and switches to the completed Atlas on success. Allow the browser to open the preview tab. Failed conversions retain their existing failure state and are not reported as successful. Replacing independent Bedrock gameplay requires explicit confirmation and retains a backup; no two-way merge.
 
-Packs uses the existing `Builds/Assets/MCAddons` content and gallery; missing published resources and selected add-ons use the existing beta Assets index and SHA-256 checks. Pack generation remains in Terminal. The existing world-local `CinterForge/Packs/current.json` and selected Add-On installer are reused. Essentials and provider startup remain on the existing standalone path. Packs is browsable while servers are running; stop both to change selections. Its built-in pack section includes the independent, optional CinterForge Test Grounds checkbox for any selected Java-source or native Bedrock world, persisted alongside the current Add-On selection in that world. Start Bedrock, then Generate Test Grounds runs the existing operator-only fixture generator through the owned Bedrock console. It requires clear grass near the spawn, preserves an existing completed fixture, and does not delete structures when disabled. The report displays the native Essentials bridge and command-registration markers and last status message; Test Communications sends the existing status event through the console and waits for the script log response. An operator can also issue `/scriptevent cinter:status Hello` inside Bedrock and see the message on the report. While connected to the selected Bedrock server, click Op Player and enter the exact Bedrock gamertag. CraftMaster sends the native `op` command through the owned console; verify the result in Minecraft. No custom permission store. Native fixture and communications acceptance remain pending.
+Packs uses the existing `Builds/Assets/MCAddons` content and gallery; missing published resources and selected add-ons use the existing beta Assets index and SHA-256 checks. Pack generation remains in Terminal. The existing world-local `CinterForge/Packs/current.json` and selected Add-On installer are reused. Essentials and provider startup remain on the existing standalone path. Packs is browsable while servers are running; stop both to change selections. The Bedrock Packs selector is independent of the Java-only **Java Test Grounds** checkbox beside the server controls. Select a Java Test Grounds save, check the box and start Java to clear and reconstruct the fixtures on every enabled start. Enabled Test Grounds sessions run in Creative mode (including returning players), with spawn protection disabled. The setting is persisted with the Java world; other worlds keep their own hosting configuration. Disable it to skip reset. The checkbox is restricted to CinterForge TestGrounds and its numbered saves; every other Java world still receives Essentials. Normal standalone Bedrock hosting no longer registers or runs the legacy Test Grounds script. The report displays the native Essentials bridge and command-registration markers and last status message; Test Communications sends the existing status event through the console and waits for the script log response. An operator can also issue `/scriptevent cinter:status Hello` inside Bedrock and see the message on the report. While connected to the selected Bedrock server, click Op Player and enter the exact Bedrock gamertag. CraftMaster sends the native `op` command through the owned console; verify the result in Minecraft. No custom permission store. Native fixture and communications acceptance remain pending.
 
-This is a source candidate tested with offline HTTP/process fixtures, not native gameplay or cloud acceptance. Container packaging, persistent volumes (including the managed Bedrock run save and settings), provider deployer integration, actual Java/Bedrock/Terminal placement and input, both built-in packs, and all-platform beta publication remain release gates.
+This is a source candidate tested with offline HTTP/process fixtures, not native gameplay or cloud acceptance. Container packaging, persistent volumes (including the managed Bedrock run save and settings), provider deployer integration, actual Java/Bedrock/Terminal placement and input, Java Test Grounds and all-platform beta publication remain release gates.
 
 
 ### In-world IF and Atlas (Drop 64 candidate)
 
-Use the current Server Bedrock hosting candidate published through the ordinary Server lifecycle; CraftMaster Setup acquires it and the existing RuntimeEnv. Start `./Cinter start craftmaster`, select the existing TestGrounds Java-source world with a completed Atlas, start Bedrock, connect as an operator, and use the placed CinterForge Terminal. `craftmaster` opens the associated map; `craftmaster <world>` selects another local Java Atlas. Use the existing zoom/pan/home/dimension/exit controls. The display reads existing PFF or ZFY tiles, POIs, annotation overrides and player positions, without generating a new map. `games` lists the existing 16-title catalog and `play zork1` starts the Lockard JS engine in RuntimeEnv. The game consumes input until its own quit; story acquisition uses the catalog URLs and caches under `Builds/InteractiveFiction/Titles`. Existing CONV/Quetzal autosave format uses the corresponding `Builds/InteractiveFiction/Saves/<story>/Bedrock/<screen>/autosave.conv.json` for standalone hosting. No desktop app or Steam installation is required. Existing desktop IF path is unchanged. Native gameplay acceptance remains pending.
+Use the current Server Bedrock hosting candidate published through the ordinary Server lifecycle; CraftMaster Setup acquires it and the existing RuntimeEnv. Start `./Cinter start craftmaster`, select an existing Java-source world with a completed Atlas and a Bedrock Terminal already placed, start Bedrock and connect as an operator. Java-authored Terminal conversion is not implemented yet. `craftmaster` opens the associated map; `craftmaster <world>` selects another local Java Atlas. Use the existing zoom/pan/home/dimension/exit controls. The display reads existing PFF or ZFY tiles, POIs, annotation overrides and player positions, without generating a new map. `games` lists the existing 16-title catalog and `play zork1` starts the Lockard JS engine in RuntimeEnv. The game consumes input until its own quit; story acquisition uses the catalog URLs and caches under `Builds/InteractiveFiction/Titles`. Existing CONV/Quetzal autosave format uses the corresponding `Builds/InteractiveFiction/Saves/<story>/Bedrock/<screen>/autosave.conv.json` for standalone hosting. No desktop app or Steam installation is required. Existing desktop IF path is unchanged. Native gameplay acceptance remains pending.
+
+
+### Java Essentials add-on (Drop 83)
+
+Every Java server started by the CraftMaster controller now installs the CinterForge data pack and advertises a required SHA-1-identified resource pack over its own lifetime-scoped HTTP endpoint. Players download it on join; no manual resource-pack copying. See [Minecraft Add-On User Guide](docs/MinecraftAddOnUserGuide.md#try-the-objects-in-test-grounds) for the Test Grounds commands, native mechanics and current limitations. Native client acceptance remains pending.
+
+### Cinter and placed storage models
+
+The Java Essentials candidate includes Cinter (mobile custom merchant), the CinterForge workbench, and a native Cinter spawn egg. His native villager trading screen offers all 13 original items plus spawn eggs and workbenches for emeralds. A nearby CinterForge workbench replenishes exhausted offers; its native Lectern backing is a real librarian job site, so Cinter can claim it and pathfind to it during normal work hours. The custom cabinet is not a separately registered Java profession or POI; ordinary librarians can also claim unclaimed cabinets, and Cinter can claim ordinary lecterns. The Collection and Magazine Rack retain native storage blocks under custom item-display facades. All six Rack slots drive occupancy-specific models; Collection displays up to four visible Binder spines. Custom placements trigger a deferred bounded search for tagged blocks; `/function cinterforge:visual/attach` repairs nearby tagged blocks. The Rack samples natural light above its backing block. CinterForge is a two-block-tall custom arcade cabinet with a logo CRT, marquee and controls. Its tagged Lectern base retains the custom model and item identity; an owned invisible barrier reserves the upper cell. Empty, explicitly tagged older Dropper bases upgrade in place; occupied legacy containers are not converted. Existing Cinter trades update the cabinet item without resetting the other offers. Place with one clear block above, and break the lower block to remove the cabinet. Occupied upper cells are not overwritten; clear the space and run the nearby visual repair function if needed. Test Grounds chest also contains 64 emeralds. Cinter uses native villager AI and a blue-skinned, orange-hatted following display model. Native render, trading and placement acceptance is still required.

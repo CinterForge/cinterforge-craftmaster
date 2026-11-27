@@ -591,7 +591,7 @@ class TestPreview:
                         if not 1 <= n <= MAP_ANNOTATION_MAX_REQUEST or self.headers.get_content_type() != 'application/json':
                             raise ValueError('Invalid management request length or type')
                         payload = json.loads(self.rfile.read(n))
-                        match = re.fullmatch(r'/api/craftmaster/manage/([a-z]+)', self.path)
+                        match = re.fullmatch(r'/api/craftmaster/manage/([a-z]+(?:-[a-z]+)*)', self.path)
                         atlas = re.fullmatch(r'/atlas/([0-9a-f]{24})/Maps/([^/]+)/(MapAnnotations.json|MapPlayers.json)', self.path)
                         if match:
                             result = owner.management.action(match.group(1), payload)
@@ -729,8 +729,11 @@ class TestPreview:
                         self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
                     if live_scope is None and owner.phase != 'complete':
                         self.send_error(404, 'Atlas not available'); return None
-                    if listener.management and path.endswith('/CinterForgeAtlas.js') and owner.allowed(path):
-                        body = (Path(__file__).resolve().parent / 'CinterForgeAtlas.js').read_bytes()
+                    # Managed Atlas must use the current UI and renderer together.
+                    # World-local exports can predate changes to their shared API.
+                    viewer_asset = path.rsplit('/', 1)[-1]
+                    if listener.management and viewer_asset in ('CinterForgeAtlas.js', 'zoomify-viewer.min.js') and owner.allowed(path):
+                        body = (Path(__file__).resolve().parent / viewer_asset).read_bytes()
                         self.send_response(200); self.send_header('Content-Type', 'text/javascript; charset=utf-8')
                         self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
 

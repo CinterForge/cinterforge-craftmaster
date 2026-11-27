@@ -1,0 +1,3 @@
+# Only create a cabinet when its upper cell is free; do not claim an unrelated barrier.
+execute unless block ~ ~1 ~ minecraft:air run return 0
+execute positioned ~ ~1 ~ unless entity @e[type=minecraft:item_display,tag=cinterforge.visual.cinterforge,distance=..0.2] run summon minecraft:item_display ~ ~ ~ {Tags:["cinterforge.block_visual","cinterforge.visual_lifted","cinterforge.visual.cinterforge"],billboard:"fixed",item_display:"none",item:{id:"minecraft:paper",count:1,components:{"minecraft:item_model":"cinterforge:cinterforge"}},transformation:{translation:[0f,-1f,0f],left_rotation:[0f,0f,0f,1f],right_rotation:[0f,0f,0f,1f],scale:[1.008f,1.008f,1.008f]},view_range:3f}

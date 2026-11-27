@@ -44,7 +44,7 @@ DATA = ('Resources.json', 'Contours.json', 'MCTemplate.mcworld',
         'java_server.py', 'JavaGenerate.mcfunction', 'CinterForgeJava.py',
         'CinterForgeBedrockAccess.py', 'CinterForgeBedrockProperties.py', 'CinterForgeLifecycleBedrock.py',
         *(path.relative_to(REPO / 'data').as_posix()
-          for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds')
+          for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds', 'java_object_resources', 'java_object_datapack')
           for path in sorted((REPO / 'data' / pack).rglob('*')) if path.is_file()
           and not any(part.startswith('.') for part in path.relative_to(REPO / 'data').parts)))
 # Acceptance world is deliberately fixed: never substitute the newest save.
@@ -142,6 +142,57 @@ def asset_check(root: Path) -> None:
     for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds'):
         if not (root / pack / 'manifest.json').is_file():
             raise RuntimeError('Missing required CraftMaster pack: ' + pack)
+    from data.CinterForgeBedrockAccess import validate_essentials_dependencies
+    validate_essentials_dependencies(root)
+    # A recursive inventory alone cannot detect omitted authored pack files:
+    # an incremental source overlay may have replaced a directory instead of
+    # merging it. Check the required gameplay entrypoints independently.
+    sizes = ('1', '2', '3', '4', 'sm', 'med', 'lg', 'xl')
+    objects = ('graphic_novel', 'card', 'binder', 'collection', 'magazine_rack')
+    items = (*objects, *('terminal_' + size for size in sizes))
+    required = {
+        'bedrock_status_bridge': ('entities/cinterforge_visual.json', 'blocks/cinterforge_upper.json', 'scripts/storage.js', 'entities/collection_visual.json', 'entities/magazine_rack_visual.json', 'items/binder.json', 'items/cinter_spawn_egg.json', 'items/cinterforge.json', 'entities/cinter.json', 'trading/economy_trades/cinter.json'),
+        'bedrock_terminal_resources': ('entity/cinterforge_visual.entity.json', 'textures/entity/cinter_arcade.png', 'textures/blocks/cinter_arcade_upper.png', 'models/entity/cinter_storage.geo.json', 'entity/collection_visual.entity.json', 'entity/magazine_rack_visual.entity.json', 'animations/cinter_storage.animation.json', 'render_controllers/cinter_storage.render_controllers.json', 'textures/entity/cinter_storage.png', 'models/entity/cinter_character.geo.json', 'entity/cinter.entity.json', 'animations/cinter.animation.json', 'animation_controllers/cinter.animation_controllers.json', 'render_controllers/cinter.render_controllers.json', 'textures/entity/cinterforge_cinter.png', 'textures/items/cinter_spawn_egg.png', 'textures/items/cinter_arcade.png', 'textures/textures_list.json', 'textures/items/cinter_binder.png', 'textures/items/cinter_binder_open_front.png', 'textures/items/cinter_binder_open_back.png'),
+        'java_object_datapack': (
+            'pack.mcmeta', 'data/minecraft/tags/function/load.json',
+            'data/cinterforge/function/load.mcfunction',
+            'data/cinterforge/function/give/all.mcfunction',
+            'data/cinterforge/function/testgrounds/prepare.mcfunction',
+            'data/cinterforge/function/tick.mcfunction', 'data/minecraft/tags/function/tick.json',
+            *(f'data/cinterforge/function/cinter/{name}.mcfunction' for name in ('spawn','init','sync','init_visual','cleanup')),
+            'data/cinterforge/function/visual/attach.mcfunction', 'data/cinterforge/function/visual/ray.mcfunction',
+            *(f'data/cinterforge/function/visual/{name}.mcfunction' for name in ('scan_row','scan_column','lift','remove_cinterforge','upgrade_cinterforge')),
+            *(f'data/cinterforge/function/visual/{action}_{kind}.mcfunction' for action in ('placed','update') for kind in ('collection','magazine_rack','cinterforge')),
+            *(f'data/cinterforge/function/visual/model_{kind}.mcfunction' for kind in ('collection','magazine_rack')),
+            'data/cinterforge/function/give/cinter_spawn_egg.mcfunction',
+            'data/cinterforge/function/give/cinterforge.mcfunction',
+            *(f'data/cinterforge/function/visual/attach_{kind}.mcfunction' for kind in ('collection','magazine_rack','cinterforge')),
+            *(f'data/cinterforge/advancement/place_{kind}.json' for kind in ('collection','magazine_rack','cinterforge')),
+            'data/cinterforge/item_modifier/consume_one.json',
+            *(f'data/cinterforge/function/give/{name}.mcfunction' for name in items),
+            *(f'data/cinterforge/function/terminal/{action}/{size}.mcfunction'
+              for action in ('mount', 'place', 'remove') for size in sizes)),
+        'java_object_resources': (
+            'pack.mcmeta', 'assets/minecraft/atlases/items.json',
+            *(f'assets/cinterforge/{folder}/{name}.json' for folder in ('items','models/object') for name in ('cinter','cinter_spawn_egg','cinterforge',*(f'magazine_rack_placed_{i}' for i in range(64)),*(f'collection_placed_{i}' for i in range(5)))),
+            *(f'assets/cinterforge/textures/object/{name}.png' for name in ('cinter_skin','cinter_eyes','cinter_boot','cinter_robe','cinter_robe_trim','cinter_robe_belt','cinter_spawn_egg','arcade_screen','arcade_marquee')),
+            *(f'assets/cinterforge/items/{name}.json' for name in items),
+            *(f'assets/cinterforge/items/terminal_{size}_display.json' for size in sizes),
+            *(f'assets/cinterforge/models/object/{name}.json' for name in items),
+            *(f'assets/cinterforge/models/object/terminal_{size}_display.json' for size in sizes),
+            *(f'assets/cinterforge/textures/object/terminal_{size}{suffix}.png'
+              for size in sizes for suffix in ('', '_display'))),
+    }
+    missing = []
+    for pack, names in required.items():
+        for name in names:
+            path = root / pack / name
+            if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+                missing.append(f'{pack}/{name}')
+    if missing:
+        raise RuntimeError('Incomplete authored CraftMaster packs. Restore the complete current '
+                           'pack source directories, then run normal Setup. Missing/invalid: '
+                           + ', '.join(missing))
     for name in DATA:
         path = root / name
         if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
@@ -750,6 +801,40 @@ def setup_standalone_host(target, *, offline):
     return {'origin': 'published-beta', 'artifact': entry}
 
 
+def _essentials_members(data: Path) -> dict:
+    """The same authored pack inventory sealed by the Server producer."""
+    result = {}
+    for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds'):
+        root = data / pack
+        if not _runtime_env_regular(root / 'manifest.json'):
+            raise RuntimeError('Missing authored Essentials manifest: ' + str(root))
+        for member in root.rglob('*'):
+            if member.is_symlink():
+                raise RuntimeError('Linked Essentials input: ' + str(member))
+            relative = member.relative_to(data)
+            if member.is_file() and not any(part.startswith('.') or part == '__pycache__' for part in relative.parts):
+                result[relative.as_posix()] = sha(member)
+    return result
+
+
+def _verify_local_essentials(candidate: Path, data: Path) -> None:
+    """An internally verified old deployment must not satisfy current source."""
+    from data.CinterForgeBedrockAccess import validate_essentials_dependencies
+    validate_essentials_dependencies(data)
+    expected = _essentials_members(data)
+    with ZipFile(candidate) as archive:
+        files = json.loads(archive.read('manifest.json'))['files']
+        actual = {name: digest for name, digest in files.items()
+                  if name.split('/', 1)[0] in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds')}
+    differences = sorted(name for name in expected.keys() | actual.keys()
+                         if expected.get(name) != actual.get(name))
+    if differences:
+        raise RuntimeError('Stale local Server Essentials deployment (' + str(len(differences)) +
+                           ' differing members: ' + ', '.join(differences[:8]) +
+                           '). Inspect the Server Build log for Separate Endstone candidate FAILED; '
+                           'rebuild and stage Server before CraftMaster Setup/Start. Candidate: ' + str(candidate))
+
+
 def _standalone_sources(target):
     """Resolve exact local owner inputs or the Setup-bound published closure."""
     server = BUILDS / 'CinterForgeServer'
@@ -762,6 +847,7 @@ def _standalone_sources(target):
             raise RuntimeError('Missing local Server deployment candidate; finish Server Build and Stage first')
         if sha(built) != sha(candidate):
             raise RuntimeError('Server deployment Build and Stage differ; finish the active Server lifecycle')
+        _verify_local_essentials(candidate, REPO / 'data')
         return (candidate, built, BUILDS / 'CinterForgeTerminal/Dependencies/BedrockDisplay' / provider_target,
                 REPO.parent / 'CinterForgeTerminal/webapp/bedrock_display/launch.py', 'local-server')
     setup = read_setup_receipt(target).get('server_bedrock_hosting')
@@ -1903,7 +1989,7 @@ def hosted_runtime(archive: Path, target: str, data: Path, source: dict, binary:
 
 def _verify_standalone_payload(candidate, provider, launcher, target, deploy=None):
     """Verify exact Server and provider pins before either Setup or Start succeeds."""
-    from data.CinterForgeBedrockAccess import compatible_bds_entry, _display_provider_members
+    from data.CinterForgeBedrockAccess import compatible_bds_entry, _display_provider_members, validate_pack_dependency
     with ZipFile(candidate) as archive:
         members = _deployment_members(archive)
         manifest = json.loads(archive.read('manifest.json'))
@@ -1926,6 +2012,12 @@ def _verify_standalone_payload(candidate, provider, launcher, target, deploy=Non
                 output = deploy / name
                 output.parent.mkdir(parents=True, exist_ok=True)
                 output.write_bytes(content)
+        behavior = 'bedrock_status_bridge/manifest.json'
+        resource = 'bedrock_terminal_resources/manifest.json'
+        fixture = 'bedrock_testgrounds/manifest.json'
+        bp, rp, tp = (json.loads(archive.read(name)) for name in (behavior, resource, fixture))
+        validate_pack_dependency(bp, rp['header'], candidate / behavior, candidate / resource)
+        validate_pack_dependency(tp, bp['header'], candidate / fixture, candidate / behavior)
     pins = manifest['provider_pins']
     expected_bds = compatible_bds_entry(target)['sha256']
     if pins['bds_archive_sha256'][target] != expected_bds:
@@ -2117,6 +2209,112 @@ def standalone_manager(target):
     return Standalone(BUILDS, target, app='CinterForgeCraftMaster')
 
 
+def converted_terminal_seeds(world: Path) -> list[dict]:
+    """Read only the converted archive's exact placement intents, not Java's live save."""
+    records = {}
+    sizes = {'1': (1,1), '2': (2,2), '3': (3,3), '4': (4,4), 'sm': (2,1), 'med': (3,2), 'lg': (4,3), 'xl': (5,4)}
+    for index, dimension in enumerate(('minecraft:overworld','minecraft:nether','minecraft:the_end')):
+        path = world / f'cinterforge-terminal-import-{index}.json'
+        if path.is_symlink(): raise RuntimeError('Linked converted Terminal manifest')
+        if not path.exists(): continue
+        if not path.is_file() or path.stat().st_size > 16 * 1024**2:
+            raise RuntimeError('Invalid converted Terminal manifest: ' + str(path))
+        payload = json.loads(path.read_text('utf-8'))
+        if not isinstance(payload,list) or len(payload)>100000: raise RuntimeError('Invalid converted Terminal list')
+        for row in payload:
+            if (not isinstance(row,dict) or set(row)!={'size','x','y','z','dx','dz'} or
+                not isinstance(row['size'],str) or row['size'] not in sizes or
+                any(type(row[k]) is not int for k in ('x','y','z','dx','dz')) or
+                abs(row['dx'])+abs(row['dz'])!=1 or abs(row['x'])>30000000 or abs(row['z'])>30000000 or
+                not -64<=row['y']<=319):
+                raise RuntimeError('Invalid converted Terminal placement in ' + str(path))
+            data = {**row, 'dimension': dimension}
+            key = hashlib.sha256(json.dumps(data,sort_keys=True,separators=(',',':')).encode()).hexdigest()[:32]
+            records[key] = {**data,'key':key}
+    return list(records.values())
+
+
+def register_converted_terminals(manager, records):
+    for record in records:
+        manager.console_command('scriptevent cinter:terminal_import ' + json.dumps(record,separators=(',',':')))
+    if records: say(f'Submitted {len(records)} converted Terminal anchors; click a backing wall as operator to mount. Check CINTERFORGE_TERMINAL_IMPORT_READY in the Bedrock log.')
+
+
+def verify_installed_essentials(server: Path, world: Path, deployment: Path) -> None:
+    """Verify the actual Run bytes and registration after selected Add-Ons.
+
+    Do not delete or change other packs. Conflicting active definitions must
+    be reported, not silently allowed to shadow the canonical Cinter.
+    """
+    for kind, pack, folder, subdir, key, definition in (
+        ('behavior', 'bedrock_status_bridge', 'cinterforge-status-bridge', 'entities',
+         'minecraft:entity', 'entities/cinter.json'),
+        ('resource', 'bedrock_terminal_resources', 'cinterforge-terminal-resources', 'entity',
+         'minecraft:client_entity', 'entity/cinter.entity.json')):
+        authored = deployment / pack
+        installed = server / (kind + '_packs') / folder
+        header = json.loads((authored / 'manifest.json').read_text('utf-8'))['header']
+        active = json.loads((world / ('world_' + kind + '_packs.json')).read_text('utf-8'))
+        canonical = {'pack_id': header['uuid'], 'version': header['version']}
+        entries = [row for row in active if row.get('pack_id', '').lower() == header['uuid'].lower()]
+        if entries != [canonical]:
+            raise RuntimeError('Active Essentials ' + kind + ' registration differs from deployment: ' + str(entries))
+        for source in authored.rglob('*'):
+            if not source.is_file() or any(part.startswith('.') or part == '__pycache__' for part in source.relative_to(authored).parts): continue
+            member = installed / source.relative_to(authored)
+            if not _runtime_env_regular(member) or sha(member) != sha(source):
+                raise RuntimeError('Installed Essentials member differs from deployment: ' + str(member))
+        # Older deployments predate Cinter. Do not invent a character for them.
+        if not (authored / definition).is_file(): continue
+        def is_active(other_header):
+            return any(str(row.get('pack_id', '')).lower() == str(other_header.get('uuid', '')).lower()
+                       and row.get('version') == other_header.get('version') for row in active)
+        for root in (server / (kind + '_packs'), server / ('development_' + kind + '_packs'),
+                     world / (kind + '_packs')):
+            if not root.is_dir(): continue
+            for other in root.iterdir():
+                manifest = other / 'manifest.json'
+                if not manifest.is_file(): continue
+                try:
+                    other_header = json.loads(manifest.read_text('utf-8'))['header']
+                    identifier = other_header['uuid'].lower()
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    continue  # Not a resolvable active pack.
+                if not is_active(other_header): continue
+                if identifier == header['uuid'].lower() and other != installed:
+                    raise RuntimeError('Duplicate active Essentials pack UUID: ' + str(other))
+                # Check other registered packs and stale extra definitions in
+                # the canonical directory. Ignore unrelated inactive packs.
+                for path in (other / subdir).rglob('*.json'):
+                    if path == installed / definition: continue
+                    try:
+                        entity = json.loads(path.read_text('utf-8')).get(key, {})
+                        entity_id = entity.get('description', {}).get('identifier')
+                    except (OSError, ValueError, AttributeError):
+                        continue
+                    if entity_id == 'cinter:cinter':
+                        raise RuntimeError('Conflicting active cinter:cinter definition: ' + str(path) +
+                                           '; remove the conflicting selected Add-On or world pack registration, not the world')
+        message = 'CINTER_PACK_VERIFIED ' + kind + ' version=' + '.'.join(map(str, header['version']))
+        if kind == 'behavior':
+            components = json.loads((installed / definition).read_text('utf-8'))[key]['components']
+            message += ' movement=' + str(components.get('minecraft:movement', {}).get('value'))
+            message += ' scale=' + str(components.get('minecraft:scale', {}).get('value', 1.0))
+            message += ' collision=' + json.dumps(components.get('minecraft:collision_box', {}), separators=(',', ':'))
+        else:
+            model = installed / 'models/entity/cinter_character.geo.json'
+            geometry = json.loads(model.read_text('utf-8'))['minecraft:geometry'][0]
+            binding = json.loads((installed / definition).read_text('utf-8'))[key]['description']['geometry']['default']
+            if geometry['description']['identifier'] != binding:
+                raise RuntimeError('Installed Cinter client geometry binding differs from model: ' + str(binding))
+            message += ' geometry_id=' + binding
+            cubes = [cube for bone in geometry['bones'] for cube in bone.get('cubes', [])]
+            if cubes:
+                height = max(c['origin'][1] + c['size'][1] for c in cubes) - min(c['origin'][1] for c in cubes)
+                message += ' geometry_height_units=' + str(height) + ' geometry_sha256=' + sha(model)
+        say(message + ' path=' + str(installed))
+
+
 def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=None):
     target = native_target()
     if manager.status()['running']:
@@ -2132,7 +2330,15 @@ def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=No
         executable = 'bedrock_server.exe' if manager.target == 'win' else 'bedrock_server'
         if sha(manager.run_root / executable) != sha(manager.package / executable):
             raise RuntimeError('Managed Bedrock executable differs from the verified official package')
-        install_standalone_adapter(manager, Path(state['active_world']), deploy, provider, launcher, evidence)
+        active = Path(state['active_world'])
+        say('CINTER_WORLD_SELECTED source=' + str(state['source_world']) + ' active=' + str(active))
+        seeds = converted_terminal_seeds(active)
+        if seeds:
+            pack_version = json.loads((deploy/'bedrock_status_bridge/manifest.json').read_text('utf-8'))['header']['version']
+            if tuple(pack_version)<(1,0,22):
+                raise RuntimeError('Converted Terminals require CinterForge Essentials 1.0.22 or newer; rebuild/stage the Server hosting candidate and run CraftMaster Setup.')
+        install_standalone_adapter(manager, active, deploy, provider, launcher, evidence)
+        source = {**source,'converted_terminals':seeds}
         # No runtime depends on the temporary preparation directory after launch.
         from data.CinterForgeBedrockAccess import install_selected_world_pack, install_cinter_utility_pack
         if pack_world is None:
@@ -2140,9 +2346,10 @@ def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=No
             if path.parent.name == 'Bedrock' and path.parent.parent.name == 'CinterForge' and path.parent.parent.parent.parent == java_saves_root():
                 pack_world = {'path': str(path.parent.parent.parent)}
         record, addon = selected_world_pack(pack_world or source)
-        configure_testgrounds(manager.run_root, Path(state['active_world']), deploy, pack_world or source)
         install_selected_world_pack(manager.run_root, Path(state['active_world']), record, addon, report=say)
+        configure_testgrounds(manager.run_root, Path(state['active_world']), deploy, pack_world or source)
         install_cinter_utility_pack(manager.run_root, Path(state['active_world']), report=say)
+        verify_installed_essentials(manager.run_root, active, deploy)
     return source
 
 
@@ -2253,6 +2460,7 @@ def _serve_standalone_bedrock(name: str) -> None:
                     if not status['running']:
                         raise RuntimeError(status.get('startup_error') or 'Standalone Bedrock exited unexpectedly')
                     if not ready and seen == markers:
+                        register_converted_terminals(manager,source.get('converted_terminals',[]))
                         ready = True
                         say('Standalone display startup probes passed; join from Minecraft to test real Terminal placement and input')
                     if not ready and time.monotonic() > deadline:
@@ -2280,53 +2488,38 @@ def pack_directory(world):
 
 
 def testgrounds_selection(world):
+    if not java_smoke_name(Path(world['path']).name): return None
     path = pack_directory(world) / 'testgrounds.json'
     if not path.exists() and not path.is_symlink(): return None
     if not _runtime_env_regular(path): raise RuntimeError('Unsafe Test Grounds selection')
     record = json.loads(path.read_text('utf-8'))
     if not isinstance(record, dict) or type(record.get('enabled')) is not bool:
         raise RuntimeError('Invalid Test Grounds selection')
-    return record['enabled']
+    return record['enabled'] if record.get('edition') == 'java' else None
 
 
 def set_testgrounds_selection(world, enabled):
     from data.CinterForgeBedrockAccess import _atomic_json
+    if world.get('edition') != 'java': raise ValueError('Test Grounds is Java only')
     if type(enabled) is not bool: raise ValueError('Test Grounds enabled must be boolean')
+    if enabled and not java_smoke_name(Path(world['path']).name):
+        raise ValueError('Only disposable CinterForge TestGrounds saves may be reset')
     path = pack_directory(world) / 'testgrounds.json'
-    _atomic_json(path, {'enabled': enabled})
+    _atomic_json(path, {'enabled': enabled, 'edition': 'java'})
 
 
 def configure_testgrounds(server, world, deployment, source):
-    from data.CinterForgeBedrockAccess import install_testgrounds_pack, _atomic_json
-    enabled = testgrounds_selection(source)
-    if enabled is None: return  # Preserve existing authored world registries.
-    authored = deployment / 'bedrock_testgrounds'
-    if enabled:
-        install_testgrounds_pack(server, world, authored)
-    else:
-        registry = world / 'world_behavior_packs.json'
-        if not _runtime_env_regular(registry): raise RuntimeError('Missing world behavior-pack registry')
-        entries = json.loads(registry.read_text('utf-8'))
-        if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
-            raise RuntimeError('Invalid world behavior-pack registry')
-        uuid_ = json.loads((authored / 'manifest.json').read_text('utf-8'))['header']['uuid']
-        remaining = [e for e in entries if e.get('pack_id') != uuid_]
-        if remaining != entries: _atomic_json(registry, remaining)
-
-
-def valid_testgrounds_fixture(proof):
-    # Existing Test Grounds geometry and native console proof from Terminal.
-    return (isinstance(proof, dict) and proof.get('item') == 'cinter:terminal' and
-            proof.get('amount') == 1 and proof.get('stockVersion') == 1 and proof.get('showroomVersion') == 1 and
-            isinstance(proof.get('walls'), list) and len(proof['walls']) == 8 and
-            {(w.get('size'),w.get('width'),w.get('height')) for w in proof['walls'] if isinstance(w,dict)} ==
-            {('1',1,1),('2',2,2),('3',3,3),('4',4,4),('sm',2,1),('med',3,2),('lg',4,3),('xl',5,4)} and
-            proof.get('columns') == 5 and proof.get('rows') == 4 and proof.get('layout') == 2 and
-            isinstance(proof.get('spawn'), dict) and
-            all(type(proof.get(k)) is int and type(proof['spawn'].get(k)) is int for k in ('x','y','z')) and
-            abs(proof['x'] - proof['spawn']['x']) <= 4 and abs(proof['z'] - proof['spawn']['z']) <= 4 and
-            proof['y'] == proof['spawn']['y'] and
-            proof.get('chest') == {'x': proof['x']+4, 'y': proof['y'], 'z': proof['z']-5})
+    # Retire only the old Bedrock fixture registration. Existing blocks and
+    # gameplay remain intact, and unrelated behavior packs are untouched.
+    from data.CinterForgeBedrockAccess import _atomic_json
+    registry = world / 'world_behavior_packs.json'
+    if not _runtime_env_regular(registry): raise RuntimeError('Missing world behavior-pack registry')
+    entries = json.loads(registry.read_text('utf-8'))
+    if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
+        raise RuntimeError('Invalid world behavior-pack registry')
+    uuid_ = json.loads((deployment / 'bedrock_testgrounds/manifest.json').read_text('utf-8'))['header']['uuid']
+    remaining = [e for e in entries if e.get('pack_id') != uuid_]
+    if remaining != entries: _atomic_json(registry, remaining)
 
 
 def selected_world_pack(world):
@@ -2468,7 +2661,7 @@ class CraftMasterManagement:
         self.bedrock_key = None; self.bedrock_offset = 0; self.bedrock_started = 0
         self.display = None
         self.bedrock_markers = set(); self.java_ready = False
-        self.comms_last = None; self.fixture = None; self.fixture_error = None
+        self.comms_last = None
         self.rows = {}; self.selected = manager._world_settings().get('management_selected')
         self.preview = None; self.closing = False
 
@@ -2523,7 +2716,10 @@ class CraftMasterManagement:
         try:
             with self.java_log.open('rb') as f:
                 f.seek(max(0, f.seek(0, 2) - 512 * 1024)); tail = f.read()
-            if b'Done (' in tail and b'For help' in tail: self.java_ready = True
+            row = self.rows.get(self.java_key)
+            fixture = row and testgrounds_selection(row) is True
+            if (b'Done (' in tail and b'For help' in tail and
+                    (not fixture or b'Java Test Grounds startup complete' in tail)): self.java_ready = True
         except OSError: pass
         return 'running' if self.java_ready else 'starting'
 
@@ -2536,8 +2732,7 @@ class CraftMasterManagement:
                 f.seek(max(self.bedrock_offset, f.seek(0, 2) - 512 * 1024)); raw = f.read()
             self.bedrock_markers.update(m for m in ('Server started.', 'CINTERFORGE_DISPLAY_PROVIDER_READY',
                 'CINTERFORGE_TERMINAL_MOUNT_READY', 'CINTERFORGE_RUNTIME_STANDALONE_READY',
-                'CINTERFORGE_MC_STATUS_BRIDGE_READY', 'CINTERFORGE_NATIVE_COMMANDS_REGISTERED',
-                'CINTERFORGE_TEST_GROUNDS_READY') if m.encode() in raw)
+                'CINTERFORGE_MC_STATUS_BRIDGE_READY', 'CINTERFORGE_NATIVE_COMMANDS_REGISTERED') if m.encode() in raw)
             for match in re.finditer(rb'CINTERFORGE_MC_STATUS:(\{[^\r\n]{1,2048}\})', raw):
                 try: event = json.loads(match.group(1))
                 except (ValueError, UnicodeError): continue
@@ -2546,7 +2741,13 @@ class CraftMasterManagement:
         except OSError: pass
         required = {'Server started.', 'CINTERFORGE_DISPLAY_PROVIDER_READY',
                     'CINTERFORGE_TERMINAL_MOUNT_READY', 'CINTERFORGE_RUNTIME_STANDALONE_READY'}
-        return 'running' if required <= self.bedrock_markers else 'starting'
+        if required <= self.bedrock_markers:
+            pending = getattr(self,'converted_terminals_pending',[])
+            if pending:
+                register_converted_terminals(self.manager,pending)
+                self.converted_terminals_pending=[]
+            return 'running'
+        return 'starting' 
 
     def wait_bedrock_log(self, offset, marker, *, failure=None, timeout=45):
         deadline = time.monotonic() + timeout
@@ -2569,45 +2770,6 @@ class CraftMasterManagement:
         self.wait_bedrock_log(offset, 'CINTERFORGE_MC_STATUS:{"type":"status","sender":"World","message":"CraftMaster communications test"}', timeout=15)
         self.comms_last = {'sender':'World', 'message':'CraftMaster communications test'}
 
-    def generate_testgrounds(self):
-        row = self.world()
-        if self.bedrock_status() != 'running' or self.bedrock_key != row['id']:
-            raise RuntimeError('Start the selected Bedrock world first')
-        if 'CINTERFORGE_TEST_GROUNDS_READY' not in self.bedrock_markers:
-            raise RuntimeError('Enable Test Grounds and restart Bedrock first')
-        log = self.manager._log_path()
-        def send(command, marker, **kwargs):
-            offset = log.stat().st_size
-            self.manager.console_command(command)
-            return self.wait_bedrock_log(offset, marker, **kwargs)
-        failure = 'CINTERFORGE_TERMINAL_WALL_FAILED:'
-        self.fixture_error = None
-        area = 'cinter_terminal_smoke'
-        added = False
-        try:
-            spawn = json.JSONDecoder().raw_decode(send('scriptevent cinter:terminal_spawn TestGrounds',
-                'CINTERFORGE_TERMINAL_SPAWN:', failure=failure).lstrip())[0]['spawn']
-            if not all(type(spawn.get(k)) is int for k in ('x','y','z')):
-                raise RuntimeError('Invalid native Test Grounds spawn')
-            self.manager.console_command('tickingarea remove ' + area)
-            added = True
-            send(f"tickingarea add circle {spawn['x']} {max(-64,min(319,spawn['y']))} {spawn['z']} 2 {area} true", 'Added ticking area')
-            time.sleep(3)
-            proof = json.JSONDecoder().raw_decode(send('scriptevent cinter:terminal_smoke TestGrounds',
-                'CINTERFORGE_TERMINAL_WALL_READY:', failure=failure).lstrip())[0]
-            if not valid_testgrounds_fixture(proof) or any(proof['spawn'][k] != spawn[k] for k in ('x','z')):
-                raise RuntimeError('Native Test Grounds fixture proof is invalid')
-            self.fixture = proof
-        except (ValueError, OSError, RuntimeError, TypeError, KeyError) as exc:
-            self.fixture_error = str(exc); raise RuntimeError(self.fixture_error) from exc
-        finally:
-            if added:
-                try: send('tickingarea remove ' + area, 'Removed ticking area', timeout=10)
-                except (RuntimeError, OSError) as cleanup:
-                    if self.fixture_error is None:
-                        self.fixture_error = str(cleanup); raise
-                    say('Test Grounds ticking area cleanup failed: ' + str(cleanup))
-
     def inventory(self):
         row = self.rows.get(self.selected)
         pack = None; pack_error = None
@@ -2616,14 +2778,14 @@ class CraftMasterManagement:
             except (OSError, ValueError, RuntimeError): pack_error = 'Current pack record or download invalid'
         java = self.java_status(); bedrock = self.bedrock_status()
         testgrounds = False
-        if row:
+        if row and row['edition'] == 'java':
             try: testgrounds = testgrounds_selection(row) is True
             except (OSError, ValueError, RuntimeError): pack_error = 'Test Grounds selection invalid'
         active = bedrock == 'running' and self.bedrock_key == self.selected
         return {'selected': self.selected, 'current_world': row['name'] if row else None,
                 'current_pack': pack, 'pack_error': pack_error, 'java_status': java, 'bedrock_status': bedrock,
-                'testgrounds_enabled': testgrounds, 'testgrounds_ready': active and 'CINTERFORGE_TEST_GROUNDS_READY' in self.bedrock_markers,
-                'testgrounds_fixture': self.fixture if active else None, 'testgrounds_error': self.fixture_error if active else None,
+                'testgrounds_available': bool(row and row['edition'] == 'java' and java_smoke_name(Path(row['path']).name)),
+                'testgrounds_enabled': testgrounds, 'testgrounds_ready': testgrounds and java == 'running' and self.java_key == self.selected,
                 'comms_ready': active and 'CINTERFORGE_MC_STATUS_BRIDGE_READY' in self.bedrock_markers,
                 'native_commands_ready': active and 'CINTERFORGE_NATIVE_COMMANDS_REGISTERED' in self.bedrock_markers,
                 'comms_last': self.comms_last if active else None,
@@ -2681,10 +2843,11 @@ class CraftMasterManagement:
             result = verify_converted_world(root/'Maps', root/'Worlds', path.name, export, row['dimensions'])
             path = install_converted_bedrock_world(Path(result['mcworld']), export)
             return {'path': str(path), 'name': export, 'folder': path.name, 'root': str(path.parent)}
-        prepare_bedrock_world(self.manager, self.binary, self.data, source, pack_world=row)
+        prepared = prepare_bedrock_world(self.manager, self.binary, self.data, source, pack_world=row)
+        self.converted_terminals_pending = prepared.get('converted_terminals',[])
         log = self.manager._log_path(); self.bedrock_offset = log.stat().st_size if log.is_file() else 0
         self.bedrock_markers = set(); self.bedrock_started = time.monotonic()
-        self.comms_last = None; self.fixture = None; self.fixture_error = None
+        self.comms_last = None
         self.display = HostedDisplay(self.manager, self.target, archive,
                                      {'worlds':list(self.rows.values())},
                                      row['id'] if row['edition']=='java' else '', self.data)
@@ -2703,12 +2866,13 @@ class CraftMasterManagement:
             raise RuntimeError('Bedrock exited unexpectedly; inspect its log before restarting management')
         if self.display: self.display.close(); self.display = None
         self.bedrock_key = None
+        self.converted_terminals_pending = []
 
     def convert(self, row, *, replace_gameplay=False):
         self.require_stopped()
         if row['edition'] != 'java' or not row['export']: raise ValueError('Select a Java world to convert')
         world = Path(row['path']); export = row['export']
-        # Keep the old conversion and any independent gameplay copy recoverable.
+        # Keep the old conversion recoverable only until its replacement is installed.
         from data.preview import locked_java_save
         with locked_java_save(world):
             result = convert_selected_world(self.binary, self.data, world, row['dimensions'], export, source_locked=True)
@@ -2728,9 +2892,12 @@ class CraftMasterManagement:
         except BaseException:
             if backup and not cache.exists(): backup.rename(cache)
             raise
+        if backup:
+            shutil.rmtree(backup)
         if replace_gameplay:
             # Use the existing manager's source identity and copy routine. The
-            # operator explicitly requested replacement; retain the old save.
+            # operator explicitly requested replacement; retain the old save
+            # only until the atomic copy succeeds.
             key = hashlib.sha256(str(converted).encode('utf-8')).hexdigest()[:12]
             destination = self.manager.run_root / 'worlds' / ('CinterForge-' + key)
             if destination.exists() or destination.is_symlink():
@@ -2743,8 +2910,8 @@ class CraftMasterManagement:
                 except BaseException:
                     if not destination.exists(): saved.rename(destination)
                     raise
-                say('Previous managed Bedrock gameplay saved at ' + str(saved))
-                return 'Conversion updated and Bedrock gameplay replaced from Java; previous Bedrock save backed up.'
+                shutil.rmtree(saved)
+                return 'Conversion updated and Bedrock gameplay replaced from Java; previous Bedrock save removed.'
         return 'Conversion updated; existing Bedrock gameplay save preserved (not merged or replaced).'
 
     def action(self, action, payload):
@@ -2787,12 +2954,18 @@ class CraftMasterManagement:
             elif action == 'testgrounds':
                 self.require_stopped()
                 set_testgrounds_selection(self.world(), payload.get('enabled'))
-            elif action == 'generate':
-                self.generate_testgrounds()
-                result['message'] = ('Existing Test Grounds fixture located; gameplay preserved.' if self.fixture.get('previouslyPrepared') else 'Test Grounds walls and stocked chest generated and verified.')
             elif action == 'comms':
                 self.test_comms()
                 result['message'] = 'Essentials communications round trip verified.'
+            elif action == 'java-op':
+                if self.java_status() != 'running' or self.java_key != self.selected:
+                    raise RuntimeError('Start the selected Java world first')
+                player = payload.get('player')
+                if not isinstance(player, str) or not re.fullmatch(r'[A-Za-z0-9_]{1,16}', player):
+                    raise ValueError('Enter one exact Java player name, not a selector')
+                self.java.stdin.write(('op ' + player + '\n').encode('ascii'))
+                self.java.stdin.flush()
+                result['message'] = 'Java operator command submitted for ' + player + '; verify in Minecraft (or check the Java log).'
             elif action == 'op':
                 # Use BDS's own persistent operator permission handling, not
                 # a CinterForge role or a direct edit of a live permissions file.

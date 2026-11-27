@@ -481,7 +481,7 @@ MCRegion *MCRegion::LoadRegion(std::string &path, std::string &fileName)
         return NULL;
 
     // NEW: load entity region and merge
-    region->LoadEntityRegionIfExists(path);
+    if (!region->LoadEntityRegionIfExists(path)) { delete region; return NULL; }
 
     return region;
 }
@@ -670,10 +670,10 @@ void MCRegion::MergeVillageSeeds(std::vector<MCVillageInfo *> &villages,
     }
 }
 
-void MCRegion::LoadEntityRegionIfExists(const std::string &regionPath)
+bool MCRegion::LoadEntityRegionIfExists(const std::string &regionPath)
 {
     const std::filesystem::path terrain(regionPath);
-    if (terrain.parent_path().filename()!="region") return;
+    if (terrain.parent_path().filename()!="region") return true;
     std::string entityPath=(terrain.parent_path().parent_path()/"entities"/terrain.filename()).string();
 
     // The Java-world fixture (and older editors) may leave zero-byte
@@ -681,8 +681,12 @@ void MCRegion::LoadEntityRegionIfExists(const std::string &regionPath)
     // not be reported as damaged terrain; nonempty malformed files still
     // flow through the normal strict region decoder.
     struct stat entityStat;
-    if (stat(entityPath.c_str(), &entityStat) != 0 || entityStat.st_size == 0)
-        return;
+    std::error_code ec;
+    const bool exists=std::filesystem::exists(entityPath,ec);
+    if(ec) return false;
+    if(!exists) return true;
+    if (stat(entityPath.c_str(), &entityStat) != 0) return false;
+    if(entityStat.st_size == 0) return true;
 
     if (fEntityRegion)
     {
@@ -691,8 +695,7 @@ void MCRegion::LoadEntityRegionIfExists(const std::string &regionPath)
     }
 
     fEntityRegion = ReadRegionFile((char*)entityPath.c_str(), regionX, regionZ);
-    if (!fEntityRegion)
-        return;
+    if (!fEntityRegion) { fprintf(stderr,"Failed to decode Java entity region: %s\n",entityPath.c_str()); return false; }
 
     for (int z = 0; z < Z_CHUNKS_PER_REGION; z++)
     {
@@ -701,12 +704,21 @@ void MCRegion::LoadEntityRegionIfExists(const std::string &regionPath)
             MCChunk *blockChunk = chunks[z][x];
             MCChunk *entityChunk = fEntityRegion->chunks[z][x];
 
-            if (!blockChunk || !entityChunk)
+            const auto& location=fEntityRegion->header.locations[z*X_CHUNKS_PER_REGION+x];
+            if(!entityChunk && (location.offset[0]||location.offset[1]||location.offset[2])) {
+                fprintf(stderr,"Missing decoded Java entity chunk: %s slot %d,%d\n",entityPath.c_str(),x,z); return false;
+            }
+            if (!entityChunk) continue;
+            if (!blockChunk) {
+                auto* actors=entityChunk->GetRawActors();
+                if(actors && !actors->empty()) fprintf(stderr,"ENTITY CONVERSION WARNING: %zu actors in Java chunk with no matching terrain: %s slot %d,%d\n",actors->size(),entityPath.c_str(),x,z);
                 continue;
+            }
 
             blockChunk->MergeEntityDataFrom(entityChunk);
         }
     }
+    return true;
 }
 
 void MCRegion::GetFileName(std::string &fileName)

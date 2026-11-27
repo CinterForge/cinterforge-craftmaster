@@ -221,6 +221,21 @@ class WorldArtifactsTest(unittest.TestCase):
                 (root / asset).parent.mkdir(parents=True, exist_ok=True)
                 (root / asset).write_bytes((driver.REPO / 'data' / asset).read_bytes())
             driver.asset_check(root)
+            # Model an incomplete incremental overlay: even if the source
+            # inventory was computed after the missing member disappeared,
+            # Setup must diagnose that exact required entrypoint.
+            missing = 'java_object_datapack/data/cinterforge/function/terminal/place/xl.mcfunction'
+            (root / missing).unlink()
+            with patch.object(driver, 'DATA', tuple(n for n in driver.DATA if n != missing)):
+                with self.assertRaisesRegex(RuntimeError, missing):
+                    driver.asset_check(root)
+            (root / missing).write_bytes((driver.REPO / 'data' / missing).read_bytes())
+            atlas = 'java_object_resources/assets/minecraft/atlases/items.json'
+            (root / atlas).unlink()
+            with patch.object(driver, 'DATA', tuple(n for n in driver.DATA if n != atlas)):
+                with self.assertRaisesRegex(RuntimeError, atlas):
+                    driver.asset_check(root)
+            (root / atlas).write_bytes((driver.REPO / 'data' / atlas).read_bytes())
             (root / 'TownNames.json').write_text('{"prefixes":[],"suffixes":["wood"]}')
             with self.assertRaisesRegex(RuntimeError, 'TownNames.json'):
                 driver.asset_check(root)
