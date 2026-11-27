@@ -70,9 +70,12 @@ class StageProvenanceTest(unittest.TestCase):
                           patch.object(bedrock, 'require_bedrock_eula') as consent,
                           patch.object(bedrock, 'prepare_official_bedrock_archive', return_value=archive) as acquire,
                           patch.object(driver, 'setup_runtime_env', return_value={'fixture': 'RuntimeEnv'}) as runtime,
+                          patch.object(driver, 'setup_standalone_host', return_value={'fixture': 'hosting'}) as hosting,
                           patch.object(driver, 'setup_worlds')):
                         driver.dispatch(['setup', host])
                         runtime.assert_called_once_with(host, offline=False)
+                        hosting.assert_called_once_with(host, offline=False)
+                        self.assertEqual(driver.read_setup_receipt(host)['server_bedrock_hosting'], {'fixture': 'hosting'})
                         self.assertEqual(driver.read_setup_receipt(host)['server_runtime_env'], {'fixture': 'RuntimeEnv'})
                         consent.assert_called_once_with(root, host, app='CinterForgeCraftMaster', interactive=None)
                         acquire.assert_called_once_with(root, provider, system=host, app='CinterForgeCraftMaster')
@@ -596,6 +599,8 @@ class HostedRuntimeTest(unittest.TestCase):
                     self.assertEqual(result.stat().st_mode & 0o777, 0o755)
                 with patch.object(driver, 'ROOT', root/'Builds/CinterForgeCraftMaster'):
                     cached = driver.cached_host_runtime(archive, 'linux')
+                    (cached.parents[2]/'.DS_Store').write_bytes(b'Finder metadata')
+                    (cached.parent/'.DS_Store').write_bytes(b'Finder metadata')
                     with patch.object(driver, 'extract_host_runtime', side_effect=AssertionError('must reuse')):
                         self.assertEqual(driver.cached_host_runtime(archive, 'linux'), cached)
                     self.assertEqual(cached.read_bytes(), data)
@@ -657,3 +662,133 @@ class HostedRuntimeTest(unittest.TestCase):
                 response = conn.getresponse(); self.assertEqual(response.status, 405); response.read(); conn.close()
             self.assertFalse((maps/'MapAnnotations.json').exists())
             self.assertFalse(preview.thread.is_alive())
+
+
+def test_published_standalone_host_without_owner_checkout(tmp_path, monkeypatch):
+    """Transport/packaging fixture only, not native Endstone acceptance."""
+    import hashlib, io, json
+    from zipfile import ZipFile, ZipInfo
+    from types import SimpleNamespace
+    from data.CinterForgeBedrockAccess import BDS_ARCHIVE_SHA256
+    repo = tmp_path / 'craftmaster'; repo.mkdir()
+    builds = tmp_path / 'Builds'; builds.mkdir()
+    monkeypatch.setattr(driver, 'REPO', repo)
+    monkeypatch.setattr(driver, 'BUILDS', builds)
+    monkeypatch.setattr(driver, 'ROOT', builds / 'CinterForgeCraftMaster')
+    monkeypatch.setattr(driver, '_runtime_env_arch', lambda target: 'arm64' if target == 'mac' else 'x64')
+    for host in ('mac', 'linux', 'win'):
+        target = 'win' if host == 'win' else 'linux'
+        arch = driver._runtime_env_arch(host)
+        def digest(data): return hashlib.sha256(data).hexdigest()
+        deployment = {'endstone_cinterforge_runtime-0.1.0-py3-none-any.whl': b'wheel fixture',
+                      'prepare.py': b'prepare', 'terminal_mount.py': b'mount', 'CinterForgeBedrockAccess.py': b'access',
+                      **{name + '/manifest.json': b'{}' for name in ('bedrock_status_bridge','bedrock_terminal_resources','bedrock_testgrounds')}}
+        pins = {'endstone_and_mediaplayer': {target: ['platform', 'a'*64, 'provider', 'b'*64, 'plugin']},
+                'sdk_archive': ['sdk', 'c'*64], 'bds_archive_sha256': BDS_ARCHIVE_SHA256}
+        manifest = {'schema':'cinterforge.runtime.deployment.v1','version':'0.1.0','bds':'1.26.65.1',
+                    'endstone':'0.11.16','mediaplayer':'2.3.1','sdk':'0.1.0','provider_pins':pins,
+                    'files':{name:digest(data) for name,data in deployment.items()}}
+        buffer = io.BytesIO()
+        with ZipFile(buffer,'w') as z:
+            for name,data in deployment.items(): z.writestr(name,data)
+            z.writestr('manifest.json',json.dumps(manifest))
+        provider = {('endstone_mediaplayer.dll' if target=='win' else 'endstone_mediaplayer.so'): b'plugin',
+                    ('python/python.exe' if target=='win' else 'python/bin/python3'): b'python',
+                    'site/endstone.py': b'fixture'}
+        meta = {'schema':'cinterforge.terminal.bedrock-display.v1','target':target,'endstone':'0.11.16',
+                'mediaplayer':'2.3.1','wheel_sha256':'a'*64,'provider_sha256':'b'*64,'sdk_sha256':'c'*64,
+                'files':{name:digest(data) for name,data in provider.items()}}
+        payload = {'deployment.zip':buffer.getvalue(),'launch.py':b'launcher',
+                   'provider/receipt.json':json.dumps(meta).encode(),
+                   **{'provider/'+name:data for name,data in provider.items()}}
+        if host == 'mac':
+            payload.update({'guest/'+name: name.encode() for name in ('run-mac-bds.sh','CinterBDSVM','CinterBDSNetRelay',
+                            'cinter-bds-kernel','cinter-bds-initrd.img','cinter-bds-cmdline',
+                            'GuestRuntime/glibc-x86_64/ld-linux-x86-64.so.2','GuestRuntime/cinter-nethernet-probe')})
+        fields = driver._hosting_fields(host,arch)
+        files = {name:{'sha256':digest(data),'size':len(data),'mode':0o755 if name.startswith('guest/') else 0o644}
+                 for name,data in payload.items()}
+        def package(data, records):
+            result = io.BytesIO()
+            with ZipFile(result,'w') as z:
+                for name,content in data.items():
+                    info = ZipInfo(name); info.create_system = 3; info.external_attr = (0o100000 | records[name]['mode']) << 16
+                    z.writestr(info,content)
+                z.writestr('manifest.json',json.dumps({**fields,'files':records}))
+            return result.getvalue()
+        binary = package(payload, files)
+        entry = {'sha256':digest(binary),'bytes':len(binary),
+                 'key':f'{driver.SERVER_RUNTIME_PREFIX}/Bedrock/{host}/{arch}/{digest(binary)}/{driver.HOSTING_NAME}'}
+        doc = {**fields,'artifact':entry}
+        urls = []
+        def fetch(request, **kwargs):
+            urls.append(request.full_url)
+            assert request.get_header('User-agent') == 'CinterForgeCraftMaster/0.2'
+            return io.BytesIO(json.dumps(doc).encode() if request.full_url.endswith('/manifest.json') else binary)
+        monkeypatch.setattr(driver.urllib.request,'urlopen',fetch)
+        # Simulate Finder touching the newly extracted cache before its first
+        # verification, just as on HOPE-BUILDER. The guest copy must not ship it.
+        verify = driver._hosting_tree
+        def verify_with_finder(root, records):
+            if host == 'mac' and root.name.startswith('extracted-pending-'):
+                (root/'.DS_Store').write_bytes(b'Finder metadata')
+                (root/'guest'/'.DS_Store').write_bytes(b'Finder metadata')
+            verify(root, records)
+        with patch.object(driver, '_hosting_tree', side_effect=verify_with_finder):
+            saved = driver.setup_standalone_host(host,offline=False)
+        assert len(urls)==2 and saved['artifact']==entry
+        driver.write_json(driver.ROOT/'Setup'/f'{host}.json',{'schema':'cinterforge.craftmaster.setup.v1',
+                         'version':driver.VERSION,'target':host,'server_bedrock_hosting':saved})
+        urls.clear()
+        assert driver.setup_standalone_host(host,offline=False)==saved
+        assert len(urls)==1
+        monkeypatch.setattr(driver.urllib.request,'urlopen',lambda *a,**k: (_ for _ in ()).throw(AssertionError('offline')))
+        assert driver.setup_standalone_host(host,offline=True)==saved
+        scratch = tmp_path / ('start-'+host); scratch.mkdir()
+        deployed, source, launcher, evidence = driver.prepare_standalone_inputs(SimpleNamespace(platform=host,target=target),scratch)
+        assert launcher.read_bytes()==b'launcher' and evidence['origin']=='published-beta'
+        assert (deployed/'prepare.py').read_bytes()==b'prepare'
+        assert (source/'site/endstone.py').read_bytes()==b'fixture'
+        archive,cache=driver._hosting_paths(host,arch,entry['sha256'])
+        if host=='mac':
+            guest=builds/'CinterForgeTerminal/Dependencies/LinuxKit/mac/arm64'
+            assert (guest/'CinterBDSVM').stat().st_mode & 0o777 == 0o755
+            assert (guest/'CinterBDSVM').read_bytes()==b'CinterBDSVM'
+            assert (cache/'guest/.DS_Store').is_file()
+            assert not (guest/'.DS_Store').exists()
+            (guest/'.DS_Store').write_bytes(b'local Finder metadata')
+            assert driver.setup_standalone_host(host,offline=True)==saved
+            assert driver._standalone_sources(host)[-1]=='published-beta'
+            assert not list(cache.parent.glob('extracted-rejected-*'))
+        (cache/'launch.py').write_bytes(b'tampered')
+        import pytest
+        with pytest.raises(RuntimeError,match='cache member differs'):
+            driver._standalone_sources(host)
+        assert driver.setup_standalone_host(host,offline=True)==saved
+        assert (cache/'launch.py').read_bytes()==b'launcher'
+        assert list(cache.parent.glob('extracted-rejected-*'))
+        archive.write_bytes(b'corrupt')
+        with pytest.raises(RuntimeError,match='size/SHA mismatch'):
+            driver.setup_standalone_host(host,offline=True)
+
+
+def test_hosting_tree_only_exempts_unlisted_regular_finder_sidecars(tmp_path):
+    import pytest
+    root = tmp_path / 'cache'; root.mkdir()
+    launcher = root / 'launch.py'; launcher.write_bytes(b'launcher'); launcher.chmod(0o644)
+    files = {'launch.py': {'sha256': driver.sha(launcher), 'size': launcher.stat().st_size, 'mode': 0o644}}
+    finder = root / '.DS_Store'; finder.write_bytes(b'Finder'); finder.chmod(0o644)
+    driver._hosting_tree(root, files)
+    declared = {**files, '.DS_Store': {'sha256': driver.sha(finder), 'size': finder.stat().st_size, 'mode': 0o644}}
+    driver._hosting_tree(root, declared)
+    finder.write_bytes(b'changed')
+    with pytest.raises(RuntimeError, match='cache member differs'):
+        driver._hosting_tree(root, declared)
+    extra = root / 'unexpected.py'; extra.write_bytes(b'extra')
+    with pytest.raises(RuntimeError, match='cache member differs: unexpected.py'):
+        driver._hosting_tree(root, files)
+    extra.unlink(); finder.unlink()
+    if os.name != 'nt':
+        finder.symlink_to(launcher)
+        with pytest.raises(RuntimeError, match='Unsafe Bedrock hosting cache member'):
+            driver._hosting_tree(root, files)

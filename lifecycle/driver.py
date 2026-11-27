@@ -613,6 +613,10 @@ def _hosting_tree(root, files):
             raise RuntimeError('Unsafe Bedrock hosting cache member: ' + str(path))
         if path.is_file():
             name = path.relative_to(root).as_posix(); expected = files.get(name)
+            # Finder may create this regular sidecar even during extraction.
+            # Never exempt a declared member, a link, or a different extra file.
+            if expected is None and path.name == '.DS_Store':
+                continue
             if (not expected or path.stat().st_size != expected['size'] or sha(path) != expected['sha256'] or
                     (os.name != 'nt' and path.stat().st_mode & 0o777 != expected['mode'])):
                 raise RuntimeError('Bedrock hosting cache member differs: ' + name)
@@ -700,7 +704,13 @@ def setup_standalone_host(target, *, offline):
         if not guest.exists():
             guest.parent.mkdir(parents=True, exist_ok=True)
             pending = Path(tempfile.mkdtemp(prefix='arm64-pending-', dir=guest.parent))
-            shutil.copytree(cache / 'guest', pending, dirs_exist_ok=True)
+            # Copy only manifest-owned guest files, not Finder sidecars that
+            # appeared in the extracted tree after the archive was verified.
+            for name in guest_files:
+                rel = PurePosixPath(name)
+                output = pending.joinpath(*rel.parts)
+                output.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(cache.joinpath('guest', *rel.parts), output)
             _hosting_tree(pending, guest_files)
             pending.rename(guest)
         _hosting_tree(guest, guest_files)
@@ -1678,9 +1688,10 @@ def cached_host_runtime(archive: Path, target: str) -> Path:
             if not path.is_file():
                 continue
             name = path.relative_to(root).as_posix()
-            # The existing Mac launcher writes Fontconfig's derived cache here.
-            # Keep it, but never treat these bytes as archive members.
-            if name not in files and name.startswith('python/native/cache/fontconfig/'):
+            # Finder sidecars and the Mac launcher's derived Fontconfig cache
+            # are local metadata, not archive members. Declared files stay strict.
+            if name not in files and (path.name == '.DS_Store' or
+                                      name.startswith('python/native/cache/fontconfig/')):
                 continue
             entry = files.get(name)
             if (not entry or path.stat().st_size != entry['size'] or sha(path) != entry['sha256'] or
