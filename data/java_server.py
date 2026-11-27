@@ -5,6 +5,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
+import json
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import tempfile
+import zipfile
 import ipaddress
 import signal
 import os
@@ -66,10 +72,143 @@ def java_properties(root, args, *, generating):
     # Never rename an existing save when hosting it.
     if generating:
         values['level-name'] = args.world.name
+        values['initial-enabled-packs'] = 'vanilla,file/CinterForgeEssentials.zip'
     # Java properties are line-based; no user-controlled newlines or backslashes.
     if any('\n' in str(v) or '\r' in str(v) or '\\' in str(v) for v in values.values()):
         raise ValueError('Invalid Java properties value')
     path.write_text(''.join(f'{k}={v}\n' for k, v in values.items()), encoding='utf-8')
+
+
+# One authored resource/data pack, distributed by the actual Java controller.
+PACK_NAME = 'CinterForgeEssentials.zip'
+PACK_ID = str(uuid.uuid5(uuid.NAMESPACE_URL, 'https://cinterforge.com/minecraft/java/essentials'))
+PACK_ROUTE = '/CinterForgeEssentials/'
+
+
+def addon_archive(data, name, subtree):
+    root = data / name
+    metadata = root / 'pack.mcmeta'
+    assets = root / subtree
+    if root.is_symlink() or metadata.is_symlink() or not metadata.is_file() or not assets.is_dir() or assets.is_symlink():
+        raise RuntimeError('Missing staged CinterForge Java pack: ' + name)
+    members = [metadata, *sorted(assets.rglob('*'))]
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+        for path in members:
+            if path.is_symlink():
+                raise RuntimeError('Linked Java pack member: ' + str(path))
+            if path.is_file():
+                info = zipfile.ZipInfo(path.relative_to(root).as_posix(), (1980, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                archive.writestr(info, path.read_bytes())
+    return buffer.getvalue()
+
+
+def install_addon_data(world, data):
+    payload = addon_archive(data, 'java_object_datapack', 'data')
+    directory = world / 'datapacks'
+    target = directory / PACK_NAME
+    if directory.is_symlink() or target.is_symlink():
+        raise RuntimeError('Linked Java add-on installation path')
+    directory.mkdir(exist_ok=True)
+    if target.exists():
+        if target.read_bytes() == payload:
+            return
+        try:
+            with zipfile.ZipFile(target) as archive:
+                description = json.loads(archive.read('pack.mcmeta'))['pack']['description']
+            if description != 'CinterForge Essentials — Java objects':
+                raise ValueError('Not the managed CinterForge data pack')
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+            raise RuntimeError('Refusing to overwrite an unrelated Java data pack: ' + str(target)) from exc
+    # Replace only our own pack. Keep every other world data pack unchanged.
+    with tempfile.TemporaryDirectory(prefix='CinterForgePack-', dir=world / 'CinterForge' if (world / 'CinterForge').is_dir() and not (world / 'CinterForge').is_symlink() else directory) as temp:
+        pending = Path(temp) / PACK_NAME
+        pending.write_bytes(payload)
+        os.replace(pending, target)
+    log('Installed CinterForge Essentials data pack: ' + str(target))
+
+
+def pack_properties(path, url, digest):
+    # Preserve unrelated Java settings, including existing world/port/EULA policy.
+    lines = path.read_text(encoding='utf-8').splitlines()
+    keys = {'resource-pack', 'resource-pack-sha1', 'resource-pack-id', 'require-resource-pack'}
+    current = {}
+    for line in lines:
+        match = re.match(r'^\s*([\w-]+)\s*[:=]\s*(.*)$', line)
+        if match:
+            current[match[1]] = match[2].replace(r'\:', ':').replace(r'\=', '=')
+    if current.get('resource-pack') and not (current.get('resource-pack-id') == PACK_ID and PACK_ROUTE in current['resource-pack']):
+        raise RuntimeError('An unrelated server resource pack is configured; merge it deliberately before enabling CinterForge Essentials.')
+    values = {'resource-pack': url, 'resource-pack-sha1': digest, 'resource-pack-id': PACK_ID, 'require-resource-pack': 'true'}
+    kept = [line for line in lines if not (re.match(r'^\s*([\w-]+)\s*[:=]', line) and re.match(r'^\s*([\w-]+)\s*[:=]', line)[1] in keys)]
+    updated = '\n'.join(kept + [f'{key}={value}' for key, value in values.items()]) + '\n'
+    with tempfile.TemporaryDirectory(prefix='PackProperties-', dir=path.parent) as temp:
+        pending = Path(temp) / path.name
+        pending.write_text(updated, encoding='utf-8')
+        os.replace(pending, path)
+
+
+def pack_address(path, isolated):
+    if isolated:
+        return '127.0.0.1', '127.0.0.1'
+    # Java properties are line-based. A blank bind value must not consume
+    # the following property (e.g. online-mode=true) as an IPv4 address.
+    configured = ''
+    for line in path.read_text(encoding='utf-8').splitlines():
+        match = re.fullmatch(r'[ \t]*server-ip[ \t]*[:=][ \t]*(.*)', line)
+        if match:
+            configured = match[1].strip()
+    if configured and configured not in ('0.0.0.0', '::'):
+        # Use exactly the owner's IPv4 bind address when specified.
+        address = str(ipaddress.IPv4Address(configured))
+        return address, address
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(LAN_GROUP)
+            address = sock.getsockname()[0]
+    except OSError:
+        address = '127.0.0.1'
+        log('No LAN route; Java resource pack is reachable from this host only.')
+    return '0.0.0.0', address
+
+
+@contextmanager
+def java_resource_pack(root, data, *, isolated=False):
+    payload = addon_archive(data, 'java_object_resources', 'assets')
+    digest = hashlib.sha1(payload).hexdigest()
+    route = PACK_ROUTE + digest + '.zip'
+    class Handler(BaseHTTPRequestHandler):
+        def send_pack(self, head=False):
+            if self.path != route:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/zip')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            if not head:
+                self.wfile.write(payload)
+        def do_GET(self):
+            self.send_pack()
+        def do_HEAD(self):
+            self.send_pack(head=True)
+        def log_message(self, fmt, *args):
+            pass
+    properties = root / 'server.properties'
+    bind, address = pack_address(properties, isolated)
+    # Serve only the immutable pack bytes, never the save, runtime or source directory.
+    with ThreadingHTTPServer((bind, 0), Handler) as server:
+        url = f'http://{address}:{server.server_port}{route}'
+        pack_properties(properties, url, digest)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            log('Required Java resource pack: ' + url + ' SHA-1=' + digest)
+            yield url
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
 
 
 def prepare(args, *, generating):
@@ -105,6 +244,7 @@ def prepare(args, *, generating):
     # it from the explicit installation receipt, never from a smoke flag.
     (root / 'eula.txt').write_text('eula=true\n', encoding='utf-8')
     java_properties(root, args, generating=generating)
+    install_addon_data(world, args.data_dir)
     command = [java, '-Xmx' + str(args.memory_mib) + 'M', '-jar', str(jar),
                '--universe', str(world.parent), '--world', world.name, 'nogui']
     return world, root, command
@@ -337,7 +477,7 @@ def verify_saved_spawn(args, world, y):
 def verify_default_spawn(server, y):
     """Check actual blocks, including torches, not just command completion."""
     lines = server.batch(['gamerule respawn_radius'])
-    if not any(re.search(r'\brespawn_radius\b.*:\s*0\s*$', line) for line in lines):
+    if not any(re.search(r'\brespawn_radius\b(?:\s+is currently set to\s+|\s*:\s*)0\s*$', line) for line in lines):
         raise RuntimeError('Spawn radius is not verified as zero')
     columns = list(default_spawn_columns())
     for offset in range(0, len(columns), 32):
@@ -449,17 +589,168 @@ def announce_lan(name, address, port, stopped):
         log(f'LAN announcement unavailable: {error}; use Direct Connection on TCP port {port}')
 
 
-def host_foreground(command, root, name, *, managed_console=False):
+def is_testgrounds_save(name):
+    return re.fullmatch(r'CinterForge TestGrounds(?: (?:[2-9]|[1-9][0-9]+))?', name) is not None
+
+
+def testgrounds_enabled(world):
+    # A stale flag on a valuable world can never authorize a destructive reset.
+    if not is_testgrounds_save(world.name):
+        return False
+    # The old Bedrock selection is intentionally not migrated to Java.
+    path = world / 'CinterForge/Packs/testgrounds.json'
+    if not path.exists() and not path.is_symlink(): return False
+    if any(p.is_symlink() for p in (path, *path.parents)):
+        raise RuntimeError('Unsafe Java Test Grounds selection')
+    value = json.loads(path.read_text('utf-8'))
+    if not isinstance(value, dict) or type(value.get('enabled')) is not bool:
+        raise RuntimeError('Invalid Java Test Grounds selection')
+    return value.get('edition') == 'java' and value['enabled']
+
+
+@contextmanager
+def java_testgrounds_mode(root, enabled):
+    # Override only the selected fixture's hosting properties for this session.
+    # Existing player data must not keep a returning tester in Survival.
+    if not enabled:
+        yield
+        return
+    path = root / 'server.properties'
+    values = {'gamemode': 'creative', 'force-gamemode': 'true', 'spawn-protection': '0'}
+    def key(line):
+        match = re.match(r'^[ \t]*([\w-]+)[ \t]*[:=]', line)
+        return match[1] if match else None
+    def replace(lines, selected):
+        updated = '\n'.join([line for line in lines if key(line) not in values] + selected) + '\n'
+        with tempfile.TemporaryDirectory(prefix='TestGroundsProperties-', dir=root) as temp:
+            pending = Path(temp) / path.name
+            pending.write_text(updated, encoding='utf-8')
+            os.replace(pending, path)
+    original = path.read_text(encoding='utf-8').splitlines()
+    saved = [line for line in original if key(line) in values]
+    replace(original, [f'{k}={v}' for k,v in values.items()])
+    try:
+        log('Java Test Grounds enabled: Creative mode, force game mode, no spawn protection')
+        yield
+    finally:
+        # Preserve unrelated settings written by Mojang during startup/shutdown.
+        replace(path.read_text(encoding='utf-8').splitlines(), saved)
+
+
+def testgrounds_reset_height(server, root):
+    # Use the original generation receipt or the saved reset anchor. Never
+    # move the test disk up as a result of a previous fixture or player build.
+    receipt = root.parent / 'Generation' / 'spawn-height.txt'
+    if receipt.is_file() and not receipt.is_symlink():
+        y = int(receipt.read_text(encoding='ascii').strip())
+    else:
+        lines = server.batch(['data get storage cinterforge:testgrounds reset_y'])
+        values = [int(m.group(1)) for line in lines if (m := re.search(
+            r'has the following (?:entity )?(?:data|contents): (-?\d+)\s*$', line))]
+        if len(values) == 1:
+            y = values[0]
+        else:
+            # Adopt an older published test save only at its verified original ring.
+            y = spawn_height(server)
+            token = 'CINTER_RESET_ANCHOR_' + uuid.uuid4().hex
+            lines = server.batch([f'execute in minecraft:overworld positioned 0 {y} 0 '
+                'if block ~ ~-1 ~ minecraft:grass_block if block ~31 ~ ~ minecraft:cobblestone '
+                'if block ~-31 ~ ~ minecraft:cobblestone if block ~ ~ ~31 minecraft:cobblestone '
+                'if block ~ ~ ~-31 minecraft:cobblestone run say '+token])
+            if not any(server.said(line, token) for line in lines):
+                raise RuntimeError('No verified Test Grounds elevation; refusing to clear unknown terrain')
+    if not -60 <= y <= 314:
+        raise RuntimeError('Test Grounds elevation leaves insufficient room for fixture walls')
+    server.batch([f'data modify storage cinterforge:testgrounds reset_y set value {y}'])
+    return y
+
+
+def reset_testgrounds_commands(y, data_dir):
+    # The exact original radius-32 disk, including the ground/support layer.
+    # Clear before rebuilding; do not touch terrain outside the disk or below
+    # its original four-block support. Each row is within the fill limit.
+    columns = list(default_spawn_columns())
+    spans = [(z, min(x for x,zz,_,_ in columns if zz == z),
+                 max(x for x,zz,_,_ in columns if zz == z)) for z in range(-32,33)]
+    clear = [f'fill {lo} {y-4} {z} {hi} 319 {z} minecraft:air' for z,lo,hi in spans]
+    # Remove entities in the same bounded rows, including old displays, mobs,
+    # loose items and any drops from clearing containers. Never kill players.
+    clear += [f'kill @e[type=!minecraft:player,x={lo},y={y-4},z={z},dx={hi-lo},dy={319-(y-4)},dz=0]' for z,lo,hi in spans]
+    template = (data_dir / 'JavaGenerate.mcfunction').read_text(encoding='utf-8').splitlines()
+    rebuild = expand_spawn_commands([line.strip() for line in template if line.strip() and
+                                     not line.lstrip().startswith('#') and
+                                     not line.startswith('defaultgamemode ')], y)
+    return clear, rebuild
+
+
+def verify_testgrounds_fixtures(lines, said):
+    failures = []
+    for line in lines:
+        match = re.search(r'\[Server\] CINTERFORGE_JAVA_TESTGROUNDS_BLOCKED_([A-Z0-9_]+)\s*$', line)
+        if match:
+            failures.append(match.group(1))
+    if failures:
+        raise RuntimeError('Java Test Grounds fixture checks failed: ' + ', '.join(failures))
+    if not any(said(line, 'CINTERFORGE_JAVA_TESTGROUNDS_READY') for line in lines):
+        raise RuntimeError('Java Test Grounds fixture construction failed without completion marker; see command log')
+
+
+def prepare_testgrounds(server, root, data_dir, name):
+    if not is_testgrounds_save(name):
+        raise RuntimeError('Refusing destructive Test Grounds reset on a non-test save')
+    chunks = [(x,z) for z in range(-2,3) for x in range(-2,3)]
+    acquired = []
+    try:
+        for x,z in chunks:
+            token = 'CINTER_TICKET_' + uuid.uuid4().hex
+            lines = server.batch([f'execute in minecraft:overworld store success score #cf_ticket cf_place run forceload query {x*16} {z*16}',
+                                  f'execute if score #cf_ticket cf_place matches 1 run say {token}'])
+            if not any(server.said(line, token) for line in lines):
+                server.batch([f'execute in minecraft:overworld run forceload add {x*16} {z*16}'])
+                acquired.append((x,z))
+        server.loaded(chunks)
+        y = testgrounds_reset_height(server, root)
+        clear, rebuild = reset_testgrounds_commands(y, data_dir)
+        log(f'Resetting disposable Java Test Grounds disk at Y={y}; ordinary saves are excluded')
+        server.batch(['data remove storage cinterforge:testgrounds prepared'])
+        for commands in (clear, rebuild):
+            for offset in range(0, len(commands), 32):
+                server.batch(['execute in minecraft:overworld run '+c for c in commands[offset:offset+32]], 180)
+        verify_default_spawn(server, y)
+        lines = server.batch([f'execute in minecraft:overworld positioned 0 {y} 0 run function cinterforge:testgrounds/prepare'], timeout=180)
+        verify_testgrounds_fixtures(lines, server.said)
+    finally:
+        if acquired:
+            server.batch([f'execute in minecraft:overworld run forceload remove {x*16} {z*16}' for x,z in acquired])
+        server.batch(['save-all flush'], 300)
+
+
+def host_foreground(command, root, name, *, managed_console=False, testgrounds=False, data_dir=None):
     # Keep the real foreground stdin (including Terminal's PTY), and observe
     # stdout only to detect readiness and the actual configured listen port.
     stopped = threading.Event()
     announcer = None
     endpoint = None
-    proc = subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE,
-                            stdin=subprocess.PIPE if managed_console else None,
-                            stderr=subprocess.STDOUT, text=True, encoding='utf-8',
-                            errors='replace', bufsize=1)
-    if managed_console:
+    server = None
+    startup = []
+    if testgrounds:
+        server = Console(command, root)
+        try:
+            startup = server.wait(lambda line: 'Done (' in line and 'For help' in line, 600)
+            if any('Failed to load function cinterforge:' in line or 'Failed to parse function cinterforge:' in line for line in startup):
+                raise RuntimeError('CinterForge Essentials function loading failed')
+            prepare_testgrounds(server, root, data_dir, name)
+            log('Java Test Grounds startup complete')
+        except BaseException:
+            server.stop()
+            raise
+        proc = server.proc
+    else:
+        proc = subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE,
+                                stdin=subprocess.PIPE if managed_console else None,
+                                stderr=subprocess.STDOUT, text=True, encoding='utf-8',
+                                errors='replace', bufsize=1)
+    if managed_console or testgrounds:
         def relay():
             try:
                 for line in sys.stdin:
@@ -471,9 +762,19 @@ def host_foreground(command, root, name, *, managed_console=False):
                     try: proc.stdin.write('stop\n'); proc.stdin.flush()
                     except (OSError, ValueError): pass
         threading.Thread(target=relay, daemon=True).start()
+    def output():
+        if server is None:
+            yield from proc.stdout
+        else:
+            yield from startup
+            while True:
+                line = server.lines.get()
+                if line is None: break
+                if isinstance(line, Exception): raise RuntimeError(str(line))
+                yield line
     try:
-        for line in proc.stdout:
-            print(line, end='', flush=True)
+        for line in output():
+            if server is None: print(line, end='', flush=True)
             match = re.search(r'Starting Minecraft server on (.+):(\d+)\s*$', line)
             if match and 1 <= int(match.group(2)) <= 65535:
                 endpoint = (match.group(1), int(match.group(2)))
@@ -550,32 +851,41 @@ def main(argv=None):
             generate(args)
         else:
             world,root,command=prepare(args,generating=False)
-            if args.verify_generated_spawn:
-                y = int((root.parent/'Generation'/'spawn-height.txt').read_text(encoding='ascii'))
-                if not -60 <= y <= 317:
-                    raise RuntimeError('Invalid persisted generation elevation')
-            if args.check:
-                server = Console(command, root)
-                try:
-                    server.wait(lambda line: 'Done (' in line and 'For help' in line, 600)
-                    server.batch(['list'])
-                    if args.verify_generated_spawn:
-                        server.batch(['execute in minecraft:overworld run forceload add -32 -32 32 32'])
-                        try:
-                            server.loaded([(x,z) for z in range(-2,3) for x in range(-2,3)])
-                            verify_default_spawn(server, y)
-                        finally:
-                            server.batch(['execute in minecraft:overworld run forceload remove -32 -32 32 32', 'save-all flush'], 300)
-                        log('Default grass, wall and torches verified again after restart')
-                finally:
-                    server.stop()
+            fixture = not args.check and testgrounds_enabled(world)
+            with java_testgrounds_mode(root, fixture), java_resource_pack(root, args.data_dir, isolated=args.check):
                 if args.verify_generated_spawn:
-                    verify_saved_spawn(args, world, y)
-                log('Java hosting readiness and clean shutdown verified')
-            else:
-                # Use the actual foreground console, including commands and
-                # live server output, rather than a second control service.
-                return host_foreground(command, root, world.name, managed_console=args.managed_console)
+                    y = int((root.parent/'Generation'/'spawn-height.txt').read_text(encoding='ascii'))
+                    if not -60 <= y <= 317:
+                        raise RuntimeError('Invalid persisted generation elevation')
+                if args.check:
+                    server = Console(command, root)
+                    try:
+                        startup = server.wait(lambda line: 'Done (' in line and 'For help' in line, 600)
+                        if any('Failed to load function cinterforge:' in line or 'Failed to parse function cinterforge:' in line for line in startup):
+                            raise RuntimeError('CinterForge Essentials function loading failed')
+                        lines = server.batch(['list', 'datapack list enabled', 'scoreboard objectives list'])
+                        if not any('file/' + PACK_NAME in line for line in lines):
+                            raise RuntimeError('CinterForge Essentials data pack is not enabled')
+                        if not any('cf_place' in line for line in lines):
+                            raise RuntimeError('CinterForge Essentials load function did not initialize')
+                        if args.verify_generated_spawn:
+                            server.batch(['execute in minecraft:overworld run forceload add -32 -32 32 32'])
+                            try:
+                                server.loaded([(x,z) for z in range(-2,3) for x in range(-2,3)])
+                                verify_default_spawn(server, y)
+                            finally:
+                                server.batch(['execute in minecraft:overworld run forceload remove -32 -32 32 32', 'save-all flush'], 300)
+                            log('Default grass, wall and torches verified again after restart')
+                    finally:
+                        server.stop()
+                    if args.verify_generated_spawn:
+                        verify_saved_spawn(args, world, y)
+                    log('Java hosting readiness and clean shutdown verified')
+                else:
+                    # Use the actual foreground console, including commands and
+                    # live server output, rather than a second control service.
+                    return host_foreground(command, root, world.name, managed_console=args.managed_console,
+                                           testgrounds=fixture, data_dir=args.data_dir)
     except KeyboardInterrupt:
         log('Cancelled')
         return 130

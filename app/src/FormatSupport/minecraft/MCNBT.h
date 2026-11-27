@@ -349,6 +349,8 @@ public:
 	int fSlot;
 	int fCount;
     std::string bookTitle, bookAuthor;
+    std::string objectKind, objectSize, slotPath;
+    std::vector<MCSlot> nested;
     std::vector<std::string> bookPages;
 	
 };
@@ -356,7 +358,7 @@ class MCTileEntity {
     public:
         MCTileEntity() {}
 		MCTileEntity(MCNodeMap &entityNodeMap);
-        ~MCTileEntity() {}
+        virtual ~MCTileEntity() {}
     
     std::string             entityID;
     int                     x,y,z;
@@ -377,6 +379,20 @@ class MCSign : public MCTileEntity {
     std::string             villageName;
 };
 
+// Shared typed Java NBT inspection for Atlas and conversion.
+std::string MCJavaObjectKind(MCNodeMap& fields, std::string* size = nullptr);
+std::string MCNBTString(MCNode* node);
+double MCNBTNumber(MCNode* node);
+bool MCJavaStorageEntity(MCNodeMap& fields);
+// Native little-endian NBT conversion; unrepresented source data is counted
+// by type instead of being silently copied as incompatible Java NBT.
+struct MCBedrockEntityRecords {
+    std::string blockEntities;
+    std::vector<std::pair<std::string,std::string>> actors;
+    std::map<std::string,size_t> diagnostics;
+};
+bool MCEncodeBedrockEntities(MCNodeList* blocks, MCNodeList* actors, int chunkX, int chunkZ, int dimension, MCBedrockEntityRecords& out);
+
 class MCChest : public MCTileEntity {
     public:
         MCChest(MCChest &other);
@@ -385,6 +401,8 @@ class MCChest : public MCTileEntity {
         ~MCChest() {}
     
     std::vector<MCSlot> contents;
+    std::string objectKind, objectSize;
+    bool ordinaryChest = true;
     std::string             villageName;
 	
 };

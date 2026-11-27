@@ -32,7 +32,7 @@ The Atlas is divided into three areas:
 | --- | --- |
 | Left panel | People and Places — your players and detected villages. |
 | Center map | Interactive terrain, player markers, village boundaries and a miniature navigation map. |
-| Right panel | Selected village information and searchable Chests, Signs and Books. |
+| Right panel | Selected village information and searchable content across all ten indexed layers. |
 
 Drag the divider between the map and the right panel to make more room for your search results. Scroll the lists independently without moving the entire map. The bottom status bar reports map progress and coordinates.
 
@@ -40,8 +40,9 @@ Drag the divider between the map and the right panel to make more room for your 
 
 Use the dimension buttons at the top of the Atlas to switch between the **Overworld**, **Nether** and **The End**. Each dimension has its own terrain and miniature map. The dimension thumbnails become available as the corresponding maps are generated.
 
-- **Pan:** drag the main map to move around.
-- **Zoom:** scroll over the terrain to zoom in or out.
+- **Pan:** drag the main map or use the four arrow buttons at the left of the bottom toolbar. Each click moves one quarter of the current view in that direction.
+- **Zoom:** scroll over the terrain or use the **+** and **−** buttons to zoom around the center of the map.
+- **Home:** click **Home** to fit the entire current dimension, just like Escape. This does not change the selected village or overlay layers.
 - **Navigate:** click a location in the small map at the upper-left to center the main map there.
 - **Locate:** click a player or village in the left panel to frame its position in the current dimension.
 - **Coordinates:** hover over the map to see X, Y and Z in the status bar. Y is shown when terrain height is available.
@@ -73,7 +74,7 @@ Select a village in the Places list to zoom to it. The right panel also displays
 
 - **Bounds** — inclusive North (minimum Z), South (maximum Z), West (minimum X), and East (maximum X) block coordinates.
 
-In Edit mode, select a village and click **Edit bounds**. Enter the four integer coordinates and save. The main outline, preview, area, and Village searches use the saved rectangle; expand it to include outlying structures and their indexed contents. **Reset to detected bounds** removes the manual override without changing the village name, color, or visibility. Overrides are saved with the existing world-local map annotations, keyed by dimension and bell location. The detected POI remains unchanged. A moved or removed bell may result in a new village identity; bounds do not migrate automatically. Shared/read-only maps display saved bounds but cannot change them.
+In Edit mode, select a village and click **Edit bounds**. Enter the four integer coordinates and save. Alternatively, drag an edge or corner of the selected village on the main map; release to review the new coordinates in the same Save/Cancel dialog. Escape during a drag cancels the draft. The main outline, preview, area, and Village searches use the saved rectangle; expand it to include outlying structures and their indexed contents. **Reset to detected bounds** removes the manual override without changing the village name, color, or visibility. Overrides are saved with the existing world-local map annotations, keyed by dimension and bell location. The detected POI remains unchanged. A moved or removed bell may result in a new village identity; bounds do not migrate automatically. Shared/read-only maps display saved bounds but cannot change them.
 
 The preview stays focused on the selected village while you explore elsewhere on the main map.
 
@@ -83,14 +84,16 @@ Ever lost a favorite tool in a storage room? Trying to remember what somebody wr
 
 Choose your search scope above the three tabs:
 
-- **Village:** search within the selected village's bounds.
+- **Village:** search the full vertical column of the selected village, including every indexed location from underground to the highest saved blocks. The X/Z boundaries are inclusive; Y never limits village membership.
 - **World:** search the available indexed data across all three dimensions.
 
-Choose **Chests**, **Signs** or **Books**. An empty search displays all matching records in the selected scope. Search is case-insensitive. Use **Filter** to refine the results; each tab has its own search and filter settings. The bottom navigation shows up to 20 results per page, with first, previous, next and last-page controls.
+The overlay toolbar spans the bottom of Atlas, above the coordinate/status bar, and wraps on narrow windows. **Show all** / **Hide all** toggles every content layer. Toggle **Chests**, **Signs**, **Books**, **Terminals**, **Binders**, or **Cards** independently. Small, unlabeled color-coded squares mark indexed locations in the chosen scope: gold, cyan, pink, green, orange, and violet respectively. The converter reads actual mounted Terminals and tagged stored content. Missing indexes on older exports are shown dimmed and have an explanatory tooltip, not fabricated positions. The main map shows the current dimension; the village preview shows the selected village’s contents. The overlay is independent of search text, tab, filters and page. Locations sharing X/Z at different heights can overlap on the overhead map; search results retain the exact Y coordinate. Existing hidden-village behavior in View mode is preserved. Empty chests appear in the overlay after conversion with the updated exporter, but do not produce item-search hits.
+
+Choose any of the ten content tabs. An empty search displays all matching records in the selected scope. Search is case-insensitive. Use **Filter** to refine the results; each tab has its own search and filter settings. The bottom navigation shows up to 20 results per page, with first, previous, next and last-page controls.
 
 ### Chests — the ultimate treasure hunt
 
-Search by item name, such as `diamond`, `oak planks` or `iron ingot`. You can also search Minecraft item identifiers. The list displays the item name, its quantity at that chest location, the closest known village, the dimension and coordinates. Matching stacks at one chest are combined; items at separate locations remain separate results.
+Search by item name, such as `diamond`, `oak planks` or `iron ingot`. You can also search Minecraft item identifiers. The list displays the item name, its quantity at that chest location, its containing village (or a separately labeled nearby village if outside the bounds), the dimension and coordinates. Matching stacks at one chest are combined; items at separate locations remain separate results.
 
 Use **Filter** to select a dimension or set a minimum item count per chest. For example, search for `iron ingot` and set the minimum count to `32` to find bigger supplies.
 
@@ -184,3 +187,11 @@ Published Atlas maps are read-only: explore the terrain, villages and players, s
 | Locate a player in another dimension | Switch dimensions and select their name. |
 
 **Your world is full of discoveries. CraftMaster Atlas helps you find them again.**
+
+### CinterForge object layers
+
+Graphic Novels, Collections and Magazine Racks have their own small overlay indicators in addition to ordinary Books, Chests, Signs, Terminals, Binders and Cards. World/Village scope uses the full saved vertical volume within the selected X/Z footprint. Layers for objects without a location index are marked unavailable; no example or invented positions are displayed. The authored Java artwork and empty Bedrock equivalents are documented in [the object resource pack](../data/java_object_resources/README.md).
+
+### Java custom object index (Drop 99)
+
+Update the world to regenerate its POI index. All ten layers have native Java index producers: Chests, Signs, Books, Terminals, Cards, Binders, Graphic Novels, Collections, Magazine Racks, and CinterForge Arcades. Terminals and Arcades mark placed objects; Cinter and his egg are excluded. Tagged items in saved storage are indexed recursively (including Collection → Binder → Card), with their containing block coordinates, count, and nested slot path. The Graphic Novel tab searches the saved text and author. The index is not a guarantee of equivalent gameplay after Bedrock conversion. Native runtime verification is pending.

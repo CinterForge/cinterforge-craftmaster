@@ -25,6 +25,15 @@
     },
     "cinter_terminal_xl": {
       "textures": "textures/items/cinter_terminal_xl"
+    },
+    "cinter_graphic_novel": {
+      "textures": "textures/items/cinter_graphic_novel"
+    },
+    "cinter_card": {
+      "textures": "textures/items/cinter_card"
+    },
+    "cinter_binder": {
+      "textures": "textures/items/cinter_binder"
     }
   }
 }

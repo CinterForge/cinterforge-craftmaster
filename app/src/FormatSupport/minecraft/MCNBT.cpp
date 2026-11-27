@@ -24,6 +24,9 @@
 #include <map>
 #include <string>
 #include <vector>
+#include <set>
+#include <cmath>
+#include "CraftMaster/FormatSupport/rapidjson/include/rapidjson/document.h"
 
 MCTileEntity::MCTileEntity(MCNodeMap &entityNodeMap)
 {
@@ -132,91 +135,285 @@ static void ReadBook(MCNodeMap& item, MCSlot& slot)
     }
 }
 
-MCChest::MCChest(MCChest &other) {
-
-    x = other.x;
-    y = other.y;
-    z = other.z;
-    entityID = other.entityID;
-
-    contents = other.contents;
-    villageName = "None";
-    
+std::string MCNBTString(MCNode* node)
+{
+    return node && node->GetType()==TAG_STRING ? static_cast<MCStringNode*>(node)->GetValue() : std::string();
 }
-
+double MCNBTNumber(MCNode* node)
+{
+    if (!node) return 0;
+    switch(node->GetType()) {
+        case TAG_BYTE: return static_cast<MCByteNode*>(node)->GetValue();
+        case TAG_SHORT: return static_cast<MCShortNode*>(node)->GetValue();
+        case TAG_INT: return static_cast<MCIntNode*>(node)->GetValue();
+        case TAG_LONG: return static_cast<MCLongNode*>(node)->GetValue();
+        case TAG_FLOAT: return static_cast<MCFloatNode*>(node)->GetValue();
+        case TAG_DOUBLE: return static_cast<MCDoubleNode*>(node)->GetValue();
+        default: return 0;
+    }
+}
+static MCNodeMap* CompoundFields(MCNode* n) {
+    return n && n->GetType()==TAG_COMPOUND ? &static_cast<MCCompoundNode*>(n)->GetNodeMap() : nullptr;
+}
+std::string MCJavaObjectKind(MCNodeMap& fields,std::string* size)
+{
+    auto* components=CompoundFields(fields["components"]);
+    auto* custom=components?CompoundFields((*components)["minecraft:custom_data"]):nullptr;
+    if (!custom) custom=CompoundFields(fields["tag"]);
+    auto* cf=custom?CompoundFields((*custom)["cinterforge"]):nullptr;
+    if (!cf) return {};
+    if(size) *size=MCNBTString((*cf)["size"]);
+    return MCNBTString((*cf)["kind"]);
+}
+bool MCJavaStorageEntity(MCNodeMap& fields)
+{
+    const auto id=MCNBTString(fields["id"]);
+    return fields["Items"] || fields["items"] || fields["Book"] || fields["book"] ||
+        id=="Chest" || id=="minecraft:chest" || id=="minecraft:trapped_chest" ||
+        id=="minecraft:barrel" || id=="minecraft:lectern" || id=="minecraft:shulker_box" ||
+        id=="minecraft:chiseled_bookshelf" || id=="minecraft:hopper" || id=="minecraft:dispenser" ||
+        id=="minecraft:dropper" || id=="minecraft:furnace" || id=="minecraft:blast_furnace" ||
+        id=="minecraft:smoker" || id=="minecraft:brewing_stand" || id=="minecraft:crafter" ||
+        !MCJavaObjectKind(fields).empty();
+}
+static void ReadStoredItems(MCNode* list,std::vector<MCSlot>& result,const std::string& parent,unsigned depth,bool wrapped);
+static void ReadStoredItem(MCNodeMap& item,std::vector<MCSlot>& result,int slot,const std::string& path,unsigned depth)
+{
+    if(depth>32) return;
+    const auto id=MCNBTString(item["id"]);
+    if(id.empty() || id=="minecraft:air") return;
+    auto* count=item["count"]?item["count"]:item["Count"];
+    MCSlot info(id,slot,count?int(MCNBTNumber(count)):1);
+    if(info.fCount<=0) return;
+    info.slotPath=path;
+    info.objectKind=MCJavaObjectKind(item,&info.objectSize);
+    ReadBook(item,info);
+    if(auto* components=CompoundFields(item["components"])) {
+        ReadStoredItems((*components)["minecraft:container"],info.nested,path,depth+1,true);
+        ReadStoredItems((*components)["minecraft:bundle_contents"],info.nested,path,depth+1,false);
+        ReadStoredItems((*components)["minecraft:charged_projectiles"],info.nested,path,depth+1,false);
+    }
+    if(auto* tag=CompoundFields(item["tag"])) {
+        if(auto* block=CompoundFields((*tag)["BlockEntityTag"])) ReadStoredItems((*block)["Items"],info.nested,path,depth+1,false);
+        ReadStoredItems((*tag)["Items"],info.nested,path,depth+1,false);
+    }
+    result.push_back(std::move(info));
+}
+static void ReadStoredItems(MCNode* list,std::vector<MCSlot>& result,const std::string& parent,unsigned depth,bool wrapped)
+{
+    if(!list || list->GetType()!=TAG_LIST || depth>32) return;
+    int index=0;
+    for(auto* node:static_cast<MCListNode*>(list)->GetValue()) {
+        auto* fields=CompoundFields(node);
+        int fallback=index++;
+        if(!fields) continue;
+        auto* slot=(*fields)["Slot"]?(*fields)["Slot"]:(*fields)["slot"];
+        int number=slot?int(MCNBTNumber(slot)):fallback;
+        auto* item=wrapped?CompoundFields((*fields)["item"]):fields;
+        if(item) ReadStoredItem(*item,result,number,parent.empty()?std::to_string(number):parent+"/"+std::to_string(number),depth);
+    }
+}
+MCChest::MCChest(MCChest &other) {
+    x=other.x; y=other.y; z=other.z; entityID=other.entityID;
+    contents=other.contents; objectKind=other.objectKind; objectSize=other.objectSize;
+    ordinaryChest=other.ordinaryChest; villageName="None";
+}
 MCChest::MCChest(MCNodeMap &entityNodeMap) : MCTileEntity(entityNodeMap)
 {
-    villageName = "None";
-    if (entityID == "minecraft:lectern") {
-        auto* book=entityNodeMap["Book"];
-        if(!book || book->GetType()!=TAG_COMPOUND) return;
-        auto& item=static_cast<MCCompoundNode*>(book)->GetNodeMap();
-        auto* id=item["id"];
-        if(!id || id->GetType()!=TAG_STRING) return;
-        MCSlot slot(static_cast<MCStringNode*>(id)->GetValue(),0,1);
-        ReadBook(item,slot);contents.push_back(std::move(slot));return;
+    villageName="None";
+    objectKind=MCJavaObjectKind(entityNodeMap,&objectSize);
+    ordinaryChest=objectKind.empty() && (entityID=="Chest" || entityID=="minecraft:chest" || entityID=="minecraft:trapped_chest" || entityID=="minecraft:barrel");
+    auto* items=entityNodeMap["Items"]?entityNodeMap["Items"]:entityNodeMap["items"];
+    ReadStoredItems(items,contents,"",0,false);
+    if(auto* book=CompoundFields(entityNodeMap["Book"]?entityNodeMap["Book"]:entityNodeMap["book"])) ReadStoredItem(*book,contents,0,"0",0);
+}
+
+namespace {
+// Bedrock chunk block entities and actor values use uncompressed LE NBT.
+struct EntityNBT {
+    std::string data;
+    void number(uint64_t v,unsigned n) { for(unsigned i=0;i<n;++i) data.push_back(char(v>>(8*i))); }
+    void name(const std::string& s) { if(s.size()>65535) { valid=false; return; } number(s.size(),2); data+=s; }
+    void header(unsigned type,const std::string& key) { number(type,1); name(key); }
+    void compound(const std::string& key) { header(10,key); }
+    void end() { number(0,1); }
+    void byte(const std::string& key,int value) { header(1,key); number(value,1); }
+    void shortInt(const std::string& key,int value) { header(2,key); number(value,2); }
+    void integer(const std::string& key,int value) { header(3,key); number(value,4); }
+    void longInt(const std::string& key,uint64_t value) { header(4,key); number(value,8); }
+    void string(const std::string& key,const std::string& value) { header(8,key); name(value); }
+    void list(const std::string& key,unsigned type,size_t count) { header(9,key); number(type,1); number(count,4); }
+    void floating(float v) { uint32_t bits; std::memcpy(&bits,&v,4); number(bits,4); }
+    bool valid=true;
+};
+static std::string PlainComponent(const rapidjson::Value& v,unsigned depth=0) {
+    if(depth>32) return {};
+    if(v.IsString()) return {v.GetString(),v.GetStringLength()};
+    std::string result;
+    if(v.IsArray()) for(const auto& child:v.GetArray()) result+=PlainComponent(child,depth+1);
+    if(v.IsObject()) {
+        if(v.HasMember("text")) result+=PlainComponent(v["text"],depth+1);
+        if(v.HasMember("extra")) result+=PlainComponent(v["extra"],depth+1);
     }
-    // Direct stored items
-    if (MCNode *itemsBase = entityNodeMap["Items"])
-    {
-        if (itemsBase->GetType() == TAG_LIST)
-        {
-            MCListNode *itemsNode = (MCListNode*)itemsBase;
-            int numItems = (int)itemsNode->GetNodeCount();
-
-            for (int i = 0; i < numItems; i++)
-            {
-                MCCompoundNode *itemNode = (MCCompoundNode*)itemsNode->GetValue()[i];
-                if (!itemNode)
-                    continue;
-
-                MCNodeMap &itemMap = itemNode->GetNodeMap();
-
-                MCStringNode *idNode = (MCStringNode*)itemMap["id"];
-                if (!idNode || idNode->GetType() != TAG_STRING)
-                    continue;
-
-                std::string idString = idNode->GetValue();
-
-                int count = 0;
-                if (auto* countNode = itemMap["count"]; countNode && countNode->GetType()==TAG_INT)
-                    count = static_cast<MCIntNode*>(countNode)->GetValue();
-                else if (auto* oldCount = itemMap["Count"]; oldCount && oldCount->GetType()==TAG_BYTE)
-                    count = static_cast<unsigned char>(static_cast<MCByteNode*>(oldCount)->GetValue());
-
-                int slot = 0;
-                if (MCByteNode *slotNode = (MCByteNode*)itemMap["Slot"])
-                    slot = slotNode->GetValue();
-//                printf("slot=%d id=%s count=%d\n", slot, idString.c_str(), count);
-                
-                MCSlot slotInfo(idString, slot, count);
-                ReadBook(itemMap, slotInfo);
-                contents.push_back(slotInfo);
+    return result;
+}
+static std::string PlainText(const std::string& raw) {
+    rapidjson::Document doc; doc.Parse(raw.c_str());
+    return !doc.HasParseError() && (doc.IsString()||doc.IsObject()||doc.IsArray()) ? PlainComponent(doc) : raw;
+}
+static std::string ItemName(const MCSlot& slot) {
+    if(slot.objectKind=="terminal") {
+        static const std::set<std::string> sizes={"1","2","3","4","sm","med","lg","xl"};
+        if(sizes.count(slot.objectSize)) return "cinter:terminal_"+slot.objectSize;
+    }
+    if(slot.objectKind=="card"||slot.objectKind=="binder"||slot.objectKind=="graphic_novel"||slot.objectKind=="collection"||slot.objectKind=="magazine_rack") return "cinter:"+slot.objectKind;
+    if(!slot.objectKind.empty()) return {};
+    static const std::map<std::string,std::string> renamed={{"minecraft:writable_book","minecraft:writable_book"},{"minecraft:firework_rocket","minecraft:firework_rocket"},{"minecraft:totem_of_undying","minecraft:totem_of_undying"},{"minecraft:oak_boat","minecraft:boat"}};
+    auto it=renamed.find(slot.fBlockName);
+    return it==renamed.end()?slot.fBlockName:it->second;
+}
+static bool WriteItem(EntityNBT& n,const MCSlot& slot,std::map<std::string,size_t>& diag,bool includeSlot=true) {
+    const std::string id=ItemName(slot);
+    // Keep Java backing items for custom types without a valid Bedrock definition,
+    // rather than invent an identifier or discard the stack.
+    const std::string name=id.empty()?slot.fBlockName:id;
+    if(id.empty()) ++diag["unmapped_custom_item:"+slot.objectKind];
+    if(name.empty()||slot.fCount<1||slot.fCount>127||slot.fSlot<0||slot.fSlot>255) return false;
+    n.string("Name",name); n.byte("Count",slot.fCount); n.shortInt("Damage",0);
+    if(includeSlot) n.byte("Slot",slot.fSlot);
+    n.byte("WasPickedUp",0);
+    if(!slot.bookPages.empty()||!slot.bookTitle.empty()||!slot.bookAuthor.empty()) {
+        if(slot.objectKind.empty()) {
+            n.compound("tag"); n.string("title",PlainText(slot.bookTitle)); n.string("author",PlainText(slot.bookAuthor));
+            n.list("pages",10,slot.bookPages.size());
+            for(const auto& page:slot.bookPages) { n.string("text",PlainText(page)); n.string("photoname",""); n.end(); }
+            n.end();
+        } else ++diag["custom_content_metadata:"+slot.objectKind];
+    }
+    if(!slot.nested.empty()) ++diag["nested_item_contents:"+slot.fBlockName];
+    if(!slot.objectKind.empty() && slot.objectKind!="terminal" && slot.objectKind!="card" && slot.fCount>1) ++diag["custom_stack_size_unverified:"+slot.objectKind];
+    n.end(); return n.valid;
+}
+static bool HasTag(MCNodeMap& fields,const std::string& tag) {
+    auto* n=fields["Tags"];
+    if(!n||n->GetType()!=TAG_LIST) return false;
+    for(auto* v:static_cast<MCListNode*>(n)->GetValue()) if(MCNBTString(v)==tag) return true;
+    return false;
+}
+static bool ReadVector(MCNode* n,std::vector<float>& values,size_t count) {
+    if(!n||n->GetType()!=TAG_LIST) return false;
+    const auto& list=static_cast<MCListNode*>(n)->GetValue();
+    if(list.size()!=count) return false;
+    for(auto* v:list) {
+        if(!v||(v->GetType()!=TAG_FLOAT&&v->GetType()!=TAG_DOUBLE&&v->GetType()!=TAG_INT)) return false;
+        const double x=MCNBTNumber(v); if(!std::isfinite(x)) return false;
+        values.push_back(float(x));
+    }
+    return true;
+}
+static void FloatList(EntityNBT& n,const std::string& name,const std::vector<float>& v) {
+    n.list(name,5,v.size()); for(float f:v) n.floating(f);
+}
+}
+bool MCEncodeBedrockEntities(MCNodeList* blocks,MCNodeList* actors,int chunkX,int chunkZ,int dimension,MCBedrockEntityRecords& out) {
+    out=MCBedrockEntityRecords{};
+    // Only native block-entity schemas for which the basic storage format is
+    // known are emitted. Unsupported machinery remains in the Java source.
+    static const std::map<std::string,std::string> containers={
+        {"minecraft:chest","Chest"},{"Chest","Chest"},{"minecraft:trapped_chest","Chest"},{"minecraft:barrel","Barrel"},
+        {"minecraft:hopper","Hopper"},{"minecraft:dispenser","Dispenser"},{"minecraft:dropper","Dropper"},
+        {"minecraft:shulker_box","ShulkerBox"},{"minecraft:furnace","Furnace"},{"minecraft:blast_furnace","BlastFurnace"},
+        {"minecraft:smoker","Smoker"},{"minecraft:brewing_stand","BrewingStand"}};
+    if(blocks) for(auto* node:*blocks) {
+        auto* f=CompoundFields(node); if(!f) { ++out.diagnostics["invalid_block_entity"]; continue; }
+        auto& fields=*f; const std::string id=MCNBTString(fields["id"]);
+        const auto kind=MCJavaObjectKind(fields);
+        if(!kind.empty()) { ++out.diagnostics["custom_block_entity:"+kind]; continue; }
+        const auto it=containers.find(id);
+        const bool sign=id=="Sign"||id=="minecraft:sign"||id=="minecraft:hanging_sign"||id=="minecraft:wall_hanging_sign";
+        if(it==containers.end()&&!sign) { ++out.diagnostics["unmapped_block_entity:"+id]; continue; }
+        if(!fields["x"]||!fields["y"]||!fields["z"]) return false;
+        EntityNBT n; n.compound(""); n.string("id",sign?(id.find("hanging")!=std::string::npos?"HangingSign":"Sign"):it->second);
+        n.integer("x",int(MCNBTNumber(fields["x"]))); n.integer("y",int(MCNBTNumber(fields["y"]))); n.integer("z",int(MCNBTNumber(fields["z"]))); n.byte("isMovable",1);
+        if(sign) {
+            MCSign text(fields);
+            auto side=[&](const std::string& sideName,bool front) {
+                std::string value;
+                auto* sideFields=CompoundFields(fields[front?"front_text":"back_text"]);
+                if(front) { for(int i=0;i<4;++i) { if(i) value+='\n'; value+=PlainText(text.text[i]); } }
+                else if(sideFields) if(auto* msgs=(*sideFields)["messages"]; msgs&&msgs->GetType()==TAG_LIST) {
+                    bool first=true; for(auto* page:static_cast<MCListNode*>(msgs)->GetValue()) { if(!first) value+='\n'; first=false; value+=PlainText(BookText(page)); }
+                }
+                n.compound(sideName); n.string("Text",value); n.byte("HideGlowOutline",0); n.integer("SignTextColor",int(0xff000000u));
+                n.byte("IgnoreLighting",sideFields?int(MCNBTNumber((*sideFields)["has_glowing_text"])):0); n.byte("PersistFormatting",1); n.end();
+            };
+            side("FrontText",true); side("BackText",false); n.byte("IsWaxed",int(MCNBTNumber(fields["is_waxed"])));
+        } else {
+            MCChest storage(fields); n.list("Items",10,storage.contents.size());
+            for(const auto& slot:storage.contents) if(!WriteItem(n,slot,out.diagnostics)) return false;
+            const auto name=PlainText(BookText(fields["CustomName"])); if(!name.empty()) n.string("CustomName",name);
+            if(fields["LootTable"]||fields["loot_table"]) ++out.diagnostics["unmapped_loot_table:"+id];
+            // State beyond inventories is deliberately reported (e.g. chest
+            // pairing, brewing/furnace progress, lock and loot conditions).
+            ++out.diagnostics["block_entity_state_not_fully_mapped:"+id];
+            auto* items=fields["Items"]?fields["Items"]:fields["items"];
+            if(items&&items->GetType()==TAG_LIST) for(auto* item:static_cast<MCListNode*>(items)->GetValue()) if(auto* itemFields=CompoundFields(item)) {
+                if((*itemFields)["components"]||(*itemFields)["tag"]) ++out.diagnostics["item_components_not_fully_mapped:"+MCNBTString((*itemFields)["id"])];
             }
-
-
-            return;
         }
+        n.end(); if(!n.valid) return false; out.blockEntities+=n.data;
     }
-
-    // Loot-table chest
-    if (MCStringNode *lootTableNode = (MCStringNode*)entityNodeMap["LootTable"])
-    {
-        if (lootTableNode->GetType() == TAG_STRING)
-        {
-            std::string lootTable = lootTableNode->GetValue();
-//            printf("Chest has loot table: %s\n", lootTable.c_str());
-
-            if (MCLongNode *seedNode = (MCLongNode*)entityNodeMap["LootTableSeed"])
-            {
-//                printf("LootTableSeed: %lld\n", (long long)seedNode->GetValue());
+    // Native modern actor records, restricted to known Bedrock identifiers.
+    // Position, motion, rotation, name and persistence are common schema;
+    // type-specific states, ownership, equipment, trade data and links need
+    // separate translation, never a blind Java compound copy.
+    static const std::set<std::string> same={"allay","armadillo","axolotl","bat","bee","blaze","bogged","breeze","camel","cat","cave_spider","chicken","cod","cow","creeper","dolphin","donkey","drowned","elder_guardian","ender_dragon","enderman","endermite","fox","frog","ghast","glow_squid","goat","guardian","hoglin","horse","husk","iron_golem","llama","magma_cube","mooshroom","mule","ocelot","panda","parrot","phantom","pig","piglin","piglin_brute","pillager","polar_bear","pufferfish","rabbit","ravager","salmon","sheep","shulker","silverfish","skeleton","skeleton_horse","slime","snow_golem","spider","squid","stray","strider","tadpole","trader_llama","tropicalfish","turtle","vex","warden","witch","wither","wither_skeleton","wolf","zoglin","zombie","zombie_horse","armor_stand","minecart","chest_minecart","hopper_minecart","tnt_minecart","item"};
+    static const std::map<std::string,std::string> aliases={{"villager","villager_v2"},{"zombie_villager","zombie_villager_v2"},{"evoker","evocation_illager"},{"vindicator","vindicator"},{"wandering_trader","wandering_trader"},{"tropical_fish","tropicalfish"},{"zombified_piglin","zombie_pigman"}};
+    // Coordinates inside Minecraft's world border fit signed 22-bit chunks.
+    // Reserve a deterministic 64-bit negative identifier namespace for
+    // exported actors; dimension + X + Z + ordinal is injective there.
+    if(chunkX<-(1<<21)||chunkX>=(1<<21)||chunkZ<-(1<<21)||chunkZ>=(1<<21)||dimension<0||dimension>2) return false;
+    size_t ordinal=0;
+    auto visit=[&](auto&& self,MCNode* actor)->bool {
+        auto* f=CompoundFields(actor); if(!f) { ++out.diagnostics["invalid_actor"]; return true; }
+        auto& fields=*f; const auto full=MCNBTString(fields["id"]);
+        const auto id=full.rfind("minecraft:",0)==0?full.substr(10):std::string();
+        const auto alias=aliases.find(id);
+        const auto target=alias!=aliases.end()?alias->second:same.count(id)?id:std::string();
+        const bool custom=HasTag(fields,"cinterforge.cinter")||HasTag(fields,"cinterforge.cinter_visual");
+        if(custom||target.empty()) ++out.diagnostics["unmapped_actor:"+(custom?std::string("cinterforge:cinter"):full)];
+        else {
+            std::vector<float> pos,motion,rotation;
+            if(!ReadVector(fields["Pos"],pos,3)) return false;
+            if(!ReadVector(fields["Motion"],motion,3)) motion={0,0,0};
+            if(!ReadVector(fields["Rotation"],rotation,2)) rotation={0,0};
+            if(++ordinal>65535) return false;
+            const uint64_t unique=0x8000000000000000ULL|(uint64_t(dimension)<<60)|(uint64_t(chunkX+(1<<21))<<38)|(uint64_t(chunkZ+(1<<21))<<16)|ordinal;
+            const uint64_t key=(unique^0xffffffff00000000ULL)+0x100000000ULL;
+            std::string storageKey; for(int i=7;i>=0;--i) storageKey.push_back(char(key>>(i*8)));
+            EntityNBT n; n.compound(""); n.string("identifier","minecraft:"+target); n.longInt("UniqueID",unique); n.integer("DimensionId",dimension);
+            FloatList(n,"Pos",pos); FloatList(n,"Motion",motion); FloatList(n,"Rotation",rotation);
+            n.byte("OnGround",int(MCNBTNumber(fields["OnGround"]))); n.byte("Persistent",int(MCNBTNumber(fields["PersistenceRequired"])));
+            const auto name=PlainText(BookText(fields["CustomName"])); if(!name.empty()) n.string("CustomName",name);
+            n.compound("internalComponents"); n.compound("EntityStorageKeyComponent"); n.string("StorageKey",storageKey); n.end(); n.end();
+            if(id=="item") {
+                auto* item=CompoundFields(fields["Item"]?fields["Item"]:fields["item"]);
+                std::vector<MCSlot> slots; if(item) ReadStoredItem(*item,slots,0,"0",0);
+                if(slots.size()!=1) { ++out.diagnostics["unmapped_dropped_item"]; return true; }
+                n.compound("Item"); if(!WriteItem(n,slots.front(),out.diagnostics,false)) return false;
             }
-
-            return;
+            n.end(); if(!n.valid) return false;
+            out.actors.emplace_back(storageKey,std::move(n.data));
+            ++out.diagnostics["actor_state_not_fully_mapped:"+full];
         }
-    }
-    
-    printf("Chest has neither Items nor LootTable.\n");
+        if(auto* passengers=fields["Passengers"]; passengers&&passengers->GetType()==TAG_LIST) {
+            ++out.diagnostics["unmapped_passenger_links:"+full];
+            for(auto* passenger:static_cast<MCListNode*>(passengers)->GetValue()) if(!self(self,passenger)) return false;
+        }
+        return true;
+    };
+    if(actors) for(auto* actor:*actors) if(!visit(visit,actor)) return false;
+    return true;
 }
 
 MCStructure::MCStructure(std::string structureName,int x_i, int y_i, int z_i,int width, int height, int length, int rotation_i)

@@ -51,7 +51,7 @@ public:
     void    FindMinMaxY(MCRect &extractBounds, long &minY, long &maxY);
     void    FillSchematic(MCRect &extractBounds, MCRect &worldBounds, long minY, long maxY, MCSchematic &schematic);
     
-    void    LoadEntityRegionIfExists(const std::string &regionPath);
+    bool    LoadEntityRegionIfExists(const std::string &regionPath);
     void    Render() {}
     void    GetVillageEntityPoints(std::vector<MCVillageEntityPoint> &villagers,
                                    std::vector<MCVillageEntityPoint> &ironGolems);

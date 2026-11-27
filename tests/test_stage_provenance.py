@@ -1008,13 +1008,71 @@ def test_hosting_tree_only_exempts_unlisted_regular_finder_sidecars(tmp_path):
 
 
 class CraftMasterManagementTest(unittest.TestCase):
-    def test_optional_testgrounds_pack_any_world_and_essentials_independence(self):
+    def test_conversion_replacement_discards_only_successful_rollback_saves(self):
+        import hashlib
+        from zipfile import ZipFile
+        from unittest.mock import Mock
+        from data.CinterForgeBedrockAccess import copy_managed_world
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            world = root/'Java World'; world.mkdir(); (world/'level.dat').touch()
+            archive = world/'CinterForge/Worlds/Export/Export.mcworld'
+            archive.parent.mkdir(parents=True)
+            def conversion(payload):
+                with ZipFile(archive, 'w') as z:
+                    z.writestr('level.dat', payload)
+                    z.writestr('db/CURRENT', 'MANIFEST-000001')
+                    z.writestr('db/MANIFEST-000001', payload)
+            conversion('first')
+            cache = driver.install_converted_bedrock_world(archive, 'Export')
+            manager = Mock(); manager._world_settings.return_value = {}
+            manager.run_root = root/'server'
+            manager._safe_world_copy.side_effect = copy_managed_world
+            key = hashlib.sha256(str(cache).encode('utf-8')).hexdigest()[:12]
+            playable = manager.run_root/'worlds'/('CinterForge-'+key)
+            copy_managed_world(cache, playable)
+            (playable/'level.dat').write_text('independent gameplay')
+            unrelated = playable.parent/'Other World'; unrelated.mkdir()
+            (unrelated/'level.dat').write_text('unrelated')
+            control = driver.CraftMasterManagement('linux',root/'binary',root,manager)
+            row = {'edition':'java','export':'Export','path':str(world),'dimensions':['overworld']}
+            with (patch.object(control,'require_stopped'),
+                  patch.object(driver,'convert_selected_world',return_value={'mcworld':archive})):
+                conversion('second')
+                control.convert(row, replace_gameplay=False)
+                self.assertEqual((cache/'level.dat').read_text(),'second')
+                self.assertEqual((playable/'level.dat').read_text(),'independent gameplay')
+                self.assertFalse(list(cache.parent.glob('world-backup-*')))
+                conversion('third')
+                control.convert(row, replace_gameplay=True)
+                self.assertEqual((playable/'level.dat').read_text(),'third')
+                self.assertFalse(list(playable.parent.glob('world-backup-*')))
+                self.assertFalse(list(cache.parent.glob('world-backup-*')))
+                conversion('fourth')
+                with patch.object(driver,'install_converted_bedrock_world',side_effect=RuntimeError('install failed')):
+                    with self.assertRaisesRegex(RuntimeError,'install failed'):
+                        control.convert(row, replace_gameplay=True)
+                self.assertEqual((cache/'level.dat').read_text(),'third')
+                manager._safe_world_copy.side_effect = RuntimeError('copy failed')
+                with self.assertRaisesRegex(RuntimeError,'copy failed'):
+                    control.convert(row, replace_gameplay=True)
+                self.assertEqual((playable/'level.dat').read_text(),'third')
+                self.assertEqual((cache/'level.dat').read_text(),'fourth')
+                self.assertFalse(list(playable.parent.glob('world-backup-*')))
+                self.assertFalse(list(cache.parent.glob('world-backup-*')))
+                manager._safe_world_copy.side_effect = copy_managed_world
+                control.convert(row, replace_gameplay=True)
+                self.assertEqual((playable/'level.dat').read_text(),'fourth')
+                self.assertFalse(list(playable.parent.glob('world-backup-*')))
+                self.assertEqual((unrelated/'level.dat').read_text(),'unrelated')
+
+    def test_java_only_testgrounds_and_essentials_independence(self):
         import json
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
             rows = []
-            for name, edition, key in [('Unrelated Java World','java','a'*24), ('Native Bedrock World','bedrock','b'*24)]:
+            for name, edition, key in [('CinterForge TestGrounds','java','a'*24), ('Native Bedrock World','bedrock','b'*24)]:
                 path = root/name; path.mkdir(); (path/'level.dat').touch()
                 rows.append({'id':key,'edition':edition,'name':name,'path':str(path)})
             manager = Mock(); manager._world_settings.return_value = {}; manager.status.return_value = {'running':False}
@@ -1024,16 +1082,17 @@ class CraftMasterManagementTest(unittest.TestCase):
             self.assertIsNone(driver.testgrounds_selection(rows[1]))
             control.action('select', {'id':rows[1]['id']})
             self.assertFalse(control.inventory()['testgrounds_enabled'])
-            self.assertTrue(control.action('testgrounds', {'enabled':True})['testgrounds_enabled'])
+            with self.assertRaisesRegex(ValueError, 'Java only'):
+                control.action('testgrounds', {'enabled':True})
             server = root/'server'; managed = server/'worlds'/'managed'; managed.mkdir(parents=True)
             deploy = driver.REPO/'data'
             essentials = json.loads((deploy/'bedrock_status_bridge/manifest.json').read_text())['header']
             testgrounds = json.loads((deploy/'bedrock_testgrounds/manifest.json').read_text())['header']
             original = [{'pack_id':essentials['uuid'],'version':essentials['version']}, {'pack_id':'unrelated','version':[1,0,0]}]
-            registry = managed/'world_behavior_packs.json'; registry.write_text(json.dumps(original))
+            registry = managed/'world_behavior_packs.json'; registry.write_text(json.dumps(original+[{'pack_id':testgrounds['uuid'],'version':testgrounds['version']}]))
             driver.configure_testgrounds(server, managed, deploy, rows[1])
-            self.assertEqual(json.loads(registry.read_text()), original+[{'pack_id':testgrounds['uuid'],'version':testgrounds['version']}])
-            self.assertEqual((server/'behavior_packs/cinterforge-testgrounds/scripts/main.js').read_bytes(), (deploy/'bedrock_testgrounds/scripts/main.js').read_bytes())
+            self.assertEqual(json.loads(registry.read_text()), original)
+            self.assertFalse((server/'behavior_packs/cinterforge-testgrounds/scripts/main.js').exists())
             (managed/'db').mkdir(); (managed/'db/CURRENT').write_text('gameplay')
             manager.status.return_value = {'running':True,'externally_managed':True}
             with self.assertRaisesRegex(RuntimeError,'Stop both'):
@@ -1041,17 +1100,19 @@ class CraftMasterManagementTest(unittest.TestCase):
             with patch.object(driver,'available_packs',return_value=[]):
                 self.assertEqual(control.action('packs',{})['packs'],[])
             manager.status.return_value = {'running':False}
-            control.action('testgrounds', {'enabled':False})
-            driver.configure_testgrounds(server, managed, deploy, rows[1])
+            control.action('select', {'id':rows[0]['id']})
+            self.assertTrue(control.inventory()['testgrounds_enabled'])
+            self.assertFalse(control.action('testgrounds', {'enabled':False})['testgrounds_enabled'])
+            driver.configure_testgrounds(server, managed, deploy, rows[0])
             self.assertEqual(json.loads(registry.read_text()), original)
             self.assertEqual((managed/'db/CURRENT').read_text(),'gameplay')
-            self.assertTrue(driver.testgrounds_selection(rows[0]))
+            self.assertFalse(driver.testgrounds_selection(rows[0]))
 
-    def test_essentials_and_testgrounds_existing_console_transport(self):
+    def test_essentials_existing_console_transport_without_bedrock_fixture(self):
         import json
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp).resolve(); world=root/'Any World'; world.mkdir(); (world/'level.dat').touch()
+            root = Path(temp).resolve(); world=root/'CinterForge TestGrounds'; world.mkdir(); (world/'level.dat').touch()
             manager=Mock(); manager._world_settings.return_value={}; manager.status.return_value={'running':True}
             log=root/'server.log'; manager._log_path.return_value=log
             log.write_text('Server started.\nCINTERFORGE_DISPLAY_PROVIDER_READY\nCINTERFORGE_TERMINAL_MOUNT_READY\nCINTERFORGE_RUNTIME_STANDALONE_READY\nCINTERFORGE_MC_STATUS_BRIDGE_READY\nCINTERFORGE_NATIVE_COMMANDS_REGISTERED\nCINTERFORGE_TEST_GROUNDS_READY\n')
@@ -1059,22 +1120,15 @@ class CraftMasterManagementTest(unittest.TestCase):
             control=driver.CraftMasterManagement('linux',root/'binary',root,manager); control.rows={key:row};control.selected=key;control.bedrock_key=key
             driver.set_testgrounds_selection(row,True)
             self.assertTrue(control.inventory()['comms_ready']);self.assertIsNone(control.inventory()['comms_last'])
-            spawn={'x':10,'y':70,'z':20}
-            proof={'item':'cinter:terminal','amount':1,'stockVersion':1,'showroomVersion':1,'columns':5,'rows':4,'layout':2,'spawn':spawn,**spawn,'chest':{'x':14,'y':70,'z':15},'walls':[{'size':n,'width':w,'height':h} for n,w,h in [('1',1,1),('2',2,2),('3',3,3),('4',4,4),('sm',2,1),('med',3,2),('lg',4,3),('xl',5,4)]]}
             def console(command):
-                if command.startswith('scriptevent cinter:status '):
-                    line='CINTERFORGE_MC_STATUS:'+json.dumps({'type':'status','sender':'World','message':command.split(' ',2)[2]},separators=(',',':'))
-                elif command.startswith('scriptevent cinter:terminal_spawn '): line='CINTERFORGE_TERMINAL_SPAWN:'+json.dumps({'spawn':spawn})
-                elif command.startswith('scriptevent cinter:terminal_smoke '): line='CINTERFORGE_TERMINAL_WALL_READY:'+json.dumps(proof)
-                elif command.startswith('tickingarea add '): line='Added ticking area'
-                elif command.startswith('tickingarea remove '): line='Removed ticking area'
-                else: self.fail(command)
+                self.assertTrue(command.startswith('scriptevent cinter:status '))
+                line='CINTERFORGE_MC_STATUS:'+json.dumps({'type':'status','sender':'World','message':command.split(' ',2)[2]},separators=(',',':'))
                 with log.open('a') as out: out.write(line+'\n')
             manager.console_command.side_effect=console
             self.assertEqual(control.action('comms',{})['comms_last']['sender'],'World')
-            with patch.object(driver.time,'sleep'):
-                self.assertEqual(control.action('generate',{})['testgrounds_fixture']['chest'],proof['chest'])
-            self.assertEqual(manager.console_command.call_args.args[0],'tickingarea remove cinter_terminal_smoke')
+            with self.assertRaisesRegex(ValueError,'Unknown management action'):
+                control.action('generate',{})
+            self.assertEqual(manager.console_command.call_count, 1)
             with log.open('a') as out: out.write('CINTERFORGE_MC_STATUS:{"type":"status","sender":"Player","message":"hello"}\n')
             self.assertEqual(control.inventory()['comms_last'],{'sender':'Player','message':'hello'})
 
@@ -1098,6 +1152,22 @@ class CraftMasterManagementTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'Start the selected'):
                 control.action('op',{'player':'Player Name'})
             manager.console_command.assert_called_once()
+
+    def test_java_operator_uses_existing_owned_console(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp).resolve(); manager=Mock()
+            manager._world_settings.return_value={}; manager.status.return_value={'running':False}
+            control=driver.CraftMasterManagement('linux',root/'binary',root,manager)
+            control.selected=control.java_key='a'*24
+            control.java=Mock(); control.java.poll.return_value=None
+            with patch.object(control,'java_status',return_value='running'):
+                result=control.action('java-op',{'player':'Player_1'})
+                control.java.stdin.write.assert_called_once_with(b'op Player_1\n')
+                self.assertIn('submitted',result['message'])
+                for bad in ('@a','Player\nstop','name with spaces','',None):
+                    with self.assertRaises(ValueError): control.action('java-op',{'player':bad})
+                control.java.stdin.write.assert_called_once()
 
     def test_dispatch_and_remote_management_http_lifetime(self):
         import http.client
@@ -1199,6 +1269,9 @@ class CraftMasterManagementTest(unittest.TestCase):
             with patch.object(driver,'hosted_world_catalog',return_value=catalog): control.refresh()
             manifest = maps/'LiveMap.json'; manifest.write_text(json.dumps({'dimensions':[{'name':'Overworld','state':'rendering'}]}))
             (dim/'LiveMap.status').write_text('rendering'); (dim/'Live Map.htm').write_text('actual live map fixture')
+            viewer_assets = ('CinterForgeAtlas.js', 'zoomify-viewer.min.js')
+            for name in viewer_assets:
+                (dim/name).write_bytes(b'old world-local viewer')
             old = time.time()-60; os.utime(manifest,(old,old))
             live = preview.begin_live_conversion(row)
             prefix = '/atlas/'+key+'/live/'
@@ -1212,15 +1285,27 @@ class CraftMasterManagementTest(unittest.TestCase):
                 state=json.loads(get(prefix+'test-state')[1]); self.assertEqual(state['phase'],'live')
                 self.assertTrue(state['url'].startswith(prefix+'Maps/')); self.assertEqual(get(state['url']),(200,b'actual live map fixture'))
                 self.assertEqual(get(prefix+'Maps/Candlewood/MapCapabilities.json')[1],b'{"editable":false}')
+                for name in viewer_assets:
+                    self.assertEqual(get(prefix+'Maps/Candlewood/Overworld/'+name),
+                                     (200,(driver.REPO/'data'/name).read_bytes()))
+                    self.assertEqual(get(prefix+'Maps/Candlewood/Invalid/'+name)[0],404)
                 self.assertEqual(get(prefix+'Maps/Candlewood/Overworld/../../level.dat')[0],404)
                 self.assertEqual(get('/atlas/'+'b'*24+'/live/test-state')[0],404)
                 live.phase='failed'; self.assertEqual(json.loads(get(prefix+'test-state')[1]),{'phase':'failed'})
                 final=output/'Worlds/Candlewood'; final.mkdir(parents=True)
                 (final/'Candlewood.htm').write_text(viewer_html('Candlewood')); (final/'Candlewood.pff').write_bytes(b'fixture')
+                for name in viewer_assets:
+                    (final/name).write_bytes(b'old exported viewer')
                 with patch.object(driver,'hosted_world_catalog',return_value=catalog),patch.object(control,'convert',return_value='Updated'):
                     control.action('convert',{'id':key})
                 state=json.loads(get(prefix+'test-state')[1]); self.assertEqual(state['phase'],'complete')
                 self.assertEqual(state['url'],'/atlas/'+key+'/Worlds/Candlewood/Candlewood.htm'); self.assertEqual(get(state['url'])[0],200)
+                for name in viewer_assets:
+                    self.assertEqual(get('/atlas/'+key+'/Worlds/Candlewood/'+name),
+                                     (200,(driver.REPO/'data'/name).read_bytes()))
+                    self.assertEqual((final/name).read_bytes(),b'old exported viewer')
+                    self.assertEqual(get('/atlas/'+key+'/Maps/Candlewood/Overworld/'+name),
+                                     (200,(driver.REPO/'data'/name).read_bytes()))
                 self.assertEqual(get('/api/bedrock/report')[0],200); conn.close()
 
     def test_per_world_pack_selection_verifies_existing_installer_and_beta_digest(self):

@@ -151,12 +151,24 @@ def install_world_status_bridge(server_root: Path, target: Path, authored: Path)
     if any(not (authored / name).is_file() or (authored / name).is_symlink() for name in assets):
         raise RuntimeError('Packaged CinterForge Minecraft status bridge is missing')
     manifest = json.loads(manifest_file.read_text('utf-8'))
+    if {'uuid': resource_manifest['uuid'], 'version': resource_manifest['version']} not in manifest.get('dependencies', []):
+        raise RuntimeError('CinterForge Essentials resource dependency does not match the installed pack')
+    if tuple(manifest['header']['version']) >= (1, 0, 21):
+        assets += ('items/graphic_novel.json', 'items/card.json', 'items/binder.json',
+                   'blocks/collection.json', 'blocks/magazine_rack.json')
+        extra_resources = ('blocks.json', 'textures/terrain_texture.json', 'texts/en_US.lang',
+                           *(f'textures/items/cinter_{name}.png' for name in ('graphic_novel', 'card', 'binder')),
+                           *(f'textures/blocks/cinter_{name}_{face}.png' for name in ('collection', 'magazine_rack') for face in ('front', 'side')))
+        if any(not (authored / name).is_file() or (authored / name).is_symlink() for name in assets):
+            raise RuntimeError('Incomplete CinterForge Essentials object definitions')
+        if any(not (resources / name).is_file() or (resources / name).is_symlink() for name in extra_resources):
+            raise RuntimeError('Incomplete CinterForge Essentials object textures')
     pack_id = manifest['header']['uuid']
     version = manifest['header']['version']
     destination = server_root / 'behavior_packs' / 'cinterforge-status-bridge'
     if destination.parent.is_symlink():
         raise RuntimeError('Refusing symlinked Bedrock behavior-packs root')
-    for folder in (destination, destination / 'scripts', destination / 'items'):
+    for folder in (destination, *(destination / name for name in sorted({str(Path(asset).parent) for asset in assets if Path(asset).parent != Path('.')}))):
         if folder.is_symlink():
             raise RuntimeError('Refusing symlinked Bedrock status bridge directory')
         folder.mkdir(parents=True, exist_ok=True)

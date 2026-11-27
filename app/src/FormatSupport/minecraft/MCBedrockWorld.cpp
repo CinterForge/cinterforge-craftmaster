@@ -1071,15 +1071,28 @@ bool MCBedrockWorld::RemoveExportedRegion(int regionX, int regionZ, MCDimension 
                 const unsigned char tag=(unsigned char)key.data()[tagOffset];
                 // These are exactly the chunk record families emitted by
                 // CraftMaster's Bedrock writer: version, heightmap,
-                // subchunks (variable Y), and finalized state. Do not remove
-                // entity/global keys or a different dimension accidentally.
-                if (tag != 0x2c && tag != 0x2d && tag != 0x2f && tag != 0x36)
+                // subchunks (variable Y), block entities, and finalized state.
+                // Actor digest and actor records are handled separately.
+                if (tag != 0x2c && tag != 0x2d && tag != 0x2f && tag != 0x31 && tag != 0x36)
                     continue;
                 batch.Delete(key);
                 ++pending; ++deletedRecords;
                 if (pending>=4096 && !flush()) return false;
             }
             if (!it->status().ok()) return false;
+            // Remove the actor digest and its referenced actor records from
+            // the conversion snapshot before replacing this region.
+            const std::string digestKey="digp"+prefix;
+            std::string digest;
+            const auto actorStatus=fDB->Get(leveldb::ReadOptions(),digestKey,&digest);
+            if (actorStatus.ok()) {
+                if (digest.size()%8) return false;
+                for(size_t offset=0;offset<digest.size();offset+=8) {
+                    batch.Delete("actorprefix"+digest.substr(offset,8)); ++pending; ++deletedRecords;
+                }
+                batch.Delete(digestKey); ++pending; ++deletedRecords;
+                if(pending>=4096 && !flush()) return false;
+            } else if(!actorStatus.IsNotFound()) return false;
         }
     return flush();
 }
@@ -1541,6 +1554,21 @@ bool MCBedrockWorld::WriteChunkFromJavaChunk(MCChunk *chunk, MCDimension dim)
         }
     }
 
+    MCBedrockEntityRecords records;
+    if (!MCEncodeBedrockEntities(chunk->GetRawBlockEntities(),chunk->GetRawActors(),bx,bz,GetBedrockDimensionID(dim),records)) {
+        MCLog("Entity conversion failed for chunk "+std::to_string(bx)+","+std::to_string(bz),statePath); return false;
+    }
+    leveldb::WriteBatch entities;
+    const std::string blockKey=prefix+char(0x31);
+    if(records.blockEntities.empty()) entities.Delete(blockKey);
+    else entities.Put(blockKey,records.blockEntities);
+    std::string digest;
+    for(const auto& actor:records.actors) { entities.Put("actorprefix"+actor.first,actor.second); digest+=actor.first; }
+    if(digest.empty()) entities.Delete("digp"+prefix); else entities.Put("digp"+prefix,digest);
+    if(!fDB->Write(leveldb::WriteOptions(),&entities).ok()) return false;
+    for(const auto& diagnostic:records.diagnostics) {
+        MCLog("ENTITY CONVERSION WARNING chunk="+std::to_string(bx)+","+std::to_string(bz)+" "+diagnostic.first+" count="+std::to_string(diagnostic.second),statePath);
+    }
     if (traceExport)
     {
         char msg[256];

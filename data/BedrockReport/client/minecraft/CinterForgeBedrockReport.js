@@ -8,6 +8,7 @@
   const management = (action, data={}) => api('/api/craftmaster/manage/'+action,data);
   let inventory;
   let busy = false;
+  let refreshSequence = 0;
   let lastNoticeAt = 0;
   const report = (text, error = false) => {
     notice.textContent = String(text || '');notice.classList.toggle('error', error);
@@ -128,7 +129,7 @@
     await operation(type === 'update' ? 'Updating '+world.command_name+'…' : 'Working…', async () => {
       if(managed){
         if(type==='select') {await management('select',{id:world.id});return 'Current World: '+world.command_name;}
-        if(type==='update') {if(!confirm('Update this Java world for Bedrock? Both servers must be stopped.'))return 'Cancelled';const replace_gameplay=confirm('Also replace the playable Bedrock save with the new Java conversion? The old Bedrock save will be backed up, not merged. Cancel keeps the existing Bedrock gameplay.');return await managedConvert(world,replace_gameplay);}
+        if(type==='update') {if(!confirm('Update this Java world for Bedrock? Both servers must be stopped.'))return 'Cancelled';const replace_gameplay=confirm('Also replace the playable Bedrock save with the new Java conversion? This permanently replaces the old Bedrock gameplay after a successful update; it is not merged or archived. Cancel keeps the existing Bedrock gameplay.');return await managedConvert(world,replace_gameplay);}
       }
       if(type==='select'){
         await api('/api/bedrock/world/select',{name:world.id});
@@ -205,14 +206,16 @@
       $('server').textContent=inventory.running?'Stop Server':'Start Server';
       $('server').disabled=!allowed||busy||(!inventory.running&&!inventory.current_world);
       $('packs').disabled=!allowed||busy||!inventory.current_world;
-      $('generate-testgrounds').disabled=!allowed||busy||!inventory.testgrounds_ready;
+      // Do not revert a user selection during the operation's initial redraw.
+      if(!busy)$('java-testgrounds').checked=!!inventory.testgrounds_enabled;
+      $('java-testgrounds').disabled=!allowed||busy||inventory.running||!inventory.testgrounds_available;
       $('test-comms').disabled=!allowed||busy||inventory.bedrock_status!=='running';
       $('op-player').disabled=!allowed||busy||inventory.bedrock_status!=='running';
+      $('op-java-player').disabled=!allowed||busy||inventory.java_status!=='running';
       const status=inventory.comms_ready?'Essentials communications: loaded':'Essentials communications: '+(inventory.bedrock_status==='running'?'not verified':'offline');
       const last=inventory.comms_last;
       $('comms-status').textContent=status+(inventory.native_commands_ready?' · Native commands registered':'')+(last?' · '+last.sender+': '+last.message:'');
-      const fixture=inventory.testgrounds_fixture;
-      $('testgrounds-status').textContent=inventory.testgrounds_error?'Test Grounds: '+inventory.testgrounds_error:fixture?(fixture.previouslyPrepared?'Test Grounds existing fixture · chest ':'Test Grounds fixture verified · chest ')+['x','y','z'].map(k=>fixture.chest[k]).join(', '):inventory.testgrounds_ready?'Test Grounds pack ready · Generate Test Grounds':inventory.testgrounds_enabled?'Test Grounds enabled · start Bedrock to load':'Test Grounds not enabled';
+      $('testgrounds-status').textContent=inventory.testgrounds_ready?'Java Test Grounds ready':inventory.testgrounds_enabled?'Java Test Grounds enabled · resets on every Java start':inventory.testgrounds_available?'Java Test Grounds not enabled':'Only disposable Test Grounds saves can reset';
       $('refresh').disabled=!allowed||busy;
       for(const edition of ['java','bedrock']){const status=inventory[edition+'_status'], node=$(edition+'-server');const active=['running','starting','external'].includes(status);node.textContent=(active?'Stop ':'Start ')+(edition==='java'?'Java':'Bedrock');node.disabled=!allowed||busy||(!active&&!inventory.current_world)||(edition==='java'&&!active&&!inventory.java_worlds.some(w=>w.current))||status==='external';}
     }else if(!hosted){
@@ -226,20 +229,33 @@
     }
   }
   async function refresh(){
-    inventory=await api('/api/bedrock/report');
+    const sequence=++refreshSequence;
+    const next=await api('/api/bedrock/report');
+    if(sequence!==refreshSequence)return;
+    inventory=next;
     render();
   }
   if(managed){
     const toolbar=document.querySelector('.toolbar');
     for(const [id,label] of [['java-server','Start Java'],['bedrock-server','Start Bedrock']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;toolbar.append(b);}
     const status=document.createElement('span');status.id='manage-status';toolbar.append(status);
-    for(const [id,label] of [['generate-testgrounds','Generate Test Grounds'],['test-comms','Test Communications'],['op-player','Op Player']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;toolbar.append(b);}
+    for(const [id,label] of [['test-comms','Test Communications'],['op-player','Op Bedrock Player'],['op-java-player','Op Java Player']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;toolbar.append(b);}
     const details=document.createElement('div');details.style.cssText='display:flex;flex-wrap:wrap;gap:8px 20px;font-size:.85rem;margin-top:8px';
     for(const id of ['comms-status','testgrounds-status']){const n=document.createElement('span');n.id=id;details.append(n);}
     document.querySelector('header').append(details);
-    $('generate-testgrounds').onclick=()=>void operation('Generating existing Test Grounds fixtures…',async()=>{const result=await management('generate');return result.message;});
+    const testLabel=document.createElement('label');const testgrounds=document.createElement('input');testgrounds.id='java-testgrounds';testgrounds.type='checkbox';testgrounds.disabled=true;testLabel.append(testgrounds,document.createTextNode(' Java Test Grounds'));toolbar.append(testLabel);
+    testgrounds.onchange=()=>{
+      // Capture the click before operation() renders or refreshes inventory.
+      const enabled=testgrounds.checked;
+      void operation('Changing Java Test Grounds…',async()=>{
+        const result=await management('testgrounds',{enabled});
+        if(result.testgrounds_enabled!==enabled)throw new Error('Java Test Grounds selection was not saved');
+        return 'Java Test Grounds selection saved.';
+      });
+    };
     $('test-comms').onclick=()=>void operation('Testing Essentials communications…',async()=>{const result=await management('comms');return result.message;});
     $('op-player').onclick=()=>{const player=window.prompt('Bedrock gamertag (join the server first):');if(player?.trim())void operation('Granting Bedrock operator permission…',async()=>{const result=await management('op',{player:player.trim()});return result.message;});};
+    $('op-java-player').onclick=()=>{const player=window.prompt('Java player name (join the server first):');if(player?.trim())void operation('Granting Java operator permission…',async()=>{const result=await management('java-op',{player:player.trim()});return result.message;});};
     for(const id of ['server','packs','refresh'])$(id).disabled=true;
     const change=(edition,stop)=>operation('Changing '+edition+' server state…',async()=>{await management(stop?'stop':'start',{edition});return 'Server request completed.';});
     $('server').onclick=()=>void change('both',inventory.running);
@@ -247,13 +263,10 @@
     $('refresh').onclick=()=>void operation('Refreshing worlds…',async()=>{await management('refresh');return 'World inventory refreshed.';});
     $('packs').onclick=()=>void operation('Loading packs…',async()=>{
       const dialog=document.createElement('dialog');dialog.style.cssText='width:min(96vw,1050px);color:inherit;background:#172639;border:1px solid #6687a9';
-      const title=document.createElement('h2');title.textContent='Packs — '+inventory.current_world;
+      const title=document.createElement('h2');title.textContent='Bedrock Packs — '+inventory.current_world;
       const builtins=document.createElement('fieldset');const legend=document.createElement('legend');legend.textContent='Built-in packs';
       const essentials=document.createElement('p');essentials.textContent='CinterForge Essentials — included with Bedrock';
-      const testLabel=document.createElement('label');const testgrounds=document.createElement('input');testgrounds.type='checkbox';testgrounds.checked=!!inventory.testgrounds_enabled;testgrounds.disabled=inventory.running;testLabel.append(testgrounds,document.createTextNode(' CinterForge Test Grounds (optional)'));
-      const explanation=document.createElement('p');explanation.textContent='Enable for this world. After starting Bedrock, Generate Test Grounds creates the existing walls and stocked chest. Disabling the pack preserves existing structures.';
-      testgrounds.onchange=async()=>{testgrounds.disabled=true;try{await management('testgrounds',{enabled:testgrounds.checked});await refresh();report(inventory.testgrounds_enabled?'Test Grounds enabled for '+inventory.current_world:'Test Grounds disabled for '+inventory.current_world);}catch(e){testgrounds.checked=!!inventory.testgrounds_enabled;note.textContent=e.message;report(e.message,true);}finally{testgrounds.disabled=inventory.running;}};
-      builtins.append(legend,essentials,testLabel,explanation);
+      builtins.append(legend,essentials);
       const frame=document.createElement('iframe');frame.setAttribute('sandbox','allow-scripts');frame.src='/packs/index.html';frame.title='Existing content pack gallery';frame.style.cssText='width:100%;height:55vh;border:0';
       const select=document.createElement('select');select.setAttribute('aria-label','Content pack');
       const set=document.createElement('button');set.textContent='Set as Current Pack';const remove=document.createElement('button');remove.textContent='Remove as Current Pack';const close=document.createElement('button');close.textContent='Close';const more=document.createElement('button');more.textContent='Browse published packs';const note=document.createElement('p');

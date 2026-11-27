@@ -817,7 +817,7 @@ static bool MCStreamCurrentBedrockSnapshot(MCBedrockSnapshotLocal& state)
     state.sourceID=MCStreamHashText(source.filename().generic_string());
     state.levelHash=MCHexStream(MCHashFileStream((source/"level.dat").string(),valid));
     if (!valid) return false;
-    state.signature="craftmaster-bedrock-incremental-v1";
+    state.signature="craftmaster-bedrock-incremental-v2";
     for (const char* file : {"Resources.json","ResourcesNew.json",
                              "AuxValueToBlockStateMap.md","IntrinsicBlockStatesList.md",
                              "BlockStateAndTraitListings.md"})
@@ -849,7 +849,21 @@ static bool MCStreamCurrentBedrockSnapshot(MCBedrockSnapshotLocal& state)
             const fs::path receipt=receipts/(std::to_string(dim)+"."+std::to_string(region.x)+"."+std::to_string(region.z)+".txt");
             if (!MCStreamRegionContentHash(region.path,receipt,hash,cached)) return false;
             if (cached) ++reused; else ++hashed;
-            if (!state.regions.emplace(MCBedrockRegionKey(dim,region.x,region.z),hash).second)
+            const fs::path terrain(region.path);
+            const fs::path entity=terrain.parent_path().parent_path()/"entities"/terrain.filename();
+            std::string entityHash="none";
+            ec.clear();
+            if (fs::exists(entity,ec)) {
+                const auto length=fs::file_size(entity,ec);
+                if (ec || (length && length<8192)) return false;
+                if (length) {
+                    bool entityCached=false;
+                    if (!MCStreamRegionContentHash(entity.string(),receipt.string()+".entity",entityHash,entityCached)) return false;
+                    if (entityCached) ++reused; else ++hashed;
+                }
+            }
+            if (ec) return false;
+            if (!state.regions.emplace(MCBedrockRegionKey(dim,region.x,region.z),hash+":"+entityHash).second)
                 return false;
         }
     }
@@ -2342,7 +2356,7 @@ void MCMapRenderJob::WorkerMainStreaming()
             const auto currentBedrockRegion=currentBedrock.regions.find(bedrockKey);
             if (currentBedrockRegion==currentBedrock.regions.end())
             { fail("Missing current Bedrock source fingerprint: " + source.path); return; }
-            const std::string hash=currentBedrockRegion->second;
+            const std::string hash=currentBedrockRegion->second.substr(0,currentBedrockRegion->second.find(':'));
             const std::string receipt = MCStreamRegionReceipt(zoomifyRoot,source);
             const std::string expectedPrefix = signature + ":" + hash + ":";
             std::string previous;
@@ -2365,12 +2379,14 @@ void MCMapRenderJob::WorkerMainStreaming()
             if (!entityHash(source.path,entities))
             { fail("Cannot fingerprint Java entity region for "+source.path); return; }
             const std::string poiFingerprint=hash+":"+entities;
+            if (poiFingerprint!=currentBedrockRegion->second)
+            { fail("Java entity region changed during conversion: " + source.path); return; }
             std::string fileName=fs::path(source.path).filename().string();
             const fs::path poiFile=poiRoot/(fileName+".poi");
             std::string cachedPOI;
             const bool poiRead=MCStreamReadText(poiFile.string(),cachedPOI);
             // Check the complete header (including newline) and terminal marker.
-            const std::string poiHeader="CraftMasterPOI/2 "+poiFingerprint+"\n";
+            const std::string poiHeader="CraftMasterPOI/3 "+poiFingerprint+"\n";
             const bool poiNeedsDecode=!poiRead || cachedPOI.compare(0,poiHeader.size(),poiHeader)!=0 ||
                 cachedPOI.size()<4 || cachedPOI.compare(cachedPOI.size()-4,4,"END\n")!=0;
             poiReceipts.emplace(fileName,POIReceipt{poiFile,poiFingerprint,source.path});
