@@ -1078,6 +1078,27 @@ class CraftMasterManagementTest(unittest.TestCase):
             with log.open('a') as out: out.write('CINTERFORGE_MC_STATUS:{"type":"status","sender":"Player","message":"hello"}\n')
             self.assertEqual(control.inventory()['comms_last'],{'sender':'Player','message':'hello'})
 
+    def test_bedrock_operator_uses_existing_owned_console(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve(); manager = Mock()
+            manager._world_settings.return_value = {}; manager.status.return_value = {'running':True}
+            log = root/'server.log'; manager._log_path.return_value = log
+            log.write_text('Server started.\nCINTERFORGE_DISPLAY_PROVIDER_READY\nCINTERFORGE_TERMINAL_MOUNT_READY\nCINTERFORGE_RUNTIME_STANDALONE_READY\n')
+            control = driver.CraftMasterManagement('linux',root/'binary',root,manager)
+            key='a'*24; control.selected=key; control.bedrock_key=key
+            result=control.action('op',{'player':'Player Name'})
+            manager.console_command.assert_called_once_with('op "Player Name"')
+            self.assertIn('submitted',result['message'])
+            for bad in ('@a','Player\nstop','Player"','Player\\','',None):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    control.action('op',{'player':bad})
+            manager.console_command.assert_called_once()
+            control.bedrock_key=None
+            with self.assertRaisesRegex(RuntimeError,'Start the selected'):
+                control.action('op',{'player':'Player Name'})
+            manager.console_command.assert_called_once()
+
     def test_dispatch_and_remote_management_http_lifetime(self):
         import http.client
         import json

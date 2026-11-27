@@ -207,6 +207,7 @@
       $('packs').disabled=!allowed||busy||!inventory.current_world;
       $('generate-testgrounds').disabled=!allowed||busy||!inventory.testgrounds_ready;
       $('test-comms').disabled=!allowed||busy||inventory.bedrock_status!=='running';
+      $('op-player').disabled=!allowed||busy||inventory.bedrock_status!=='running';
       const status=inventory.comms_ready?'Essentials communications: loaded':'Essentials communications: '+(inventory.bedrock_status==='running'?'not verified':'offline');
       const last=inventory.comms_last;
       $('comms-status').textContent=status+(inventory.native_commands_ready?' · Native commands registered':'')+(last?' · '+last.sender+': '+last.message:'');
@@ -232,12 +233,13 @@
     const toolbar=document.querySelector('.toolbar');
     for(const [id,label] of [['java-server','Start Java'],['bedrock-server','Start Bedrock']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;toolbar.append(b);}
     const status=document.createElement('span');status.id='manage-status';toolbar.append(status);
-    for(const [id,label] of [['generate-testgrounds','Generate Test Grounds'],['test-comms','Test Communications']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;toolbar.append(b);}
+    for(const [id,label] of [['generate-testgrounds','Generate Test Grounds'],['test-comms','Test Communications'],['op-player','Op Player']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;toolbar.append(b);}
     const details=document.createElement('div');details.style.cssText='display:flex;flex-wrap:wrap;gap:8px 20px;font-size:.85rem;margin-top:8px';
     for(const id of ['comms-status','testgrounds-status']){const n=document.createElement('span');n.id=id;details.append(n);}
     document.querySelector('header').append(details);
     $('generate-testgrounds').onclick=()=>void operation('Generating existing Test Grounds fixtures…',async()=>{const result=await management('generate');return result.message;});
     $('test-comms').onclick=()=>void operation('Testing Essentials communications…',async()=>{const result=await management('comms');return result.message;});
+    $('op-player').onclick=()=>{const player=window.prompt('Bedrock gamertag (join the server first):');if(player?.trim())void operation('Granting Bedrock operator permission…',async()=>{const result=await management('op',{player:player.trim()});return result.message;});};
     for(const id of ['server','packs','refresh'])$(id).disabled=true;
     const change=(edition,stop)=>operation('Changing '+edition+' server state…',async()=>{await management(stop?'stop':'start',{edition});return 'Server request completed.';});
     $('server').onclick=()=>void change('both',inventory.running);

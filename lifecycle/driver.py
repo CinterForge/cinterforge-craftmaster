@@ -2678,6 +2678,18 @@ class CraftMasterManagement:
             elif action == 'comms':
                 self.test_comms()
                 result['message'] = 'Essentials communications round trip verified.'
+            elif action == 'op':
+                # Use BDS's own persistent operator permission handling, not
+                # a CinterForge role or a direct edit of a live permissions file.
+                if self.bedrock_status() != 'running' or self.bedrock_key != self.selected:
+                    raise RuntimeError('Start the selected Bedrock world first')
+                player = payload.get('player')
+                if (not isinstance(player, str) or not player.strip() or len(player.encode('utf-8')) > 128
+                        or any(not c.isprintable() or c in '\\"@' for c in player)):
+                    raise ValueError('Enter one exact Bedrock gamertag, not a selector')
+                player = player.strip()
+                self.manager.console_command('op "' + player + '"')
+                result['message'] = 'Operator command submitted for ' + player + '; verify in Minecraft (or check the Bedrock log).'
             elif action == 'packs': result['packs'] = available_packs(remote=payload.get('remote') is True)
             elif action == 'pack':
                 self.require_stopped()
