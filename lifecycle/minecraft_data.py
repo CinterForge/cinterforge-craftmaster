@@ -221,7 +221,7 @@ def verify_java(builds: Path) -> dict:
         raise RuntimeError('Minecraft data missing or invalid; run ./Cinter setup data: ' + str(exc)) from exc
 
 
-def _download(url: str, path: Path, log, *, sha1=None, validator=None, force=False):
+def _download(url: str, path: Path, log, *, sha1=None, validator=None, force=False, request=None):
     """Setup-only HTTP acquisition, with atomic installation and integrity checks."""
     def valid(p):
         if not p.is_file() or p.is_symlink() or not p.stat().st_size:
@@ -241,7 +241,10 @@ def _download(url: str, path: Path, log, *, sha1=None, validator=None, force=Fal
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + '-', delete=False) as stream:
         pending = Path(stream.name)
         try:
-            request = urllib.request.Request(url, headers={'User-Agent': 'CinterForgeCraftMaster/0.2'})
+            if request is None:
+                request = urllib.request.Request(url, headers={'User-Agent': 'CinterForgeCraftMaster/0.2'})
+            elif request.full_url != url:
+                raise RuntimeError('Download request URL differs from verified acquisition URL')
             with urllib.request.urlopen(request, timeout=120) as response:
                 total = 0
                 next_report = time.monotonic() + 10
@@ -255,8 +258,9 @@ def _download(url: str, path: Path, log, *, sha1=None, validator=None, force=Fal
             if not valid(pending):
                 raise RuntimeError('Download integrity failure: ' + url)
             os.replace(pending, path)
-        finally:
-            pending.unlink(missing_ok=True)
+        except BaseException:
+            log("Failed download retained: " + str(pending))
+            raise
 
 
 # Official Eclipse Temurin release archive SHA-256 values (macOS only).

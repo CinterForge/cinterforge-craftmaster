@@ -23,6 +23,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import urllib.error
 import uuid
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -492,27 +493,37 @@ def setup_runtime_env(target: str, *, offline: bool) -> dict | None:
             raise RuntimeError('Local Server RuntimeEnv Build and Stage differ; finish Server lifecycle')
         origin = 'local-server-test'
     else:
+        from lifecycle.world_artifacts import public_request, public_http_error
+        if any(p.is_symlink() for p in (archive, *archive.parents, publication, *publication.parents)):
+            raise RuntimeError('Linked Server RuntimeEnv cache path')
         if offline:
             if not _runtime_env_regular(publication):
                 raise RuntimeError('Missing cached Server beta manifest; run online CraftMaster Setup')
             doc = json.loads(publication.read_text(encoding='utf-8'))
         else:
             url = f'{SERVER_RUNTIME_CDN}{SERVER_RUNTIME_PREFIX}/Environments/{target}/{arch}/manifest.json'
-            with urllib.request.urlopen(url, timeout=90) as response:
-                raw = response.read(1024*1024 + 1)
+            say('Acquiring published Server RuntimeEnv manifest: ' + url)
+            try:
+                with urllib.request.urlopen(public_request(url), timeout=90) as response:
+                    raw = response.read(1024*1024 + 1)
+            except urllib.error.HTTPError as error:
+                raise RuntimeError(public_http_error(error, url)) from error
             if len(raw) > 1024*1024:
                 raise RuntimeError('Server beta manifest too large')
             doc = json.loads(raw)
         entry = _runtime_env_publication(doc, target, arch)
         digest, size, test = entry['sha256'], entry['bytes'], entry['test']
-        if any(p.is_symlink() for p in (archive, *archive.parents, publication, *publication.parents)):
-            raise RuntimeError('Linked Server RuntimeEnv cache path')
         def validate(path):
             _runtime_env_archive(path, target, arch, digest, size)
         if offline:
             validate(archive)
         else:
-            minecraft_data._download(SERVER_RUNTIME_CDN + entry['key'], archive, say, validator=validate)
+            url = SERVER_RUNTIME_CDN + entry['key']
+            try:
+                minecraft_data._download(url, archive, say, validator=validate,
+                                         request=public_request(url))
+            except urllib.error.HTTPError as error:
+                raise RuntimeError(public_http_error(error, url)) from error
             write_json(publication, doc)
         origin = 'published-beta'
     say(f'Server RuntimeEnv verified: {target}/{arch} ({origin}) {archive}')

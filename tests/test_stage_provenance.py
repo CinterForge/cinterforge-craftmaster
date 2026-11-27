@@ -199,7 +199,10 @@ class StageProvenanceTest(unittest.TestCase):
                     payload = archive.read_bytes(); archive.unlink()
                     urls = []
                     def response(request, **kwargs):
-                        url = getattr(request, 'full_url', request); urls.append(url)
+                        url = request.full_url; urls.append(url)
+                        self.assertEqual(request.get_header('User-agent'), 'CinterForgeCraftMaster/0.2')
+                        self.assertEqual(request.get_header('Cache-control'), 'no-cache')
+                        self.assertEqual(request.get_header('Accept'), '*/*')
                         return io.BytesIO(json.dumps(doc).encode() if url.endswith('/manifest.json') else payload)
                     with patch.object(driver.urllib.request, 'urlopen', side_effect=response):
                         entry = driver.setup_runtime_env(target, offline=False)
@@ -208,6 +211,10 @@ class StageProvenanceTest(unittest.TestCase):
                     self.assertTrue(urls[1].endswith('/RuntimeEnv.zip'))
                     self.assertNotIn('CinterEnv', ''.join(urls))
                     self.assertTrue(publication.is_file())
+                    urls.clear()
+                    with patch.object(driver.urllib.request, 'urlopen', side_effect=response):
+                        self.assertEqual(driver.setup_runtime_env(target, offline=False), entry)
+                    self.assertEqual(len(urls), 1)  # manifest refresh, no archive download
                     with patch.object(driver.urllib.request, 'urlopen', side_effect=AssertionError('offline')):
                         self.assertEqual(driver.setup_runtime_env(target, offline=True), entry)
                         archive.write_bytes(b'bad')
@@ -216,6 +223,54 @@ class StageProvenanceTest(unittest.TestCase):
                     doc['artifacts']['RuntimeEnv']['key'] = 'wrong/path.zip'
                     with self.assertRaisesRegex(RuntimeError, 'publication key'):
                         driver._runtime_env_publication(doc, target, arch)
+
+    def test_runtime_env_cdn_reports_exact_failed_request_and_preserves_bytes(self):
+        from data import CinterForgeJava
+        from urllib.error import HTTPError
+        import io, json
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve(); repo = root/'craftmaster'; repo.mkdir()
+            with (patch.object(driver, 'REPO', repo), patch.object(driver, 'BUILDS', root/'Builds'),
+                  patch.object(driver, 'native_target', return_value='mac'),
+                  patch.object(CinterForgeJava, 'native_target', return_value=('mac', 'arm64'))):
+                archive, _, publication, doc = self._runtime_fixture(root, 'mac', 'arm64')
+                payload = archive.read_bytes(); archive.unlink()
+                manifest_url = driver.SERVER_RUNTIME_CDN + driver.SERVER_RUNTIME_PREFIX + '/Environments/mac/arm64/manifest.json'
+                archive_url = driver.SERVER_RUNTIME_CDN + doc['artifacts']['RuntimeEnv']['key']
+                for blocked in (manifest_url, archive_url):
+                    def response(request, **kwargs):
+                        url = request.full_url
+                        if url == blocked:
+                            raise HTTPError(url, 403, 'Forbidden', {'CF-Ray': 'fixture-ray', 'CF-Mitigated': 'challenge'}, None)
+                        return io.BytesIO(json.dumps(doc).encode())
+                    with patch.object(driver.urllib.request, 'urlopen', side_effect=response):
+                        with self.assertRaises(RuntimeError) as error:
+                            driver.setup_runtime_env('mac', offline=False)
+                    self.assertIn('HTTP 403: ' + blocked, str(error.exception))
+                    self.assertIn('CF-Ray=fixture-ray', str(error.exception))
+                    self.assertIn('CF-Mitigated=challenge', str(error.exception))
+                    self.assertFalse(publication.exists())
+                    self.assertFalse(archive.exists())
+                # Interrupted stream bytes are retained, not installed as an archive.
+                class Interrupted(io.BytesIO):
+                    def read(self, size=-1):
+                        if self.tell():
+                            raise OSError('interrupted fixture')
+                        return super().read(12)
+                def broken(request, **kwargs):
+                    return io.BytesIO(json.dumps(doc).encode()) if request.full_url == manifest_url else Interrupted(payload)
+                with patch.object(driver.urllib.request, 'urlopen', side_effect=broken):
+                    with self.assertRaisesRegex(OSError, 'interrupted fixture'):
+                        driver.setup_runtime_env('mac', offline=False)
+                self.assertTrue(any(p.read_bytes() == payload[:12] for p in archive.parent.glob('RuntimeEnv.zip-*')))
+                self.assertFalse(archive.exists())
+                self.assertFalse(publication.exists())
+                def good(request, **kwargs):
+                    return io.BytesIO(json.dumps(doc).encode() if request.full_url == manifest_url else payload)
+                with patch.object(driver.urllib.request, 'urlopen', side_effect=good):
+                    self.assertEqual(driver.setup_runtime_env('mac', offline=False)['origin'], 'published-beta')
+                self.assertEqual(archive.read_bytes(), payload)
+                self.assertTrue(publication.is_file())
 
     def test_runtime_env_skips_delegated_foreign_and_compiler_guest(self):
         with (patch.object(driver, 'native_target', return_value='linux'),
