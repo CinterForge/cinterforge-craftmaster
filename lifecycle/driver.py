@@ -1635,31 +1635,47 @@ def _deployment_members(archive: ZipFile, *, limit: int = 64 * 1024**2) -> dict:
 
 
 
+def _host_runtime_members(package: ZipFile) -> dict:
+    """Validate owner inventory, excluding verified legacy Finder sidecars."""
+    members = _deployment_members(package, limit=8 * 1024**3)
+    manifest = json.loads(package.read('manifest.json'))
+    files = manifest['files']
+    if set(members) != set(files) | {'manifest.json'}:
+        raise RuntimeError('RuntimeEnv member inventory differs from manifest')
+    runtime = {}
+    for name, expected in files.items():
+        rel = PurePosixPath(name)
+        info = members[name]
+        mode = info.external_attr >> 16
+        if (rel.parts[:1] != ('python',) or not stat.S_ISREG(mode) or
+                not isinstance(expected, dict) or expected.get('size') != info.file_size or
+                expected.get('mode') != mode & 0o777 or
+                not re.fullmatch(r'[0-9a-f]{64}', str(expected.get('sha256', '')))):
+            raise RuntimeError('Invalid RuntimeEnv member metadata: ' + name)
+        if rel.name == '.DS_Store':
+            # The existing owner archive may declare Finder sidecars. Verify
+            # the archived bytes, not Finder's mutable on-disk replacement.
+            with package.open(info) as stream:
+                if hashlib.file_digest(stream, 'sha256').hexdigest() != expected['sha256']:
+                    raise RuntimeError('RuntimeEnv archive metadata SHA mismatch: ' + name)
+            continue
+        runtime[name] = expected
+    return runtime
+
+
 def extract_host_runtime(archive: Path, target: str, scratch: Path) -> Path:
-    """Extract the exact accepted owner bytes into an owned session directory."""
+    """Extract accepted owner runtime files, excluding verified Finder sidecars."""
     test = read_setup_receipt(target)['server_runtime_env']['test']
     digest, size = test['archive_sha256'], test['bytes']
     _runtime_env_test(test, target, _runtime_env_arch(target), digest, size)
     _runtime_env_archive(archive, target, _runtime_env_arch(target), digest, size)
     with ZipFile(archive) as package:
-        members = _deployment_members(package, limit=8 * 1024**3)
-        manifest = json.loads(package.read('manifest.json'))
-        files = manifest['files']
-        if set(members) != set(files) | {'manifest.json'}:
-            raise RuntimeError('RuntimeEnv member inventory differs from manifest')
-        for name, expected in files.items():
+        for name, expected in _host_runtime_members(package).items():
             rel = PurePosixPath(name)
-            info = members[name]
-            mode = info.external_attr >> 16
-            if (rel.parts[:1] != ('python',) or not stat.S_ISREG(mode) or
-                    not isinstance(expected, dict) or expected.get('size') != info.file_size or
-                    expected.get('mode') != mode & 0o777 or
-                    not re.fullmatch(r'[0-9a-f]{64}', str(expected.get('sha256', '')))):
-                raise RuntimeError('Invalid RuntimeEnv member metadata: ' + name)
             output = scratch.joinpath(*rel.parts)
             output.parent.mkdir(parents=True, exist_ok=True)
             digest_file = hashlib.sha256()
-            with package.open(info) as stream, output.open('xb') as dest:
+            with package.open(name) as stream, output.open('xb') as dest:
                 for block in iter(lambda: stream.read(1024*1024), b''):
                     dest.write(block); digest_file.update(block)
             if digest_file.hexdigest() != expected['sha256']:
@@ -1685,7 +1701,7 @@ def cached_host_runtime(archive: Path, target: str) -> Path:
     parent.mkdir(parents=True, exist_ok=True)
     cache = parent / digest
     with ZipFile(archive) as package:
-        files = json.loads(package.read('manifest.json'))['files']
+        files = _host_runtime_members(package)
     def verify(root):
         if root.is_symlink() or not root.is_dir():
             raise RuntimeError('Missing or linked cached RuntimeEnv')
@@ -1697,7 +1713,8 @@ def cached_host_runtime(archive: Path, target: str) -> Path:
                 continue
             name = path.relative_to(root).as_posix()
             # Finder sidecars and the Mac launcher's derived Fontconfig cache
-            # are local metadata, not archive members. Declared files stay strict.
+            # are local metadata. Declared Finder bytes were verified in the
+            # owner ZIP above; all other declared files remain strict.
             if name not in files and (path.name == '.DS_Store' or
                                       name.startswith('python/native/cache/fontconfig/')):
                 continue

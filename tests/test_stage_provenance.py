@@ -567,51 +567,83 @@ class HostedRuntimeTest(unittest.TestCase):
         import hashlib
         import json
         from zipfile import ZipFile, ZipInfo
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp).resolve()
-            archive = root / 'RuntimeEnv.zip'
-            data = b'fixture launcher bytes'
-            member = 'python/bin/cinter-python'
-            manifest = {'schema': 'cinterforge.python-environment.candidate.v1',
-                        'version': driver.SERVER_RUNTIME_VERSION, 'profile': 'RuntimeEnv',
-                        'inputs': {'platform': 'linux', 'arch': 'x64'},
-                        'files': {member: {'sha256': hashlib.sha256(data).hexdigest(),
-                                           'size': len(data), 'mode': 0o755}}}
-            def seal():
-                info = ZipInfo(member); info.create_system = 3
-                info.external_attr = (0o100755 << 16)
-                with ZipFile(archive, 'w') as package:
-                    package.writestr(info, data)
-                    package.writestr('manifest.json', json.dumps(manifest))
-                return {'schema': 'cinterforge.python-environment.test.v1', 'version': driver.SERVER_RUNTIME_VERSION,
-                        'platform': 'linux', 'arch': 'x64', 'profile': 'RuntimeEnv',
-                        'archive_sha256': driver.sha(archive), 'bytes': archive.stat().st_size,
-                        'scope': 'relocated environment execution', 'result': 'pass',
-                        'standalone_endstone_accepted': False, 'native_status': {'limitations': []},
-                        'passed_probes': ['fixture'], 'test_producer_sha256': 'a' * 64}
-            test = seal()
-            with (patch.object(driver, '_runtime_env_arch', return_value='x64'),
-                  patch.object(driver, 'read_setup_receipt', return_value={'server_runtime_env': {'test': test}})):
-                scratch = root/'extracted'; scratch.mkdir()
-                result = driver.extract_host_runtime(archive, 'linux', scratch)
-                self.assertEqual(result.read_bytes(), data)
-                if os.name != 'nt':
-                    self.assertEqual(result.stat().st_mode & 0o777, 0o755)
-                with patch.object(driver, 'ROOT', root/'Builds/CinterForgeCraftMaster'):
-                    cached = driver.cached_host_runtime(archive, 'linux')
-                    (cached.parents[2]/'.DS_Store').write_bytes(b'Finder metadata')
-                    (cached.parent/'.DS_Store').write_bytes(b'Finder metadata')
+        for target, arch in (('mac', 'arm64'), ('linux', 'x64'), ('win', 'x64')):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                archive = root / 'RuntimeEnv.zip'
+                data = b'fixture launcher bytes'
+                member = 'python/python.exe' if target == 'win' else 'python/bin/cinter-python'
+                library = 'python/lib/fixture.dat'
+                metadata = ('python/.DS_Store', 'python/lib/.DS_Store')
+                payloads = {member: data, library: b'fixture library bytes',
+                            **{name: b'original Finder metadata' for name in metadata}}
+                manifest = {'schema': 'cinterforge.python-environment.candidate.v1',
+                            'version': driver.SERVER_RUNTIME_VERSION, 'profile': 'RuntimeEnv',
+                            'inputs': {'platform': target, 'arch': arch},
+                            'files': {name: {'sha256': hashlib.sha256(payload).hexdigest(),
+                                             'size': len(payload), 'mode': 0o755 if name == member else 0o644}
+                                      for name, payload in payloads.items()}}
+                def seal():
+                    with ZipFile(archive, 'w') as package:
+                        for name, payload in payloads.items():
+                            info = ZipInfo(name); info.create_system = 3
+                            info.external_attr = (0o100000 | manifest['files'][name]['mode']) << 16
+                            package.writestr(info, payload)
+                        package.writestr('manifest.json', json.dumps(manifest))
+                    return {'schema': 'cinterforge.python-environment.test.v1', 'version': driver.SERVER_RUNTIME_VERSION,
+                            'platform': target, 'arch': arch, 'profile': 'RuntimeEnv',
+                            'archive_sha256': driver.sha(archive), 'bytes': archive.stat().st_size,
+                            'scope': 'relocated environment execution', 'result': 'pass',
+                            'standalone_endstone_accepted': False, 'native_status': {'limitations': []},
+                            'passed_probes': ['fixture'], 'test_producer_sha256': 'a' * 64}
+                test = seal()
+                with (patch.object(driver, '_runtime_env_arch', return_value=arch),
+                      patch.object(driver, 'read_setup_receipt', return_value={'server_runtime_env': {'test': test}}),
+                      patch.object(driver, 'ROOT', root/'Builds/CinterForgeCraftMaster')):
+                    scratch = root/'extracted'; scratch.mkdir()
+                    result = driver.extract_host_runtime(archive, target, scratch)
+                    self.assertEqual(result.read_bytes(), data)
+                    self.assertEqual((scratch/library).read_bytes(), payloads[library])
+                    for name in metadata:
+                        self.assertFalse((scratch/name).exists())
+                    if os.name != 'nt':
+                        self.assertEqual(result.stat().st_mode & 0o777, 0o755)
+                    original_extract = driver.extract_host_runtime
+                    def finder_during_extract(path, host, pending):
+                        result = original_extract(path, host, pending)
+                        for name in metadata:
+                            (pending/name).write_bytes(b'Finder rewrote during extraction')
+                        return result
+                    with patch.object(driver, 'extract_host_runtime', side_effect=finder_during_extract):
+                        cached = driver.cached_host_runtime(archive, target)
+                    cache = driver.ROOT/'Intermediates/HostedRuntime'/target/arch/test['archive_sha256']
+                    (cache/'.DS_Store').write_bytes(b'Unlisted Finder metadata')
+                    (cache/metadata[0]).unlink()
+                    (cache/metadata[1]).write_bytes(b'Finder modified on restart')
                     with patch.object(driver, 'extract_host_runtime', side_effect=AssertionError('must reuse')):
-                        self.assertEqual(driver.cached_host_runtime(archive, 'linux'), cached)
+                        self.assertEqual(driver.cached_host_runtime(archive, target), cached)
                     self.assertEqual(cached.read_bytes(), data)
                     cached.write_bytes(b'corrupt')
-                    self.assertEqual(driver.cached_host_runtime(archive, 'linux'), cached)
+                    self.assertEqual(driver.cached_host_runtime(archive, target), cached)
                     self.assertEqual(cached.read_bytes(), data)
-                    self.assertEqual(len(list(cached.parents[2].parent.glob('*-rejected-*'))), 1)
-                manifest['files'][member]['sha256'] = '0' * 64
-                test.update(seal())
-                with self.assertRaisesRegex(RuntimeError, 'member SHA mismatch'):
-                    driver.extract_host_runtime(archive, 'linux', root/'bad')
+                    self.assertEqual(len(list(cache.parent.glob('*-rejected-*'))), 1)
+                    if os.name != 'nt':
+                        (cache/metadata[1]).symlink_to(scratch/library)
+                        self.assertEqual(driver.cached_host_runtime(archive, target), cached)
+                        self.assertFalse((cache/metadata[1]).exists())
+                        self.assertEqual((scratch/library).read_bytes(), payloads[library])
+                        self.assertEqual(len(list(cache.parent.glob('*-rejected-*'))), 2)
+                    manifest['files'][metadata[1]]['sha256'] = '0' * 64
+                    test.update(seal())
+                    with self.assertRaisesRegex(RuntimeError, 'archive metadata SHA mismatch'):
+                        driver.extract_host_runtime(archive, target, root/'bad-metadata')
+                    with self.assertRaisesRegex(RuntimeError, 'archive metadata SHA mismatch'):
+                        driver.cached_host_runtime(archive, target)
+                    manifest['files'][metadata[1]]['sha256'] = hashlib.sha256(payloads[metadata[1]]).hexdigest()
+                    manifest['files'][member]['sha256'] = '0' * 64
+                    test.update(seal())
+                    with self.assertRaisesRegex(RuntimeError, 'member SHA mismatch'):
+                        driver.extract_host_runtime(archive, target, root/'bad')
 
     def test_hosted_atlas_uses_actual_source_not_matching_title(self):
         with tempfile.TemporaryDirectory() as temp:
