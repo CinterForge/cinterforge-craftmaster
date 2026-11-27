@@ -1008,6 +1008,76 @@ def test_hosting_tree_only_exempts_unlisted_regular_finder_sidecars(tmp_path):
 
 
 class CraftMasterManagementTest(unittest.TestCase):
+    def test_optional_testgrounds_pack_any_world_and_essentials_independence(self):
+        import json
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            rows = []
+            for name, edition, key in [('Unrelated Java World','java','a'*24), ('Native Bedrock World','bedrock','b'*24)]:
+                path = root/name; path.mkdir(); (path/'level.dat').touch()
+                rows.append({'id':key,'edition':edition,'name':name,'path':str(path)})
+            manager = Mock(); manager._world_settings.return_value = {}; manager.status.return_value = {'running':False}
+            control = driver.CraftMasterManagement('linux', root/'binary', root, manager)
+            control.rows = {r['id']:r for r in rows}; control.selected = rows[0]['id']
+            self.assertTrue(control.action('testgrounds', {'enabled':True})['testgrounds_enabled'])
+            self.assertIsNone(driver.testgrounds_selection(rows[1]))
+            control.action('select', {'id':rows[1]['id']})
+            self.assertFalse(control.inventory()['testgrounds_enabled'])
+            self.assertTrue(control.action('testgrounds', {'enabled':True})['testgrounds_enabled'])
+            server = root/'server'; managed = server/'worlds'/'managed'; managed.mkdir(parents=True)
+            deploy = driver.REPO/'data'
+            essentials = json.loads((deploy/'bedrock_status_bridge/manifest.json').read_text())['header']
+            testgrounds = json.loads((deploy/'bedrock_testgrounds/manifest.json').read_text())['header']
+            original = [{'pack_id':essentials['uuid'],'version':essentials['version']}, {'pack_id':'unrelated','version':[1,0,0]}]
+            registry = managed/'world_behavior_packs.json'; registry.write_text(json.dumps(original))
+            driver.configure_testgrounds(server, managed, deploy, rows[1])
+            self.assertEqual(json.loads(registry.read_text()), original+[{'pack_id':testgrounds['uuid'],'version':testgrounds['version']}])
+            self.assertEqual((server/'behavior_packs/cinterforge-testgrounds/scripts/main.js').read_bytes(), (deploy/'bedrock_testgrounds/scripts/main.js').read_bytes())
+            (managed/'db').mkdir(); (managed/'db/CURRENT').write_text('gameplay')
+            manager.status.return_value = {'running':True,'externally_managed':True}
+            with self.assertRaisesRegex(RuntimeError,'Stop both'):
+                control.action('testgrounds', {'enabled':False})
+            with patch.object(driver,'available_packs',return_value=[]):
+                self.assertEqual(control.action('packs',{})['packs'],[])
+            manager.status.return_value = {'running':False}
+            control.action('testgrounds', {'enabled':False})
+            driver.configure_testgrounds(server, managed, deploy, rows[1])
+            self.assertEqual(json.loads(registry.read_text()), original)
+            self.assertEqual((managed/'db/CURRENT').read_text(),'gameplay')
+            self.assertTrue(driver.testgrounds_selection(rows[0]))
+
+    def test_essentials_and_testgrounds_existing_console_transport(self):
+        import json
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve(); world=root/'Any World'; world.mkdir(); (world/'level.dat').touch()
+            manager=Mock(); manager._world_settings.return_value={}; manager.status.return_value={'running':True}
+            log=root/'server.log'; manager._log_path.return_value=log
+            log.write_text('Server started.\nCINTERFORGE_DISPLAY_PROVIDER_READY\nCINTERFORGE_TERMINAL_MOUNT_READY\nCINTERFORGE_RUNTIME_STANDALONE_READY\nCINTERFORGE_MC_STATUS_BRIDGE_READY\nCINTERFORGE_NATIVE_COMMANDS_REGISTERED\nCINTERFORGE_TEST_GROUNDS_READY\n')
+            key='a'*24; row={'id':key,'edition':'java','name':'Any World','path':str(world)}
+            control=driver.CraftMasterManagement('linux',root/'binary',root,manager); control.rows={key:row};control.selected=key;control.bedrock_key=key
+            driver.set_testgrounds_selection(row,True)
+            self.assertTrue(control.inventory()['comms_ready']);self.assertIsNone(control.inventory()['comms_last'])
+            spawn={'x':10,'y':70,'z':20}
+            proof={'item':'cinter:terminal','amount':1,'stockVersion':1,'showroomVersion':1,'columns':5,'rows':4,'layout':2,'spawn':spawn,**spawn,'chest':{'x':14,'y':70,'z':15},'walls':[{'size':n,'width':w,'height':h} for n,w,h in [('1',1,1),('2',2,2),('3',3,3),('4',4,4),('sm',2,1),('med',3,2),('lg',4,3),('xl',5,4)]]}
+            def console(command):
+                if command.startswith('scriptevent cinter:status '):
+                    line='CINTERFORGE_MC_STATUS:'+json.dumps({'type':'status','sender':'World','message':command.split(' ',2)[2]},separators=(',',':'))
+                elif command.startswith('scriptevent cinter:terminal_spawn '): line='CINTERFORGE_TERMINAL_SPAWN:'+json.dumps({'spawn':spawn})
+                elif command.startswith('scriptevent cinter:terminal_smoke '): line='CINTERFORGE_TERMINAL_WALL_READY:'+json.dumps(proof)
+                elif command.startswith('tickingarea add '): line='Added ticking area'
+                elif command.startswith('tickingarea remove '): line='Removed ticking area'
+                else: self.fail(command)
+                with log.open('a') as out: out.write(line+'\n')
+            manager.console_command.side_effect=console
+            self.assertEqual(control.action('comms',{})['comms_last']['sender'],'World')
+            with patch.object(driver.time,'sleep'):
+                self.assertEqual(control.action('generate',{})['testgrounds_fixture']['chest'],proof['chest'])
+            self.assertEqual(manager.console_command.call_args.args[0],'tickingarea remove cinter_terminal_smoke')
+            with log.open('a') as out: out.write('CINTERFORGE_MC_STATUS:{"type":"status","sender":"Player","message":"hello"}\n')
+            self.assertEqual(control.inventory()['comms_last'],{'sender':'Player','message':'hello'})
+
     def test_dispatch_and_remote_management_http_lifetime(self):
         import http.client
         import json

@@ -204,7 +204,14 @@
       $('manage-status').textContent='Java: '+inventory.java_status+' · Bedrock: '+inventory.bedrock_status+(allowed?'':' · Read-only');
       $('server').textContent=inventory.running?'Stop Server':'Start Server';
       $('server').disabled=!allowed||busy||(!inventory.running&&!inventory.current_world);
-      $('packs').disabled=!allowed||busy||inventory.running||!inventory.current_world;
+      $('packs').disabled=!allowed||busy||!inventory.current_world;
+      $('generate-testgrounds').disabled=!allowed||busy||!inventory.testgrounds_ready;
+      $('test-comms').disabled=!allowed||busy||inventory.bedrock_status!=='running';
+      const status=inventory.comms_ready?'Essentials communications: loaded':'Essentials communications: '+(inventory.bedrock_status==='running'?'not verified':'offline');
+      const last=inventory.comms_last;
+      $('comms-status').textContent=status+(inventory.native_commands_ready?' · Native commands registered':'')+(last?' · '+last.sender+': '+last.message:'');
+      const fixture=inventory.testgrounds_fixture;
+      $('testgrounds-status').textContent=inventory.testgrounds_error?'Test Grounds: '+inventory.testgrounds_error:fixture?(fixture.previouslyPrepared?'Test Grounds existing fixture · chest ':'Test Grounds fixture verified · chest ')+['x','y','z'].map(k=>fixture.chest[k]).join(', '):inventory.testgrounds_ready?'Test Grounds pack ready · Generate Test Grounds':inventory.testgrounds_enabled?'Test Grounds enabled · start Bedrock to load':'Test Grounds not enabled';
       $('refresh').disabled=!allowed||busy;
       for(const edition of ['java','bedrock']){const status=inventory[edition+'_status'], node=$(edition+'-server');const active=['running','starting','external'].includes(status);node.textContent=(active?'Stop ':'Start ')+(edition==='java'?'Java':'Bedrock');node.disabled=!allowed||busy||(!active&&!inventory.current_world)||(edition==='java'&&!active&&!inventory.java_worlds.some(w=>w.current))||status==='external';}
     }else if(!hosted){
@@ -225,6 +232,12 @@
     const toolbar=document.querySelector('.toolbar');
     for(const [id,label] of [['java-server','Start Java'],['bedrock-server','Start Bedrock']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;toolbar.append(b);}
     const status=document.createElement('span');status.id='manage-status';toolbar.append(status);
+    for(const [id,label] of [['generate-testgrounds','Generate Test Grounds'],['test-comms','Test Communications']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;toolbar.append(b);}
+    const details=document.createElement('div');details.style.cssText='display:flex;flex-wrap:wrap;gap:8px 20px;font-size:.85rem;margin-top:8px';
+    for(const id of ['comms-status','testgrounds-status']){const n=document.createElement('span');n.id=id;details.append(n);}
+    document.querySelector('header').append(details);
+    $('generate-testgrounds').onclick=()=>void operation('Generating existing Test Grounds fixtures…',async()=>{const result=await management('generate');return result.message;});
+    $('test-comms').onclick=()=>void operation('Testing Essentials communications…',async()=>{const result=await management('comms');return result.message;});
     for(const id of ['server','packs','refresh'])$(id).disabled=true;
     const change=(edition,stop)=>operation('Changing '+edition+' server state…',async()=>{await management(stop?'stop':'start',{edition});return 'Server request completed.';});
     $('server').onclick=()=>void change('both',inventory.running);
@@ -232,13 +245,22 @@
     $('refresh').onclick=()=>void operation('Refreshing worlds…',async()=>{await management('refresh');return 'World inventory refreshed.';});
     $('packs').onclick=()=>void operation('Loading packs…',async()=>{
       const dialog=document.createElement('dialog');dialog.style.cssText='width:min(96vw,1050px);color:inherit;background:#172639;border:1px solid #6687a9';
-      const title=document.createElement('h2');title.textContent='Content Packs';
+      const title=document.createElement('h2');title.textContent='Packs — '+inventory.current_world;
+      const builtins=document.createElement('fieldset');const legend=document.createElement('legend');legend.textContent='Built-in packs';
+      const essentials=document.createElement('p');essentials.textContent='CinterForge Essentials — included with Bedrock';
+      const testLabel=document.createElement('label');const testgrounds=document.createElement('input');testgrounds.type='checkbox';testgrounds.checked=!!inventory.testgrounds_enabled;testgrounds.disabled=inventory.running;testLabel.append(testgrounds,document.createTextNode(' CinterForge Test Grounds (optional)'));
+      const explanation=document.createElement('p');explanation.textContent='Enable for this world. After starting Bedrock, Generate Test Grounds creates the existing walls and stocked chest. Disabling the pack preserves existing structures.';
+      testgrounds.onchange=async()=>{testgrounds.disabled=true;try{await management('testgrounds',{enabled:testgrounds.checked});await refresh();report(inventory.testgrounds_enabled?'Test Grounds enabled for '+inventory.current_world:'Test Grounds disabled for '+inventory.current_world);}catch(e){testgrounds.checked=!!inventory.testgrounds_enabled;note.textContent=e.message;report(e.message,true);}finally{testgrounds.disabled=inventory.running;}};
+      builtins.append(legend,essentials,testLabel,explanation);
       const frame=document.createElement('iframe');frame.setAttribute('sandbox','allow-scripts');frame.src='/packs/index.html';frame.title='Existing content pack gallery';frame.style.cssText='width:100%;height:55vh;border:0';
       const select=document.createElement('select');select.setAttribute('aria-label','Content pack');
       const set=document.createElement('button');set.textContent='Set as Current Pack';const remove=document.createElement('button');remove.textContent='Remove as Current Pack';const close=document.createElement('button');close.textContent='Close';const more=document.createElement('button');more.textContent='Browse published packs';const note=document.createElement('p');
-      const load=async(remote=false)=>{const result=await management('packs',{remote});select.replaceChildren(...result.packs.map(p=>{const o=document.createElement('option');o.value=p.name;o.textContent=p.name+' ('+p.source+')';o.selected=p.name===inventory.current_pack;return o;}));set.disabled=!select.options.length;};
-      const choose=async(name)=>{set.disabled=remove.disabled=close.disabled=more.disabled=true;try{await management('pack',{name});dialog.close();await refresh();report(name?'Pack selected: '+name:'Pack removed');}catch(e){note.textContent=e.message;}finally{set.disabled=!select.options.length;remove.disabled=close.disabled=more.disabled=false;}};
-      set.onclick=()=>void choose(select.value);remove.onclick=()=>void choose(null);close.onclick=()=>dialog.close();more.onclick=()=>void load(true).catch(e=>{note.textContent=e.message;});dialog.append(title,frame,select,set,remove,more,close,note);dialog.addEventListener('close',()=>dialog.remove());await load();document.body.append(dialog);dialog.showModal();return 'Select a pack from the gallery.';
+      const updateButtons=()=>{set.disabled=inventory.running||!select.options.length;remove.disabled=inventory.running||!inventory.current_pack;};
+      const load=async(remote=false)=>{const result=await management('packs',{remote});select.replaceChildren(...result.packs.map(p=>{const o=document.createElement('option');o.value=p.name;o.textContent=p.name+' ('+p.source+')';o.selected=p.name===inventory.current_pack;return o;}));updateButtons();};
+      if(inventory.running)note.textContent='Browse packs while running. Stop both servers to change the selected pack.';
+      updateButtons();
+      const choose=async(name)=>{set.disabled=remove.disabled=close.disabled=more.disabled=true;try{await management('pack',{name});dialog.close();await refresh();report(name?'Pack selected: '+name:'Pack removed');}catch(e){note.textContent=e.message;}finally{updateButtons();close.disabled=more.disabled=false;}};
+      set.onclick=()=>void choose(select.value);remove.onclick=()=>void choose(null);close.onclick=()=>dialog.close();more.onclick=()=>void load(true).catch(e=>{note.textContent=e.message;});dialog.append(title,builtins,frame,select,set,remove,more,close,note);dialog.addEventListener('close',()=>dialog.remove());document.body.append(dialog);dialog.showModal();void load().catch(e=>{note.textContent=e.message;updateButtons();});return 'Browse content packs.';
     });
     void refresh().catch(e=>report(e.message,true));setInterval(()=>{if(!busy&&!document.querySelector('dialog[open]'))void refresh().catch(e=>report(e.message,true));},3000);return;
   }

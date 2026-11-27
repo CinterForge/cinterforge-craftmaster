@@ -2100,6 +2100,7 @@ def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=No
             if path.parent.name == 'Bedrock' and path.parent.parent.name == 'CinterForge' and path.parent.parent.parent.parent == java_saves_root():
                 pack_world = {'path': str(path.parent.parent.parent)}
         record, addon = selected_world_pack(pack_world or source)
+        configure_testgrounds(manager.run_root, Path(state['active_world']), deploy, pack_world or source)
         install_selected_world_pack(manager.run_root, Path(state['active_world']), record, addon, report=say)
         install_cinter_utility_pack(manager.run_root, Path(state['active_world']), report=say)
     return source
@@ -2170,6 +2171,56 @@ def pack_directory(world):
     if any(p.is_symlink() for p in (root, *root.parents)):
         raise RuntimeError('Unsafe world pack directory')
     return root
+
+
+def testgrounds_selection(world):
+    path = pack_directory(world) / 'testgrounds.json'
+    if not path.exists() and not path.is_symlink(): return None
+    if not _runtime_env_regular(path): raise RuntimeError('Unsafe Test Grounds selection')
+    record = json.loads(path.read_text('utf-8'))
+    if not isinstance(record, dict) or type(record.get('enabled')) is not bool:
+        raise RuntimeError('Invalid Test Grounds selection')
+    return record['enabled']
+
+
+def set_testgrounds_selection(world, enabled):
+    from data.CinterForgeBedrockAccess import _atomic_json
+    if type(enabled) is not bool: raise ValueError('Test Grounds enabled must be boolean')
+    path = pack_directory(world) / 'testgrounds.json'
+    _atomic_json(path, {'enabled': enabled})
+
+
+def configure_testgrounds(server, world, deployment, source):
+    from data.CinterForgeBedrockAccess import install_testgrounds_pack, _atomic_json
+    enabled = testgrounds_selection(source)
+    if enabled is None: return  # Preserve existing authored world registries.
+    authored = deployment / 'bedrock_testgrounds'
+    if enabled:
+        install_testgrounds_pack(server, world, authored)
+    else:
+        registry = world / 'world_behavior_packs.json'
+        if not _runtime_env_regular(registry): raise RuntimeError('Missing world behavior-pack registry')
+        entries = json.loads(registry.read_text('utf-8'))
+        if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
+            raise RuntimeError('Invalid world behavior-pack registry')
+        uuid_ = json.loads((authored / 'manifest.json').read_text('utf-8'))['header']['uuid']
+        remaining = [e for e in entries if e.get('pack_id') != uuid_]
+        if remaining != entries: _atomic_json(registry, remaining)
+
+
+def valid_testgrounds_fixture(proof):
+    # Existing Test Grounds geometry and native console proof from Terminal.
+    return (isinstance(proof, dict) and proof.get('item') == 'cinter:terminal' and
+            proof.get('amount') == 1 and proof.get('stockVersion') == 1 and proof.get('showroomVersion') == 1 and
+            isinstance(proof.get('walls'), list) and len(proof['walls']) == 8 and
+            {(w.get('size'),w.get('width'),w.get('height')) for w in proof['walls'] if isinstance(w,dict)} ==
+            {('1',1,1),('2',2,2),('3',3,3),('4',4,4),('sm',2,1),('med',3,2),('lg',4,3),('xl',5,4)} and
+            proof.get('columns') == 5 and proof.get('rows') == 4 and proof.get('layout') == 2 and
+            isinstance(proof.get('spawn'), dict) and
+            all(type(proof.get(k)) is int and type(proof['spawn'].get(k)) is int for k in ('x','y','z')) and
+            abs(proof['x'] - proof['spawn']['x']) <= 4 and abs(proof['z'] - proof['spawn']['z']) <= 4 and
+            proof['y'] == proof['spawn']['y'] and
+            proof.get('chest') == {'x': proof['x']+4, 'y': proof['y'], 'z': proof['z']-5})
 
 
 def selected_world_pack(world):
@@ -2310,6 +2361,7 @@ class CraftMasterManagement:
         self.java = None; self.java_log = None; self.java_key = None
         self.bedrock_key = None; self.bedrock_offset = 0; self.bedrock_started = 0
         self.bedrock_markers = set(); self.java_ready = False
+        self.comms_last = None; self.fixture = None; self.fixture_error = None
         self.rows = {}; self.selected = manager._world_settings().get('management_selected')
         self.preview = None; self.closing = False
 
@@ -2376,9 +2428,78 @@ class CraftMasterManagement:
             with self.manager._log_path().open('rb') as f:
                 f.seek(max(self.bedrock_offset, f.seek(0, 2) - 512 * 1024)); raw = f.read()
             self.bedrock_markers.update(m for m in ('Server started.', 'CINTERFORGE_DISPLAY_PROVIDER_READY',
-                'CINTERFORGE_TERMINAL_MOUNT_READY', 'CINTERFORGE_RUNTIME_STANDALONE_READY') if m.encode() in raw)
+                'CINTERFORGE_TERMINAL_MOUNT_READY', 'CINTERFORGE_RUNTIME_STANDALONE_READY',
+                'CINTERFORGE_MC_STATUS_BRIDGE_READY', 'CINTERFORGE_NATIVE_COMMANDS_REGISTERED',
+                'CINTERFORGE_TEST_GROUNDS_READY') if m.encode() in raw)
+            for match in re.finditer(rb'CINTERFORGE_MC_STATUS:(\{[^\r\n]{1,2048}\})', raw):
+                try: event = json.loads(match.group(1))
+                except (ValueError, UnicodeError): continue
+                if isinstance(event, dict) and event.get('type') == 'status' and all(isinstance(event.get(k), str) for k in ('sender','message')):
+                    self.comms_last = {'sender':event['sender'][:32], 'message':event['message'][:240]}
         except OSError: pass
-        return 'running' if len(self.bedrock_markers) == 4 else 'starting'
+        required = {'Server started.', 'CINTERFORGE_DISPLAY_PROVIDER_READY',
+                    'CINTERFORGE_TERMINAL_MOUNT_READY', 'CINTERFORGE_RUNTIME_STANDALONE_READY'}
+        return 'running' if required <= self.bedrock_markers else 'starting'
+
+    def wait_bedrock_log(self, offset, marker, *, failure=None, timeout=45):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not self.manager.status()['running']: raise RuntimeError('Bedrock stopped during request')
+            with self.manager._log_path().open('rb') as f:
+                f.seek(offset); raw = f.read(2 * 1024**2).decode('utf-8', 'replace')
+            if failure and failure in raw:
+                raise RuntimeError(raw.split(failure,1)[1].splitlines()[0])
+            if marker in raw:
+                return raw.split(marker,1)[1]
+            time.sleep(.2)
+        raise RuntimeError('Bedrock did not confirm ' + marker + '; inspect server log')
+
+    def test_comms(self):
+        if self.bedrock_status() != 'running' or not self.bedrock_key:
+            raise RuntimeError('Start Bedrock before testing communications')
+        offset = self.manager._log_path().stat().st_size
+        self.manager.console_command('scriptevent cinter:status CraftMaster communications test')
+        self.wait_bedrock_log(offset, 'CINTERFORGE_MC_STATUS:{"type":"status","sender":"World","message":"CraftMaster communications test"}', timeout=15)
+        self.comms_last = {'sender':'World', 'message':'CraftMaster communications test'}
+
+    def generate_testgrounds(self):
+        row = self.world()
+        if self.bedrock_status() != 'running' or self.bedrock_key != row['id']:
+            raise RuntimeError('Start the selected Bedrock world first')
+        if 'CINTERFORGE_TEST_GROUNDS_READY' not in self.bedrock_markers:
+            raise RuntimeError('Enable Test Grounds and restart Bedrock first')
+        log = self.manager._log_path()
+        def send(command, marker, **kwargs):
+            offset = log.stat().st_size
+            self.manager.console_command(command)
+            return self.wait_bedrock_log(offset, marker, **kwargs)
+        failure = 'CINTERFORGE_TERMINAL_WALL_FAILED:'
+        self.fixture_error = None
+        area = 'cinter_terminal_smoke'
+        added = False
+        try:
+            spawn = json.JSONDecoder().raw_decode(send('scriptevent cinter:terminal_spawn TestGrounds',
+                'CINTERFORGE_TERMINAL_SPAWN:', failure=failure).lstrip())[0]['spawn']
+            if not all(type(spawn.get(k)) is int for k in ('x','y','z')):
+                raise RuntimeError('Invalid native Test Grounds spawn')
+            self.manager.console_command('tickingarea remove ' + area)
+            added = True
+            send(f"tickingarea add circle {spawn['x']} {max(-64,min(319,spawn['y']))} {spawn['z']} 2 {area} true", 'Added ticking area')
+            time.sleep(3)
+            proof = json.JSONDecoder().raw_decode(send('scriptevent cinter:terminal_smoke TestGrounds',
+                'CINTERFORGE_TERMINAL_WALL_READY:', failure=failure).lstrip())[0]
+            if not valid_testgrounds_fixture(proof) or any(proof['spawn'][k] != spawn[k] for k in ('x','z')):
+                raise RuntimeError('Native Test Grounds fixture proof is invalid')
+            self.fixture = proof
+        except (ValueError, OSError, RuntimeError, TypeError, KeyError) as exc:
+            self.fixture_error = str(exc); raise RuntimeError(self.fixture_error) from exc
+        finally:
+            if added:
+                try: send('tickingarea remove ' + area, 'Removed ticking area', timeout=10)
+                except (RuntimeError, OSError) as cleanup:
+                    if self.fixture_error is None:
+                        self.fixture_error = str(cleanup); raise
+                    say('Test Grounds ticking area cleanup failed: ' + str(cleanup))
 
     def inventory(self):
         row = self.rows.get(self.selected)
@@ -2387,8 +2508,18 @@ class CraftMasterManagement:
             try: pack = (selected_world_pack(row)[0] or {}).get('name')
             except (OSError, ValueError, RuntimeError): pack_error = 'Current pack record or download invalid'
         java = self.java_status(); bedrock = self.bedrock_status()
+        testgrounds = False
+        if row:
+            try: testgrounds = testgrounds_selection(row) is True
+            except (OSError, ValueError, RuntimeError): pack_error = 'Test Grounds selection invalid'
+        active = bedrock == 'running' and self.bedrock_key == self.selected
         return {'selected': self.selected, 'current_world': row['name'] if row else None,
                 'current_pack': pack, 'pack_error': pack_error, 'java_status': java, 'bedrock_status': bedrock,
+                'testgrounds_enabled': testgrounds, 'testgrounds_ready': active and 'CINTERFORGE_TEST_GROUNDS_READY' in self.bedrock_markers,
+                'testgrounds_fixture': self.fixture if active else None, 'testgrounds_error': self.fixture_error if active else None,
+                'comms_ready': active and 'CINTERFORGE_MC_STATUS_BRIDGE_READY' in self.bedrock_markers,
+                'native_commands_ready': active and 'CINTERFORGE_NATIVE_COMMANDS_REGISTERED' in self.bedrock_markers,
+                'comms_last': self.comms_last if active else None,
                 'running': java in ('running','starting') or bedrock in ('running','starting','external')}
 
     def require_stopped(self):
@@ -2446,6 +2577,7 @@ class CraftMasterManagement:
         prepare_bedrock_world(self.manager, self.binary, self.data, source, pack_world=row)
         log = self.manager._log_path(); self.bedrock_offset = log.stat().st_size if log.is_file() else 0
         self.bedrock_markers = set(); self.bedrock_started = time.monotonic()
+        self.comms_last = None; self.fixture = None; self.fixture_error = None
         self.bedrock_key = row['id']
         self.manager.start()
 
@@ -2537,6 +2669,15 @@ class CraftMasterManagement:
                 except BaseException:
                     live.phase = 'failed'
                     raise
+            elif action == 'testgrounds':
+                self.require_stopped()
+                set_testgrounds_selection(self.world(), payload.get('enabled'))
+            elif action == 'generate':
+                self.generate_testgrounds()
+                result['message'] = ('Existing Test Grounds fixture located; gameplay preserved.' if self.fixture.get('previouslyPrepared') else 'Test Grounds walls and stocked chest generated and verified.')
+            elif action == 'comms':
+                self.test_comms()
+                result['message'] = 'Essentials communications round trip verified.'
             elif action == 'packs': result['packs'] = available_packs(remote=payload.get('remote') is True)
             elif action == 'pack':
                 self.require_stopped()
