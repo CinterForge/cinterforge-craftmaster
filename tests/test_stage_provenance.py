@@ -1264,3 +1264,193 @@ class CraftMasterManagementTest(unittest.TestCase):
             finally:
                 if control.java is not None:
                     control.java.kill();control.java.wait();control.java.stdin.close()
+
+
+def test_full_publication_dispatch_uses_platform_lifecycle():
+    with patch.object(driver, 'run_platform_lifecycle') as run, patch.object(driver, 'publish') as publish:
+        driver.dispatch(['all', 'all', 'publish', 'beta'])
+        assert run.call_args_list == [__import__('unittest').mock.call(target, ('setup', 'build', 'stage', 'test'))
+                                      for target in driver.TARGETS]
+        publish.assert_called_once_with('beta', driver.TARGETS)
+        run.side_effect = RuntimeError('target failed')
+        publish.reset_mock()
+        import pytest
+        with pytest.raises(RuntimeError, match='target failed'):
+            driver.dispatch(['all', 'all', 'publish', 'beta'])
+        publish.assert_not_called()
+
+
+def test_compiler_guest_only_allows_isolated_native_fixture_test():
+    import pytest
+    with patch.dict(os.environ, {'CINTER_CRAFTMASTER_REFERENCE_ROOT': '/craftmaster-reference',
+                                'CINTER_CRAFTMASTER_DATA_OFFLINE': '1',
+                                'CINTER_CRAFTMASTER_SAVES_ROOT': (r'Z:\craftmaster-saves' if os.name == 'nt' else '/craftmaster-saves')}), \
+         patch.object(driver, 'native_target', return_value='linux'), \
+         patch.object(driver, 'test') as test:
+        driver.dispatch(['test', 'linux'])
+        test.assert_called_once_with('linux', None)
+        for args in (['test', 'linux', 'Candlewood'], ['test', 'win'], ['start', 'craftmaster'], ['publish', 'beta']):
+            with pytest.raises(RuntimeError, match='require a native Minecraft host'):
+                driver.dispatch(args)
+        with patch.dict(os.environ, {'CINTER_CRAFTMASTER_SAVES_ROOT': '/another-save-root'}):
+            with pytest.raises(RuntimeError, match='require a native Minecraft host'):
+                driver.dispatch(['test', 'linux'])
+
+
+def test_wine_publication_discloses_scope_and_binds_dll_bytes(tmp_path):
+    import pytest
+    root = tmp_path / 'software'
+    stage = root / 'Stage/win'
+    binary = stage / 'bin/CinterForgeCraftMaster.exe'
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b'MZ' + b'x' * 2048)
+    dll = binary.parent / 'libexample.dll'
+    dll.write_bytes(b'MZ' + b'y' * 2048)
+    data = stage / 'data'; data.mkdir()
+    (data / 'fixture.json').write_text('{}')
+    files = {p.relative_to(stage).as_posix(): driver.sha(p) for p in stage.rglob('*') if p.is_file()}
+    driver.write_json(stage / 'manifest.json', {'schema': 'cinterforge.craftmaster.stage.v1',
+                       'platform': 'win', 'version': driver.VERSION, 'files': files})
+    with patch.object(driver, 'ROOT', root), patch.object(driver, 'validate_staged', return_value=(binary, data)), \
+         patch.object(driver, 'acceptance_root', return_value=tmp_path / 'test-receipts'):
+        receipt = tmp_path / 'test-receipts/acceptance.json'
+        accepted = {'schema': 'cinterforge.craftmaster.acceptance.v1', 'target': 'win',
+                    'version': driver.VERSION, 'binary_sha256': driver.sha(binary),
+                    'resources': {'fixture.json': files['data/fixture.json']},
+                    'execution_scope': 'wine-x64', 'runtime_dlls': {'libexample.dll': driver.sha(dll)},
+                    'result': {'status': 'PASS', 'incremental': {'status': 'PASS'}}}
+        driver.write_json(receipt, accepted)
+        with pytest.raises(RuntimeError, match='scope'):
+            driver.package('win')
+        packaged = driver.package('win', allow_wine=True)
+        assert packaged['execution_scope'] == 'wine-x64'
+        with driver.ZipFile(root / 'Distribution' / packaged['filename']) as z:
+            assert z.read('CinterForgeCraftMaster/bin/libexample.dll') == dll.read_bytes()
+        accepted['runtime_dlls'] = {}
+        driver.write_json(receipt, accepted)
+        with pytest.raises(RuntimeError, match='DLL closure is stale'):
+            driver.package('win', allow_wine=True)
+
+
+def test_managed_guest_test_mounts_only_fixture_and_runs_target_interpreter(tmp_path):
+    import sys
+    from types import SimpleNamespace
+    import pytest
+    terminal = driver.REPO.parent / 'CinterForgeTerminal'
+    if not (terminal / 'host/lifecycle/craftmaster_dependency.py').is_file():
+        pytest.skip('Managed cross-toolchain producer checkout not present')
+    sys.path.insert(0, str(terminal))
+    try:
+        from host.lifecycle import craftmaster_dependency as integration, amd64_backend
+        source, leveldb, builds, saves = (tmp_path / n for n in ('source', 'leveldb', 'Builds', 'saves'))
+        reference = saves / 'CinterForge/ReferenceData'
+        reference.mkdir(parents=True)
+        builds.mkdir()
+        cross = SimpleNamespace(docker='managed-docker', image='verified-amd64-image',
+                                path=lambda p: '/builds/' + p.relative_to(builds).as_posix(),
+                                _require_wine_volume=lambda: 'existing-wine-volume')
+        with patch.object(integration, '_source_roots', return_value=(source, leveldb)), \
+             patch.object(integration, '_host_saves_root', return_value=saves), \
+             patch.object(amd64_backend, 'docker_bind_source', side_effect=lambda path: str(path)), \
+             patch.object(integration.subprocess, 'run') as run:
+            for target in ('linux', 'win'):
+                acceptance = saves / 'CinterForge/Acceptance' / target
+                acceptance.mkdir(parents=True)
+                python = builds / 'python/python.exe' if target == 'win' else None
+                integration._guest_lifecycle(builds, 'test', target, cross=cross,
+                                             acceptance=acceptance, test_python=python)
+                cmd = run.call_args.args[0]
+                assert cmd[:7] == ['managed-docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none']
+                assert f'type=bind,src={acceptance},dst=/craftmaster-saves/CinterForge/Acceptance/{target}' in cmd
+                assert not any(arg.startswith(f'type=bind,src={saves},') for arg in cmd)
+                assert f'type=bind,src={source},dst=/craftmaster,readonly' in cmd
+                if target == 'win':
+                    assert cmd[-7:] == ['wine', '/builds/python/python.exe', '-B', '-u',
+                                        r'Z:\craftmaster\Cinter', 'test', 'win']
+                    assert r'CINTER_CRAFTMASTER_SAVES_ROOT=Z:\craftmaster-saves' in cmd
+                    assert 'type=volume,src=existing-wine-volume,dst=/cinterwine' in cmd
+                    for setting in ('LANG=C.UTF-8', 'LC_ALL=C.UTF-8',
+                                    'PYTHONUTF8=1', 'PYTHONIOENCODING=utf-8'):
+                        assert cmd[cmd.index(setting) - 1] == '--env'
+                else:
+                    assert cmd[-6:] == ['python3', '-B', '-u', '/craftmaster/Cinter', 'test', 'linux']
+                    assert 'CINTER_CRAFTMASTER_SAVES_ROOT=/craftmaster-saves' in cmd
+                    assert 'wine' not in cmd
+            with pytest.raises(RuntimeError, match='Invalid isolated'):
+                integration._guest_lifecycle(builds, 'test', 'linux', cross=cross, acceptance=saves)
+    finally:
+        sys.path.remove(str(terminal))
+
+
+def test_wine_replays_compiler_inventory_without_weakening_host_gate(tmp_path):
+    import pytest
+    root = tmp_path / 'software'
+    output = root / 'Build/win'
+    output.mkdir(parents=True)
+    binary = output / driver.target_exe('win')
+    binary.write_bytes(b'test-native-build')
+    names = driver.build_source_inputs()
+    fingerprint = driver.build_source_sha256()
+    assert driver.build_source_sha256(input_names=names) == fingerprint
+    with patch.object(driver, 'ROOT', root), \
+         patch.dict(os.environ, {'CINTER_CRAFTMASTER_SAVES_ROOT': str(tmp_path / 'saves')}), \
+         patch.object(driver, 'verify_magic'):
+        resources = fixture_resources('win')
+        receipt = {'schema': 'cinterforge.craftmaster.build.v2', 'version': driver.VERSION,
+                   'platform': 'win', 'filename': binary.name, 'converter_linked': True,
+                   'sha256': driver.sha(binary), 'bytes': binary.stat().st_size,
+                   'source_sha256': fingerprint, 'source_inputs': names, 'resources': resources}
+        receipt_path = output / 'receipt.json'
+        driver.write_json(receipt_path, receipt)
+        with patch.object(driver.minecraft_data, 'runtime_resource_hashes', return_value=resources), \
+             patch.object(driver, 'build_source_inputs', return_value=names[:-1]), \
+             patch.object(driver, 'native_target', return_value='win'):
+            with patch.object(driver, 'isolated_guest_acceptance', return_value=True):
+                assert driver.valid_build('win')[0] == binary
+                real_sha = driver.sha
+                with patch.object(driver, 'sha', side_effect=lambda p: '0'*64 if p == driver.REPO / 'CMakeLists.txt' else real_sha(p)):
+                    with pytest.raises(RuntimeError, match='input bytes differ inside Wine'):
+                        driver.valid_build('win')
+                driver.write_json(receipt_path, {**receipt, 'source_inputs': ['../outside']})
+                with pytest.raises(RuntimeError, match='Unsafe Build source input'):
+                    driver.valid_build('win')
+                driver.write_json(receipt_path, {k: v for k, v in receipt.items() if k != 'source_inputs'})
+                with pytest.raises(RuntimeError, match='lacks compiler input inventory'):
+                    driver.valid_build('win')
+                driver.write_json(receipt_path, receipt)
+            with patch.object(driver, 'isolated_guest_acceptance', return_value=False):
+                with pytest.raises(RuntimeError, match='input inventory differs'):
+                    driver.valid_build('win')
+        with patch.object(driver.minecraft_data, 'runtime_resource_hashes', return_value=resources), \
+             patch.object(driver, 'native_target', return_value='mac'):
+            # Previously accepted v2 builds with no inventory remain valid on
+            # the producer/host, and still require the identical live digest.
+            driver.write_json(receipt_path, {k: v for k, v in receipt.items() if k != 'source_inputs'})
+            assert driver.valid_build('win')[0] == binary
+
+
+def test_compiler_receipt_unicode_path_roundtrip_and_missing_diagnostic(tmp_path):
+    import pytest
+    name = 'data/mappings/Block states \u2013 Minecraft Wiki.html'
+    # Use the actual authored filename and bytes, not a renamed ASCII fixture.
+    authored = driver.REPO / name
+    assert authored.is_file()
+    assert name in driver.build_source_inputs()
+    receipt = tmp_path / 'receipt.json'
+    source = tmp_path / 'source'
+    copied = source / name
+    copied.parent.mkdir(parents=True)
+    shutil.copy2(authored, copied)
+    driver.write_json(receipt, {'source_inputs': [name]})
+    recorded = driver.json.loads(receipt.read_text(encoding='utf-8'))['source_inputs']
+    assert recorded == [name]
+    assert b'\\u2013' in receipt.read_bytes()
+    with patch.object(driver, 'REPO', source):
+        before = driver.build_source_sha256(input_names=recorded)
+        copied.write_bytes(b'changed input')
+        assert driver.build_source_sha256(input_names=recorded) != before
+        copied.unlink()
+        with pytest.raises(RuntimeError, match='Missing or invalid native build input') as error:
+            driver.build_source_sha256(input_names=recorded)
+        assert r'\u2013' in str(error.value)
+        assert str(error.value).isascii()

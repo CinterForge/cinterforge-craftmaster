@@ -335,7 +335,7 @@ class WorldArtifactsTest(unittest.TestCase):
                 return 200, {}, remote[key]
 
             with (patch.object(driver, 'BUILDS', root), patch.object(driver, 'ROOT', root / 'CinterForgeCraftMaster'),
-                  patch.object(driver, 'package', side_effect=details.__getitem__),
+                  patch.object(driver, 'package', side_effect=lambda target, **_: details[target]),
                   patch('lifecycle.r2_transport._load_config', return_value={}),
                   patch('lifecycle.r2_transport._list_remote', return_value=[]),
                   patch('lifecycle.r2_transport._cache_purge_settings'),

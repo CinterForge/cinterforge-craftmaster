@@ -69,12 +69,8 @@ def sha(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def build_source_sha256(*, publisher_hash: str | None = None) -> str:
-    """Fingerprint the native inputs, including headers copied into CMake's include tree.
-
-    This lets Stage/Test refuse a successful but older executable after source
-    edits or a failed rebuild. This is read-only and does not provision anything.
-    """
+def build_source_inputs() -> list[str]:
+    """Discover the exact compiler input inventory on the producer/host filesystem."""
     inputs = [REPO / 'CMakeLists.txt']
     inputs.extend(path for path in (REPO / 'app').rglob('*')
                   if path.suffix.lower() in ('.c', '.cc', '.cpp', '.h', '.hpp', '.mm'))
@@ -84,11 +80,31 @@ def build_source_sha256(*, publisher_hash: str | None = None) -> str:
     inputs.extend(p for p in (REPO / 'data/mappings').iterdir() if p.is_file())
     if (REPO / 'data/ResourcesNew.json').exists():
         inputs.append(REPO / 'data/ResourcesNew.json')
+    # Preserve the v2 receipt digest order (including existing duplicate inputs)
+    # so previously accepted Mac/Linux builds remain valid.
+    return sorted(path.relative_to(REPO).as_posix() for path in inputs)
+
+
+def build_source_sha256(*, publisher_hash: str | None = None,
+                        input_names: list[str] | None = None) -> str:
+    """Hash every exact input byte; the compiler inventory can be replayed in Wine."""
+    names = build_source_inputs() if input_names is None else input_names
+    if not isinstance(names, list) or not names or any(not isinstance(name, str) for name in names):
+        raise RuntimeError('Invalid Build source input inventory')
+    if names != sorted(names):
+        raise RuntimeError('Invalid Build source input order')
     digest = hashlib.sha256()
-    for path in sorted(inputs, key=lambda item: item.relative_to(REPO).as_posix()):
+    for name in names:
+        relative = PurePosixPath(name)
+        if (not relative.parts or relative.is_absolute() or relative.as_posix() != name or
+                '..' in relative.parts or '\\' in name or ':' in name or '\0' in name):
+            raise RuntimeError('Unsafe Build source input: ' + repr(name))
+        path = REPO.joinpath(*relative.parts)
         if not path.is_file() or path.is_symlink():
-            raise RuntimeError('Missing or invalid native build input: ' + str(path))
-        digest.update(path.relative_to(REPO).as_posix().encode('utf-8'))
+            # Report exact receipt code points even if a guest console cannot
+            # encode them. Never replace or normalize the producer filename.
+            raise RuntimeError('Missing or invalid native build input: ' + ascii(str(path)))
+        digest.update(name.encode('utf-8'))
         digest.update(b'\0')
         digest.update(bytes.fromhex(publisher_hash if publisher_hash is not None and
                                    path == REPO / 'lifecycle/world_artifacts.py' else sha(path)))
@@ -459,17 +475,22 @@ def _runtime_env_publication(doc: dict, target: str, arch: str) -> dict:
     return entry
 
 
-def setup_runtime_env(target: str, *, offline: bool) -> dict | None:
+def setup_runtime_env(target: str, *, offline: bool, foreign_test: bool = False) -> dict | None:
     """Acquire only the native hosting dependency, not the converter's toolchain.
 
     Do not launch another owner lifecycle over a running Server all-platform
     build. A complete local checkout consumes the current accepted owner ZIP;
     an absent checkout consumes the owner's exact beta publication instead.
     """
-    if (target != native_target() or os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT') or
-            os.environ.get('CINTER_CRAFTMASTER_SKIP_WORLD_SETUP') == '1'):
-        return None
-    arch = _runtime_env_arch(target)
+    if foreign_test:
+        if target != 'win' or native_target() != 'mac' or os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
+            raise RuntimeError('Foreign RuntimeEnv acquisition is only for Mac-hosted Windows conversion acceptance')
+        arch = 'x64'
+    else:
+        if (target != native_target() or os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT') or
+                os.environ.get('CINTER_CRAFTMASTER_SKIP_WORLD_SETUP') == '1'):
+            return None
+        arch = _runtime_env_arch(target)
     archive, staged, publication = _runtime_env_paths(target, arch)
     owner = REPO.parent / 'CinterForgeServer'
     producer = owner / 'cf/build_cinterforge/runtime/developer_runtime_bundle.py'
@@ -1070,14 +1091,42 @@ def valid_build(target: str, *, allow_publisher_update: bool = False) -> tuple[P
     old_publisher = receipt.get('resources', {}).get('world_artifacts.py') if allow_publisher_update else None
     if old_publisher is not None and not re.fullmatch(r'[0-9a-f]{64}', old_publisher):
         raise RuntimeError('Invalid Build publisher hash')
-    if receipt.get('source_sha256') != build_source_sha256(publisher_hash=old_publisher):
-        raise RuntimeError('Native source/assets changed since last Build for ' + target +
-                           '; run ./Cinter build ' + target)
+    # The MinGW producer and Mac host independently enumerate the checkout.
+    # Wine's Windows directory view may differ (hidden files, Unicode names,
+    # glob semantics). In the isolated Windows fixture runner only, replay the
+    # producer inventory using the same exact names and verify every file byte.
+    # The Mac caller validates the live inventory before AND after guest Test.
+    recorded_inputs = receipt.get('source_inputs')
+    wine_fixture = target == 'win' and native_target() == 'win' and isolated_guest_acceptance()
+    if wine_fixture:
+        if recorded_inputs is None:
+            raise RuntimeError('Windows Build receipt lacks compiler input inventory; run ./Cinter build win')
+        current_hash = build_source_sha256(publisher_hash=old_publisher, input_names=recorded_inputs)
+        if current_hash != receipt.get('source_sha256'):
+            raise RuntimeError('Windows Build input bytes differ inside Wine: expected ' +
+                               str(receipt.get('source_sha256')) + ', observed ' + current_hash +
+                               '; run ./Cinter build win')
+    else:
+        if recorded_inputs is not None and recorded_inputs != build_source_inputs():
+            raise RuntimeError('Native source/assets changed since last Build for ' + target +
+                               ' (input inventory differs); run ./Cinter build ' + target)
+        if receipt.get('source_sha256') != build_source_sha256(publisher_hash=old_publisher):
+            raise RuntimeError('Native source/assets changed since last Build for ' + target +
+                               '; run ./Cinter build ' + target)
     if not binary.is_file() or binary.is_symlink():
         raise RuntimeError('Missing native Build binary: ' + str(binary))
     verify_magic(binary, target)
     if receipt.get('sha256') != sha(binary) or receipt.get('bytes') != binary.stat().st_size:
         raise RuntimeError('Build binary changed after receipt: ' + str(binary))
+    dlls = receipt.get('runtime_dlls', {})
+    if not isinstance(dlls, dict):
+        raise RuntimeError('Invalid Build Windows DLL receipt')
+    for name, expected in dlls.items():
+        if target != 'win' or not re.fullmatch(r'[A-Za-z0-9_.+-]+\.dll', name, re.I):
+            raise RuntimeError('Unsafe Build Windows DLL member: ' + name)
+        dll = build_dir / name
+        if dll.is_symlink() or not dll.is_file() or sha(dll) != expected:
+            raise RuntimeError('Build Windows DLL integrity failure: ' + name)
     data = build_runtime_data(target)
     resources = receipt.get('resources')
     if not isinstance(resources, dict) or not set(minecraft_data.authored_runtime_sources(REPO / 'data', DATA)).issubset(resources):
@@ -1103,7 +1152,8 @@ def build(target: str) -> None:
     output = ROOT / 'Build' / target
     (output / 'receipt.json').unlink(missing_ok=True)
     setup_doc = validate_setup(target)
-    source_hash = build_source_sha256()
+    source_inputs = build_source_inputs()
+    source_hash = build_source_sha256(input_names=source_inputs)
     # Produce the exact runtime resource closure in Build, not Stage.
     build_data = build_runtime_data(target)
     minecraft_data.build_data(BUILDS, REPO / 'data', say)
@@ -1149,7 +1199,7 @@ def build(target: str) -> None:
     if binary is None:
         raise RuntimeError('CMake succeeded but produced no target executable: ' + str(candidates))
     verify_magic(binary, target)
-    if (build_source_sha256() != source_hash or
+    if (build_source_inputs() != source_inputs or build_source_sha256(input_names=source_inputs) != source_hash or
             resource_hashes != minecraft_data.runtime_resource_hashes(BUILDS, REPO / 'data', DATA)):
         raise RuntimeError('Native source/assets changed during Build; refusing receipt')
     output.mkdir(parents=True, exist_ok=True)
@@ -1160,7 +1210,7 @@ def build(target: str) -> None:
     capabilities = run_native(destination, build_data) if target == native_target() else {}
     write_json(output / 'receipt.json', {'schema': 'cinterforge.craftmaster.build.v2',
                  'version': VERSION, 'platform': target, 'filename': destination.name,
-                 'source_sha256': source_hash,
+                 'source_sha256': source_hash, 'source_inputs': source_inputs,
                  'resources': resource_hashes,
                  'sha256': sha(destination), 'bytes': destination.stat().st_size,
                  'converter_linked': bool(capabilities.get('java_to_bedrock')) if capabilities else True,
@@ -1179,6 +1229,8 @@ def stage(target: str) -> None:
         (staged / 'bin').mkdir(parents=True)
         (staged / 'data').mkdir(parents=True)
         shutil.copy2(binary, staged / 'bin' / binary.name)
+        for name in receipt.get('runtime_dlls', {}):
+            shutil.copy2(binary.parent / name, staged / 'bin' / name)
         for name in receipt['resources']:
             output = staged / 'data' / name
             output.parent.mkdir(parents=True, exist_ok=True)
@@ -1202,7 +1254,8 @@ def stage(target: str) -> None:
         if (accepted.get('schema') != 'cinterforge.craftmaster.acceptance.v1' or
                 accepted.get('target') != target or accepted.get('version') != VERSION or
                 accepted.get('binary_sha256') != receipt['sha256'] or
-                accepted.get('resources') != receipt['resources']):
+                accepted.get('resources') != receipt['resources'] or
+                accepted.get('runtime_dlls', {}) != receipt.get('runtime_dlls', {})):
             accepted_path.unlink()
         else:
             say('Stage retained acceptance for unchanged binary and resources')
@@ -1222,6 +1275,10 @@ def validate_staged(target: str, *, allow_publisher_update: bool = False) -> tup
     if {name.removeprefix('data/'): expected for name, expected in manifest['files'].items()
             if name.startswith('data/')} != receipt['resources']:
         raise RuntimeError('Staged data differs from current Build; run Stage')
+    expected_bin = {'bin/' + built.name: receipt['sha256'],
+                    **{'bin/' + name: digest for name, digest in receipt.get('runtime_dlls', {}).items()}}
+    if {name: digest for name, digest in manifest['files'].items() if name.startswith('bin/')} != expected_bin:
+        raise RuntimeError('Staged Windows runtime DLL closure differs from Build')
     for name, expected in manifest['files'].items():
         p = staging / name
         if p.is_symlink() or not p.is_file() or sha(p) != expected:
@@ -1310,6 +1367,13 @@ def test_java_server(target: str, binary: Path, data: Path) -> dict:
             os.environ['CINTER_CRAFTMASTER_PYTHON'] = previous
 
 
+def isolated_guest_acceptance() -> bool:
+    expected = Path(r'Z:\craftmaster-saves' if os.name == 'nt' else '/craftmaster-saves')
+    return (os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1' and
+            bool(os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT')) and
+            Path(os.environ.get('CINTER_CRAFTMASTER_SAVES_ROOT', '') or '.') == expected)
+
+
 def test(target: str, world_name: str | None = None) -> None:
     binary, data = validate_staged(target)
     if target != native_target():
@@ -1361,11 +1425,14 @@ def test(target: str, world_name: str | None = None) -> None:
     # Large user worlds are optional, selected explicitly by their owner.
     # All native hosts MUST pass atest and incremental regression first.
     def finish():
+        receipt = json.loads((ROOT / 'Build' / target / 'receipt.json').read_text(encoding='utf-8'))
+        scope = ('wine-x64' if target == 'win' else 'linux-x64-guest') if isolated_guest_acceptance() else 'native'
         write_json(acceptance_root(target) / 'acceptance.json',
                    {'schema': 'cinterforge.craftmaster.acceptance.v1', 'target': target,
                     'version': VERSION, 'binary_sha256': sha(binary),
+                    'execution_scope': scope, 'runtime_dlls': receipt.get('runtime_dlls', {}),
                     'resources': {p.relative_to(data).as_posix(): sha(p) for p in data.rglob('*') if p.is_file()}, 'result': result})
-        say('Test PASS ' + target + ' (real native Java -> Bedrock conversion)')
+        say('Test PASS ' + target + ' (real Java -> Bedrock conversion; execution=' + scope + ')')
     if world_name is not None:
         world, dimensions, export_name = select_java_world(binary, world_name)
         root = world / 'CinterForge'
@@ -1391,6 +1458,8 @@ def test(target: str, world_name: str | None = None) -> None:
                 else:
                     # Noninteractive lifecycle invocations must not hang.
                     say('Noninteractive Test: closing the owned preview server.')
+    elif isolated_guest_acceptance():
+        finish()
     else:
         discovered = discover_java_worlds(binary)
         say('Optional real-world test candidates: ' + ', '.join(w['name'] for w in discovered)
@@ -1665,12 +1734,13 @@ def _host_runtime_members(package: ZipFile) -> dict:
     return runtime
 
 
-def extract_host_runtime(archive: Path, target: str, scratch: Path) -> Path:
+def extract_host_runtime(archive: Path, target: str, scratch: Path, *, arch: str | None = None) -> Path:
     """Extract accepted owner runtime files, excluding verified Finder sidecars."""
     test = read_setup_receipt(target)['server_runtime_env']['test']
     digest, size = test['archive_sha256'], test['bytes']
-    _runtime_env_test(test, target, _runtime_env_arch(target), digest, size)
-    _runtime_env_archive(archive, target, _runtime_env_arch(target), digest, size)
+    arch = arch or _runtime_env_arch(target)
+    _runtime_env_test(test, target, arch, digest, size)
+    _runtime_env_archive(archive, target, arch, digest, size)
     with ZipFile(archive) as package:
         for name, expected in _host_runtime_members(package).items():
             rel = PurePosixPath(name)
@@ -1692,11 +1762,12 @@ def extract_host_runtime(archive: Path, target: str, scratch: Path) -> Path:
     return python
 
 
-def cached_host_runtime(archive: Path, target: str) -> Path:
+def cached_host_runtime(archive: Path, target: str, *, arch: str | None = None) -> Path:
     """Keep the accepted owner environment under Builds across hosting sessions."""
     test = read_setup_receipt(target)['server_runtime_env']['test']
     digest, size = test['archive_sha256'], test['bytes']
-    arch = _runtime_env_arch(target)
+    supplied_arch = arch
+    arch = arch or _runtime_env_arch(target)
     _runtime_env_test(test, target, arch, digest, size)
     _runtime_env_archive(archive, target, arch, digest, size)
     parent = ROOT / 'Intermediates' / 'HostedRuntime' / target / arch
@@ -1738,7 +1809,7 @@ def cached_host_runtime(archive: Path, target: str) -> Path:
             say('Reusing verified extracted RuntimeEnv: ' + str(cache))
             return cache / ('python/python.exe' if target == 'win' else 'python/bin/cinter-python')
     pending = Path(tempfile.mkdtemp(prefix=digest + '-pending-', dir=parent))
-    extract_host_runtime(archive, target, pending)
+    extract_host_runtime(archive, target, pending, **({'arch': arch} if supplied_arch else {}))
     verify(pending)
     pending.replace(cache)
     say('Retained verified extracted RuntimeEnv: ' + str(cache))
@@ -3281,7 +3352,7 @@ def diagnostics(args: list[str]) -> None:
     say('Private diagnostic downloaded: ' + str(archive))
 
 
-def package(target: str) -> dict:
+def package(target: str, *, allow_wine: bool = False) -> dict:
     binary, data = validate_staged(target)
     acceptance_file = acceptance_root(target) / 'acceptance.json'
     if not acceptance_file.is_file():
@@ -3296,6 +3367,13 @@ def package(target: str) -> dict:
     staging = ROOT / 'Stage' / target
     manifest_bytes = (staging / 'manifest.json').read_bytes()
     stage_manifest = json.loads(manifest_bytes)
+    scope = accepted.get('execution_scope', 'native')
+    if scope not in ('native', 'linux-x64-guest', 'wine-x64') or (scope == 'wine-x64' and (target != 'win' or not allow_wine)) or (scope == 'linux-x64-guest' and target != 'linux'):
+        raise RuntimeError('Cannot publish ' + target + ': acceptance execution scope does not qualify for this channel')
+    dlls = {name.removeprefix('bin/'): digest for name, digest in stage_manifest['files'].items()
+            if name.startswith('bin/') and name != 'bin/' + binary.name}
+    if accepted.get('runtime_dlls', {}) != dlls:
+        raise RuntimeError('Cannot publish ' + target + ': tested DLL closure is stale')
     members = set(stage_manifest['files']) | {'manifest.json'}
     observed = set()
     for path in staging.rglob('*'):
@@ -3335,7 +3413,7 @@ def package(target: str) -> dict:
         pending.unlink(missing_ok=True)
     say('Publish package PASS ' + target + ': ' + str(archive))
     return {'filename': archive.name, 'bytes': archive.stat().st_size, 'sha256': sha(archive),
-            'platform': target, 'version': VERSION, 'converter_linked': True}
+            'platform': target, 'version': VERSION, 'converter_linked': True, 'execution_scope': scope}
 
 
 def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
@@ -3347,7 +3425,7 @@ def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
     if channel not in ('dryrun', *CHANNELS):
         raise ValueError('Publish channel must be dryrun|internal|beta|release')
     targets = targets if targets is not None else TARGETS
-    artifacts = {target: package(target) for target in targets}
+    artifacts = {target: package(target, allow_wine=channel != 'release') for target in targets}
     worlds = {}  # World publication is explicit: ./Cinter publish world.
     root = ROOT / 'Distribution'
     bucket_prefix = CHANNELS.get(channel, CHANNELS['release'])[1]
@@ -3435,6 +3513,108 @@ def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
     say(f'Publish PASS {channel} -> {bucket}/{prefix} + {world_prefix}; previous remote entries: {len(previous)}')
 
 
+def run_platform_lifecycle(target: str, actions: tuple[str, ...], world_name: str | None = None) -> None:
+    if (native_target() != 'mac' or target not in ('linux', 'win') or
+            os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT') or toolchain_path(target)):
+        for action in actions:
+            if action == 'test':
+                test(target, world_name)
+            else:
+                globals()[action](target)
+        return
+    if world_name is not None:
+        raise RuntimeError('Selected-world acceptance requires its native Minecraft host')
+    if actions == ('stage',):
+        return stage(target)
+    terminal = REPO.parent / 'CinterForgeTerminal'
+    if not (terminal / 'host/lifecycle/craftmaster_dependency.py').is_file():
+        raise RuntimeError('Foreign developer builds require the existing CinterForgeTerminal toolchain producer checkout')
+    saves = java_saves_root()
+    previous = os.environ.get('CINTER_CRAFTMASTER_SAVES_ROOT')
+    os.environ['CINTER_CRAFTMASTER_SAVES_ROOT'] = str(saves)
+    sys.path.insert(0, str(terminal))
+    try:
+        from host.lifecycle.unpacked_release import setup_restore_if_needed
+        from host.lifecycle.amd64_backend import managed_amd64_backend
+        from host.lifecycle.craftmaster_dependency import _guest_lifecycle
+        from host.windows.windows_environment import WindowsCrossEnvironment
+        from host.windows.windows_runtime_dlls import stage_cross
+        if 'setup' in actions:
+            (ROOT / 'Setup' / (target + '.json')).unlink(missing_ok=True)
+            leveldb_source(acquire=True)
+            setup_restore_if_needed(BUILDS)
+            runtime = setup_runtime_env('win', offline=False, foreign_test=True) if target == 'win' else None
+        with managed_amd64_backend(BUILDS, setup='setup' in actions):
+            cross = WindowsCrossEnvironment(BUILDS).ensure_portable_image()
+            for action in actions:
+                if action == 'setup':
+                    if target == 'win':
+                        cross.prepare_wine_runtime()
+                    _guest_lifecycle(BUILDS, action, target, cross=cross)
+                    if runtime is not None:
+                        receipt = read_setup_receipt(target)
+                        receipt['server_runtime_env'] = runtime
+                        write_json(ROOT / 'Setup' / (target + '.json'), receipt)
+                elif action == 'build':
+                    (ROOT / 'Build' / target / 'receipt.json').unlink(missing_ok=True)
+                    _guest_lifecycle(BUILDS, action, target, cross=cross)
+                    if target == 'win':
+                        binary, receipt = valid_build(target)
+                        receipt_path = binary.parent / 'receipt.json'
+                        receipt_path.unlink()
+                        # Resolve the actual recursive PE imports using the pinned SDK;
+                        # an old DLL must never substitute for an SDK-owned file.
+                        with tempfile.TemporaryDirectory(prefix='craftmaster-dlls-', dir=binary.parent) as scratch:
+                            folder = Path(scratch)
+                            dlls = stage_cross(BUILDS, cross, folder, (binary,))
+                            for name in dlls:
+                                shutil.copy2(folder / name, binary.parent / name)
+                        receipt['runtime_dlls'] = dlls
+                        write_json(receipt_path, receipt)
+                elif action == 'stage':
+                    stage(target)
+                elif action == 'test':
+                    validate_staged(target)
+                    root = acceptance_root(target)
+                    root.mkdir(parents=True, exist_ok=True)
+                    (root / 'acceptance.json').unlink(missing_ok=True)
+                    python = None
+                    if target == 'win':
+                        runtime = read_setup_receipt(target).get('server_runtime_env')
+                        if not isinstance(runtime, dict):
+                            raise RuntimeError('Missing verified Windows RuntimeEnv; run ./Cinter setup win')
+                        archive, _, _ = _runtime_env_paths('win', 'x64')
+                        if runtime.get('archive') != str(archive):
+                            raise RuntimeError('Windows RuntimeEnv Setup receipt archive mismatch')
+                        python = cached_host_runtime(archive, 'win', arch='x64')
+                    _guest_lifecycle(BUILDS, action, target, cross=cross, acceptance=root, test_python=python)
+                    accepted_path = root / 'acceptance.json'
+                    # Independently recheck live source inventory, staged files
+                    # and build hashes after isolated execution, not just before.
+                    try:
+                        validate_staged(target)
+                    except Exception:
+                        accepted_path.unlink(missing_ok=True)
+                        raise
+                    if not accepted_path.is_file():
+                        raise RuntimeError('Guest conversion Test did not issue a receipt')
+                    accepted = json.loads(accepted_path.read_text(encoding='utf-8'))
+                    expected_scope = 'wine-x64' if target == 'win' else 'linux-x64-guest'
+                    if (accepted.get('execution_scope') != expected_scope or
+                            accepted.get('result', {}).get('status') != 'PASS' or
+                            accepted.get('result', {}).get('incremental', {}).get('status') != 'PASS'):
+                        accepted_path.unlink()
+                        raise RuntimeError('Guest conversion Test receipt failed acceptance')
+                else:
+                    raise ValueError('Unexpected platform lifecycle action: ' + action)
+    finally:
+        sys.path.remove(str(terminal))
+        if previous is None:
+            os.environ.pop('CINTER_CRAFTMASTER_SAVES_ROOT', None)
+        else:
+            os.environ['CINTER_CRAFTMASTER_SAVES_ROOT'] = previous
+
+
 def dispatch(args: list[str]) -> None:
     if not args or args == ['report']:
         if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
@@ -3461,8 +3641,9 @@ def dispatch(args: list[str]) -> None:
     # installation. Do not run world commands (or selected-world acceptance)
     # using its reference mount or its disposable local home.
     if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
-        if action not in ('setup', 'build', 'stage') or (
-                action == 'setup' and len(args) > 1 and args[1] == 'worlds'):
+        fixture_test = isolated_guest_acceptance() and args == ['test', native_target()]
+        if not fixture_test and (action not in ('setup', 'build', 'stage') or (
+                action == 'setup' and len(args) > 1 and args[1] == 'worlds')):
             raise RuntimeError('World and Test/Publish commands require a native Minecraft host')
     if args == ['setup', 'data']:
         return setup_minecraft_data(native_target(), offline=os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1')
@@ -3525,10 +3706,7 @@ def dispatch(args: list[str]) -> None:
         return publish(values[0] if values else 'dryrun')
     if action == 'all' and len(args) in (3, 4) and args[1] == 'all' and args[2] == 'publish':
         for selected in TARGETS:
-            setup(selected)
-            build(selected)
-            stage(selected)
-            test(selected)
+            run_platform_lifecycle(selected, ('setup', 'build', 'stage', 'test'))
         return publish(args[3] if len(args) == 4 else 'dryrun', TARGETS)
     if action not in ('setup', 'build', 'stage', 'test', 'all') or len(args) > 3:
         raise ValueError('Unknown command: ' + ' '.join(args))
@@ -3541,15 +3719,9 @@ def dispatch(args: list[str]) -> None:
             os.environ.get('CINTER_CRAFTMASTER_SKIP_WORLD_SETUP') != '1'):
         if native_target() in targets_for(target):
             setup_worlds(os.environ.get('CINTER_CRAFTMASTER_WORLD_CHANNEL', 'release'), optional=True)
+    actions = ('setup', 'build', 'stage', 'test') if action == 'all' else (action,)
     for selected in targets_for(target):
-        if action in ('setup', 'all'):
-            setup(selected)
-        if action in ('build', 'all'):
-            build(selected)
-        if action in ('stage', 'all'):
-            stage(selected)
-        if action in ('test', 'all'):
-            test(selected, world)
+        run_platform_lifecycle(selected, actions, world)
 
 
 def main(argv: list[str]) -> int:
