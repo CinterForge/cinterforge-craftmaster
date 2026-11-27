@@ -1995,6 +1995,22 @@ def install_standalone_adapter(manager, world: Path, deploy: Path, provider: Pat
     for pattern in ('*.request.json', '*.response.json', '*.tmp'):
         for item in io.glob(pattern):
             if item.is_file() and not item.is_symlink(): item.unlink()
+    # Host code is installed only from the same verified deployment as the plugin.
+    # Older hosting candidates keep their local help-only behavior until Setup
+    # acquires the updated Server publication. Never leave a stale host marker.
+    (io / 'host-runtime.json').unlink(missing_ok=True)
+    host = display / 'host-runtime'
+    if host.is_symlink(): raise RuntimeError('Linked host display payload')
+    if host.exists(): shutil.rmtree(host)
+    incoming = deploy / 'host-runtime'
+    if incoming.is_dir():
+        required = {'display_host.py', 'if_runtime.py', 'CinterForgeBedrockMap.py',
+                    'if_titles.json', 'zmachine.js', 'ZMachine-LICENSE'}
+        if {p.name for p in incoming.iterdir()} != required:
+            raise RuntimeError('Incomplete Server host display payload')
+        host.mkdir()
+        for name in sorted(required):
+            _atomic_write(host / name, (incoming / name).read_bytes())
     write_json(display / 'standalone.json', evidence)
     _atomic_write(display / 'enabled', b'Endstone 0.11.16 / MediaPlayer 2.3.1 / standalone Runtime 0.1.0\n')
 
@@ -2106,6 +2122,59 @@ def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=No
     return source
 
 
+class HostedDisplay:
+    """One RuntimeEnv-owned display queue per existing Bedrock session."""
+    def __init__(self, manager, target, archive, inventory, current, data):
+        self.process = None
+        self.marker = manager.run_root / '.cinter/display-io/host-runtime.json'
+        self.log = None
+        host = manager.run_root / '.cinter/display-runtime/host-runtime'
+        if not host.is_dir():
+            say('Existing Server candidate has local Terminal help only; refresh Server hosting via Setup for Atlas and IF')
+            return
+        python = cached_host_runtime(archive, target)
+        sessions = ROOT / 'Intermediates/HostedSessions'; sessions.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix='display-', dir=sessions))
+        catalog = scratch / 'world-catalog.json'; write_json(catalog, inventory)
+        temp = scratch / 'tmp'; temp.mkdir()
+        cache = ROOT / 'Intermediates/Cache'; cache.mkdir(parents=True, exist_ok=True)
+        env = {k:v for k,v in os.environ.items() if not k.startswith(('PYTHON','DYLD_','LD_')) and k != 'VIRTUAL_ENV'}
+        env.update(TMPDIR=str(temp), TMP=str(temp), TEMP=str(temp), XDG_CACHE_HOME=str(cache))
+        # Standalone acquired story bytes belong to Builds, not a desktop install.
+        stories = BUILDS / 'InteractiveFiction/Titles'
+        self.log = scratch / 'display.log'
+        command = [str(python), '-B', '-I', str(host/'display_host.py'), '--io', str(self.marker.parent),
+                   '--catalog', str(catalog), '--current', current or '', '--stories', str(stories),
+                   '--town-names', str(data/'TownNames.json')]
+        try:
+            with self.log.open('wb') as output:
+                self.process = subprocess.Popen(command, cwd=scratch, env=env, stdin=subprocess.PIPE,
+                                               stdout=output, stderr=subprocess.STDOUT)
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                if self.process.poll() is not None:
+                    raise RuntimeError('Host display worker exited: ' + self.log.read_text('utf-8', errors='replace')[-4000:])
+                if 'CINTERFORGE_HOST_DISPLAY_READY' in self.log.read_text('utf-8', errors='replace'):
+                    write_json(self.marker, {'pid': self.process.pid})
+                    say('Server RuntimeEnv Atlas and IF display worker ready: ' + str(self.log))
+                    break
+                time.sleep(.1)
+            else: raise RuntimeError('Host display worker startup timed out: ' + str(self.log))
+        except BaseException:
+            self.close(); raise
+
+    def close(self):
+        self.marker.unlink(missing_ok=True)
+        process, self.process = self.process, None
+        if process is not None:
+            if process.stdin: process.stdin.close()
+            try: process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try: process.wait(timeout=5)
+                except subprocess.TimeoutExpired: process.kill(); process.wait()
+
+
 def _serve_standalone_bedrock(name: str) -> None:
     """Run the existing Endstone display adapter without a desktop Terminal."""
     import queue
@@ -2130,40 +2199,53 @@ def _serve_standalone_bedrock(name: str) -> None:
                'CINTERFORGE_TERMINAL_MOUNT_READY', 'CINTERFORGE_RUNTIME_STANDALONE_READY'}
     seen = set(); tail = ''; ready = False
     decoder = codecs.getincrementaldecoder('utf-8')('replace')
-    with hosted_runtime(runtime_env, target, data, source, binary, manager) as runtime_service:
-        try:
-            deadline = time.monotonic() + 180
-            manager.start()
-            threading.Thread(target=read_console, daemon=True).start()
-            while True:
-                if runtime_service.poll() is not None:
-                    raise RuntimeError('Hosted RuntimeEnv Atlas exited unexpectedly')
-                if log.is_file():
-                    with log.open('rb') as stream:
-                        stream.seek(offset); raw = stream.read(65536); offset = stream.tell()
-                    if raw:
-                        output = decoder.decode(raw); print(output, end='', flush=True)
-                        combined = tail + output
-                        seen.update(marker for marker in markers if marker in combined)
-                        tail = combined[-256:]
-                status = manager.status()
-                if not status['running']:
-                    raise RuntimeError(status.get('startup_error') or 'Standalone Bedrock exited unexpectedly')
-                if not ready and seen == markers:
-                    ready = True
-                    say('Standalone display startup probes passed; join from Minecraft to test real Terminal placement and input')
-                if not ready and time.monotonic() > deadline:
-                    raise RuntimeError('Standalone startup readiness timed out; missing ' + ', '.join(sorted(markers - seen)))
-                try:
-                    command = commands.get(timeout=0.2)
-                except queue.Empty:
-                    continue
-                if command.lower() in ('stop', '/stop', 'quit'):
-                    break
-                if command:
-                    manager.console_command(command)
-        finally:
-            manager.stop()
+    # Same Java-source association as the existing hosted Atlas.
+    path = Path(source['path']); root = path.parent.parent
+    if not (path.parent.name == 'Bedrock' and root.name == 'CinterForge' and root.parent.parent == java_saves_root()):
+        root = manager.run_root
+    inventory = hosted_world_catalog(binary, manager, source, root)
+    current = next((r['id'] for r in inventory['worlds'] if r['current'] and r['edition']=='java'), '')
+    display = HostedDisplay(manager, target, runtime_env, inventory, current, data)
+    try:
+        with hosted_runtime(runtime_env, target, data, source, binary, manager) as runtime_service:
+            try:
+                deadline = time.monotonic() + 180
+                manager.start()
+                threading.Thread(target=read_console, daemon=True).start()
+                while True:
+                    if display.process is not None and display.process.poll() is not None:
+                        raise RuntimeError('Hosted display worker exited; inspect ' + str(display.log))
+                    if runtime_service.poll() is not None:
+                        raise RuntimeError('Hosted RuntimeEnv Atlas exited unexpectedly')
+                    if log.is_file():
+                        with log.open('rb') as stream:
+                            stream.seek(offset); raw = stream.read(65536); offset = stream.tell()
+                        if raw:
+                            output = decoder.decode(raw); print(output, end='', flush=True)
+                            combined = tail + output
+                            seen.update(marker for marker in markers if marker in combined)
+                            tail = combined[-256:]
+                    status = manager.status()
+                    if not status['running']:
+                        raise RuntimeError(status.get('startup_error') or 'Standalone Bedrock exited unexpectedly')
+                    if not ready and seen == markers:
+                        ready = True
+                        say('Standalone display startup probes passed; join from Minecraft to test real Terminal placement and input')
+                    if not ready and time.monotonic() > deadline:
+                        raise RuntimeError('Standalone startup readiness timed out; missing ' + ', '.join(sorted(markers - seen)))
+                    try:
+                        command = commands.get(timeout=0.2)
+                    except queue.Empty:
+                        continue
+                    if command.lower() in ('stop', '/stop', 'quit'):
+                        break
+                    if command:
+                        manager.console_command(command)
+            finally:
+                manager.stop()
+
+    finally:
+        display.close()
 
 
 def pack_directory(world):
@@ -2360,6 +2442,7 @@ class CraftMasterManagement:
         self.lock = threading.RLock()
         self.java = None; self.java_log = None; self.java_key = None
         self.bedrock_key = None; self.bedrock_offset = 0; self.bedrock_started = 0
+        self.display = None
         self.bedrock_markers = set(); self.java_ready = False
         self.comms_last = None; self.fixture = None; self.fixture_error = None
         self.rows = {}; self.selected = manager._world_settings().get('management_selected')
@@ -2564,7 +2647,7 @@ class CraftMasterManagement:
         if self.manager.status()['running']:
             if self.bedrock_key == row['id']: return
             raise RuntimeError('Bedrock is already running outside this selection')
-        verified_runtime_env(self.target)
+        archive = verified_runtime_env(self.target)
         def source():
             path = Path(row['path'])
             if row['edition'] == 'bedrock':
@@ -2578,15 +2661,23 @@ class CraftMasterManagement:
         log = self.manager._log_path(); self.bedrock_offset = log.stat().st_size if log.is_file() else 0
         self.bedrock_markers = set(); self.bedrock_started = time.monotonic()
         self.comms_last = None; self.fixture = None; self.fixture_error = None
+        self.display = HostedDisplay(self.manager, self.target, archive,
+                                     {'worlds':list(self.rows.values())},
+                                     row['id'] if row['edition']=='java' else '', self.data)
         self.bedrock_key = row['id']
-        self.manager.start()
+        try: self.manager.start()
+        except BaseException:
+            self.display.close(); self.display = None; self.bedrock_key = None
+            raise
 
     def stop_bedrock(self):
         if self.manager.status()['running']:
             if not self.bedrock_key: raise RuntimeError('External Bedrock session must be stopped by its owner')
             if self.manager.stop(graceful_only=True)['running']: raise RuntimeError('Bedrock has not stopped')
         elif self.bedrock_key:
+            if self.display: self.display.close(); self.display = None
             raise RuntimeError('Bedrock exited unexpectedly; inspect its log before restarting management')
+        if self.display: self.display.close(); self.display = None
         self.bedrock_key = None
 
     def convert(self, row, *, replace_gameplay=False):
@@ -2740,6 +2831,11 @@ def start_craftmaster():
                     say('CraftMaster management: http://127.0.0.1:20330/ (management available on all IPv4 interfaces)')
                     try:
                         while not stop.wait(.5):
+                            if control.display and control.display.process is not None and control.display.process.poll() is not None:
+                                with control.lock:
+                                    if control.display and control.display.process is not None and control.display.process.poll() is not None:
+                                        say('Host display worker exited; inspect ' + str(control.display.log))
+                                        control.display.close(); control.display = None
                             if control.bedrock_key and control.bedrock_status() == 'starting' and time.monotonic() - control.bedrock_started > 180:
                                 with control.lock:
                                     if control.bedrock_key and control.bedrock_status() == 'starting':
