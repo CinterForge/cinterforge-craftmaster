@@ -104,6 +104,51 @@ system.beforeEvents.startup.subscribe(init => {
 // world geometry, and acknowledges placement only after provider materialization.
 const DISPLAY_KEY = 'cinterforge:physical_terminals';
 const placements = new Map();
+// Converted Java displays are exact world-local placement intents. They are
+// registered by the server console, never by players or command blocks.
+const convertedTerminals = new Map();
+const CONVERTED_KEY='cinterforge:converted_terminal_';
+function registerConvertedTerminal(record) {
+  const {key,dimension,size,x,y,z,dx,dz}=record;
+  if(!/^[0-9a-f]{32}$/.test(key)||!['minecraft:overworld','minecraft:nether','minecraft:the_end'].includes(dimension)||
+      !Object.hasOwn(SIZES,size)||![x,y,z,dx,dz].every(Number.isInteger)||Math.abs(dx)+Math.abs(dz)!==1||
+      Math.abs(x)>30000000||Math.abs(z)>30000000||y<-64||y>319)throw new Error('Invalid converted Terminal');
+  if(world.getDynamicProperty(CONVERTED_KEY+key)===true)return;
+  const [width,height]=SIZES[size];
+  const cells=panelCells({x,y,z},dx,dz,width,height);
+  // A previously mounted screen takes priority over an immutable seed even
+  // if the source server stopped between writing the screen and its receipt.
+  if(displays().some(d=>d.dimension===dimension&&d.width===width&&d.height===height&&d.dx===dx&&d.dz===dz&&samePos(d.cells[0],cells[0]))) {
+    world.setDynamicProperty(CONVERTED_KEY+key,true); return;
+  }
+  convertedTerminals.set(key,{key,dimension,width,height,dx,dz,cells});
+}
+function finishConvertedTerminal(key) {
+  if(!key)return;
+  world.setDynamicProperty(CONVERTED_KEY+key,true);
+  convertedTerminals.delete(key);
+}
+function materializeConvertedTerminal(player,dim,seed) {
+  if([...placements.values()].some(q=>q.player.id===player.id||q.convertedKey===seed.key))return;
+  let id;
+  try {
+    const first=seed.cells[0];
+    const face=Object.keys(directions).find(k=>directions[k][0]===seed.dx&&directions[k][1]===seed.dz);
+    const panel=anchoredPanel(dim,{x:first.x-seed.dx,y:first.y,z:first.z-seed.dz},face,seed.width,seed.height);
+    if(!panel.cells.every((p,i)=>samePos(p,seed.cells[i])))throw new Error('Converted Terminal geometry changed');
+    const screen=screenId(); id=screen.slice(7);
+    const old=player.location,rotation=player.getRotation();
+    placements.set(id,{player,old,rotation,panel,dim,screen,consume:false,convertedKey:seed.key});
+    const p=panel.cells[Math.floor(seed.width/2)];
+    player.teleport({x:p.x+.5,y:p.y+.05,z:p.z+.5},{dimension:dim,rotation:{x:0,y:panel.yaw}});
+    console.warn('CINTERFORGE_TERMINAL_CONVERTED_REQUEST:'+seed.key);
+    providerEvent(dim,'place',mountPayload(id,screen,panel,player));
+    system.runTimeout(()=>finishPlacement(id,false,'Timed out waiting for native frame mounting'),200);
+  } catch(error) {
+    if(id&&placements.has(id))finishPlacement(id,false,String(error));
+    else player.sendMessage(String(error.message??error));
+  }
+}
 const FOCUS_KEY='cinterforge:terminal_focus';
 const focused=new Map();
 const mapScreens=new Set();
@@ -390,14 +435,17 @@ function finishPlacement(id,ok,reason,screen) {
       else {item.amount--;inventory.setItem(slot,item);}
     }
     saveDisplays([...displays().filter(d=>d.screen!==screen),record]);
+    finishConvertedTerminal(request.convertedKey);
     player.sendMessage('CinterForge Terminal installed. Click the screen to enter commands.');
     console.warn('CINTERFORGE_TERMINAL_PLACEMENT_READY:'+screen);
   } catch(error) {
     // Keep exact locations of provider-created frames for an automatic retry.
     // An old registered screen never owes another Terminal item.
     try {
-      if(tileStates(dim,panel).every(s=>s!=='missing'))
+      if(tileStates(dim,panel).every(s=>s!=='missing')) {
         saveDisplays([...displays().filter(d=>d.screen!==request.screen),{...record,pending:request.consume===true}]);
+        finishConvertedTerminal(request.convertedKey);
+      }
     } catch(_) {}
     console.warn('CINTERFORGE_TERMINAL_PLACEMENT_FAILED:'+JSON.stringify({id,screen:request.screen,reason:String(error)}));
     try {player.sendMessage(String(error.message ?? error)+'; see server log.');} catch(_) {}
@@ -426,6 +474,14 @@ world.beforeEvents.playerInteractWithBlock.subscribe(event=> {
         });
       } else system.run(()=>recoverDisplay(player,dim,display,slot));
     }
+    return;
+  }
+  const seed=[...convertedTerminals.values()].find(d=>d.dimension===dim.id &&
+    directions[face]?.[0]===d.dx && directions[face]?.[1]===d.dz &&
+    d.cells.some(p=>samePos({x:p.x-d.dx,y:p.y,z:p.z-d.dz},hit)));
+  if(seed) {
+    event.cancel=true;
+    if(event.isFirstEvent)system.run(()=>materializeConvertedTerminal(player,dim,seed));
     return;
   }
   const chosen=itemDimensions(event.itemStack);
@@ -483,7 +539,10 @@ system.afterEvents.scriptEventReceive.subscribe(event => {
   }
   // Reserved application events never fall through to the existing host shell.
   if (event.id === TERMINAL || event.id.startsWith('cinter:terminal_')) {
-    if (event.id === 'cinter:terminal_mount_probe' && event.sourceType === ScriptEventSource.Server) {
+    if (event.id === 'cinter:terminal_import' && event.sourceType === ScriptEventSource.Server) {
+      try {const r=JSON.parse(event.message);registerConvertedTerminal(r);console.warn('CINTERFORGE_TERMINAL_IMPORT_READY:'+r.key);}
+      catch(error){console.warn('CINTERFORGE_TERMINAL_IMPORT_FAILED:'+String(error));}
+    } else if (event.id === 'cinter:terminal_mount_probe' && event.sourceType === ScriptEventSource.Server) {
       try {
         const r=JSON.parse(event.message);
         const probe=world.structureManager.get('cinterforge_terminal:probe');

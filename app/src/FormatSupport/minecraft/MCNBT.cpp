@@ -26,6 +26,7 @@
 #include <vector>
 #include <set>
 #include <cmath>
+#include <algorithm>
 #include "CraftMaster/FormatSupport/rapidjson/include/rapidjson/document.h"
 
 MCTileEntity::MCTileEntity(MCNodeMap &entityNodeMap)
@@ -161,9 +162,56 @@ std::string MCJavaObjectKind(MCNodeMap& fields,std::string* size)
     auto* custom=components?CompoundFields((*components)["minecraft:custom_data"]):nullptr;
     if (!custom) custom=CompoundFields(fields["tag"]);
     auto* cf=custom?CompoundFields((*custom)["cinterforge"]):nullptr;
-    if (!cf) return {};
-    if(size) *size=MCNBTString((*cf)["size"]);
-    return MCNBTString((*cf)["kind"]);
+    if (cf) {
+        if(size) *size=MCNBTString((*cf)["size"]);
+        return MCNBTString((*cf)["kind"]);
+    }
+    const auto id=MCNBTString(fields["id"]);
+    const auto name=id.empty()?MCNBTString(fields["Name"]):id;
+    static const std::set<std::string> sizes={"1","2","3","4","sm","med","lg","xl"};
+    if(name.rfind("cinter:terminal_",0)==0 && sizes.count(name.substr(16))) {
+        if(size) *size=name.substr(16); return "terminal";
+    }
+    static const std::set<std::string> kinds={"card","binder","graphic_novel","collection","magazine_rack","cinterforge","cinter_spawn_egg"};
+    if(name.rfind("cinter:",0)==0 && kinds.count(name.substr(7))) return name.substr(7);
+    return {};
+}
+std::string MCObjectItemIdentifier(const MCSlot& slot)
+{
+    static const std::set<std::string> sizes={"1","2","3","4","sm","med","lg","xl"};
+    if(slot.objectKind=="terminal" && sizes.count(slot.objectSize)) return "cinter:terminal_"+slot.objectSize;
+    static const std::set<std::string> kinds={"card","binder","graphic_novel","collection","magazine_rack","cinterforge","cinter_spawn_egg"};
+    if(kinds.count(slot.objectKind)) return "cinter:"+slot.objectKind;
+    return slot.fBlockName;
+}
+bool MCJavaTerminalPlacement(MCNodeMap& fields,std::string& size,int& x,int& y,int& z,int& dx,int& dz)
+{
+    if(MCNBTString(fields["id"])!="minecraft:item_display") return false;
+    auto* item=CompoundFields(fields["item"]);
+    if(!item || MCJavaObjectKind(*item,&size)!="terminal") return false;
+    static const std::map<std::string,std::pair<int,int>> dimensions={{"1",{1,1}},{"2",{2,2}},{"3",{3,3}},{"4",{4,4}},{"sm",{2,1}},{"med",{3,2}},{"lg",{4,3}},{"xl",{5,4}}};
+    auto it=dimensions.find(size); if(it==dimensions.end()) return false;
+    auto* p=fields["Pos"]; auto* r=fields["Rotation"];
+    if(!p||p->GetType()!=TAG_LIST||!r||r->GetType()!=TAG_LIST) return false;
+    const auto& pos=static_cast<MCListNode*>(p)->GetValue(); const auto& rot=static_cast<MCListNode*>(r)->GetValue();
+    if(pos.size()!=3||rot.size()!=2) return false;
+    for(auto* v:pos) if(!v || (v->GetType()!=TAG_FLOAT&&v->GetType()!=TAG_DOUBLE&&v->GetType()!=TAG_INT) || !std::isfinite(MCNBTNumber(v))) return false;
+    const double yaw=MCNBTNumber(rot[0]); if(!std::isfinite(yaw)||std::abs(yaw)>3600||std::abs(MCNBTNumber(rot[1]))>0.01) return false;
+    const int quarter=int(std::round(yaw/90)); if(std::abs(yaw-quarter*90)>0.01) return false;
+    const int nx[]={0,1,0,-1},nz[]={-1,0,1,0}; const int q=(quarter%4+4)%4;
+    dx=nx[q]; dz=nz[q]; const double half=(it->second.first-1)*0.5;
+    const double bx=MCNBTNumber(pos[0])+dx*0.5-dz*half;
+    const double by=MCNBTNumber(pos[1])-(it->second.second-1)*0.5;
+    const double bz=MCNBTNumber(pos[2])+dz*0.5+dx*half;
+    if(std::abs(bx)>30000000.0||std::abs(bz)>30000000.0||by<-64||by>=320) return false;
+    // Legacy Test Grounds summons use Minecraft's centered integer execute
+    // position (+.5 on X/Z), so their display center may be on a cell edge.
+    // Resolve exact half-cell ties toward the lower coordinate, then require
+    // the actual full backing rectangle at runtime before creating frames.
+    auto aligned=[](double v){return std::abs(v*2-std::round(v*2))<0.02;};
+    if(!aligned(bx)||!aligned(by)||!aligned(bz)) return false;
+    auto cell=[](double v){return int(std::floor(v-0.5+0.0001));};
+    x=cell(bx); y=cell(by); z=cell(bz); return y>=-64 && y+it->second.second<=320;
 }
 bool MCJavaStorageEntity(MCNodeMap& fields)
 {
@@ -180,7 +228,8 @@ static void ReadStoredItems(MCNode* list,std::vector<MCSlot>& result,const std::
 static void ReadStoredItem(MCNodeMap& item,std::vector<MCSlot>& result,int slot,const std::string& path,unsigned depth)
 {
     if(depth>32) return;
-    const auto id=MCNBTString(item["id"]);
+    const auto javaID=MCNBTString(item["id"]);
+    const auto id=javaID.empty()?MCNBTString(item["Name"]):javaID;
     if(id.empty() || id=="minecraft:air") return;
     auto* count=item["count"]?item["count"]:item["Count"];
     MCSlot info(id,slot,count?int(MCNBTNumber(count)):1);
@@ -216,6 +265,7 @@ static void ReadStoredItems(MCNode* list,std::vector<MCSlot>& result,const std::
 MCChest::MCChest(MCChest &other) {
     x=other.x; y=other.y; z=other.z; entityID=other.entityID;
     contents=other.contents; objectKind=other.objectKind; objectSize=other.objectSize;
+    objectDX=other.objectDX; objectDZ=other.objectDZ;
     ordinaryChest=other.ordinaryChest; villageName="None";
 }
 MCChest::MCChest(MCNodeMap &entityNodeMap) : MCTileEntity(entityNodeMap)
@@ -262,17 +312,39 @@ static std::string PlainText(const std::string& raw) {
     return !doc.HasParseError() && (doc.IsString()||doc.IsObject()||doc.IsArray()) ? PlainComponent(doc) : raw;
 }
 static std::string ItemName(const MCSlot& slot) {
-    if(slot.objectKind=="terminal") {
-        static const std::set<std::string> sizes={"1","2","3","4","sm","med","lg","xl"};
-        if(sizes.count(slot.objectSize)) return "cinter:terminal_"+slot.objectSize;
+    if(slot.objectKind=="terminal"||slot.objectKind=="card"||slot.objectKind=="binder"||slot.objectKind=="graphic_novel"||slot.objectKind=="collection"||slot.objectKind=="magazine_rack") {
+        auto id=MCObjectItemIdentifier(slot); if(id.rfind("cinter:",0)==0) return id;
     }
-    if(slot.objectKind=="card"||slot.objectKind=="binder"||slot.objectKind=="graphic_novel"||slot.objectKind=="collection"||slot.objectKind=="magazine_rack") return "cinter:"+slot.objectKind;
     if(!slot.objectKind.empty()) return {};
     static const std::map<std::string,std::string> renamed={{"minecraft:writable_book","minecraft:writable_book"},{"minecraft:firework_rocket","minecraft:firework_rocket"},{"minecraft:totem_of_undying","minecraft:totem_of_undying"},{"minecraft:oak_boat","minecraft:boat"}};
     auto it=renamed.find(slot.fBlockName);
     return it==renamed.end()?slot.fBlockName:it->second;
 }
-static bool WriteItem(EntityNBT& n,const MCSlot& slot,std::map<std::string,size_t>& diag,bool includeSlot=true) {
+// Keep lazy vanilla loot, rather than converting an unopened chest to an empty chest.
+// Only known cross-edition table paths are accepted; a Java RNG seed is not
+// a promise of identical randomized loot on Bedrock.
+static void WriteLoot(EntityNBT& n,MCNodeMap& fields,std::map<std::string,size_t>& diag,const std::string& id,const std::string& prefix) {
+    auto* table=fields["LootTable"]?fields["LootTable"]:fields["loot_table"];
+    if(!table) return;
+    const auto source=MCNBTString(table);
+    static const std::map<std::string,std::string> renamed={
+        {"buried_treasure","buriedtreasure"},{"jungle_temple_dispenser","dispenser_trap"},
+        {"shipwreck_map","shipwreck"},{"shipwreck_supply","shipwrecksupply"},{"shipwreck_treasure","shipwrecktreasure"}};
+    static const std::set<std::string> shared={"abandoned_mineshaft","ancient_city","ancient_city_ice_box","bastion_bridge","bastion_hoglin_stable","bastion_other","bastion_treasure","desert_pyramid","end_city_treasure","igloo_chest","jungle_temple","nether_bridge","pillager_outpost","ruined_portal","simple_dungeon","spawn_bonus_chest","stronghold_corridor","stronghold_crossing","stronghold_library","underwater_ruin_big","underwater_ruin_small","woodland_mansion","village/village_armorer","village/village_butcher","village/village_cartographer","village/village_desert_house","village/village_fletcher","village/village_mason","village/village_plains_house","village/village_savanna_house","village/village_shepherd","village/village_snowy_house","village/village_taiga_house","village/village_tannery","village/village_temple","village/village_toolsmith","village/village_weaponsmith"};
+    if(source.rfind("minecraft:chests/",0)!=0) { ++diag[prefix+id]; return; }
+    const auto path=source.substr(17); const auto alias=renamed.find(path);
+    if(alias==renamed.end()&&!shared.count(path)) { ++diag[prefix+id]; return; }
+    n.string("LootTable","loot_tables/chests/"+(alias==renamed.end()?path:alias->second)+".json");
+    auto* seed=fields["LootTableSeed"]?fields["LootTableSeed"]:fields["loot_table_seed"];
+    uint64_t bits=seed&&seed->GetType()==TAG_LONG?uint64_t(static_cast<MCLongNode*>(seed)->GetValue()):uint64_t(int64_t(MCNBTNumber(seed)));
+    n.integer("LootTableSeed",int32_t(uint32_t(bits)^uint32_t(bits>>32)));
+}
+static void WriteEmptyItem(EntityNBT& n,int slot=-1) {
+    n.string("Name",""); n.byte("Count",0); n.shortInt("Damage",0); n.byte("WasPickedUp",0);
+    if(slot>=0) n.byte("Slot",slot); n.end();
+}
+static bool WriteItem(EntityNBT& n,const MCSlot& slot,std::map<std::string,size_t>& diag,bool includeSlot=true,unsigned depth=0) {
+    if(depth>32) return false;
     const std::string id=ItemName(slot);
     // Keep Java backing items for custom types without a valid Bedrock definition,
     // rather than invent an identifier or discard the stack.
@@ -282,17 +354,74 @@ static bool WriteItem(EntityNBT& n,const MCSlot& slot,std::map<std::string,size_
     n.string("Name",name); n.byte("Count",slot.fCount); n.shortInt("Damage",0);
     if(includeSlot) n.byte("Slot",slot.fSlot);
     n.byte("WasPickedUp",0);
-    if(!slot.bookPages.empty()||!slot.bookTitle.empty()||!slot.bookAuthor.empty()) {
-        if(slot.objectKind.empty()) {
-            n.compound("tag"); n.string("title",PlainText(slot.bookTitle)); n.string("author",PlainText(slot.bookAuthor));
+    const bool book=!slot.bookPages.empty()||!slot.bookTitle.empty()||!slot.bookAuthor.empty();
+    // Binder contents are native dynamic-container data. Only the supported
+    // Card weight rule is assumed here; arbitrary items remain diagnosed.
+    int cardCount=0; bool binder=slot.objectKind=="binder"&&slot.nested.size()<=64;
+    for(const auto& child:slot.nested) { if(child.objectKind!="card"||!child.nested.empty()||child.fCount<1||child.fCount>64) binder=false; else cardCount+=child.fCount; }
+    binder=binder&&cardCount<=64;
+    const bool shulker=slot.objectKind.empty()&&(name=="minecraft:shulker_box"||name.find("_shulker_box")!=std::string::npos)&&!slot.nested.empty();
+    if(book||binder||shulker) {
+        n.compound("tag");
+        if(book) {
+            n.string("title",PlainText(slot.bookTitle)); n.string("author",PlainText(slot.bookAuthor));
             n.list("pages",10,slot.bookPages.size());
             for(const auto& page:slot.bookPages) { n.string("text",PlainText(page)); n.string("photoname",""); n.end(); }
-            n.end();
-        } else ++diag["custom_content_metadata:"+slot.objectKind];
+            if(!slot.objectKind.empty()) ++diag["custom_content_metadata:"+slot.objectKind];
+        }
+        if(binder) {
+            n.integer("bundle_weight",4+cardCount);
+            n.list("storage_item_component_content",10,64);
+            for(size_t i=0;i<64;++i) {
+                if(i>=slot.nested.size()) WriteEmptyItem(n,int(i));
+                else { auto child=slot.nested[i]; child.fSlot=int(i); if(!WriteItem(n,child,diag,true,depth+1)) return false; }
+            }
+        }
+        if(shulker) {
+            n.list("Items",10,slot.nested.size());
+            for(const auto& child:slot.nested) if(!WriteItem(n,child,diag,true,depth+1)) return false;
+        }
+        n.end();
     }
-    if(!slot.nested.empty()) ++diag["nested_item_contents:"+slot.fBlockName];
-    if(!slot.objectKind.empty() && slot.objectKind!="terminal" && slot.objectKind!="card" && slot.fCount>1) ++diag["custom_stack_size_unverified:"+slot.objectKind];
+    if(!slot.nested.empty()&&!binder&&!shulker) ++diag["nested_item_contents:"+slot.fBlockName];
+    if(!slot.objectKind.empty() && slot.objectKind!="terminal" && slot.objectKind!="card" && slot.fCount>1 && !(slot.objectKind=="graphic_novel"&&slot.fCount<=16)) ++diag["custom_stack_size_unverified:"+slot.objectKind];
     n.end(); return n.valid;
+}
+// Bedrock equipment lists have a fixed positional schema (head to feet).
+// Current Java saves use a named equipment compound; old saves use arrays.
+static MCNode* ListEntry(MCNode* node,size_t i) {
+    if(!node||node->GetType()!=TAG_LIST) return nullptr;
+    auto& list=static_cast<MCListNode*>(node)->GetValue();
+    return i<list.size()?list[i]:nullptr;
+}
+static bool WriteEquipmentItem(EntityNBT& n,MCNode* node,std::map<std::string,size_t>& diag) {
+    std::vector<MCSlot> items;
+    if(auto* fields=CompoundFields(node)) {
+        ReadStoredItem(*fields,items,0,"0",0);
+        if((*fields)["components"]||(*fields)["tag"]) ++diag["equipment_item_components_not_fully_mapped:"+MCNBTString((*fields)["id"])];
+    }
+    if(items.empty()) {
+        n.string("Name",""); n.byte("Count",0); n.shortInt("Damage",0); n.byte("WasPickedUp",0); n.end();
+        return n.valid;
+    }
+    return WriteItem(n,items.front(),diag,false);
+}
+static bool WriteEquipment(EntityNBT& n,MCNodeMap& f,std::map<std::string,size_t>& diag) {
+    auto* modern=CompoundFields(f["equipment"]);
+    auto* armor=f["ArmorItems"]; auto* hands=f["HandItems"];
+    if(modern||armor) {
+        n.list("Armor",10,4);
+        const char* names[]={"head","chest","legs","feet"};
+        for(size_t i=0;i<4;++i) if(!WriteEquipmentItem(n,modern?(*modern)[names[i]]:ListEntry(armor,3-i),diag)) return false;
+    }
+    if(modern||hands) {
+        n.list("Mainhand",10,1);
+        if(!WriteEquipmentItem(n,modern?(*modern)["mainhand"]:ListEntry(hands,0),diag)) return false;
+        n.list("Offhand",10,1);
+        if(!WriteEquipmentItem(n,modern?(*modern)["offhand"]:ListEntry(hands,1),diag)) return false;
+    }
+    if((modern&&((*modern)["body"]||(*modern)["saddle"]))||f["body_armor_item"]||f["SaddleItem"]) ++diag["unmapped_body_or_saddle_equipment"];
+    return n.valid;
 }
 static bool HasTag(MCNodeMap& fields,const std::string& tag) {
     auto* n=fields["Tags"];
@@ -323,12 +452,16 @@ bool MCEncodeBedrockEntities(MCNodeList* blocks,MCNodeList* actors,int chunkX,in
         {"minecraft:chest","Chest"},{"Chest","Chest"},{"minecraft:trapped_chest","Chest"},{"minecraft:barrel","Barrel"},
         {"minecraft:hopper","Hopper"},{"minecraft:dispenser","Dispenser"},{"minecraft:dropper","Dropper"},
         {"minecraft:shulker_box","ShulkerBox"},{"minecraft:furnace","Furnace"},{"minecraft:blast_furnace","BlastFurnace"},
-        {"minecraft:smoker","Smoker"},{"minecraft:brewing_stand","BrewingStand"}};
+        {"minecraft:smoker","Smoker"},{"minecraft:brewing_stand","BrewingStand"},
+        {"minecraft:chiseled_bookshelf","ChiseledBookshelf"},{"minecraft:lectern","Lectern"},
+        {"minecraft:decorated_pot","DecoratedPot"},{"minecraft:mob_spawner","MobSpawner"},
+        {"minecraft:sculk_sensor","SculkSensor"},{"minecraft:calibrated_sculk_sensor","CalibratedSculkSensor"},
+        {"minecraft:sculk_catalyst","SculkCatalyst"},{"minecraft:sculk_shrieker","SculkShrieker"}};
     if(blocks) for(auto* node:*blocks) {
         auto* f=CompoundFields(node); if(!f) { ++out.diagnostics["invalid_block_entity"]; continue; }
         auto& fields=*f; const std::string id=MCNBTString(fields["id"]);
         const auto kind=MCJavaObjectKind(fields);
-        if(!kind.empty()) { ++out.diagnostics["custom_block_entity:"+kind]; continue; }
+        if(!kind.empty()) ++out.diagnostics["custom_block_entity:"+kind];
         const auto it=containers.find(id);
         const bool sign=id=="Sign"||id=="minecraft:sign"||id=="minecraft:hanging_sign"||id=="minecraft:wall_hanging_sign";
         if(it==containers.end()&&!sign) { ++out.diagnostics["unmapped_block_entity:"+id]; continue; }
@@ -349,10 +482,71 @@ bool MCEncodeBedrockEntities(MCNodeList* blocks,MCNodeList* actors,int chunkX,in
             };
             side("FrontText",true); side("BackText",false); n.byte("IsWaxed",int(MCNBTNumber(fields["is_waxed"])));
         } else {
-            MCChest storage(fields); n.list("Items",10,storage.contents.size());
-            for(const auto& slot:storage.contents) if(!WriteItem(n,slot,out.diagnostics)) return false;
+            MCChest storage(fields);
+            auto shortField=[&](const char* to,const char* modern,const char* old) {
+                auto* value=fields[modern]?fields[modern]:fields[old];
+                if(value) n.shortInt(to,int(std::clamp(MCNBTNumber(value),-32768.0,32767.0)));
+            };
+            if(id=="minecraft:lectern") {
+                if(!storage.contents.empty()) {
+                    n.compound("book"); if(!WriteItem(n,storage.contents.front(),out.diagnostics,false)) return false;
+                    n.byte("hasBook",1); n.integer("totalPages",int(storage.contents.front().bookPages.size()));
+                    n.integer("page",int(MCNBTNumber(fields["Page"]?fields["Page"]:fields["page"]))/2);
+                } else n.byte("hasBook",0);
+            } else if(id=="minecraft:chiseled_bookshelf") {
+                n.list("Items",10,6);
+                for(int i=0;i<6;++i) {
+                    const auto item=std::find_if(storage.contents.begin(),storage.contents.end(),[i](const MCSlot& x){return x.fSlot==i;});
+                    if(item==storage.contents.end()) WriteEmptyItem(n);
+                    else if(!WriteItem(n,*item,out.diagnostics,false)) return false;
+                }
+                if(fields["last_interacted_slot"]) n.integer("LastInteractedSlot",int(MCNBTNumber(fields["last_interacted_slot"])));
+            } else if(id=="minecraft:mob_spawner") {
+                auto* spawn=CompoundFields(fields["SpawnData"]?fields["SpawnData"]:fields["spawn_data"]);
+                if(spawn) {
+                    auto* entity=CompoundFields((*spawn)["entity"]); auto mob=MCNBTString(entity?(*entity)["id"]:(*spawn)["id"]);
+                    static const std::map<std::string,std::string> names={{"minecraft:zombified_piglin","minecraft:zombie_pigman"},{"minecraft:evoker","minecraft:evocation_illager"},{"minecraft:villager","minecraft:villager_v2"},{"minecraft:zombie_villager","minecraft:zombie_villager_v2"}};
+                    const auto alias=names.find(mob); if(alias!=names.end()) mob=alias->second;
+                    static const std::set<std::string> supported={"minecraft:zombie","minecraft:skeleton","minecraft:spider","minecraft:cave_spider","minecraft:blaze","minecraft:silverfish","minecraft:magma_cube","minecraft:creeper","minecraft:pig","minecraft:zombie_pigman","minecraft:evocation_illager","minecraft:villager_v2","minecraft:zombie_villager_v2"};
+                    if(supported.count(mob)) n.string("EntityIdentifier",mob); else ++out.diagnostics["unmapped_spawner_actor:"+mob];
+                } else ++out.diagnostics["missing_spawner_actor"];
+                for(const char* key:{"Delay","SpawnRange","MinSpawnDelay","MaxSpawnDelay","SpawnCount","RequiredPlayerRange","MaxNearbyEntities"}) shortField(key,key,key);
+                if(fields["SpawnPotentials"]||fields["spawn_potentials"]) ++out.diagnostics["spawner_potentials_not_fully_mapped"];
+            } else if(id=="minecraft:decorated_pot") {
+                n.byte("animation",0);
+                auto* sherds=fields["sherds"]?fields["sherds"]:fields["shards"];
+                auto* sides=CompoundFields(sherds); n.list("sherds",8,4);
+                const char* order[]={"back","left","right","front"};
+                for(size_t i=0;i<4;++i) {
+                    auto* side=sides?(*sides)[order[i]]:ListEntry(sherds,i);
+                    auto* item=CompoundFields(side); auto name=MCNBTString(item?(*item)["id"]:side);
+                    n.name(name.empty()?"minecraft:brick":name);
+                }
+                if(auto* item=CompoundFields(fields["item"])) {
+                    std::vector<MCSlot> slots; ReadStoredItem(*item,slots,0,"0",0);
+                    if(!slots.empty()) { n.compound("item"); if(!WriteItem(n,slots.front(),out.diagnostics,false)) return false; }
+                }
+            } else if(id.find("sculk_")!=std::string::npos) {
+                // Reinitialize native listeners; pending Java vibrations and
+                // catalyst charge are not represented as equivalent state.
+                if(id=="minecraft:sculk_sensor"||id=="minecraft:calibrated_sculk_sensor") {
+                    n.compound("VibrationListener"); n.compound("selector"); n.end(); n.end();
+                }
+            } else {
+                if(id=="minecraft:brewing_stand") {
+                    const int mapping[]={1,2,3,0,4};
+                    for(auto& slot:storage.contents) if(slot.fSlot>=0&&slot.fSlot<5) slot.fSlot=mapping[slot.fSlot];
+                    shortField("CookTime","brew_time","BrewTime"); shortField("FuelAmount","fuel","Fuel");
+                    n.shortInt("FuelTotal",fields["total_fuel"]?int(MCNBTNumber(fields["total_fuel"])):20);
+                }
+                if(id=="minecraft:furnace"||id=="minecraft:blast_furnace"||id=="minecraft:smoker") {
+                    shortField("BurnTime","lit_time_remaining","BurnTime"); shortField("CookTime","cooking_time_spent","CookTime"); shortField("BurnDuration","lit_total_time","CookTimeTotal");
+                }
+                n.list("Items",10,storage.contents.size());
+                for(const auto& slot:storage.contents) if(!WriteItem(n,slot,out.diagnostics)) return false;
+            }
             const auto name=PlainText(BookText(fields["CustomName"])); if(!name.empty()) n.string("CustomName",name);
-            if(fields["LootTable"]||fields["loot_table"]) ++out.diagnostics["unmapped_loot_table:"+id];
+            WriteLoot(n,fields,out.diagnostics,id,"unmapped_loot_table:");
             // State beyond inventories is deliberately reported (e.g. chest
             // pairing, brewing/furnace progress, lock and loot conditions).
             ++out.diagnostics["block_entity_state_not_fully_mapped:"+id];
@@ -401,6 +595,26 @@ bool MCEncodeBedrockEntities(MCNodeList* blocks,MCNodeList* actors,int chunkX,in
                 std::vector<MCSlot> slots; if(item) ReadStoredItem(*item,slots,0,"0",0);
                 if(slots.size()!=1) { ++out.diagnostics["unmapped_dropped_item"]; return true; }
                 n.compound("Item"); if(!WriteItem(n,slots.front(),out.diagnostics,false)) return false;
+                if(fields["Age"]) n.shortInt("Age",int(MCNBTNumber(fields["Age"])));
+                if(fields["Health"]) n.shortInt("Health",int(MCNBTNumber(fields["Health"])));
+            } else {
+                if(!WriteEquipment(n,fields,out.diagnostics)) return false;
+                // Minecart and villager slots have the same index semantics in
+                // both editions; horse-family slots require a separate mapping.
+                auto* inventory=fields["Items"]?fields["Items"]:fields["Inventory"];
+                if(inventory) {
+                    if(id=="chest_minecart"||id=="hopper_minecart"||id=="villager") {
+                        std::vector<MCSlot> slots;
+                        ReadStoredItems(inventory,slots,"",0,false);
+                        n.list("ChestItems",10,slots.size());
+                        for(const auto& slot:slots) if(!WriteItem(n,slot,out.diagnostics)) return false;
+                        if(auto* list=inventory;list->GetType()==TAG_LIST) for(auto* item:static_cast<MCListNode*>(list)->GetValue()) if(auto* itemFields=CompoundFields(item)) {
+                            if((*itemFields)["components"]||(*itemFields)["tag"]) ++out.diagnostics["actor_inventory_item_components_not_fully_mapped:"+MCNBTString((*itemFields)["id"])];
+                        }
+                    } else ++out.diagnostics["unmapped_actor_inventory:"+full];
+                }
+                if(id=="chest_minecart"||id=="hopper_minecart") WriteLoot(n,fields,out.diagnostics,full,"unmapped_actor_loot_table:");
+                else if(fields["LootTable"]||fields["loot_table"]) ++out.diagnostics["unmapped_actor_loot_table:"+full];
             }
             n.end(); if(!n.valid) return false;
             out.actors.emplace_back(storageKey,std::move(n.data));

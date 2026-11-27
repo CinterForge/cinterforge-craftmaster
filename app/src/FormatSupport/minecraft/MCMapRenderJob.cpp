@@ -817,7 +817,7 @@ static bool MCStreamCurrentBedrockSnapshot(MCBedrockSnapshotLocal& state)
     state.sourceID=MCStreamHashText(source.filename().generic_string());
     state.levelHash=MCHexStream(MCHashFileStream((source/"level.dat").string(),valid));
     if (!valid) return false;
-    state.signature="craftmaster-bedrock-incremental-v2";
+    state.signature="craftmaster-bedrock-incremental-v5";
     for (const char* file : {"Resources.json","ResourcesNew.json",
                              "AuxValueToBlockStateMap.md","IntrinsicBlockStatesList.md",
                              "BlockStateAndTraitListings.md"})
@@ -1940,6 +1940,7 @@ void MCMapRenderJob::WorkerMain()
 
     if (bedrockExportEnabled)
     {
+        bedrockWriter.ReportEntityDiagnostics(fStatePath);
         if (!bedrockWriter.PackageToMCWorld(bedrockMCWorldPath, fStatePath))
         {
             fail("Bedrock mcworld packaging failed.");
@@ -2261,6 +2262,10 @@ void MCMapRenderJob::WorkerMainStreaming()
         else initialized = bedrock.InitFromTemplate(templatePath,bedrockWorking,exportName,fStatePath);
     }
     else if (bedrockNeedsExport) initialized = bedrock.OpenExistingExportWorld(bedrockWorking,exportName,fDimension,fStatePath);
+    if (bedrockNeedsExport && first && initialized) for(int dim=0;dim<3;++dim) {
+        fs::remove(fs::path(bedrockWorking)/("cinterforge-terminal-import-"+std::to_string(dim)+".json"),ec);
+        if(ec) { fail("Cannot clear stale converted Terminal manifest."); return; }
+    }
     if (!initialized) { fail("Cannot initialize Bedrock working database."); return; }
     // Print the *number of regions* before any decoding, not a boolean.
     // The old dirty_regions=1 log concealed the distinction between one
@@ -2386,7 +2391,7 @@ void MCMapRenderJob::WorkerMainStreaming()
             std::string cachedPOI;
             const bool poiRead=MCStreamReadText(poiFile.string(),cachedPOI);
             // Check the complete header (including newline) and terminal marker.
-            const std::string poiHeader="CraftMasterPOI/3 "+poiFingerprint+"\n";
+            const std::string poiHeader="CraftMasterPOI/4 "+poiFingerprint+"\n";
             const bool poiNeedsDecode=!poiRead || cachedPOI.compare(0,poiHeader.size(),poiHeader)!=0 ||
                 cachedPOI.size()<4 || cachedPOI.compare(cachedPOI.size()-4,4,"END\n")!=0;
             poiReceipts.emplace(fileName,POIReceipt{poiFile,poiFingerprint,source.path});
@@ -2678,6 +2683,26 @@ void MCMapRenderJob::WorkerMainStreaming()
         if (!MCWriteTextAtomicLocal(poiIndexPath.string(),poiIndex.str(),indexChanged))
         { fail("Cannot commit POI index."); return; }
     }
+    if(bedrockNeedsExport) {
+        std::string poiData;
+        if(!MCStreamReadText(poiPath,poiData)) { fail("Cannot read Terminal placement source."); return; }
+        rapidjson::Document doc; doc.Parse(poiData.c_str());
+        if(!doc.IsObject() || !doc.HasMember("terminals") || !doc["terminals"].IsArray()) { fail("Invalid Terminal placement source."); return; }
+        std::ostringstream seeds; seeds << "["; bool firstSeed=true;
+        for(const auto& t:doc["terminals"].GetArray()) {
+            if(!t.IsObject()||!t.HasMember("placed")||!t["placed"].IsBool()||!t["placed"].GetBool()) continue;
+            if(!t.HasMember("size")||!t["size"].IsString()) { fail("Invalid Terminal size."); return; }
+            const std::string size=t["size"].GetString();
+            static const std::set<std::string> sizes={"1","2","3","4","sm","med","lg","xl"};
+            if(!sizes.count(size)) { fail("Unknown Terminal size."); return; }
+            for(const char* k:{"x","y","z","dx","dz"}) if(!t.HasMember(k)||!t[k].IsInt()) { fail("Invalid Terminal anchor."); return; }
+            if(std::abs(t["dx"].GetInt())+std::abs(t["dz"].GetInt())!=1) { fail("Invalid Terminal facing."); return; }
+            seeds << (firstSeed?"":",") << "{\"size\":\"" << size << "\",\"x\":" << t["x"].GetInt() << ",\"y\":" << t["y"].GetInt() << ",\"z\":" << t["z"].GetInt() << ",\"dx\":" << t["dx"].GetInt() << ",\"dz\":" << t["dz"].GetInt() << "}";
+            firstSeed=false;
+        }
+        seeds << "]\n"; bool seedChanged=false;
+        if(!MCWriteTextAtomicLocal((fs::path(bedrockWorking)/("cinterforge-terminal-import-"+std::to_string(int(fDimension))+".json")).string(),seeds.str(),seedChanged)) { fail("Cannot write converted Terminal placements."); return; }
+    }
     MCLog("POI regions: decoded="+std::to_string(poiDecoded)+" reused="+std::to_string(poiReused),fStatePath);
     // Zoomify is the sole map output. Only copy its coarsest (at most
     // 512x512) tile as the Bedrock world-icon thumbnail. Never assemble or
@@ -2720,6 +2745,7 @@ void MCMapRenderJob::WorkerMainStreaming()
     if (ec) { fail("Cannot enumerate completed pyramid journal."); return; }
 
     fPhase = kRenderPhaseWritingFinalImages;
+    if (bedrockNeedsExport) bedrock.ReportEntityDiagnostics(fStatePath);
     if (last)
     {
         MCBedrockSnapshotLocal finalSource;

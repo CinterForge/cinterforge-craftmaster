@@ -1097,6 +1097,14 @@ bool MCBedrockWorld::RemoveExportedRegion(int regionX, int regionZ, MCDimension 
     return flush();
 }
 
+void MCBedrockWorld::ReportEntityDiagnostics(const std::string& logPath) const
+{
+    size_t total=0;
+    for(const auto& entry:fEntityDiagnostics) total+=entry.second;
+    MCLog("ENTITY CONVERSION SUMMARY (rewritten chunks only): "+std::to_string(total)+" occurrences, "+std::to_string(fEntityDiagnostics.size())+" categories; not a lossless-conversion certificate",logPath);
+    for(const auto& entry:fEntityDiagnostics) MCLog("ENTITY CONVERSION WARNING "+entry.first+" count="+std::to_string(entry.second),logPath);
+}
+
 bool MCBedrockWorld::ExportRenderableChunk(MCChunk *chunk, MCDimension dim)
 {
     if (!chunk)
@@ -1567,7 +1575,8 @@ bool MCBedrockWorld::WriteChunkFromJavaChunk(MCChunk *chunk, MCDimension dim)
     if(digest.empty()) entities.Delete("digp"+prefix); else entities.Put("digp"+prefix,digest);
     if(!fDB->Write(leveldb::WriteOptions(),&entities).ok()) return false;
     for(const auto& diagnostic:records.diagnostics) {
-        MCLog("ENTITY CONVERSION WARNING chunk="+std::to_string(bx)+","+std::to_string(bz)+" "+diagnostic.first+" count="+std::to_string(diagnostic.second),statePath);
+        fEntityDiagnostics[diagnostic.first]+=diagnostic.second;
+        if(traceExport) MCLog("ENTITY CONVERSION WARNING chunk="+std::to_string(bx)+","+std::to_string(bz)+" "+diagnostic.first+" count="+std::to_string(diagnostic.second),statePath);
     }
     if (traceExport)
     {

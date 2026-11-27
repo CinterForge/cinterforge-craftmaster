@@ -149,6 +149,8 @@ def asset_check(root: Path) -> None:
     objects = ('graphic_novel', 'card', 'binder', 'collection', 'magazine_rack')
     items = (*objects, *('terminal_' + size for size in sizes))
     required = {
+        'bedrock_status_bridge': ('items/binder.json',),
+        'bedrock_terminal_resources': ('textures/textures_list.json', 'textures/items/cinter_binder.png', 'textures/items/cinter_binder_open_front.png', 'textures/items/cinter_binder_open_back.png'),
         'java_object_datapack': (
             'pack.mcmeta', 'data/minecraft/tags/function/load.json',
             'data/cinterforge/function/load.mcfunction',
@@ -186,7 +188,7 @@ def asset_check(root: Path) -> None:
             if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
                 missing.append(f'{pack}/{name}')
     if missing:
-        raise RuntimeError('Incomplete authored CraftMaster Java packs. Restore the complete current '
+        raise RuntimeError('Incomplete authored CraftMaster packs. Restore the complete current '
                            'pack source directories, then run normal Setup. Missing/invalid: '
                            + ', '.join(missing))
     for name in DATA:
@@ -2164,6 +2166,37 @@ def standalone_manager(target):
     return Standalone(BUILDS, target, app='CinterForgeCraftMaster')
 
 
+def converted_terminal_seeds(world: Path) -> list[dict]:
+    """Read only the converted archive's exact placement intents, not Java's live save."""
+    records = {}
+    sizes = {'1': (1,1), '2': (2,2), '3': (3,3), '4': (4,4), 'sm': (2,1), 'med': (3,2), 'lg': (4,3), 'xl': (5,4)}
+    for index, dimension in enumerate(('minecraft:overworld','minecraft:nether','minecraft:the_end')):
+        path = world / f'cinterforge-terminal-import-{index}.json'
+        if path.is_symlink(): raise RuntimeError('Linked converted Terminal manifest')
+        if not path.exists(): continue
+        if not path.is_file() or path.stat().st_size > 16 * 1024**2:
+            raise RuntimeError('Invalid converted Terminal manifest: ' + str(path))
+        payload = json.loads(path.read_text('utf-8'))
+        if not isinstance(payload,list) or len(payload)>100000: raise RuntimeError('Invalid converted Terminal list')
+        for row in payload:
+            if (not isinstance(row,dict) or set(row)!={'size','x','y','z','dx','dz'} or
+                not isinstance(row['size'],str) or row['size'] not in sizes or
+                any(type(row[k]) is not int for k in ('x','y','z','dx','dz')) or
+                abs(row['dx'])+abs(row['dz'])!=1 or abs(row['x'])>30000000 or abs(row['z'])>30000000 or
+                not -64<=row['y']<=319):
+                raise RuntimeError('Invalid converted Terminal placement in ' + str(path))
+            data = {**row, 'dimension': dimension}
+            key = hashlib.sha256(json.dumps(data,sort_keys=True,separators=(',',':')).encode()).hexdigest()[:32]
+            records[key] = {**data,'key':key}
+    return list(records.values())
+
+
+def register_converted_terminals(manager, records):
+    for record in records:
+        manager.console_command('scriptevent cinter:terminal_import ' + json.dumps(record,separators=(',',':')))
+    if records: say(f'Submitted {len(records)} converted Terminal anchors; click a backing wall as operator to mount. Check CINTERFORGE_TERMINAL_IMPORT_READY in the Bedrock log.')
+
+
 def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=None):
     target = native_target()
     if manager.status()['running']:
@@ -2179,7 +2212,14 @@ def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=No
         executable = 'bedrock_server.exe' if manager.target == 'win' else 'bedrock_server'
         if sha(manager.run_root / executable) != sha(manager.package / executable):
             raise RuntimeError('Managed Bedrock executable differs from the verified official package')
-        install_standalone_adapter(manager, Path(state['active_world']), deploy, provider, launcher, evidence)
+        active = Path(state['active_world'])
+        seeds = converted_terminal_seeds(active)
+        if seeds:
+            pack_version = json.loads((deploy/'bedrock_status_bridge/manifest.json').read_text('utf-8'))['header']['version']
+            if tuple(pack_version)<(1,0,22):
+                raise RuntimeError('Converted Terminals require CinterForge Essentials 1.0.22 or newer; rebuild/stage the Server hosting candidate and run CraftMaster Setup.')
+        install_standalone_adapter(manager, active, deploy, provider, launcher, evidence)
+        source = {**source,'converted_terminals':seeds}
         # No runtime depends on the temporary preparation directory after launch.
         from data.CinterForgeBedrockAccess import install_selected_world_pack, install_cinter_utility_pack
         if pack_world is None:
@@ -2300,6 +2340,7 @@ def _serve_standalone_bedrock(name: str) -> None:
                     if not status['running']:
                         raise RuntimeError(status.get('startup_error') or 'Standalone Bedrock exited unexpectedly')
                     if not ready and seen == markers:
+                        register_converted_terminals(manager,source.get('converted_terminals',[]))
                         ready = True
                         say('Standalone display startup probes passed; join from Minecraft to test real Terminal placement and input')
                     if not ready and time.monotonic() > deadline:
@@ -2580,7 +2621,13 @@ class CraftMasterManagement:
         except OSError: pass
         required = {'Server started.', 'CINTERFORGE_DISPLAY_PROVIDER_READY',
                     'CINTERFORGE_TERMINAL_MOUNT_READY', 'CINTERFORGE_RUNTIME_STANDALONE_READY'}
-        return 'running' if required <= self.bedrock_markers else 'starting'
+        if required <= self.bedrock_markers:
+            pending = getattr(self,'converted_terminals_pending',[])
+            if pending:
+                register_converted_terminals(self.manager,pending)
+                self.converted_terminals_pending=[]
+            return 'running'
+        return 'starting' 
 
     def wait_bedrock_log(self, offset, marker, *, failure=None, timeout=45):
         deadline = time.monotonic() + timeout
@@ -2676,7 +2723,8 @@ class CraftMasterManagement:
             result = verify_converted_world(root/'Maps', root/'Worlds', path.name, export, row['dimensions'])
             path = install_converted_bedrock_world(Path(result['mcworld']), export)
             return {'path': str(path), 'name': export, 'folder': path.name, 'root': str(path.parent)}
-        prepare_bedrock_world(self.manager, self.binary, self.data, source, pack_world=row)
+        prepared = prepare_bedrock_world(self.manager, self.binary, self.data, source, pack_world=row)
+        self.converted_terminals_pending = prepared.get('converted_terminals',[])
         log = self.manager._log_path(); self.bedrock_offset = log.stat().st_size if log.is_file() else 0
         self.bedrock_markers = set(); self.bedrock_started = time.monotonic()
         self.comms_last = None
@@ -2698,6 +2746,7 @@ class CraftMasterManagement:
             raise RuntimeError('Bedrock exited unexpectedly; inspect its log before restarting management')
         if self.display: self.display.close(); self.display = None
         self.bedrock_key = None
+        self.converted_terminals_pending = []
 
     def convert(self, row, *, replace_gameplay=False):
         self.require_stopped()

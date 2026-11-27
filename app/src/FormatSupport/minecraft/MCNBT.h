@@ -381,6 +381,8 @@ class MCSign : public MCTileEntity {
 
 // Shared typed Java NBT inspection for Atlas and conversion.
 std::string MCJavaObjectKind(MCNodeMap& fields, std::string* size = nullptr);
+bool MCJavaTerminalPlacement(MCNodeMap& fields, std::string& size, int& x, int& y, int& z, int& dx, int& dz);
+std::string MCObjectItemIdentifier(const MCSlot& slot);
 std::string MCNBTString(MCNode* node);
 double MCNBTNumber(MCNode* node);
 bool MCJavaStorageEntity(MCNodeMap& fields);
@@ -402,6 +404,7 @@ class MCChest : public MCTileEntity {
     
     std::vector<MCSlot> contents;
     std::string objectKind, objectSize;
+    int objectDX=0, objectDZ=0;
     bool ordinaryChest = true;
     std::string             villageName;
 	

@@ -2587,7 +2587,7 @@ bool MCWorld::WritePOIsJSON(std::string partialPath)
                     "{\"slot\": %d, \"count\": %d, \"item\": \"%s\"}",
                     slot.fSlot,
                     slot.fCount,
-                    JSONEscape(slot.fBlockName).c_str());
+                    JSONEscape(MCObjectItemIdentifier(slot)).c_str());
         }
 
         fprintf(f, "]}");
@@ -2604,14 +2604,14 @@ bool MCWorld::WritePOIsJSON(std::string partialPath)
             auto emit=[&](const std::string& kind,const std::string& size,const std::string& path,int count,const MCSlot* slot){
                 if(!first) fprintf(f,",\n"); first=false;
                 std::string title=slot?slot->bookTitle:std::string();
-                fprintf(f,"    {\"x\":%d,\"y\":%d,\"z\":%d,\"kind\":\"%s\",\"size\":\"%s\",\"path\":\"%s\",\"slot\":%d,\"count\":%d,\"placed\":%s,\"title\":\"%s\",\"author\":\"%s\",\"pages\":[",chest->x,chest->y,chest->z,JSONEscape(kind).c_str(),JSONEscape(size).c_str(),JSONEscape(path).c_str(),slot?slot->fSlot:-1,count,slot?"false":"true",JSONEscape(title).c_str(),JSONEscape(slot?slot->bookAuthor:std::string()).c_str());
+                fprintf(f,"    {\"x\":%d,\"y\":%d,\"z\":%d,\"dx\":%d,\"dz\":%d,\"kind\":\"%s\",\"size\":\"%s\",\"path\":\"%s\",\"slot\":%d,\"count\":%d,\"placed\":%s,\"title\":\"%s\",\"author\":\"%s\",\"pages\":[",chest->x,chest->y,chest->z,chest->objectDX,chest->objectDZ,JSONEscape(kind).c_str(),JSONEscape(size).c_str(),JSONEscape(path).c_str(),slot?slot->fSlot:-1,count,slot?"false":"true",JSONEscape(title).c_str(),JSONEscape(slot?slot->bookAuthor:std::string()).c_str());
                 if(slot) for(size_t i=0;i<slot->bookPages.size();++i) fprintf(f,"%s\"%s\"",i?",":"",JSONEscape(ExtractTextComponentString(slot->bookPages[i])).c_str());
                 fprintf(f,"]}");
             };
             if(*layer.second && chest->objectKind==layer.second) emit(chest->objectKind,chest->objectSize,"",1,nullptr);
             auto visit=[&](auto&& self,const MCSlot& slot)->void {
                 bool ordinaryBook=slot.objectKind.empty() && (slot.fBlockName=="minecraft:written_book" || slot.fBlockName=="minecraft:writable_book");
-                if((*layer.second && slot.objectKind==layer.second && slot.objectKind!="cinterforge" && slot.objectKind!="terminal") || (!*layer.second && ordinaryBook)) emit(slot.objectKind,slot.objectSize,slot.slotPath,slot.fCount,&slot);
+                if((*layer.second && slot.objectKind==layer.second ) || (!*layer.second && ordinaryBook)) emit(slot.objectKind,slot.objectSize,slot.slotPath,slot.fCount,&slot);
                 for(const auto& child:slot.nested) self(self,child);
             };
             for(const auto& slot:chest->contents) visit(visit,slot);
@@ -3431,7 +3431,7 @@ std::string MCWorld::EncodeRegionPOIs(MCRegion& region,const std::string& finger
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::setprecision(std::numeric_limits<float>::max_digits10);
-    out << "CraftMasterPOI/3 " << fingerprint << '\n';
+    out << "CraftMasterPOI/4 " << fingerprint << '\n';
     auto pos=[&](char kind,const MCTileEntity* p) {
         out << kind << ' ' << p->x << ' ' << p->y << ' ' << p->z;
     };
@@ -3441,7 +3441,7 @@ std::string MCWorld::EncodeRegionPOIs(MCRegion& region,const std::string& finger
         out << '\n';
     }
     for (const auto* p : raw.fChests) {
-        pos('C',p); out << ' ' << std::quoted(p->entityID) << ' ' << std::quoted(p->objectKind) << ' ' << std::quoted(p->objectSize) << ' ' << p->ordinaryChest << ' ' << p->contents.size();
+        pos('C',p); out << ' ' << std::quoted(p->entityID) << ' ' << std::quoted(p->objectKind) << ' ' << std::quoted(p->objectSize) << ' ' << p->objectDX << ' ' << p->objectDZ << ' ' << p->ordinaryChest << ' ' << p->contents.size();
         auto writeSlot=[&](auto&& self,const MCSlot& slot)->void {
             out << ' ' << slot.fSlot << ' ' << slot.fCount << ' ' << std::quoted(slot.fBlockName)
                 << ' ' << std::quoted(slot.objectKind) << ' ' << std::quoted(slot.objectSize) << ' ' << std::quoted(slot.slotPath)
@@ -3485,7 +3485,7 @@ bool MCWorld::AppendRegionPOIs(const std::string& encoded,const std::string& fin
     std::istringstream in(encoded);
     in.imbue(std::locale::classic());
     std::string header,kind;
-    if (!std::getline(in,header) || header!="CraftMasterPOI/3 "+fingerprint) return false;
+    if (!std::getline(in,header) || header!="CraftMasterPOI/4 "+fingerprint) return false;
     auto pos=[&](MCTileEntity* p) { return bool(in >> p->x >> p->y >> p->z); };
     size_t records=0;
     while (in >> kind) {
@@ -3509,7 +3509,7 @@ bool MCWorld::AppendRegionPOIs(const std::string& encoded,const std::string& fin
         } else if (kind=="C") {
             auto p=std::make_unique<MCChest>();
             size_t count=0;
-            if (!pos(p.get()) || !(in >> std::quoted(p->entityID) >> std::quoted(p->objectKind) >> std::quoted(p->objectSize) >> p->ordinaryChest >> count) || count>100000) return false;
+            if (!pos(p.get()) || !(in >> std::quoted(p->entityID) >> std::quoted(p->objectKind) >> std::quoted(p->objectSize) >> p->objectDX >> p->objectDZ >> p->ordinaryChest >> count) || count>100000) return false;
             size_t total=0;
             auto readSlot=[&](auto&& self,std::vector<MCSlot>& dest,unsigned depth)->bool {
                 if(depth>32 || ++total>1000000) return false;

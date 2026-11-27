@@ -1,5 +1,5 @@
 {
-  "format_version": "1.21.100",
+  "format_version": "1.21.110",
   "minecraft:item": {
     "description": {
       "identifier": "cinter:binder"
@@ -13,7 +13,18 @@
           "default": "cinter_binder"
         }
       },
-      "minecraft:max_stack_size": 1
+      "minecraft:max_stack_size": 1,
+      "minecraft:storage_item": {
+        "max_slots": 64,
+        "weight_in_storage_item": 4,
+        "allow_nested_storage_items": false,
+        "allowed_items": [
+          "cinter:card"
+        ]
+      },
+      "minecraft:bundle_interaction": {
+        "num_viewable_slots": 12
+      }
     }
   }
 }

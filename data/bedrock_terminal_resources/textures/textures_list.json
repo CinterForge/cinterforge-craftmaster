@@ -1,0 +1,19 @@
+[
+  "textures/blocks/cinter_collection_front",
+  "textures/blocks/cinter_collection_side",
+  "textures/blocks/cinter_magazine_rack_front",
+  "textures/blocks/cinter_magazine_rack_side",
+  "textures/items/cinter_binder",
+  "textures/items/cinter_binder_open_back",
+  "textures/items/cinter_binder_open_front",
+  "textures/items/cinter_card",
+  "textures/items/cinter_graphic_novel",
+  "textures/items/cinter_terminal_1",
+  "textures/items/cinter_terminal_2",
+  "textures/items/cinter_terminal_3",
+  "textures/items/cinter_terminal_4",
+  "textures/items/cinter_terminal_lg",
+  "textures/items/cinter_terminal_med",
+  "textures/items/cinter_terminal_sm",
+  "textures/items/cinter_terminal_xl"
+]

@@ -20,6 +20,45 @@ class ReferenceDataTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_bedrock_binder_storage_pack(self):
+        root=Path(driver.REPO) / 'data'
+        item=json.loads((root/'bedrock_status_bridge/items/binder.json').read_text())['minecraft:item']['components']
+        self.assertEqual(item['minecraft:storage_item']['allowed_items'], ['cinter:card'])
+        self.assertEqual(item['minecraft:storage_item']['max_slots'],64)
+        self.assertIn('minecraft:bundle_interaction',item)
+        novel=json.loads((root/'bedrock_status_bridge/items/graphic_novel.json').read_text())
+        self.assertEqual(novel['minecraft:item']['components']['minecraft:max_stack_size'],16)
+        resource=root/'bedrock_terminal_resources'
+        textures=json.loads((resource/'textures/textures_list.json').read_text())
+        for suffix in ('','_open_front','_open_back'):
+            name='textures/items/cinter_binder'+suffix
+            self.assertIn(name,textures)
+            self.assertTrue((resource/(name+'.png')).is_file())
+        behavior=json.loads((root/'bedrock_status_bridge/manifest.json').read_text())
+        resources=json.loads((resource/'manifest.json').read_text())
+        dep=next(d for d in behavior['dependencies'] if d.get('uuid')==resources['header']['uuid'])
+        self.assertEqual(dep['version'],resources['header']['version'])
+        self.assertGreaterEqual(behavior['header']['min_engine_version'],[1,21,110])
+
+    def test_converted_terminal_seed_manifest(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            row={'size':'xl','x':-2,'y':64,'z':16,'dx':0,'dz':1}
+            path=root/'cinterforge-terminal-import-0.json'
+            path.write_text(json.dumps([row,row]))
+            records=driver.converted_terminal_seeds(root)
+            self.assertEqual(len(records),1)
+            self.assertEqual(records[0]['dimension'],'minecraft:overworld')
+            self.assertEqual(len(records[0]['key']),32)
+            self.assertEqual(records,driver.converted_terminal_seeds(root))
+            manager=Mock();driver.register_converted_terminals(manager,records)
+            command=manager.console_command.call_args.args[0]
+            self.assertTrue(command.startswith('scriptevent cinter:terminal_import '))
+            self.assertEqual(json.loads(command.split(' ',2)[2]),records[0])
+            path.write_text(json.dumps([{**row,'dx':1}]))
+            with self.assertRaises(RuntimeError):driver.converted_terminal_seeds(root)
+
     def test_java_op_management_http_route(self):
         # Exercise the real HTTP handler and action dispatch; the captured
         # console stream is not evidence of native Minecraft permissions.

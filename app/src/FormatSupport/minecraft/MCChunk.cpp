@@ -216,17 +216,13 @@ void MCChunk::GetChestList(std::vector<MCChest *> &chests)
         if(!node || node->GetType()!=TAG_COMPOUND) continue;
         auto& fields=static_cast<MCCompoundNode*>(node)->GetNodeMap();
         if(MCNBTString(fields["id"])!="minecraft:item_display") continue;
-        auto* item=fields["item"];
-        auto* pos=fields["Pos"];
-        if(!item || item->GetType()!=TAG_COMPOUND || !pos || pos->GetType()!=TAG_LIST) continue;
-        auto& coords=static_cast<MCListNode*>(pos)->GetValue();
-        if(coords.size()!=3) continue;
-        std::string size;
-        if(MCJavaObjectKind(static_cast<MCCompoundNode*>(item)->GetNodeMap(),&size)!="terminal") continue;
+        std::string size; int x=0,y=0,z=0,dx=0,dz=0;
+        if(!MCJavaTerminalPlacement(fields,size,x,y,z,dx,dz)) continue;
         auto* terminal=new MCChest();
         terminal->entityID="minecraft:item_display"; terminal->ordinaryChest=false;
         terminal->objectKind="terminal"; terminal->objectSize=size;
-        terminal->x=int(std::floor(MCNBTNumber(coords[0]))); terminal->y=int(std::floor(MCNBTNumber(coords[1]))); terminal->z=int(std::floor(MCNBTNumber(coords[2])));
+        terminal->x=x; terminal->y=y; terminal->z=z;
+        terminal->objectDX=dx; terminal->objectDZ=dz;
         terminal->villageName="None";
         chests.push_back(terminal);
     }

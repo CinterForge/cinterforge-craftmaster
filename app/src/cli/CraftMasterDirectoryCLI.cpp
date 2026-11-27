@@ -113,7 +113,7 @@ bool MCPrepareBedrockTemplateWorld(const std::string& src,const std::string& out
  std::string worldRoot;
  if(!MCFindBedrockWorldRoot(temp,worldRoot)){MCLog("Template missing level.dat and levelname.txt",log);return false;}
  MCCreateDirectory(out);
- for(const std::string& n:{"level.dat","level.dat_old","levelname.txt","world_icon.jpeg"}){
+ for(const std::string& n:{"level.dat","level.dat_old","levelname.txt","world_icon.jpeg","cinterforge-terminal-import-0.json","cinterforge-terminal-import-1.json","cinterforge-terminal-import-2.json"}){
     if(FileExists(MCJoinPath(worldRoot,n))&&!CopyFileOrDirectory(MCJoinPath(worldRoot,n),MCJoinPath(out,n),false,false))return false;
  }
  MCCreateDirectory(MCJoinPath(out,"db"));
@@ -123,7 +123,7 @@ bool MCPrepareBedrockTemplateWorld(const std::string& src,const std::string& out
 }
 bool MCCollectBedrockWorldPackageFiles(const std::string& root,std::vector<std::string>& files){
  files.clear();if(!FileExists(MCJoinPath(root,"level.dat"))||!FileExists(MCJoinPath(root,"levelname.txt")))return false;
- for(const std::string& n:{"level.dat","level.dat_old","levelname.txt","world_icon.jpeg"})
+ for(const std::string& n:{"level.dat","level.dat_old","levelname.txt","world_icon.jpeg","cinterforge-terminal-import-0.json","cinterforge-terminal-import-1.json","cinterforge-terminal-import-2.json"})
     if(FileExists(MCJoinPath(root,n)))files.push_back(MCJoinPath(root,n));
  std::vector<std::string> dbFiles;MCCCollectPathsFromDirectory(MCJoinPath(root,"db"),dbFiles);
  files.insert(files.end(),dbFiles.begin(),dbFiles.end());

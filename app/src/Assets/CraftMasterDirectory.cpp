@@ -439,6 +439,10 @@ bool MCCollectBedrockWorldPackageFiles(const std::string &worldFolderPath,
     if (FileExists(worldIcon))
         outFilePaths.push_back(worldIcon);
 
+    for(int dim=0;dim<3;++dim) {
+        const auto path=MCJoinPath(worldFolderPath,"cinterforge-terminal-import-"+std::to_string(dim)+".json");
+        if(FileExists(path)) outFilePaths.push_back(path);
+    }
     std::vector<std::string> dbFiles;
     MCCCollectPathsFromDirectory(dbPath, dbFiles);
     for (size_t i = 0; i < dbFiles.size(); ++i)

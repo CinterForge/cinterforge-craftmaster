@@ -1003,7 +1003,14 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         const ratio=p.w/(v.v.maxX-v.v.minX+1);
         drawContentMarkers(c,(x,z)=>[p.x+(x-v.v.minX)*ratio,p.y+(z-v.v.minZ)*ratio],villageCanvas.width,villageCanvas.height,contentMarkers.filter(m=>inVillage(m,v.v)),villageCanvas.width/Math.max(1,villageCanvas.clientWidth));
     }
-    function itemName(id) {return String(id||'').replace(/^minecraft:/,'').replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase());}
+    function itemName(id) {
+        const value=String(id||'');
+        const sizes={'1':'1 × 1','2':'2 × 2','3':'3 × 3','4':'4 × 4',sm:'2 × 1',med:'3 × 2',lg:'4 × 3',xl:'5 × 4'};
+        const terminal=value.match(/^cinter:terminal_(1|2|3|4|sm|med|lg|xl)$/);
+        if(terminal)return 'CinterForge Terminal '+sizes[terminal[1]];
+        const names={'cinter:card':'Card','cinter:binder':'Binder','cinter:graphic_novel':'Graphic Novel','cinter:collection':'Collection','cinter:magazine_rack':'Magazine Rack','cinter:cinterforge':'CinterForge Arcade','cinter:cinter_spawn_egg':'Cinter Spawn Egg'};
+        return names[value]||value.replace(/^minecraft:/,'').replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase());
+    }
     // A village is an inclusive horizontal footprint through the entire dimension.
     // Never compare a POI's Y against the terrain height or a villager's elevation.
     function inVillage(p,v) {return Number.isFinite(p.x)&&Number.isFinite(p.z)&&p.x>=v.minX&&p.x<=v.maxX&&p.z>=v.minZ&&p.z<=v.maxZ;}
