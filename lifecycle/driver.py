@@ -1796,7 +1796,18 @@ def hosted_runtime(archive: Path, target: str, data: Path, source: dict):
                 time.sleep(.1)
             else:
                 raise RuntimeError('Hosted Atlas startup timed out: ' + log.read_text('utf-8', errors='replace')[-4000:])
-            say('RuntimeEnv Atlas: http://127.0.0.1:20330/ (read-only, hosted world only)')
+            say('RuntimeEnv Atlas: http://127.0.0.1:20330/ (read-only, hosted world only; listening on all IPv4 interfaces)')
+            # Same route-based address discovery used for Java LAN hosting.
+            # UDP connect selects an interface without transmitting a packet.
+            import socket
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    sock.connect(('224.0.2.60', 4445))
+                    address = sock.getsockname()[0]
+                if not address.startswith('127.') and address != '0.0.0.0':
+                    say(f'RuntimeEnv Atlas LAN: http://{address}:20330/')
+            except OSError:
+                pass
             yield process
         finally:
             # EOF also shuts down the child if the parent dies abruptly.

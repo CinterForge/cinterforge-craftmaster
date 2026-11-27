@@ -662,6 +662,7 @@ class HostedRuntimeTest(unittest.TestCase):
     def test_hosted_atlas_real_http_and_readonly_metadata(self):
         import http.client
         import json
+        import socket
         from data.preview import TestPreview
         from lifecycle.world_artifacts import viewer_html
         with tempfile.TemporaryDirectory() as temp:
@@ -675,6 +676,7 @@ class HostedRuntimeTest(unittest.TestCase):
             (maps/'MapPlayers.json').write_text(json.dumps({'players': [{'uuid':uuid}]}))
             with TestPreview(root, name, name, browser=False, hosted=True) as preview:
                 preview.complete()
+                self.assertEqual(preview.server.server_address[0], '0.0.0.0')
                 conn = http.client.HTTPConnection('127.0.0.1', preview.server.server_port, timeout=5)
                 def get(path, headers=None):
                     conn.request('GET', path, headers=headers or {})
@@ -689,11 +691,35 @@ class HostedRuntimeTest(unittest.TestCase):
                 self.assertFalse((maps/'Profiles').exists())
                 self.assertFalse((maps/'MapAnnotations.json').exists())
                 self.assertEqual(get('/Maps/Other/MapPlayers.json')[0], 404)
-                self.assertEqual(get('/', {'Host': 'untrusted.example'})[0], 403)
+                port = preview.server.server_port
+                with patch('data.preview.socket.gethostname', return_value='HOPE-BUILDER.local'):
+                    for host in ('localhost', '127.0.0.1', 'HOPE-BUILDER', 'HOPE-BUILDER.local'):
+                        self.assertEqual(get('/', {'Host': f'{host}:{port}'})[0], 200)
+                    for host in ('untrusted.example', 'HOPE-BUILDER.local.untrusted.example', '192.0.2.1'):
+                        self.assertEqual(get('/', {'Host': f'{host}:{port}'})[0], 403)
+                self.assertEqual(get('/', {'Host': f'localhost:{port + 1}'})[0], 403)
                 conn.request('POST', '/Maps/World/MapAnnotations.json', '{}')
                 response = conn.getresponse(); self.assertEqual(response.status, 405); response.read(); conn.close()
+                # Exercise an actual non-loopback socket where the test host has a LAN route.
+                try:
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                        probe.connect(('224.0.2.60', 4445))
+                        address = probe.getsockname()[0]
+                except OSError:
+                    address = None
+                if address and not address.startswith('127.') and address != '0.0.0.0':
+                    with self.subTest(lan=address):
+                        conn = http.client.HTTPConnection(address, port, timeout=5)
+                        self.assertIn(b'Open Atlas', get('/')[1])
+                        self.assertEqual(get('/Worlds/World/World.pff', {'Range': 'bytes=0-5'}), (206, b'packed'))
+                        self.assertEqual(get('/', {'Host': f'untrusted.example:{port}'})[0], 403)
+                        self.assertEqual(get('/Maps/Other/MapPlayers.json')[0], 404)
+                        conn.request('POST', '/Maps/World/MapAnnotations.json', '{}')
+                        response = conn.getresponse(); self.assertEqual(response.status, 405); response.read(); conn.close()
             self.assertFalse((maps/'MapAnnotations.json').exists())
             self.assertFalse(preview.thread.is_alive())
+            with TestPreview(root, name, name, browser=False) as preview:
+                self.assertEqual(preview.server.server_address[0], '127.0.0.1')
 
 
 def test_published_standalone_host_without_owner_checkout(tmp_path, monkeypatch):

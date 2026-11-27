@@ -1,4 +1,4 @@
-"""Foreground localhost PFF or live ZFY preview, with HTTP byte-range support.
+"""Foreground PFF or live ZFY preview, with HTTP byte-range support.
 
 The process intentionally remains in the foreground. Closing it (Ctrl-C) closes
 its owned HTTP service; it does not leave an orphaned background listener.
@@ -21,6 +21,7 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import re
+import socket
 import webbrowser
 from urllib.parse import quote, unquote, urlsplit
 
@@ -361,7 +362,7 @@ def map_profile_skin(folder: Path, uuid: str, *, create=True) -> bytes:
 
 
 class TestPreview:
-    """One owned localhost listener, live first, final after acceptance.
+    """One owned listener: local authoring or read-only hosted Atlas.
 
     No separate renderer: the waiting shell embeds the native live map and then
     navigates to the native final HTML. Only the selected world's map assets
@@ -373,6 +374,8 @@ class TestPreview:
         self.export = export
         self.browser = browser
         self.hosted = hosted
+        # Only the standalone read-only viewer is reachable from other hosts.
+        self.bind_address = '0.0.0.0' if hosted else '127.0.0.1'
         self.port = port
         self.phase = 'waiting'
         self.started_ns = time.time_ns()
@@ -434,6 +437,14 @@ class TestPreview:
             return False
         return not any(self.root.joinpath(*parts[:i]).is_symlink() for i in range(1, len(parts)+1))
 
+    def hosted_host_allowed(self, header: str, local_address: str) -> bool:
+        # Use the accepted socket's actual local IPv4 address, not a DNS lookup
+        # of an untrusted Host header. Permit this machine's local names too.
+        hostname = socket.gethostname().rstrip('.').lower()
+        short = hostname.split('.')[0]
+        names = {local_address, 'localhost', '127.0.0.1', hostname, short, short + '.local'}
+        return header.lower() in {f'{name}:{self.server.server_port}' for name in names if name}
+
     def __enter__(self):
         owner = self
         class Handler(RangeHandler):
@@ -460,9 +471,9 @@ class TestPreview:
                 self.byte_range = None
                 path = urlsplit(self.path).path
                 if owner.hosted:
-                    # Keep local hosting private; reject DNS-rebinding hosts and
-                    # never expose the authoring/player-edit endpoints.
-                    if self.headers.get('Host') not in (f'127.0.0.1:{owner.server.server_port}', f'localhost:{owner.server.server_port}'):
+                    # Accept the host interface IP and machine names, not arbitrary
+                    # external Host headers. Authoring stays disabled on the LAN.
+                    if not owner.hosted_host_allowed(self.headers.get('Host', ''), self.connection.getsockname()[0]):
                         self.send_error(403); return None
                     if unquote(path) == '/' + owner.export and owner.phase == 'complete':
                         self.send_response(302)
@@ -530,7 +541,7 @@ class TestPreview:
                 self.end_headers()
                 return io.BytesIO(body)
 
-        self.server = ThreadingHTTPServer(('127.0.0.1', self.port), partial(Handler, directory=str(self.root)))
+        self.server = ThreadingHTTPServer((self.bind_address, self.port), partial(Handler, directory=str(self.root)))
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.25}, daemon=True)
         self.thread.start()
         self.url = f'http://127.0.0.1:{self.server.server_port}/'
@@ -657,7 +668,7 @@ def serve(folder: Path, *, browser: bool = True,
 
 
 def serve_hosted_atlas(root: Path, world: str, export: str, *, port=20330):
-    """Use the existing authored viewer and allowlist for a single hosted save."""
+    """Serve the selected save read-only over host IPv4, including the LAN."""
     import sys
     if (not root.is_dir() or any(p.is_symlink() for p in (root, *root.parents)) or
             any(not value or value in ('.', '..') or '/' in value or '\\' in value for value in (world, export))):
