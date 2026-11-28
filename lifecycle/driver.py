@@ -1269,6 +1269,37 @@ def build(target: str) -> None:
         ' bytes; converter execution pending Test)')
 
 
+def verify_stage_inventory(staging: Path, declared: dict, target: str) -> set[str]:
+    """Verify the package closure; unlisted regular Finder sidecars are not payload."""
+    members = set(declared) | {'manifest.json'}
+    observed = set()
+    if staging.is_symlink() or not staging.is_dir():
+        raise RuntimeError('Missing or linked CraftMaster Stage: ' + str(staging))
+    for path in staging.rglob('*'):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise RuntimeError('Unsafe CraftMaster Stage entry: ' + str(path))
+        if path.is_file():
+            name = path.relative_to(staging).as_posix()
+            if name not in members and path.name == '.DS_Store':
+                continue
+            observed.add(name)
+    if observed != members:
+        raise RuntimeError('CraftMaster Stage inventory differs from its receipt for ' + target +
+                           ': extra=' + repr(sorted(observed - members)) +
+                           '; missing=' + repr(sorted(members - observed)) +
+                           '; run ./Cinter stage ' + target + ' before Publish')
+    return members
+
+
+def accepted_stage_resources(accepted: dict, expected: dict) -> bool:
+    """Old Test receipts may have captured incidental Finder metadata."""
+    resources = accepted.get('resources')
+    if not isinstance(resources, dict):
+        return False
+    return {name: digest for name, digest in resources.items()
+            if name in expected or PurePosixPath(name).name != '.DS_Store'} == expected
+
+
 def stage(target: str) -> None:
     binary, receipt = valid_build(target)
     # Stage only copies, and never configures/builds/repairs a dependency.
@@ -1304,7 +1335,7 @@ def stage(target: str) -> None:
         if (accepted.get('schema') != 'cinterforge.craftmaster.acceptance.v1' or
                 accepted.get('target') != target or accepted.get('version') != VERSION or
                 accepted.get('binary_sha256') != receipt['sha256'] or
-                accepted.get('resources') != receipt['resources'] or
+                not accepted_stage_resources(accepted, receipt['resources']) or
                 accepted.get('runtime_dlls', {}) != receipt.get('runtime_dlls', {})):
             accepted_path.unlink()
         else:
@@ -1333,6 +1364,7 @@ def validate_staged(target: str, *, allow_publisher_update: bool = False) -> tup
         p = staging / name
         if p.is_symlink() or not p.is_file() or sha(p) != expected:
             raise RuntimeError('Staged file integrity failure: ' + name)
+    verify_stage_inventory(staging, manifest['files'], target)
     binary = staging / 'bin' / target_exe(target)
     verify_magic(binary, target)
     if sha(binary) != receipt['sha256']:
@@ -1464,13 +1496,14 @@ def test(target: str, world_name: str | None = None) -> None:
     # Large user worlds are optional, selected explicitly by their owner.
     # All native hosts must pass the small real conversion first.
     def finish():
+        validate_staged(target)
         receipt = json.loads((ROOT / 'Build' / target / 'receipt.json').read_text(encoding='utf-8'))
         scope = ('wine-x64' if target == 'win' else 'linux-x64-guest') if isolated_guest_acceptance() else 'native'
         write_json(acceptance_root(target) / 'acceptance.json',
                    {'schema': 'cinterforge.craftmaster.acceptance.v1', 'target': target,
                     'version': VERSION, 'binary_sha256': sha(binary),
                     'execution_scope': scope, 'runtime_dlls': receipt.get('runtime_dlls', {}),
-                    'resources': {p.relative_to(data).as_posix(): sha(p) for p in data.rglob('*') if p.is_file()}, 'result': result})
+                    'resources': receipt['resources'], 'result': result})
         say('Test PASS ' + target + ' (real Java -> Bedrock conversion; execution=' + scope + ')')
     if world_name is not None:
         world, dimensions, export_name = select_java_world(binary, world_name)
@@ -3480,6 +3513,12 @@ def diagnostics(args: list[str]) -> None:
 
 def package(target: str, *, allow_wine: bool = False) -> dict:
     binary, data = validate_staged(target)
+    staging = ROOT / 'Stage' / target
+    manifest_bytes = (staging / 'manifest.json').read_bytes()
+    stage_manifest = json.loads(manifest_bytes)
+    members = verify_stage_inventory(staging, stage_manifest['files'], target)
+    resources = {name.removeprefix('data/'): digest for name, digest in stage_manifest['files'].items()
+                 if name.startswith('data/')}
     acceptance_file = acceptance_root(target) / 'acceptance.json'
     if not acceptance_file.is_file():
         raise RuntimeError('Cannot publish ' + target + ': real native conversion acceptance has not passed')
@@ -3488,11 +3527,8 @@ def package(target: str, *, allow_wine: bool = False) -> dict:
             or accepted.get('target') != target or accepted.get('result', {}).get('status') != 'PASS'
             or accepted.get('result', {}).get('incremental', {}).get('status') != 'PASS'
             or accepted.get('binary_sha256') != sha(binary) or accepted.get('version') != VERSION or
-            accepted.get('resources') != {p.relative_to(data).as_posix(): sha(p) for p in data.rglob('*') if p.is_file()}):
+            not accepted_stage_resources(accepted, resources)):
         raise RuntimeError('Cannot publish ' + target + ': conversion acceptance is stale')
-    staging = ROOT / 'Stage' / target
-    manifest_bytes = (staging / 'manifest.json').read_bytes()
-    stage_manifest = json.loads(manifest_bytes)
     scope = accepted.get('execution_scope', 'native')
     if scope not in ('native', 'linux-x64-guest', 'wine-x64') or (scope == 'wine-x64' and (target != 'win' or not allow_wine)) or (scope == 'linux-x64-guest' and target != 'linux'):
         raise RuntimeError('Cannot publish ' + target + ': acceptance execution scope does not qualify for this channel')
@@ -3500,15 +3536,6 @@ def package(target: str, *, allow_wine: bool = False) -> dict:
             if name.startswith('bin/') and name != 'bin/' + binary.name}
     if accepted.get('runtime_dlls', {}) != dlls:
         raise RuntimeError('Cannot publish ' + target + ': tested DLL closure is stale')
-    members = set(stage_manifest['files']) | {'manifest.json'}
-    observed = set()
-    for path in staging.rglob('*'):
-        if path.is_symlink() or not (path.is_file() or path.is_dir()):
-            raise RuntimeError('Unsafe CraftMaster Stage entry: ' + str(path))
-        if path.is_file():
-            observed.add(path.relative_to(staging).as_posix())
-    if observed != members:
-        raise RuntimeError('CraftMaster Stage inventory differs from its receipt; restage before Publish')
     distribution = ROOT / 'Distribution'
     distribution.mkdir(parents=True, exist_ok=True)
     archive = distribution / ('CinterForgeCraftMaster-' + target + '.zip')

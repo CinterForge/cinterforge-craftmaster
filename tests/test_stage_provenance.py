@@ -420,6 +420,25 @@ class StageProvenanceTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'inventory differs'):
                     driver.package('linux')
                 (stage / 'unlisted').unlink()
+                # Finder can touch staged directories while guest Test runs.
+                for folder in (stage, binary.parent, data):
+                    (folder / '.DS_Store').write_bytes(b'Finder metadata')
+                accepted['resources']['.DS_Store'] = driver.sha(data / '.DS_Store')
+                driver.write_json(receipt, accepted)
+                result = driver.package('linux')
+                (stage / 'unexpected.dll').write_bytes(b'extra')
+                with self.assertRaisesRegex(RuntimeError, r"linux.*unexpected\.dll.*stage linux"):
+                    driver.package('linux')
+                (stage / 'unexpected.dll').unlink()
+                (stage / '.DS_Store').unlink()
+                (stage / '.DS_Store').symlink_to(binary)
+                with self.assertRaisesRegex(RuntimeError, 'Unsafe CraftMaster Stage entry'):
+                    driver.package('linux')
+                (stage / '.DS_Store').unlink()
+                (data / 'fixture.json').write_text('changed')
+                with self.assertRaisesRegex(RuntimeError, 'Stage changed during packaging'):
+                    driver.package('linux')
+                (data / 'fixture.json').write_text('{}')
                 result = driver.package('linux')
                 archive = root / 'Distribution' / result['filename']
                 self.assertEqual(driver.sha(archive), result['sha256'])
