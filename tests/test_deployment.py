@@ -153,6 +153,7 @@ def test_roundtrip_complete_world_and_conflicts(tmp_path,monkeypatch):
     scratch=tmp_path/'scratch';scratch.mkdir()
     monkeypatch.setattr(driver,'java_saves_root',lambda:local_saves)
     monkeypatch.setattr(driver,'bedrock_host_lock',lambda *a:nullcontext())
+    monkeypatch.setattr(dep,'_unit_active',lambda:False)
     manager=Mock();manager.status.return_value={'running':False};manager.run_root=tmp_path/'run';monkeypatch.setattr(driver,'standalone_manager',lambda t:manager)
     class Transport:
         data=str(remote_data)
@@ -160,7 +161,8 @@ def test_roundtrip_complete_world_and_conflicts(tmp_path,monkeypatch):
         def upload(self,path):return str(path),dep.digest(path)
         def download(self,remote,path):copyfile(remote,path)
         def operation(self,controller,action,*args):
-            if action=='sync-push':
+            if action=='sync-push-check':dep._remote_push_check(cfg,*args)
+            elif action=='sync-push':
                 archive,sha,folder,expected=args;assert dep.digest(archive)==sha
                 dep._remote_push(cfg,Path(archive),folder,None if expected=='-' else expected)
             elif action=='sync-pull':dep._remote_retrieve(cfg,*args)
@@ -502,3 +504,138 @@ def test_direct_start_uses_playable_save_without_atlas_or_archive(tmp_path,monke
         result=driver.select_bedrock_source(manager,'Candlewood',None,None)
         assert Path(result['path'])==cache
         assert (cache/'level.dat').read_text()=='gameplay'
+
+
+def test_live_world_push_new_then_inactive_replacement(tmp_path,monkeypatch):
+    from contextlib import contextmanager
+    import hashlib
+    saves=tmp_path/'Worlds';saves.mkdir();source=tmp_path/'Local'/'CinterForge TestGrounds';source.mkdir(parents=True)
+    (source/'level.dat').write_bytes(b'fixture');(source/'region').mkdir();(source/'region/r.0.0.mca').write_bytes(b'region');(source/'edit.txt').write_text('first')
+    candle=saves/'Candlewood';candle.mkdir();(candle/'level.dat').write_bytes(b'active')
+    destination=saves/source.name
+    cfg={'dataRoot':str(tmp_path)};scratch=tmp_path/'Scratch';scratch.mkdir()
+    key=lambda p:hashlib.sha256(('java:'+str(p)).encode()).hexdigest()[:24]
+    status={'selected':key(candle),'java_status':'running','bedrock_status':'running'}
+    monkeypatch.setattr(dep,'_unit_active',lambda:True);monkeypatch.setattr(dep,'_report',lambda:dict(status))
+    calls=[]
+    @contextmanager
+    def lock(edition='Bedrock'):
+        assert edition=='WorldTransfer', 'must never acquire service lifetime locks'
+        calls.append(edition);yield
+    monkeypatch.setattr(driver,'bedrock_host_lock',lock)
+    manager=Mock();manager.status.return_value={'running':True};manager.run_root=tmp_path/'Run'
+    monkeypatch.setattr(driver,'standalone_manager',lambda _:manager)
+    archive=scratch/'World.zip';manifest=dep._snapshot(source,archive,scratch,lambda _:None)
+    dep._remote_push_check(cfg,source.name)
+    dep._remote_push(cfg,archive,source.name,None)
+    assert (destination/'edit.txt').read_text()=='first' and not calls
+    assert (candle/'level.dat').read_bytes()==b'active'
+    with pytest.raises(RuntimeError,match='updated CraftMaster'):dep._remote_push_check(cfg,source.name)
+    status.update(world_push_guard=True,java_world_id=key(candle),bedrock_world_id=key(candle))
+    (source/'edit.txt').write_text('second');archive.unlink()
+    dep._snapshot(source,archive,scratch,lambda _:None)
+    dep._remote_push_check(cfg,source.name)
+    dep._remote_push(cfg,archive,source.name,manifest['revision'])
+    assert (destination/'edit.txt').read_text()=='second' and calls
+    assert (candle/'level.dat').read_bytes()==b'active'
+    assert any(p.is_dir() for p in (saves/'CinterForge/Backups').iterdir())
+    status['java_world_id']=key(destination)
+    with pytest.raises(RuntimeError,match='Stop Java'):dep._remote_push_check(cfg,source.name)
+    status['java_world_id']=key(candle);status['bedrock_world_id']=key(destination)
+    with pytest.raises(RuntimeError,match='Stop Bedrock'):dep._remote_push_check(cfg,source.name)
+    status['bedrock_world_id']=None
+    with pytest.raises(RuntimeError,match='unknown session'):dep._remote_push_check(cfg,source.name)
+    assert (destination/'edit.txt').read_text()=='second'
+
+
+def test_push_rechecks_target_after_extraction(tmp_path,monkeypatch):
+    from contextlib import nullcontext
+    import hashlib
+    saves=tmp_path/'Worlds';saves.mkdir();source=tmp_path/'Local'/'Target';source.mkdir(parents=True)
+    (source/'level.dat').write_bytes(b'new');(source/'region').mkdir();(source/'region/r.0.0.mca').write_bytes(b'region');destination=saves/'Target';destination.mkdir();(destination/'level.dat').write_bytes(b'old');(destination/'region').mkdir();(destination/'region/r.0.0.mca').write_bytes(b'old region')
+    cfg={'dataRoot':str(tmp_path)};scratch=tmp_path/'Scratch';scratch.mkdir()
+    archive=scratch/'World.zip';dep._snapshot(source,archive,scratch,lambda _:None)
+    status={'world_push_guard':True,'java_status':'stopped','bedrock_status':'stopped'}
+    monkeypatch.setattr(dep,'_unit_active',lambda:True);monkeypatch.setattr(dep,'_report',lambda:dict(status))
+    monkeypatch.setattr(driver,'bedrock_host_lock',lambda *a:nullcontext())
+    manager=Mock();manager.status.return_value={'running':False};manager.run_root=tmp_path/'Run';monkeypatch.setattr(driver,'standalone_manager',lambda _:manager)
+    unpack=dep._unpack_snapshot
+    def changing(*args):
+        result=unpack(*args);status.update(java_status='starting',java_world_id=hashlib.sha256(('java:'+str(destination)).encode()).hexdigest()[:24]);return result
+    monkeypatch.setattr(dep,'_unpack_snapshot',changing)
+    with pytest.raises(RuntimeError,match='Stop Java'):dep._remote_push(cfg,archive,'Target',dep._world_revision(destination))
+    assert (destination/'level.dat').read_bytes()==b'old'
+
+
+def test_remote_push_dispatch_never_stops_service(tmp_path,monkeypatch):
+    cfg={'installRoot':str(tmp_path),'dataRoot':str(tmp_path)}
+    monkeypatch.setattr(dep.os,'geteuid',lambda:0);monkeypatch.setattr(dep,'_identity',lambda *a,**k:None)
+    monkeypatch.setattr(dep,'_release',lambda c:tmp_path/'Release')
+    stop=Mock(side_effect=AssertionError('No service stop or restart'));monkeypatch.setattr(dep,'_run',stop)
+    idle=Mock(side_effect=AssertionError('No global idle guard'));monkeypatch.setattr(dep,'_require_idle',idle)
+    archive=tmp_path/'World.zip';archive.touch();monkeypatch.setattr(dep,'_incoming',lambda *a:archive)
+    service=Mock();monkeypatch.setattr(dep,'_as_service',service);refresh=Mock();monkeypatch.setattr(dep,'_refresh_world_inventory',refresh)
+    dep.remote('sync-push-check',cfg,['Target']);service.assert_called_once_with(cfg,'_sync-push-check','Target')
+    dep.remote('sync-push',cfg,[str(archive),'a'*64,'Target','-'])
+    service.assert_called_with(cfg,'_sync-push',str(archive),'Target','-');refresh.assert_called_once();assert not archive.exists()
+    stop.assert_not_called();idle.assert_not_called()
+
+
+def test_preflight_precedes_world_packaging(tmp_path,monkeypatch):
+    from contextlib import nullcontext
+    source=tmp_path/'Target';source.mkdir();cfg={'host':'example.org','sshPort':22,'installRoot':'/opt/cinterforge','dataRoot':'/srv/cinterforge'}
+    ssh=Mock();ssh.cfg=cfg;ssh.operation.side_effect=RuntimeError('Stop Java hosting target')
+    monkeypatch.setattr(driver,'bedrock_host_lock',lambda *a:nullcontext())
+    manager=Mock();manager.status.return_value={'running':False};monkeypatch.setattr(driver,'standalone_manager',lambda _:manager)
+    snapshot=Mock();monkeypatch.setattr(dep,'_snapshot',snapshot)
+    with pytest.raises(RuntimeError,match='Stop Java'):dep._local_push(ssh,driver,'controller',source,tmp_path)
+    ssh.operation.assert_called_once_with('controller','sync-push-check','Target');snapshot.assert_not_called();ssh.upload.assert_not_called()
+
+
+def test_management_world_mutations_share_transfer_guard(tmp_path,monkeypatch):
+    # Independent open file handles exercise the real nonblocking OS guard.
+    monkeypatch.setattr(driver,'ROOT',tmp_path/'Builds')
+    manager=Mock();manager._world_settings.return_value={}
+    control=driver.CraftMasterManagement('linux',tmp_path/'binary',tmp_path,manager)
+    refresh=Mock();monkeypatch.setattr(control,'refresh',refresh)
+    monkeypatch.setattr(control,'inventory',lambda:{})
+    with driver.bedrock_host_lock('WorldTransfer'):
+        with pytest.raises(RuntimeError,match='WorldTransfer hosting command'):control.action('refresh',{})
+        with pytest.raises(RuntimeError,match='WorldTransfer hosting command'):control.atlas_edit('a'*24,'MapAnnotations.json',{})
+    refresh.assert_not_called();control.action('refresh',{});refresh.assert_called_once()
+
+
+def test_upload_preserves_destination_admin_and_rejects_gameplay_conflict(tmp_path,monkeypatch):
+    from contextlib import nullcontext
+    saves=tmp_path/'Worlds';saves.mkdir();source=tmp_path/'Local'/'Target';source.mkdir(parents=True)
+    (source/'level.dat').write_bytes(b'fixture');(source/'region').mkdir();(source/'region/r.0.0.mca').write_bytes(b'region')
+    access=source/'CinterForge/PlayerAccess';access.mkdir(parents=True)
+    (access/'bedrock.json').write_text('source permission');(access/'java.json').write_text('source operator')
+    (source/'CinterForge/WorldProperties.json').write_text('source education')
+    packs=source/'CinterForge/Packs';packs.mkdir();(packs/'current.json').write_text('source pack')
+    destination=saves/'Target';cfg={'dataRoot':str(tmp_path)};scratch=tmp_path/'Scratch';scratch.mkdir();archive=scratch/'World.zip'
+    monkeypatch.setattr(dep,'_unit_active',lambda:False);monkeypatch.setattr(driver,'bedrock_host_lock',lambda *a:nullcontext())
+    manager=Mock();manager.status.return_value={'running':False};manager.run_root=tmp_path/'Run';monkeypatch.setattr(driver,'standalone_manager',lambda _:manager)
+    first=dep._snapshot(source,archive,scratch,lambda _:None);dep._remote_push(cfg,archive,'Target',None)
+    assert (destination/'CinterForge/PlayerAccess/bedrock.json').read_text()=='source permission'
+    baseline='content:'+dep._sync_revision(first['java'],content_only=True)
+    (destination/'CinterForge/PlayerAccess/bedrock.json').write_text('remote permission')
+    (destination/'CinterForge/PlayerAccess/java.json').unlink()
+    (destination/'CinterForge/PlayerAccess/Players.json').write_text('remote identities')
+    (destination/'CinterForge/WorldProperties.json').write_text('remote education')
+    (destination/'CinterForge/Packs/current.json').write_text('remote pack')
+    (source/'region/r.0.0.mca').write_bytes(b'local changed terrain');archive.unlink()
+    second=dep._snapshot(source,archive,scratch,lambda _:None);dep._remote_push(cfg,archive,'Target',baseline)
+    assert (destination/'region/r.0.0.mca').read_bytes()==b'local changed terrain'
+    assert (destination/'CinterForge/PlayerAccess/bedrock.json').read_text()=='remote permission'
+    assert not (destination/'CinterForge/PlayerAccess/java.json').exists()
+    assert (destination/'CinterForge/PlayerAccess/Players.json').read_text()=='remote identities'
+    assert (destination/'CinterForge/WorldProperties.json').read_text()=='remote education'
+    assert (destination/'CinterForge/Packs/current.json').read_text()=='remote pack'
+    dep._remote_push(cfg,archive,'Target','content:'+dep._sync_revision(second['java'],content_only=True))
+    assert (destination/'CinterForge/PlayerAccess/bedrock.json').read_text()=='remote permission'
+    (destination/'region/r.0.0.mca').write_bytes(b'remote played');(source/'region/r.0.0.mca').write_bytes(b'local changed again');archive.unlink()
+    dep._snapshot(source,archive,scratch,lambda _:None)
+    with pytest.raises(RuntimeError,match='Remote world has changed'):dep._remote_push(cfg,archive,'Target','content:'+dep._sync_revision(second['java'],content_only=True))
+    assert (destination/'region/r.0.0.mca').read_bytes()==b'remote played'
+    assert (destination/'CinterForge/PlayerAccess/bedrock.json').read_text()=='remote permission'

@@ -2426,6 +2426,8 @@ def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=No
             path = Path(source['path'])
             if path.parent.name == 'Bedrock' and path.parent.parent.name == 'CinterForge' and path.parent.parent.parent.parent == java_saves_root():
                 pack_world = {'path': str(path.parent.parent.parent)}
+        from lifecycle.admin_properties import apply_saved_world_properties
+        apply_saved_world_properties(pack_world or source,active/'level.dat')
         record, addon = selected_world_pack(pack_world or source)
         kwargs = {'direct_source':source_path} if direct else {}
         install_selected_world_pack(manager.run_root, alias, record, addon, report=say, **kwargs)

@@ -66,10 +66,16 @@
     if(shownEditor!==state || list.dataset.edition!==edition){
       shownEditor=state;list.dataset.edition=edition;list.replaceChildren();list.scrollTop=0;
       if(state){
+        let scope=null;
         for(const [index,prop] of state.properties.entries()){
+          const group=prop.scope||'server.properties';
+          if(group!==scope){scope=group;const heading=document.createElement('h4');heading.className='property-group';heading.textContent=group==='level.dat'?'World Properties':'Server Properties';list.append(heading);}
           const row=document.createElement('div');row.className='property-row';
           const label=document.createElement('label');label.textContent=prop.name;label.htmlFor='property-field-'+index;
-          const field=document.createElement('input');field.id=label.htmlFor;field.type=prop.secret?'password':'text';field.autocomplete='off';field.spellcheck=false;field.maxLength=4096;
+          const choices=Array.isArray(prop.choices)&&prop.choices.length>0;
+          const field=document.createElement(choices?'select':'input');field.id=label.htmlFor;
+          if(choices){for(const choice of prop.choices){const option=document.createElement('option');option.value=choice;option.textContent=choice==='true'?'On':choice==='false'?'Off':choice==='inherit'?'Inherit'+(prop.effective_value==='true'?' (On)':prop.effective_value==='false'?' (Off)':''):choice;field.append(option);}}
+          else{field.type=prop.secret?'password':'text';field.autocomplete='off';field.spellcheck=false;field.maxLength=4096;}
           const edited=Object.prototype.hasOwnProperty.call(state.changes,prop.name);
           field.value=edited?state.changes[prop.name]:prop.value;
           field.dataset.editable=String(prop.editable);field.setAttribute('aria-label',prop.name);
@@ -79,7 +85,7 @@
           const help=[prop.description,prop.allowed].filter(Boolean).join(' ');
           if(help){label.title=help;field.title=help;}
           let clearSecret=null;
-          field.addEventListener('input',()=>{
+          field.addEventListener(choices?'change':'input',()=>{
             if(clearSecret)clearSecret.checked=false;
             if(prop.secret ? !!field.value : field.value!==prop.value)state.changes[prop.name]=field.value;
             else delete state.changes[prop.name];
@@ -92,14 +98,14 @@
             clearSecret.onchange=()=>{field.value='';if(clearSecret.checked)state.changes[prop.name]='';else delete state.changes[prop.name];row.classList.toggle('dirty',clearSecret.checked);renderPropertyPanel();};
             clearLabel.append(clearSecret,document.createTextNode('Clear saved value'));row.append(clearLabel);
           }
-          if(!prop.editable&&prop.description){const desc=document.createElement('small');desc.textContent=prop.description;row.append(desc);}
+          if((!prop.editable||prop.scope==='level.dat')&&prop.description){const desc=document.createElement('small');desc.textContent=(prop.scope==='level.dat'&&prop.value==='inherit'&&prop.effective_value&&prop.effective_value!=='inherit'?'Effective: '+prop.effective_value+'. ':'')+prop.description;row.append(desc);}
           list.append(row);
         }
       }
     }
     const filter=$('property-filter').value.trim().toLowerCase();
     for(const row of list.querySelectorAll('.property-row'))row.hidden=!!filter&&!row.dataset.name.toLowerCase().includes(filter);
-    for(const input of list.querySelectorAll('input'))input.disabled=!allowed||!valid||busy||loading||input.dataset.editable!=='true';
+    for(const input of list.querySelectorAll('input,select'))input.disabled=!allowed||!valid||busy||loading||input.dataset.editable!=='true';
     const count=state?Object.keys(state.changes).length:0;
     note.textContent=editorErrors[edition]||(!selected?'Select a world first.':!valid?'Select a Java world to view Java settings.':!allowed?'Read-only.':loading?'Loading saved properties…':count?`${count} unsaved ${count===1?'change':'changes'}. ${active?'Stop '+edition+' before Update.':'Update saves; Load discards edits.'}`:!state?'Click Load to inspect saved properties.':!state.native_catalog?'Initial settings shown; the complete native catalog appears after the first successful start.':active?'Saved properties · stop '+edition+' before Update.':'Saved properties · edit and click Update.');
     note.classList.toggle('error',!!editorErrors[edition]);

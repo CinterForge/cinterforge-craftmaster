@@ -67,7 +67,9 @@ def test_native_bedrock_batch_preserves_policy_and_world(tmp_path,monkeypatch):
     result=c.action('properties-load',{'edition':'bedrock'});rows={p['name']:p for p in result['properties']}
     assert rows['max-players']['value']=='12' and rows['future-setting']['value']=='two'
     assert rows['allow-cheats']['value']=='true' and not rows['allow-cheats']['editable']
-    assert 'showcoordinates' not in rows and result['native_catalog']
+    assert rows['showcoordinates']['value']=='inherit' and rows['showcoordinates']['effective_value']=='true' and rows['showcoordinates']['scope']=='level.dat' and result['native_catalog']
+    assert rows['spawnradius']['value']=='0' and not rows['spawnradius']['editable']
+    assert not rows['eduOffer']['editable']
     payload={'edition':'bedrock','world':c.selected,'revision':result['revision'],'changes':{'max-players':'24','future-setting':'three'}}
     result=c.action('properties-update',payload)
     assert 'max-players=24\n' in native.read_text() and 'future-setting=three\n' in native.read_text()
@@ -305,3 +307,32 @@ def test_bedrock_offline_mode_never_promotes_pending_op(tmp_path,monkeypatch):
     assert p._policy(row,'bedrock')['pending']['example player']['permission']=='OP'
     assert json.loads((m.run_root/'permissions.json').read_text())==[]
     assert not p.persisted()['bedrock:12345'].get('confirmed_name')
+
+
+def test_world_education_settings_are_per_world_and_apply_before_launch(tmp_path,monkeypatch):
+    from zipfile import ZipFile
+    from lifecycle.admin_properties import world_policy, apply_saved_world_properties
+    from data.CinterForgeBedrockProperties import read_world_settings
+    c,m,world=owner(tmp_path,monkeypatch)
+    other=tmp_path/'Other';other.mkdir();(other/'level.dat').touch()
+    row=c.rows[c.selected]; row['export']='Candlewood'
+    bedrock=world/'CinterForge/Bedrock/Candlewood';bedrock.mkdir(parents=True)
+    with ZipFile(driver.REPO/'data/MCTemplate.mcworld') as z:
+        (bedrock/'level.dat').write_bytes(z.read('level.dat'))
+    original=(bedrock/'level.dat').read_bytes(); original_edu=read_world_settings(bedrock/'level.dat').get('eduOffer')
+    props=c.action('properties-load',{'edition':'bedrock'})
+    payload={'edition':'bedrock','world':c.selected,'revision':props['revision'],'changes':{'educationFeaturesEnabled':'true','keepinventory':'true'}}
+    c.action('properties-update',payload)
+    assert world_policy(row)=={'educationFeaturesEnabled':'true','keepinventory':'true'}
+    assert world_policy({'path':str(other)})=={}
+    assert (bedrock/'level.dat').read_bytes()==original
+    apply_saved_world_properties(row,bedrock/'level.dat')
+    actual=read_world_settings(bedrock/'level.dat')
+    assert actual['educationFeaturesEnabled']=='true' and actual['keepinventory']=='true'
+    assert actual.get('eduOffer')==original_edu
+    with pytest.raises(ValueError,match='not editable'):
+        loaded=c.action('properties-load',{'edition':'bedrock'})
+        c.action('properties-update',{**payload,'revision':loaded['revision'],'changes':{'spawnradius':'5'}})
+    loaded=c.action('properties-load',{'edition':'bedrock'})
+    c.action('properties-update',{**payload,'revision':loaded['revision'],'changes':{'educationFeaturesEnabled':'inherit'}})
+    assert world_policy(row)=={'keepinventory':'true'}

@@ -603,17 +603,25 @@ def _sync_records(files):
             for name,path in sorted(files.items())}
 
 
-def _sync_revision(records):
+def _admin_member(name):
+    # Destination administration is authoritative on a world upload.
+    name=name.casefold()
+    return (name == 'cinterforge/worldproperties.json' or
+            name.startswith(('cinterforge/playeraccess/', 'cinterforge/packs/')))
+
+
+def _sync_revision(records, *, content_only=False):
     # The two existing conversion receipts contain host paths and filesystem
     # timestamps. They travel and are rebased, but are not authored changes.
     content = {n:r['sha256'] for n,r in records.items() if n != 'CinterForge/JavaSourceFiles.json'
-               and not (n.startswith('CinterForge/Bedrock/') and n.endswith('/cinter-craftmaster-world.json'))}
+               and not (n.startswith('CinterForge/Bedrock/') and n.endswith('/cinter-craftmaster-world.json'))
+               and not (content_only and _admin_member(n))}
     return hashlib.sha256(json.dumps(content,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
 
-def _world_revision(path):
+def _world_revision(path, *, content_only=False):
     if path.is_symlink(): raise RuntimeError('Linked world revision path')
-    return _sync_revision(_sync_records(_sync_files(path))) if path.exists() else None
+    return _sync_revision(_sync_records(_sync_files(path)),content_only=content_only) if path.exists() else None
 
 
 def _snapshot(source, archive, scratch, report):
@@ -679,7 +687,7 @@ def _rebase_conversion(pending, destination, manifest):
             doc['source']=str(destination.resolve());_write_atomic(receipt,json.dumps(doc,sort_keys=True))
 
 
-def _sync_swap(pending, destination, backups, expected, report):
+def _sync_swap(pending, destination, backups, expected, report, *, preserve_admin=False):
     from data.preview import locked_java_save
     if destination.is_symlink() or any(p.is_symlink() for p in (destination.parent,*destination.parent.parents,backups,*backups.parents)):
         raise RuntimeError('Unsafe world swap path')
@@ -690,6 +698,18 @@ def _sync_swap(pending, destination, backups, expected, report):
         if _world_revision(destination)!=expected:
             raise RuntimeError('World changed since last transfer; preserving both copies. Resolve edits before retrying.')
         backup=None
+        if destination.exists() and preserve_admin:
+            # Copy only verified regular files while the target guard and Java
+            # lock are held. Never union stale source operator/allowlist entries.
+            incoming=_sync_files(pending); existing=_sync_files(destination)
+            for name,path in incoming.items():
+                if _admin_member(name): path.unlink()
+            for name,path in existing.items():
+                if _admin_member(name):
+                    target=pending/name; target.parent.mkdir(parents=True,exist_ok=True)
+                    shutil.copy2(path,target)
+            _sync_files(pending)
+            report('Retained destination world administration (permissions, settings, packs)')
         if destination.exists():
             backups.mkdir(parents=True,exist_ok=True)
             backup=backups/(destination.name+'-'+uuid.uuid4().hex)
@@ -711,18 +731,20 @@ def _sync_receipt(source):
     return json.loads(path.read_text('utf-8')) if path.is_file() else {}
 
 
-def _sync_stamp(source,cfg,revision):
+def _sync_stamp(source,cfg,revision,content_revision=None):
     # Bind BOTH sides to the transferred snapshot, not later local edits.
-    doc=_sync_receipt(source); doc[_sync_identity(cfg)]={'remote':revision,'local':revision}
+    doc=_sync_receipt(source); entry={'remote':revision,'local':revision}
+    if content_revision is not None: entry['remote_content']=content_revision
+    doc[_sync_identity(cfg)]=entry
     (source/'CinterForge').mkdir(exist_ok=True);_write_atomic(source/SYNC_RECEIPT,json.dumps(doc,sort_keys=True))
 
 
-def _assert_no_legacy_played(source, driver):
+def _assert_no_legacy_played(source, driver, *, other_bedrock_running=False):
     # A separate, independently played Run directory must never be silently
     # lost. Direct Linux references to the canonical save are fine.
     if not source.exists(): return
     manager=driver.standalone_manager(driver.native_target())
-    if manager.status()['running']: raise RuntimeError('Stop Bedrock before transferring worlds')
+    if not other_bedrock_running and manager.status()['running']: raise RuntimeError('Stop Bedrock before transferring worlds')
     for converted in (source/'CinterForge/Bedrock').glob('*'):
         if not converted.is_dir() or not (converted/'level.dat').is_file(): continue
         from data.CinterForgeBedrockAccess import direct_world_references, managed_world_target
@@ -741,21 +763,82 @@ def _sync_workspace(saves):
     return pending,backups
 
 
+def _push_destination(cfg, folder):
+    destination=Path(cfg['dataRoot'])/'Worlds'/_sync_name(folder)
+    if any(p.is_symlink() for p in (destination,*destination.parents)):
+        raise RuntimeError('Unsafe world transfer destination')
+    if not destination.parent.is_dir(): raise RuntimeError('Worlds directory unavailable')
+    if any(p.name.casefold()==destination.name.casefold() and p.name!=destination.name for p in destination.parent.iterdir()):
+        raise RuntimeError('Case-conflicting world folder')
+    if destination.exists() and not destination.is_dir(): raise RuntimeError('Invalid existing world destination')
+    return destination
+
+
+def _check_push_target(destination, report):
+    # A new folder cannot be selected, started or converted until its verified
+    # snapshot is committed by rename. Existing folders need the live owner's
+    # cross-process operation guard; an older owner cannot promise that safety.
+    if not destination.exists() or report is None: return
+    key=hashlib.sha256(('java:'+str(destination)).encode('utf-8')).hexdigest()[:24]
+    for edition in ('java','bedrock'):
+        status=report.get(edition+'_status')
+        if status=='stopped': continue
+        active=report.get(edition+'_world_id') if report.get('world_push_guard') is True else report.get('selected')
+        if status not in ('running','starting') or not active or active==key:
+            raise RuntimeError('Stop '+edition.title()+' hosting the target world before replacing it (or resolve unknown session)')
+    if report.get('world_push_guard') is not True:
+        raise RuntimeError('Existing world replacement requires the updated CraftMaster management controller; new worlds can be uploaded now')
+
+
+@contextlib.contextmanager
+def _push_guard(destination, driver):
+    if not _unit_active():
+        with driver.bedrock_host_lock(), driver.bedrock_host_lock('Java'):
+            yield False
+        return
+    # The running management process owns both lifetime locks. Do not stop it.
+    # For existing worlds, serialize the commit with its own start/convert/edit
+    # actions, then identify the actual active sessions again under that guard.
+    if not destination.exists():
+        yield False
+        return
+    _check_push_target(destination,_report())
+    with driver.bedrock_host_lock('WorldTransfer'):
+        report=_report();_check_push_target(destination,report)
+        yield report.get('bedrock_status') in ('running','starting')
+
+
+def _remote_push_check(cfg,folder):
+    from lifecycle import driver
+    destination=_push_destination(cfg,folder)
+    with _push_guard(destination,driver) as other_bedrock_running:
+        _assert_no_legacy_played(destination,driver,other_bedrock_running=other_bedrock_running)
+    _say('World upload preflight PASS: '+folder)
+
+
 def _remote_push(cfg,archive,folder,expected):
     from lifecycle import driver
-    folder=_sync_name(folder); saves=Path(cfg['dataRoot'])/'Worlds'; destination=saves/folder
-    with driver.bedrock_host_lock(), driver.bedrock_host_lock('Java'):
-        _assert_no_legacy_played(destination,driver)
-        workspace,backups=_sync_workspace(saves)
-        with tempfile.TemporaryDirectory(prefix='WorldSync-',dir=workspace) as tmp:
-            pending=Path(tmp); manifest=_unpack_snapshot(archive,pending,_say)
-            if manifest['folder']!=folder: raise RuntimeError('Invalid Java push snapshot')
-            current=_world_revision(destination)
-            if current==manifest['revision']:
-                _say('World already at requested revision; preserving remote gameplay');return
-            if current!=expected: raise RuntimeError('Remote world has changed or is untracked; retrieve it before publishing. No files replaced.')
+    destination=_push_destination(cfg,folder)
+    _remote_push_check(cfg,folder)
+    workspace,backups=_sync_workspace(destination.parent)
+    # Extract and verify privately while unrelated gameplay continues. Acquire
+    # the target guard only for the revision check and atomic install.
+    with tempfile.TemporaryDirectory(prefix='WorldSync-',dir=workspace) as tmp:
+        pending=Path(tmp); manifest=_unpack_snapshot(archive,pending,_say)
+        if manifest['folder']!=folder: raise RuntimeError('Invalid Java push snapshot')
+        with _push_guard(destination,driver) as other_bedrock_running:
+            _assert_no_legacy_played(destination,driver,other_bedrock_running=other_bedrock_running)
+            # Hash the target once for both revisions; these worlds can be many GiB.
+            records=_sync_records(_sync_files(destination)) if destination.exists() else None
+            current=_sync_revision(records) if records is not None else None
+            current_content=_sync_revision(records,content_only=True) if records is not None else None
+            incoming_content=_sync_revision(manifest['java'],content_only=True)
+            if current_content==incoming_content:
+                _say('World already at requested gameplay revision; preserving destination administration');return
+            matches=(current_content==expected[8:] if expected and expected.startswith('content:') else current==expected)
+            if not matches: raise RuntimeError('Remote world has changed or is untracked; retrieve it before publishing. No files replaced.')
             _rebase_conversion(pending/'Java',destination,manifest)
-            _sync_swap(pending/'Java',destination,backups,expected,_say)
+            _sync_swap(pending/'Java',destination,backups,current,_say,preserve_admin=True)
     _say('Complete world deployed; convert on VPS before replacing playable Bedrock from Java.')
 
 
@@ -778,11 +861,18 @@ def _local_push(ssh,driver,controller,source,scratch):
     with driver.bedrock_host_lock(), driver.bedrock_host_lock('Java'):
         _assert_no_legacy_played(source,driver)
         receipt=_sync_receipt(source).get(_sync_identity(ssh.cfg),{})
+        ssh.operation(controller,'sync-push-check',source.name)
         archive=scratch/'World.zip'
         manifest=_snapshot(source,archive,scratch,driver.say)
         remote,sha=ssh.upload(archive)
-        ssh.operation(controller,'sync-push',remote,sha,source.name,receipt.get('remote') or '-')
-        _sync_stamp(source,ssh.cfg,manifest['revision'])
+        content=_sync_revision(manifest['java'],content_only=True)
+        prior=receipt.get('remote_content')
+        # Upgrade a legacy receipt only if the local save still matches its
+        # full baseline; otherwise the old full revision remains fail-closed.
+        if not prior and receipt.get('remote')==receipt.get('local')==manifest['revision']: prior=content
+        expected='content:'+prior if prior else receipt.get('remote') or '-'
+        ssh.operation(controller,'sync-push',remote,sha,source.name,expected)
+        _sync_stamp(source,ssh.cfg,manifest['revision'],content)
 
 
 def _local_pull(ssh,driver,controller,folder,scratch):
@@ -808,7 +898,7 @@ def _local_pull(ssh,driver,controller,folder,scratch):
                 _sync_swap(pending/'Java',destination,backups,expected,driver.say)
             elif _world_revision(destination)!=expected:
                 raise RuntimeError('Local world changed during retrieval')
-            _sync_stamp(destination,ssh.cfg,revision)
+            _sync_stamp(destination,ssh.cfg,revision,_sync_revision(manifest['java'],content_only=True))
         # Delete only the named successful temporary transfer, not any world/backup.
         ssh.operation(controller,'sync-clean',token)
         driver.say('Complete world retrieved: '+str(destination))
@@ -846,6 +936,20 @@ def _report():
     if not isinstance(doc.get('java_worlds'),list) or not isinstance(doc.get('worlds'),list) or 'java_status' not in doc:
         raise RuntimeError('Invalid management report')
     return doc
+
+
+def _refresh_world_inventory():
+    # Existing management action, same-origin loopback; never restart the unit.
+    if not _unit_active(): return
+    url='http://127.0.0.1:20330'
+    request=urllib.request.Request(url+'/api/craftmaster/manage/refresh',data=b'{}',
+        headers={'Content-Type':'application/json','Origin':url},method='POST')
+    try:
+        with urllib.request.urlopen(request,timeout=30) as response:
+            if response.status!=200: raise RuntimeError('Inventory refresh failed')
+        _say('Management world inventory refreshed')
+    except (OSError,ValueError,RuntimeError) as exc:
+        _say('World installed; click Refresh in CraftMaster to rescan worlds: '+str(exc))
 
 
 def _require_idle():
@@ -1175,6 +1279,7 @@ def remote(action,cfg,args):
         if action=='_setup': return _setup_runtime(cfg)
         if action=='_verify-runtime': return _verify_runtime()
         if action=='_world': return _world(cfg,Path(args[0]),args[1],json.loads(args[2]))
+        if action=='_sync-push-check': return _remote_push_check(cfg,*args)
         if action=='_sync-push': return _remote_push(cfg,Path(args[0]),args[1],None if args[2]=='-' else args[2])
         if action=='_sync-pull': return _remote_retrieve(cfg,*args)
         if action=='_atlas': return _atlas(cfg,Path(args[0]),args[1],json.loads(args[2]))
@@ -1201,17 +1306,19 @@ def remote(action,cfg,args):
         if action=='publish-cloudflare':
             _require_idle()
             return _publish(cfg,*_published_build(cfg))
-        if action in ('sync-push','sync-pull'):
+        if action=='sync-push-check':
+            _release(cfg); _as_service(cfg,'_sync-push-check',*args);return
+        if action=='sync-push':
+            _release(cfg); expected=args[3]
+            if expected!='-' and not re.fullmatch(r'(?:content:)?[a-f0-9]{64}',expected): raise ValueError('Invalid prior revision')
+            archive=_incoming(cfg,*args[:2])
+            _as_service(cfg,'_sync-push',str(archive),args[2],expected)
+            archive.unlink(); _refresh_world_inventory();return
+        if action=='sync-pull':
             _release(cfg); _require_idle()
             running=_unit_active()
             if running: _run('systemctl','stop',SERVICE)
-            try:
-                if action=='sync-push':
-                    archive=_incoming(cfg,*args[:2]); expected=args[3]
-                    if expected!='-' and not re.fullmatch(r'[a-f0-9]{64}',expected): raise ValueError('Invalid prior revision')
-                    _as_service(cfg,'_sync-push',str(archive),args[2],expected)
-                    archive.unlink()
-                else: _as_service(cfg,'_sync-pull',*args)
+            try: _as_service(cfg,'_sync-pull',*args)
             finally:
                 if running: _run('systemctl','start',SERVICE)
             if running: _ready()
