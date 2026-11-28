@@ -115,9 +115,9 @@ def _validate_java(key,value,old):
 
 
 class Editor:
-    def __init__(self, edition, *, world, java_root, manager, deployed=False):
+    def __init__(self, edition, *, world, java_root, manager, deployed=False, players=None):
         if edition not in ('java','bedrock'): raise ValueError('Invalid server edition')
-        self.edition=edition; self.world=world; self.manager=manager
+        self.edition=edition; self.world=world; self.manager=manager; self.players=players
         self.managed=dict(JAVA_MANAGED if edition=='java' else BEDROCK_MANAGED)
         if deployed: self.managed.update(DEPLOY_MANAGED[edition])
         if edition=='java':
@@ -133,11 +133,15 @@ class Editor:
             values=java.hosting_properties_defaults()
             values.update({k:v for k,v,_ in _java_lines(self.text) if k is not None})
             values['level-name']=Path(self.world['path']).name
+            if self.players: values['white-list']=str(self.players._policy(self.world,'java')['enabled']).lower()
             return [{'name':k,'value':v,'description':'','allowed':''} for k,v in sorted(values.items())]
         rows=[r for r in self.props.snapshot(selected=self.world['name']) if r['scope']=='server.properties']
         # Show runtime-enforced values, not misleading overridden defaults.
         forced={'allow-cheats':'true','content-log-console-output-enabled':'true'}
         if 'transport' in self.managed: forced.update({'transport':'nethernet','server-ip':'','server-port':'19132'})
+        if self.players:
+            policy=self.players._policy(self.world,'bedrock')
+            forced.update({'allow-list':str(policy['enabled']).lower(),'default-player-permission-level':policy['default_role']})
         by_name={r['name']:r for r in rows}
         for key,value in forced.items():
             row=by_name.setdefault(key,{'name':key,'description':'','allowed':''});row['value']=value
@@ -163,10 +167,19 @@ class Editor:
             if key not in values or key in self.managed or not KEY.fullmatch(key): raise ValueError('Property is not editable: '+str(key))
             if not isinstance(value,str) or len(value)>4096 or any(ord(c)<32 or ord(c)==127 for c in value): raise ValueError('Invalid single-line value for '+key)
             checked[key]=_validate_java(key,value,values[key]) if self.edition=='java' else value
+        # Store access-related settings with this world, not the shared BDS root.
+        access={}
+        if self.players:
+            from data.CinterForgeBedrockProperties import _validate_server
+            for key in (('white-list',) if self.edition=='java' else ('allow-list','default-player-permission-level')):
+                if key in checked:
+                    value=checked.pop(key)
+                    access[key]=_validate_server(key,value,'true or false' if key.endswith('list') else '')
         if checked:
             if self.edition=='java':
                 # Before native first start retain CraftMaster's initial settings.
                 initial=self.text or _java_merge('',java.hosting_properties_defaults())
                 _atomic_write(_safe(self.path),_java_merge(initial,checked).encode('latin-1'))
             else: self.props.set_server_batch(checked)
+        if access: self.players.set_access_properties(self.world,self.edition,access)
         return self.snapshot()

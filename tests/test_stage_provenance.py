@@ -1432,6 +1432,7 @@ class CraftMasterManagementTest(unittest.TestCase):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);manager=Mock();manager._world_settings.return_value={};manager.status.return_value={'running':False}
+            manager._log_path.return_value=root/'bedrock.log'
             control=driver.CraftMasterManagement('linux',root/'binary',root,manager)
             control.java_log=root/'java.log'
             with control.java_log.open('wb') as log:

@@ -32,7 +32,7 @@
       tab.setAttribute('aria-selected',String(tab.dataset.workspace===name));
       $(tab.dataset.workspace+'-workspace').hidden=tab.dataset.workspace!==name;
     }
-    void pollConsole();
+    if(name==='players')void loadPlayers(true);else void pollConsole();
   }
   function switchProperties(edition){
     propertyEdition=edition;shownEditor=null;
@@ -106,6 +106,7 @@
   }
   function refreshWorkspace(){
     if(!adminWorkspace||!inventory)return;
+    renderJoinPanel();
     const world=selectedWorld(),thumb=$('current-world-thumb');
     const thumbnailWorld=world||inventory.java_worlds?.[0]||inventory.worlds?.[0];
     if(thumbnailWorld?.thumbnail){
@@ -117,16 +118,17 @@
       $(e+'-command').disabled=!enabled;$(e+'-send').disabled=!enabled;
     }
     if(workspaceWorld!==currentId()){
-      workspaceWorld=currentId();shownEditor=null;
+      workspaceWorld=currentId();shownEditor=null;playerState=null;playerRendered='';playerRequest++;if(workspace==='players')void loadPlayers(true);
       for(const e of ['java','bedrock']){editors[e]=null;editorRequests[e]++;editorLoading[e]=false;editorErrors[e]='';editorStatus[e]=null;}
     }
     renderPropertyPanel();
+    renderPlayers();
     const e=propertyEdition;
     if(!busy&&inventory.authorized&&currentId()&&(e!=='java'||world?.edition==='java')&&!editorLoading[e]&&!editorErrors[e]&&!hasDraft(e)&&(!editors[e]||editorStatus[e]!==inventory[e+'_status']))void loadProperties(e);
   }
   async function pollConsole(){
     const edition=workspace;
-    if(!adminWorkspace||edition==='worlds'||logPolling)return;
+    if(!adminWorkspace||!['java','bedrock'].includes(edition)||logPolling)return;
     logPolling=true;
     const pre=$(edition+'-console-log'),status=$(edition+'-console-status');
     try{
@@ -137,9 +139,105 @@
     }catch(error){status.textContent=error.message;}
     finally{logPolling=false;}
   }
+  let playerState=null,playerLoading=false,playerRequest=0,playerRendered='',profileLoading=false,playerMutation=false;
+  const playerProfiles=new Map();
+  function steve(canvas){
+    const ctx=canvas.getContext('2d');ctx.imageSmoothingEnabled=false;
+    const pixels=['hhhhhhhh','hhhhhhhh','hssssssh','ssssssss','weesseew','ssssssss','ssbbbbss','ssbbbbss'];
+    const colors={h:'#473022',s:'#b77f59',w:'#f2e6d8',e:'#43417e',b:'#694337'};
+    for(let y=0;y<8;y++)for(let x=0;x<8;x++){ctx.fillStyle=colors[pixels[y][x]];ctx.fillRect(x*4,y*4,4,4);}
+    canvas.title='Steve — skin unavailable';
+  }
+  function drawPlayer(canvas,profile){
+    steve(canvas);if(!profile?.skin)return;
+    const image=new Image();image.onload=()=>{
+      if(!canvas.isConnected||!image.naturalWidth)return;
+      const ctx=canvas.getContext('2d'),unit=image.naturalWidth/64;ctx.imageSmoothingEnabled=false;
+      ctx.clearRect(0,0,32,32);ctx.drawImage(image,8*unit,8*unit,8*unit,8*unit,0,0,32,32);
+      ctx.drawImage(image,40*unit,8*unit,8*unit,8*unit,0,0,32,32);canvas.title=profile.source||'Minecraft skin';
+    };image.src=profile.skin;
+  }
+  async function loadProfile(key,refresh=false){
+    if(profileLoading||busy||playerMutation||!inventory?.authorized||workspace!=='players')return;
+    profileLoading=true;
+    try{
+      const result=await management('players-profile',{world:currentId(),key,refresh});
+      playerProfiles.set(key,result);playerProfiles.set(result.key,result);playerRendered='';renderPlayers();
+      if(refresh&&result.lookup_error)report(result.lookup_error,true);
+      if(result.key!==key||refresh)void loadPlayers(true);
+    }catch(error){playerProfiles.set(key,{skin:null});if(refresh)report(error.message,true);}
+    finally{profileLoading=false;}
+  }
+  function renderPlayers(){
+    if(workspace!=='players'||!adminWorkspace)return;
+    const data=playerState,allowed=!!inventory?.authorized&&!busy&&!playerMutation;
+    $('player-add').disabled=!allowed;$('players-refresh').disabled=playerLoading||!allowed;
+    for(const edition of ['java','bedrock']){
+      const box=$(edition+'-allowlist');box.checked=!!data?.[edition+'_allowlist'];
+      box.disabled=!allowed||!currentId()||!data||data.states[edition]!=='stopped'||(edition==='java'&&selectedWorld()?.edition!=='java');
+    }
+    if(!data||data.world!==currentId())return;
+    $('players-note').textContent=(inventory.current_world||'No selected world')+' · '+data.players.length+' known accounts across hosted worlds';
+    const search=$('player-search').value.trim().toLowerCase();
+    const list=data.players.filter(p=>[p.name,p.id,p.edition,...(p.worlds||[])].some(s=>String(s||'').toLowerCase().includes(search)));
+    const signature=JSON.stringify([data,search,allowed,[...playerProfiles.keys()]]);
+    if(signature===playerRendered)return;
+    playerRendered=signature;
+    const root=$('players-list');root.replaceChildren();
+    for(const p of list){
+      const row=document.createElement('tr'),name=document.createElement('td'),wrap=document.createElement('div');wrap.className='player-name';
+      const canvas=document.createElement('canvas');canvas.width=canvas.height=32;canvas.setAttribute('aria-label','Minecraft player head');wrap.append(canvas);
+      const info=document.createElement('div'),label=document.createElement('strong'),meta=document.createElement('span'),visits=document.createElement('span');meta.className=visits.className='player-meta';
+      const profile=playerProfiles.get(p.key);label.textContent=profile?.name||p.name||p.id||'Unknown account';meta.textContent=(p.online?'Online':'Offline')+' · '+p.edition+(p.id?'':' · '+(p.edition==='bedrock'?'XUID pending':'unresolved'))+(p.pending_permission==='OP'?' · OP pending':'');
+      if(p.last_seen)meta.title='Last seen '+date(p.last_seen);visits.textContent=(p.worlds||[]).join(', ')||'No recorded visits';
+      const refresh=document.createElement('button');refresh.type='button';refresh.className='player-profile';refresh.textContent=p.id?'Refresh skin':p.edition==='bedrock'?'Look up XUID (optional)':'Resolve identity';refresh.disabled=!allowed;refresh.onclick=()=>void loadProfile(p.key,true);
+      const lookupError=profile?.lookup_error||p.lookup_error;
+      if(!p.id&&lookupError){const diagnostic=document.createElement('span');diagnostic.className='player-meta';diagnostic.textContent=(p.edition==='bedrock'?'Optional lookup: ':'')+lookupError;info.append(label,meta,visits,diagnostic,refresh);}else info.append(label,meta,visits,refresh);if(p.edition==='bedrock'&&(!p.id||p.pending_permission)){const manual=document.createElement('button');manual.type='button';manual.className='player-profile';manual.textContent='Enter XUID';manual.disabled=!allowed||!currentId();manual.onclick=()=>{const xuid=window.prompt('Enter verified Xbox XUID for '+p.name+':');if(xuid?.trim())void mutatePlayer('players-xuid',{key:p.key,xuid:xuid.trim()});};info.append(manual);}wrap.append(info);name.append(wrap);row.append(name);drawPlayer(canvas,profile);
+      for(const edition of ['java','bedrock']){
+        const cell=document.createElement('td');row.append(cell);if(edition!==p.edition){cell.textContent='—';continue;}
+        const select=document.createElement('select');select.setAttribute('aria-label',(p.name||p.id||'Player')+' '+edition+' permission');
+        const statuses=p.permission==='Unknown'?['Unknown','OP','Allow','Disallow']:['OP','Allow','Disallow'];
+        for(const permission of statuses){const option=document.createElement('option');option.value=permission;option.textContent=permission+(permission==='OP'&&p.pending_permission==='OP'?' (pending)':'');option.disabled=permission==='Unknown';select.append(option);}
+        select.value=p.permission;select.className='player-'+p.permission.toLowerCase();select.disabled=!allowed||!currentId()||(!p.id&&edition!=='bedrock')||!p.name||p.permission==='Unknown'||!['running','stopped'].includes(data.states[edition]);
+        select.onchange=()=>{const value=select.value;select.value=p.permission;void mutatePlayer('players-change',{key:p.key,permission:value});};cell.append(select);
+      }
+      root.append(row);
+    }
+  }
+  async function loadPlayers(force=false){
+    if(!adminWorkspace||workspace!=='players'||!inventory?.authorized||busy||playerMutation||playerLoading)return;
+    const world=currentId(),request=++playerRequest;playerLoading=true;
+    try{const result=await management('players-list',{world});if(request!==playerRequest||world!==currentId())return;playerState=result;if(force)playerRendered='';renderPlayers();}
+    catch(error){$('players-note').textContent=error.message;}
+    finally{playerLoading=false;$('players-refresh').disabled=!inventory?.authorized;}
+  }
+  async function mutatePlayer(action,values){
+    if(playerMutation||busy||!inventory?.authorized)return;
+    playerMutation=true;playerRendered='';renderPlayers();
+    try{const result=await management(action,{world:currentId(),...values});report(result.message||'Player access saved.',result.resolved===false&&values.edition!=='bedrock');}
+    catch(error){report(error.message,true);}
+    finally{playerMutation=false;playerRendered='';for(const e of ['java','bedrock']){if(!hasDraft(e)){editors[e]=null;editorStatus[e]=null;}}await loadPlayers(true);refreshWorkspace();}
+  }
+  function setupPlayers(){
+    $('player-search').oninput=()=>renderPlayers();$('players-refresh').onclick=()=>void loadPlayers(true);
+    for(const edition of ['java','bedrock'])$(edition+'-allowlist').onchange=event=>{const enabled=event.target.checked;if(enabled&&!confirm('Only listed '+edition+' players will be allowed to connect to this world. Continue?')){renderPlayers();return;}void mutatePlayer('players-access',{edition,enabled});};
+    $('player-add').onclick=()=>{
+      const dialog=document.createElement('dialog');dialog.style.cssText='color:inherit;background:#172639;border:1px solid #6687a9;max-width:90vw';
+      const form=document.createElement('form');form.method='dialog';form.className='player-tools';const heading=document.createElement('h2');heading.textContent='Add Player';
+      const edition=document.createElement('select');edition.setAttribute('aria-label','Edition');for(const e of ['java','bedrock']){const option=document.createElement('option');option.value=e;option.textContent=e==='java'?'Java':'Bedrock';edition.append(option);}
+      const name=document.createElement('input');name.type='text';name.placeholder='Username or gamertag';name.required=true;name.maxLength=16;name.setAttribute('aria-label','Minecraft name');
+      const add=document.createElement('button');add.textContent='Add';add.type='submit';const cancel=document.createElement('button');cancel.type='button';cancel.textContent='Cancel';cancel.onclick=()=>dialog.close();
+      form.onsubmit=event=>{event.preventDefault();const value=name.value.trim();if(!value)return;dialog.close();void mutatePlayer('players-add',{edition:edition.value,name:value});};
+      form.append(heading,edition,name,add,cancel);dialog.append(form);dialog.addEventListener('close',()=>dialog.remove());document.body.append(dialog);dialog.showModal();name.focus();
+    };
+    setInterval(()=>{if(workspace==='players'){void loadPlayers();if(!profileLoading&&!playerLoading&&!playerMutation&&!busy){const next=playerState?.players.find(p=>p.id&&!playerProfiles.has(p.key));if(next)void loadProfile(next.key);}}},5000);
+    // Resolve one skin per tick rather than blocking management with an entire inventory.
+    setInterval(()=>{if(workspace==='players'&&!profileLoading&&!playerLoading&&!playerMutation&&!busy){const next=playerState?.players.find(p=>p.id&&!playerProfiles.has(p.key));if(next)void loadProfile(next.key);}},1000);
+  }
   function setupWorkspace(change){
     if(!adminWorkspace)return;
     workspaceChange=change;
+    setupPlayers();
     for(const tab of document.querySelectorAll('[data-workspace]'))tab.onclick=()=>switchWorkspace(tab.dataset.workspace);
     for(const tab of document.querySelectorAll('[data-properties]'))tab.onclick=()=>switchProperties(tab.dataset.properties);
     $('property-toggle').onclick=()=>void workspaceChange(propertyEdition,runningEdition(propertyEdition));
@@ -375,10 +473,46 @@
         if (!copied) window.prompt('Copy '+label+' server address', address);
         return copied;
     }
+  const mobileClient=/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+  const bedrockClient=mobileClient||/Windows/i.test(navigator.userAgent)&&!/Xbox/i.test(navigator.userAgent);
+  if(mobileClient)document.documentElement.setAttribute('data-mobile-client','');
+  function connection(edition){
+    const saved=inventory?.server_addresses?.[edition]||'';
+    const match=saved.match(/^(.*):(\d+)$/);
+    const port=match?Number(match[2]):Number(inventory?.server_ports?.[edition]||(edition==='java'?25565:19132));
+    const host=location.hostname||match?.[1]||'';
+    if(!host||!Number.isInteger(port)||port<1||port>65535)return null;
+    return {host,port,address:host+':'+port};
+  }
+  function renderJoinPanel(){
+    const panel=$('join-panel');if(!panel)return;
+    panel.hidden=false;
+    const world=selectedWorld(),fallback=world||inventory.java_worlds?.[0]||inventory.worlds?.[0];
+    const thumb=$('join-thumb');thumb.hidden=!fallback?.thumbnail;
+    if(fallback?.thumbnail){thumb.src='/api/bedrock/world/icon?id='+encodeURIComponent(fallback.id);thumb.alt=(fallback.name||fallback.command_name)+' map';}else thumb.removeAttribute('src');
+    $('join-world').textContent=world?(world.name||world.command_name):'No current world';
+    const bedrock=connection('bedrock'),java=connection('java');
+    const online=!!world&&inventory.bedrock_status==='running'&&(!inventory.bedrock_world_id||inventory.bedrock_world_id===world.id);
+    const status=$('join-bedrock-status');status.textContent='Bedrock '+(online?'Online':inventory.bedrock_status==='starting'?'Starting':'Offline');status.classList.toggle('online',online);
+    $('join-bedrock-address').textContent=world&&bedrock?bedrock.address:'';
+    $('join-java-address').textContent=world?.edition==='java'&&java?'Java: '+java.address:'';
+    const play=$('join-play'),add=$('join-add');play.hidden=add.hidden=!bedrockClient||!world||!bedrock;
+    for(const link of [play,add]){link.removeAttribute('href');link.setAttribute('aria-disabled','true');}
+    if(world&&bedrock&&bedrockClient){
+      if(online){play.href='minecraft://connect?serverUrl='+encodeURIComponent(bedrock.host)+'&serverPort='+bedrock.port;play.setAttribute('aria-disabled','false');}
+      add.href='minecraft://?addExternalServer='+encodeURIComponent((world.name||world.command_name).replace(/\|/g,' '))+'|'+encodeURIComponent(bedrock.host)+':'+bedrock.port;add.setAttribute('aria-disabled','false');
+    }
+    $('join-copy-bedrock').disabled=!world||!bedrock;$('join-copy-bedrock').onclick=()=>{if(bedrock&&copyServerAddress(bedrock.address,'Bedrock'))report('Copied Bedrock: '+bedrock.address);};
+    $('join-copy-java').hidden=world?.edition!=='java';$('join-copy-java').disabled=!java;$('join-copy-java').onclick=()=>{if(java&&copyServerAddress(java.address,'Java'))report('Copied Java: '+java.address);};
+    $('join-map').disabled=!fallback?.atlas_ready;$('join-map').onclick=()=>{if(fallback?.atlas_ready)location.assign(fallback.atlas_url);};
+  }
+  if(adminWorkspace){
+    const toggle=$('mobile-admin-toggle');toggle.onclick=()=>{const expanded=$('admin-layout').classList.toggle('mobile-expanded');toggle.setAttribute('aria-expanded',String(expanded));toggle.textContent=expanded?'Administration ▴':'Administration ▾';};
+  }
   function serverCopyButton(edition,address) {
-    address=location.hostname+(edition==='java'?':25565':':19132');
+    address=connection(edition)?.address||address;
     const node=document.createElement('button');node.type='button';
-    const label=edition==='java'?'Java':'Bedrock';
+    const label=edition==='java'?'Java':'Bedrock';node.className=edition+'-copy';
     node.title='Copy '+label+' server address: '+address;node.setAttribute('aria-label',node.title);
     node.style.cssText='display:inline-flex;align-items:center;gap:2px;padding:4px 6px';
     node.innerHTML='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>' + (edition==='java'?'J':'B');

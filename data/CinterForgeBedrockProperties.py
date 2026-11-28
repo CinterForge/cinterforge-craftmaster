@@ -256,52 +256,85 @@ def _world_value(key: str, value: str) -> str:
     return str(n)
 
 
-def _level_tags(data: bytes) -> tuple[dict, int]:
-    """Validate the complete LE NBT document; locate only root-level tags.
-
-    Unlike byte-pattern searching, nested fields with identical names cannot
-    be mistaken for top-level gamerules. All unrelated bytes are preserved.
-    """
-    end = len(data)
-    if end < 12 or struct.unpack_from('<I', data, 4)[0] != end-8:
-        raise ValueError('Invalid Bedrock level.dat header or payload length')
+def _compound_tags(data: bytes, start: int, end: int, order: str, *, depth=0):
+    """Locate direct children in a bounded named-compound payload."""
     def need(pos,n):
-        if n < 0 or pos < 8 or pos+n > end: raise ValueError('Truncated or invalid Bedrock NBT')
+        if n < 0 or pos < start or pos+n > end: raise ValueError('Truncated or invalid NBT')
         return pos+n
     def string(pos):
-        need(pos,2); n=struct.unpack_from('<H',data,pos)[0]; pos+=2
+        need(pos,2); n=struct.unpack_from(order+'H',data,pos)[0]; pos+=2
         last=need(pos,n); return data[pos:last],last
-    def payload(tag,pos,depth):
-        if depth>64: raise ValueError('Bedrock NBT nesting limit exceeded')
+    def payload(tag,pos,level):
+        if level>64: raise ValueError('NBT nesting limit exceeded')
         sizes={1:1,2:2,3:4,4:8,5:4,6:8}
         if tag in sizes: return need(pos,sizes[tag])
         if tag==8: return string(pos)[1]
         if tag in (7,11,12):
-            need(pos,4); n=struct.unpack_from('<i',data,pos)[0]
+            need(pos,4); n=struct.unpack_from(order+'i',data,pos)[0]
             return need(pos+4,n*{7:1,11:4,12:8}[tag])
         if tag==9:
-            need(pos,5); child=data[pos]; n=struct.unpack_from('<i',data,pos+1)[0]; pos+=5
-            if n<0 or n>end-pos or (child==0 and n): raise ValueError('Invalid Bedrock NBT list')
+            need(pos,5); child=data[pos]; n=struct.unpack_from(order+'i',data,pos+1)[0]; pos+=5
+            if n<0 or n>end-pos or (child==0 and n) or child>12: raise ValueError('Invalid NBT list')
             if child in sizes: return need(pos,n*sizes[child])
-            for _ in range(n): pos=payload(child,pos,depth+1)
+            for _ in range(n): pos=payload(child,pos,level+1)
             return pos
         if tag==10:
             while True:
                 need(pos,1); child=data[pos]; pos+=1
                 if child==0: return pos
-                _,pos=string(pos); pos=payload(child,pos,depth+1)
-        raise ValueError('Unknown Bedrock NBT tag '+str(tag))
-    if data[8]!=10: raise ValueError('Bedrock level.dat root is not a compound')
-    _,pos=string(9); tags={}
+                _,pos=string(pos); pos=payload(child,pos,level+1)
+        raise ValueError('Unknown NBT tag '+str(tag))
+    pos=start; tags={}
     while True:
         need(pos,1); tag=data[pos]; pos+=1
         if tag==0: break
-        name,pos=string(pos); last=payload(tag,pos,0)
-        if name in tags: raise ValueError('Duplicate Bedrock root NBT tag')
+        name,pos=string(pos); last=payload(tag,pos,depth)
+        if name in tags: raise ValueError('Duplicate compound NBT tag')
         tags[name]=(tag,pos,last); pos=last
-    if pos!=end: raise ValueError('Unexpected bytes after Bedrock root compound')
+    if pos!=end: raise ValueError('Unexpected bytes after NBT compound')
     return tags,pos-1
 
+
+def _named_root(data: bytes, offset: int, order: str):
+    if len(data)<offset+4 or data[offset]!=10: raise ValueError('level.dat root is not a compound')
+    start=offset+3+struct.unpack_from(order+'H',data,offset+1)[0]
+    if start>=len(data): raise ValueError('Truncated NBT root name')
+    return _compound_tags(data,start,len(data),order)
+
+
+def _level_tags(data: bytes) -> tuple[dict, int]:
+    if len(data)<12 or struct.unpack_from('<I',data,4)[0]!=len(data)-8:
+        raise ValueError('Invalid Bedrock level.dat header or payload length')
+    return _named_root(data,8,'<')
+
+
+def read_java_spawn(path: Path) -> tuple[int,int,int]:
+    """Read the saved overworld spawn without modifying Java or Bedrock NBT."""
+    import gzip
+    path=Path(path)
+    if any(p.is_symlink() for p in (path,*path.parents)) or not path.is_file():
+        raise ValueError('Java level.dat is missing or linked')
+    limit=16*1024*1024
+    if path.stat().st_size>limit: raise ValueError('Java level.dat exceeds size limit')
+    with gzip.open(path,'rb') as stream: raw=stream.read(limit+1)
+    if len(raw)>limit: raise ValueError('Java level.dat exceeds NBT size limit')
+    root,_=_named_root(raw,0,'>')
+    def children(tags,name):
+        item=tags.get(name)
+        if item is None or item[0]!=10: raise ValueError('Missing Java spawn compound: '+name.decode())
+        return _compound_tags(raw,item[1],item[2],'>')[0]
+    data=children(root,b'Data')
+    if b'spawn' in data:
+        spawn=children(data,b'spawn'); pos=spawn.get(b'pos'); dimension=spawn.get(b'dimension')
+        if not pos or pos[0]!=11 or pos[2]-pos[1]!=16 or struct.unpack_from('>i',raw,pos[1])[0]!=3 or not dimension or dimension[0]!=8 or raw[dimension[1]+2:dimension[2]]!=b'minecraft:overworld':
+            raise ValueError('Unsupported Java spawn format or dimension')
+        return struct.unpack_from('>iii',raw,pos[1]+4)
+    xyz=[]
+    for name in (b'SpawnX',b'SpawnY',b'SpawnZ'):
+        item=data.get(name)
+        if not item or item[0]!=3: raise ValueError('Java overworld spawn unavailable')
+        xyz.append(struct.unpack_from('>i',raw,item[1])[0])
+    return tuple(xyz)
 
 def read_world_settings(path: Path) -> dict:
     if path.is_symlink() or path.parent.is_symlink(): raise RuntimeError('Refusing linked level.dat')

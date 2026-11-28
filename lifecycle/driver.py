@@ -2212,14 +2212,14 @@ def select_bedrock_source(manager, name: str, binary: Path, data: Path) -> dict:
     archive = root / 'Worlds' / export / (export + '.mcworld')
     if direct_bedrock_host():
         source = direct_converted_world(archive, export, compare_archive=False)
-        return {'name': export, 'folder': source.name, 'path': str(source), 'root': str(source.parent)}
+        return {'name': export, 'folder': source.name, 'path': str(source), 'root': str(source.parent), 'java_source':str(world)}
     if archive.is_file():
         result = verify_converted_world(root / 'Maps', root / 'Worlds', world.name, export, dimensions, data=data)
         say('Using existing verified Bedrock conversion; use convert explicitly to refresh Java changes')
     else:
         result = convert_selected_world(binary, data, world, dimensions, export)
     source = (direct_converted_world if direct_bedrock_host() else install_converted_bedrock_world)(Path(result['mcworld']), export)
-    return {'name': export, 'folder': source.name, 'path': str(source), 'root': str(source.parent)}
+    return {'name': export, 'folder': source.name, 'path': str(source), 'root': str(source.parent), 'java_source':str(world)}
 
 
 @contextmanager
@@ -2488,6 +2488,31 @@ class HostedDisplay:
                 except subprocess.TimeoutExpired: process.kill(); process.wait()
 
 
+def bedrock_startup_commands(java_world=None):
+    """Always enforce zero spawn radius, with saved Java spawn when available."""
+    commands=[]
+    if java_world is not None:
+        from data.CinterForgeBedrockProperties import read_java_spawn
+        x,y,z=read_java_spawn(Path(java_world)/'level.dat')
+        commands.append(f'setworldspawn {x} {y} {z}')
+    return (*commands,'gamerule spawnradius 0')
+
+
+def enforce_bedrock_startup(manager, commands, timeout=180):
+    """Wait for the native console, not the report or a player login."""
+    deadline=time.monotonic()+timeout
+    while time.monotonic()<deadline:
+        status=manager.status()
+        if not status['running']: raise RuntimeError(status.get('startup_error') or 'Bedrock exited before startup commands')
+        if status.get('server_ready'):
+            for command in commands:
+                manager.console_command(command)
+                say('Bedrock startup command submitted: '+command)
+            return
+        time.sleep(.2)
+    raise RuntimeError('Bedrock startup console readiness timed out')
+
+
 def _serve_standalone_bedrock(name: str) -> None:
     """Run the existing Endstone display adapter without a desktop Terminal."""
     import queue
@@ -2498,6 +2523,7 @@ def _serve_standalone_bedrock(name: str) -> None:
     say('Verified Server RuntimeEnv dependency: ' + str(runtime_env))
     manager = standalone_manager(target)
     source = prepare_bedrock_world(manager, binary, data, lambda: select_bedrock_source(manager, name, binary, data))
+    startup_commands=bedrock_startup_commands(source.get('java_source'))
     log = manager._log_path()
     offset = log.stat().st_size if log.is_file() else 0
     say('Starting standalone Bedrock world ' + source['name'] + '; type stop to save and shut down')
@@ -2524,6 +2550,7 @@ def _serve_standalone_bedrock(name: str) -> None:
             try:
                 deadline = time.monotonic() + 180
                 manager.start()
+                enforce_bedrock_startup(manager,startup_commands)
                 threading.Thread(target=read_console, daemon=True).start()
                 while True:
                     if display.process is not None and display.process.poll() is not None:
@@ -2749,6 +2776,8 @@ class CraftMasterManagement:
         self.preview = None; self.closing = False
         from lifecycle.host_resources import HostResources
         self.resources = HostResources(java_saves_root, self.resource_pids)
+        from lifecycle.admin_players import Players
+        self.players = Players(self, ROOT)
 
     def server_logs(self, source):
         from lifecycle.server_logs import tail
@@ -2894,9 +2923,21 @@ class CraftMasterManagement:
             try: testgrounds = testgrounds_selection(row) is True
             except (OSError, ValueError, RuntimeError): pack_error = 'Test Grounds selection invalid'
         active = bedrock == 'running' and self.bedrock_key == self.selected
+        ports={'java':25565,'bedrock':19132}
+        if not os.environ.get('CINTER_DEPLOY_PUBLIC_HOST'):
+            try:
+                from lifecycle.admin_properties import _read_java, _java_lines
+                if row and row['edition']=='java':
+                    java_props=dict((k,v) for k,v,_ in _java_lines(_read_java(self.players._java_root(row)/'server.properties')) if k)
+                    ports['java']=int(java_props.get('server-port',25565))
+                native=self.manager.status().get('server_configuration',{})
+                ports['bedrock']=int(native.get('server-port',19132))
+            except (OSError,ValueError,TypeError,AttributeError): pass
         return {'selected': self.selected, 'current_world': row['name'] if row else None,
                 'current_pack': pack, 'pack_error': pack_error, 'java_status': java, 'bedrock_status': bedrock,
                 'direct_bedrock': direct_bedrock_host(),
+                'world_push_guard': True, 'java_world_id': self.java_key, 'bedrock_world_id': self.bedrock_key,
+                'server_ports': ports,
                 'server_addresses': {'java': os.environ['CINTER_DEPLOY_PUBLIC_HOST']+':25565',
                                      'bedrock': os.environ['CINTER_DEPLOY_PUBLIC_HOST']+':19132'}
                                      if os.environ.get('CINTER_DEPLOY_PUBLIC_HOST') else {},
@@ -2928,6 +2969,7 @@ class CraftMasterManagement:
             offline=True, execute=True, setup_mac_builds=BUILDS if self.target == 'mac' else None)
         command = java_runtime.controller_command(self.binary, self.data, root, world, 'serve',
             prepared=prepared, extra=('--memory-mib',os.environ.get('CINTER_DEPLOY_JAVA_MEMORY_MIB','2048'),'--managed-console'))
+        self.players.apply(row,'java')
         LOGS.mkdir(parents=True, exist_ok=True)
         self.java_log = LOGS / ('managed-java-' + uuid.uuid4().hex + '.log')
         with self.java_log.open('wb') as log:
@@ -2943,6 +2985,8 @@ class CraftMasterManagement:
                 try: self.java.wait(timeout=180)
                 except subprocess.TimeoutExpired as exc: raise RuntimeError('Java did not finish saving; conversion blocked') from exc
             if self.java.returncode != 0: raise RuntimeError('Java did not exit cleanly; inspect the server log')
+            self.players.observe()
+            self.players.capture(self.rows.get(self.java_key),'java')
             self.java.stdin.close(); self.java = None; self.java_key = None
 
     def start_bedrock(self, row):
@@ -2950,6 +2994,8 @@ class CraftMasterManagement:
             if self.bedrock_key == row['id']: return
             raise RuntimeError('Bedrock is already running outside this selection')
         archive = verified_runtime_env(self.target)
+        startup_commands=bedrock_startup_commands(row['path'] if row['edition']=='java' else None)
+        self.players.before_bedrock_prepare(row)
         def source():
             path = Path(row['path'])
             if row['edition'] == 'bedrock':
@@ -2965,6 +3011,7 @@ class CraftMasterManagement:
                 path = install_converted_bedrock_world(Path(result['mcworld']), export)
             return {'path': str(path), 'name': export, 'folder': path.name, 'root': str(path.parent)}
         prepared = prepare_bedrock_world(self.manager, self.binary, self.data, source, pack_world=row)
+        self.players.apply(row,'bedrock')
         self.converted_terminals_pending = prepared.get('converted_terminals',[])
         log = self.manager._log_path(); self.bedrock_offset = log.stat().st_size if log.is_file() else 0
         self.bedrock_markers = set(); self.bedrock_started = time.monotonic()
@@ -2973,8 +3020,11 @@ class CraftMasterManagement:
                                      {'worlds':list(self.rows.values())},
                                      row['id'] if row['edition']=='java' else '', self.data)
         self.bedrock_key = row['id']
-        try: self.manager.start()
+        try:
+            self.manager.start()
+            enforce_bedrock_startup(self.manager,startup_commands)
         except BaseException:
+            if self.manager.status()['running']: self.manager.stop(graceful_only=True)
             self.display.close(); self.display = None; self.bedrock_key = None
             raise
 
@@ -2982,6 +3032,8 @@ class CraftMasterManagement:
         if self.manager.status()['running']:
             if not self.bedrock_key: raise RuntimeError('External Bedrock session must be stopped by its owner')
             if self.manager.stop(graceful_only=True)['running']: raise RuntimeError('Bedrock has not stopped')
+            self.players.observe()
+            self.players.capture(self.rows.get(self.bedrock_key),'bedrock')
         elif self.bedrock_key:
             if self.display: self.display.close(); self.display = None
             raise RuntimeError('Bedrock exited unexpectedly; inspect its log before restarting management')
@@ -3122,7 +3174,7 @@ class CraftMasterManagement:
     def property_editor(self, edition):
         from lifecycle.admin_properties import Editor
         return Editor(edition, world=self.world(), java_root=ROOT/'Server/Java',
-                      manager=self.manager, deployed=bool(os.environ.get('CINTER_DEPLOY_PUBLIC_HOST')))
+                      manager=self.manager, deployed=bool(os.environ.get('CINTER_DEPLOY_PUBLIC_HOST')), players=self.players)
 
     def server_command(self, edition, command):
         if not isinstance(command, str): raise ValueError('Minecraft command must be text')
@@ -3144,10 +3196,21 @@ class CraftMasterManagement:
         return {'message':'Command submitted to '+edition.title()+'; check the live log for its response.'}
 
     def action(self, action, payload):
-        with self.lock:
+        with self.lock, bedrock_host_lock('WorldTransfer'):
             if self.closing: raise RuntimeError('Management service is shutting down')
             if not isinstance(payload, dict): raise ValueError('Invalid management request')
             result = {}
+            if action.startswith('players-'):
+                if payload.get('world')!=self.selected: raise RuntimeError('Selected world changed; refresh Players')
+                if action=='players-list': return self.players.snapshot()
+                if action=='players-add': return self.players.add(payload.get('edition'),payload.get('name'))
+                if action=='players-profile': return self.players.profile(payload.get('key'),payload.get('refresh') is True)
+                if action=='players-change': return self.players.change(payload.get('key'),payload.get('permission'))
+                if action=='players-xuid': return self.players.manual_xuid(payload.get('key'),payload.get('xuid'))
+                if action=='players-access':
+                    self.players.set_access_mode(self.world(),payload.get('edition'),payload.get('enabled'))
+                    return self.players.snapshot()
+                raise ValueError('Unknown player action')
             if action in ('properties-load','properties-update'):
                 edition=payload.get('edition')
                 editor=self.property_editor(edition)
@@ -3224,7 +3287,7 @@ class CraftMasterManagement:
 
     def atlas_edit(self, key, kind, edit):
         from data.preview import map_annotations, edit_map_player
-        with self.lock:
+        with self.lock, bedrock_host_lock('WorldTransfer'):
             if self.closing: raise RuntimeError('Management service is shutting down')
             row = self.world(key); world = Path(row['path'])
             maps = world / 'CinterForge/Maps' / world.name
@@ -3286,7 +3349,16 @@ def _start_craftmaster(*, installed=None, bind_address=None, service_log=None):
                 with preview:
                     say('CraftMaster management: http://127.0.0.1:20330/ (' + ('private loopback' if bind_address == '127.0.0.1' else 'management available on all IPv4 interfaces') + ')')
                     try:
+                        next_players=0
                         while not stop.wait(.5):
+                            if time.monotonic()>=next_players and control.bedrock_key:
+                                next_players=time.monotonic()+2
+                                if control.lock.acquire(blocking=False):
+                                    try:
+                                        with bedrock_host_lock('WorldTransfer'): control.players.tick()
+                                    except (OSError, RuntimeError, ValueError) as exc:
+                                        say('Bedrock player reconciliation deferred: '+str(exc))
+                                    finally: control.lock.release()
                             if control.display and control.display.process is not None and control.display.process.poll() is not None:
                                 with control.lock:
                                     if control.display and control.display.process is not None and control.display.process.poll() is not None:

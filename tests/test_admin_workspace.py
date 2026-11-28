@@ -118,3 +118,190 @@ def test_admin_http_console_and_property_routes(tmp_path,monkeypatch):
         assert post('command',{'edition':'java','world':'different','command':'list'})[0]==409
         assert post('command',{'edition':'java','world':c.selected,'command':'list'},'http://elsewhere.example')[0]==403
         conn.close()
+
+
+def test_world_player_access_isolation_and_native_materialization(tmp_path,monkeypatch):
+    from lifecycle import admin_players as ap
+    c,m,world=owner(tmp_path,monkeypatch)
+    first=c.rows[c.selected];second_path=tmp_path/'TestGrounds';second_path.mkdir();(second_path/'level.dat').touch()
+    second={'id':'b'*24,'edition':'java','path':str(second_path),'name':'TestGrounds','export':'TestGrounds'}
+    first['export']='Candlewood';c.rows[second['id']]=second
+    m._world_settings.return_value={'selected':{'path':str(world/'CinterForge/Bedrock/Candlewood')}}
+    (m.run_root/'permissions.json').write_text('[{"xuid":"12345","permission":"operator"}]')
+    (m.run_root/'allowlist.json').write_text('[{"xuid":"12345","name":"Example Player","ignoresPlayerLimit":false}]')
+    (m.run_root/'server.properties').write_text('allow-list=true\ndefault-player-permission-level=member\n')
+    p=c.players
+    assert p._policy(first,'bedrock')['enabled']
+    assert p._policy(first,'bedrock')['lists']['permissions.json'][0]['permission']=='operator'
+    assert p._policy(second,'bedrock')['lists']['permissions.json']==[]
+    p.apply(second,'bedrock');assert json.loads((m.run_root/'permissions.json').read_text())==[]
+    p.apply(first,'bedrock');assert json.loads((m.run_root/'permissions.json').read_text())[0]['xuid']=='12345'
+    monkeypatch.setattr(ap,'lookup',lambda edition,name:('56789',name))
+    c.selected=second['id'];result=p.add('bedrock','New Player');assert not result['resolved']
+    monkeypatch.setattr(ap,'texture_profile',lambda edition,key:(None,None))
+    result=p.profile(result['key'],True);assert result['key']=='bedrock:56789'
+    p.set_access_mode(second,'bedrock',True)
+    p.change(result['key'],'OP');assert p._policy(second,'bedrock')['lists']['permissions.json']==[{'xuid':'56789','permission':'operator'}]
+    p.change(result['key'],'Disallow');assert p._policy(second,'bedrock')['lists']['allowlist.json']==[]
+    assert p._policy(first,'bedrock')['lists']['permissions.json'][0]['xuid']=='12345'
+    p.apply(second,'bedrock');assert json.loads((m.run_root/'permissions.json').read_text())[0]['permission']=='member'
+    assert (second_path/'CinterForge/PlayerAccess/bedrock.json').is_file()
+
+
+def test_saved_java_spawn_and_native_bedrock_startup(tmp_path):
+    import gzip,struct
+    from data.CinterForgeBedrockProperties import read_java_spawn
+    def name(n): return struct.pack('>H',len(n))+n
+    xyz=(-123,65,456)
+    data=b'\x0a\x00\x00\x0a'+name(b'Data')+b''.join(b'\x03'+name(k)+struct.pack('>i',v) for k,v in zip((b'SpawnX',b'SpawnY',b'SpawnZ'),xyz))+b'\x00\x00'
+    path=tmp_path/'level.dat';path.write_bytes(gzip.compress(data))
+    assert read_java_spawn(path)==xyz
+    assert driver.bedrock_startup_commands(tmp_path)==('setworldspawn -123 65 456','gamerule spawnradius 0')
+    modern=b'\x0a\x00\x00\x0a'+name(b'Data')+b'\x0a'+name(b'spawn')+b'\x0b'+name(b'pos')+struct.pack('>iiii',3,*xyz)+b'\x08'+name(b'dimension')+name(b'minecraft:overworld')+b'\x00\x00\x00'
+    path.write_bytes(gzip.compress(modern));assert read_java_spawn(path)==xyz
+    manager=Mock();manager.status.return_value={'running':True,'server_ready':True}
+    driver.enforce_bedrock_startup(manager,driver.bedrock_startup_commands(tmp_path));assert [x.args[0] for x in manager.console_command.call_args_list]==['setworldspawn -123 65 456','gamerule spawnradius 0']
+    assert driver.bedrock_startup_commands()==('gamerule spawnradius 0',)
+    manager.status.return_value={'running':False}
+    with pytest.raises(RuntimeError,match='exited'): driver.enforce_bedrock_startup(manager,('gamerule spawnradius 0',))
+
+
+def test_unresolved_player_never_gets_fabricated_id_or_skin(tmp_path,monkeypatch):
+    from lifecycle import admin_players as ap
+    c,_,_=owner(tmp_path,monkeypatch)
+    monkeypatch.setattr(ap,'lookup',lambda edition,name:(None,name))
+    item=c.players.add('java','ExampleUser')
+    assert not item['resolved']
+    assert c.players.profile(item['key'])['skin'] is None
+    with pytest.raises(ValueError,match='Resolve'): c.players.change(item['key'],'OP')
+
+
+def test_identity_provider_fallbacks_and_failure_diagnostics(monkeypatch):
+    from lifecycle import admin_players as ap
+    from urllib.error import HTTPError, URLError
+    import socket
+    calls=[]
+    def xbox(url):
+        calls.append(url)
+        if 'geysermc' in url: raise HTTPError(url,503,'Unavailable',None,None)
+        return b'{"success":true,"data":{"player":{"id":"2535432196048835","username":"Example Player"}}}'
+    monkeypatch.setattr(ap,'get',xbox)
+    assert ap.lookup('bedrock','Example Player')==('2535432196048835','Example Player')
+    assert calls==['https://api.geysermc.org/v2/xbox/xuid/Example%20Player','https://playerdb.co/api/player/xbox/Example%20Player']
+    def java(url):
+        if 'minecraftservices' in url: raise URLError(socket.gaierror(-2,'DNS'))
+        return b'{"id":"069a79f444e94726a5befca90e38aaf5","name":"Notch"}'
+    monkeypatch.setattr(ap,'get',java)
+    assert ap.lookup('java','notch')==('069a79f4-44e9-4726-a5be-fca90e38aaf5','Notch')
+    def failure(url):
+        if 'geysermc' in url: raise HTTPError(url,503,'Unavailable',None,None)
+        raise URLError(socket.gaierror(-2,'DNS'))
+    monkeypatch.setattr(ap,'get',failure)
+    with pytest.raises(ap.LookupUnavailable,match='Geyser: HTTP 503.*PlayerDB: DNS lookup failed'):
+        ap.lookup('bedrock','Example Player')
+    def missing(url):
+        if 'geysermc' in url: return b'{}'
+        raise HTTPError(url,404,'Not found',None,None)
+    monkeypatch.setattr(ap,'get',missing)
+    assert ap.lookup('bedrock','Example Player')==(None,'Example Player')
+    def empty_primary(url):
+        if 'geysermc' in url: return b'{}'
+        return b'{"success":true,"data":{"player":{"id":"12345","username":"Example Player"}}}'
+    monkeypatch.setattr(ap,'get',empty_primary)
+    assert ap.lookup('bedrock','Example Player')==('12345','Example Player')
+    def mismatch(url):
+        if 'geysermc' in url: raise HTTPError(url,503,'Unavailable',None,None)
+        return b'{"success":true,"data":{"player":{"id":"12345","username":"Other Player"}}}'
+    monkeypatch.setattr(ap,'get',mismatch)
+    with pytest.raises(ap.LookupUnavailable,match='PlayerDB: invalid'):
+        ap.lookup('bedrock','Example Player')
+
+
+def test_lookup_retry_replaces_pending_world_identity(tmp_path,monkeypatch):
+    from lifecycle import admin_players as ap
+    c,m,world=owner(tmp_path,monkeypatch);p=c.players;m._log_path.return_value=tmp_path/'bedrock.log'
+    def unavailable(edition,name): raise ap.LookupUnavailable('Geyser: HTTP 503; PlayerDB: HTTP 429')
+    monkeypatch.setattr(ap,'lookup',unavailable)
+    pending=p.add('bedrock','Example Player')
+    assert not pending['resolved'] and pending['lookup_error'] is None
+    assert '503' in p.profile(pending['key'],True)['lookup_error']
+    assert '429' in p.snapshot()['players'][0]['lookup_error']
+    monkeypatch.setattr(ap,'lookup',lambda edition,name:('12345',name))
+    monkeypatch.setattr(ap,'texture_profile',lambda edition,key:(None,None))
+    resolved=p.profile(pending['key'],True)
+    assert resolved['key']=='bedrock:12345'
+    saved=json.loads((world/'CinterForge/PlayerAccess/Players.json').read_text())
+    assert list(saved)==['bedrock:12345']
+    assert [r['key'] for r in p.snapshot()['players']]==['bedrock:12345']
+    monkeypatch.setattr(ap,'lookup',unavailable)
+    assert p.add('bedrock','Example Player')['resolved']
+
+
+def test_bedrock_name_only_access_and_automatic_first_login(tmp_path,monkeypatch):
+    from lifecycle import admin_players as ap
+    c,m,world=owner(tmp_path,monkeypatch);p=c.players;row=c.world()
+    log=tmp_path/'bedrock.log';m._log_path.return_value=log
+    log.write_text('[2026-11-28 13:00:00 INFO] Player connected: Old Name, xuid: 99999\n')
+    def no_lookup(*args): raise AssertionError('Adding a gamertag must never call external lookup')
+    monkeypatch.setattr(ap,'lookup',no_lookup)
+    p.set_access_mode(row,'bedrock',True)
+    result=c.action('players-add',{'edition':'bedrock','name':'Example Player','world':c.selected})
+    key=result['key'];assert key=='bedrock:name:example player' and not result['resolved']
+    assert p._policy(row,'bedrock')['lists']['allowlist.json']==[{'name':'Example Player','ignoresPlayerLimit':False}]
+    c.action('players-change',{'key':key,'permission':'OP','world':c.selected})
+    assert p._policy(row,'bedrock')['pending']['example player']['permission']=='OP'
+    assert p._policy(row,'bedrock')['lists']['permissions.json']==[]
+    pending=next(r for r in p.snapshot()['players'] if r['key']==key)
+    assert pending['permission']=='OP' and pending['pending_permission']=='OP'
+    assert p.profile(key)['skin'] is None
+    p.apply(row,'bedrock')
+    assert json.loads((m.run_root/'allowlist.json').read_text())==[{'name':'Example Player','ignoresPlayerLimit':False}]
+    assert json.loads((m.run_root/'permissions.json').read_text())==[]
+    c.bedrock_key=row['id'];c.bedrock_offset=log.stat().st_size
+    monkeypatch.setattr(c,'bedrock_status',lambda:'running')
+    # Spoofed chat or old connection logs cannot authorize a pending account.
+    with log.open('a') as f: f.write('[2026-11-28 13:00:01 INFO] Chat: Player connected: Example Player, xuid: 77777\n')
+    p.tick();assert p._policy(row,'bedrock')['pending']['example player']['permission']=='OP'
+    with log.open('a') as f: f.write('[2026-11-28 13:00:02 INFO] Player connected: Example Player, xuid: 12345\n')
+    p.tick()
+    assert p._policy(row,'bedrock')['pending']=={}
+    assert json.loads((m.run_root/'permissions.json').read_text())==[{'xuid':'12345','permission':'operator'}]
+    assert json.loads((m.run_root/'allowlist.json').read_text())==[{'name':'Example Player','ignoresPlayerLimit':False,'xuid':'12345'}]
+    assert [a.args[0] for a in m.console_command.call_args_list]==['permission reload','allowlist reload']
+    p.tick();assert m.console_command.call_count==2
+    players=p.snapshot()['players'];assert not any(r['key']==key for r in players)
+    assert next(r for r in players if r['key']=='bedrock:12345')['online']
+    assert p.persisted()['bedrock:12345']['confirmation']=='native connection'
+    other_path=tmp_path/'Other';other_path.mkdir();(other_path/'level.dat').touch()
+    other={'id':'b'*24,'edition':'java','name':'Other','path':str(other_path)};c.rows[other['id']]=other
+    assert p._policy(other,'bedrock')['lists']['permissions.json']==[]
+
+
+def test_bedrock_pending_disallow_and_manual_xuid(tmp_path,monkeypatch):
+    c,m,world=owner(tmp_path,monkeypatch);p=c.players;row=c.world();m._log_path.return_value=tmp_path/'bedrock.log'
+    key=p.add('bedrock','Offline Friend')['key']
+    with pytest.raises(RuntimeError,match='allowlist'): p.change(key,'Disallow')
+    p.set_access_mode(row,'bedrock',True);p.change(key,'Disallow')
+    assert p._policy(row,'bedrock')['lists']['allowlist.json']==[]
+    assert p._policy(row,'bedrock')['pending']['offline friend']['permission']=='Disallow'
+    p.change(key,'OP')
+    with pytest.raises(ValueError,match='valid Xbox XUID'): p.manual_xuid(key,'not-an-id')
+    result=c.action('players-xuid',{'world':c.selected,'key':key,'xuid':'2535432196048835'})
+    assert result['key']=='bedrock:2535432196048835'
+    assert p._policy(row,'bedrock')['pending']=={}
+    p.apply(row,'bedrock')
+    assert json.loads((m.run_root/'permissions.json').read_text())==[{'xuid':'2535432196048835','permission':'operator'}]
+    assert p.persisted()[result['key']]['confirmation']=='administrator'
+    assert not m.console_command.called
+
+
+def test_bedrock_offline_mode_never_promotes_pending_op(tmp_path,monkeypatch):
+    c,m,world=owner(tmp_path,monkeypatch);p=c.players;row=c.world();log=tmp_path/'bedrock.log';m._log_path.return_value=log
+    key=p.add('bedrock','Example Player')['key'];p.change(key,'OP');p.apply(row,'bedrock')
+    (m.run_root/'server.properties').write_text('online-mode=false\nallow-list=false\n')
+    c.bedrock_key=row['id'];monkeypatch.setattr(c,'bedrock_status',lambda:'running')
+    log.write_text('Player connected: Example Player, xuid: 12345\n')
+    p.tick();assert not m.console_command.called
+    assert p._policy(row,'bedrock')['pending']['example player']['permission']=='OP'
+    assert json.loads((m.run_root/'permissions.json').read_text())==[]
+    assert not p.persisted()['bedrock:12345'].get('confirmed_name')
