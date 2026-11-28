@@ -196,13 +196,9 @@ Inside a functional Terminal, the existing runtime provides the following comman
 | `games` | List the supported interactive-fiction stories. |
 | `play <title>` | Start an available story and enter its commands on the Terminal. |
 | `craftmaster` | Open the current world's Atlas map. |
-| `exit` | Leave Terminal input focus when at the command prompt (legacy shortcut). |
+| `exit` | Leave Terminal input focus. |
 
-**Enter** submits the typed command and clears the input for the next command. **Done** closes the interaction and returns control of your character without quitting the story or changing the display. Click the same Terminal again to resume its current session.
-
-A Terminal of any size can become an Atlas display. In Atlas mode, the text prompt is replaced by a scrollable 2D control panel: pan in four directions, zoom in or out, choose **Home / Fit map**, select Overworld, Nether or End, and show or hide Players, Places, World spawn, Chests, Signs, Books, Terminals, Binders, Cards, Graphic Novels, Collections, Magazine Racks and Arcades. The overlays use the existing saved Atlas index, not a live Bedrock inventory scan. The **5×4 Terminal** also has a Players and Places sidebar; use its paging buttons to browse all known players and the visible places in the selected dimension, including those outside the current viewport.
-
-**Done** leaves the Atlas exactly as it is, including zoom, map position, dimension, layers and list pages. Click the display again to continue. Choose **Return to Terminal** only when you want to leave Atlas mode and return to the command prompt. The Bedrock modal behavior and persistence still require live client confirmation.
+A large Terminal can become a map display in your village hall. The standalone runtime provides map navigation controls for panning, zooming, fitting the map and selecting the Overworld, Nether or End. Returning to the Terminal restores the command view. Map and story state are designed to survive ordinary server restarts; this behavior is still being tested.
 
 ### Read the original Graphic Novel
 

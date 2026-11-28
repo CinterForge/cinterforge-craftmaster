@@ -8,7 +8,15 @@ Explore your terrain from above, find friends and villages, hunt for supplies, r
 
 *The screenshots in this guide use Candlewood as an example Minecraft world. The same tools work with your own supported Java Edition saves.*
 
+## Explore the live worlds
+
+**Explore the live worlds:** [Explore CinterForge Test Grounds](https://cinterforge.ucreg.io/CinterForgeCraftMaster/Worlds/beta/CinterForge%20TestGrounds/Output/CinterForge%20TestGrounds.htm) · [Explore Candlewood](https://cinterforge.ucreg.io/CinterForgeCraftMaster/Worlds/beta/Candlewood/Output/Candlewood.htm).
+
+Open either public Atlas in your browser to explore the saved world without launching Minecraft.
+
 ## Quick start
+
+**Download CinterForge Terminal (public alpha):** [macOS — Apple silicon](https://cinterforge.ucreg.io/CinterForgeTerminal/Distribution/beta/CinterForgeTerminal-mac.dmg) · [Windows — x64](https://cinterforge.ucreg.io/CinterForgeTerminal/Distribution/beta/CinterForgeTerminal-win-msi.zip) · [Linux — x64](https://cinterforge.ucreg.io/CinterForgeTerminal/Distribution/beta/CinterForgeTerminal-linux.zip).
 
 1. Open **CinterForge Terminal**.
 2. At the terminal prompt, enter `craftmaster` followed by the name of your Minecraft Java world. For a name containing spaces, use quotation marks:
@@ -192,6 +200,6 @@ Published Atlas maps are read-only: explore the terrain, villages and players, s
 
 Graphic Novels, Collections and Magazine Racks have their own small overlay indicators in addition to ordinary Books, Chests, Signs, Terminals, Binders and Cards. World/Village scope uses the full saved vertical volume within the selected X/Z footprint. Layers for objects without a location index are marked unavailable; no example or invented positions are displayed. The authored Java artwork and empty Bedrock equivalents are documented in [the object resource pack](../data/java_object_resources/README.md).
 
-### Java custom object index (Drop 99)
+### Find your CinterForge objects
 
-Update the world to regenerate its POI index. All ten layers have native Java index producers: Chests, Signs, Books, Terminals, Cards, Binders, Graphic Novels, Collections, Magazine Racks, and CinterForge Arcades. Terminals and Arcades mark placed objects; Cinter and his egg are excluded. Tagged items in saved storage are indexed recursively (including Collection → Binder → Card), with their containing block coordinates, count, and nested slot path. The Graphic Novel tab searches the saved text and author. The index is not a guarantee of equivalent gameplay after Bedrock conversion. Native runtime verification is pending.
+Update the world to regenerate its POI index. Search and display all ten saved Java object layers: Chests, Signs, Books, Terminals, Cards, Binders, Graphic Novels, Collections, Magazine Racks, and CinterForge Arcades. Terminals and Arcades mark placed objects; Cinter and his egg are excluded. Tagged items in saved storage are indexed recursively (including Collection → Binder → Card), with their containing block coordinates, count, and nested slot path. The Graphic Novel tab searches the saved text and author. These indexes describe saved Java world data, not live Bedrock inventories.
