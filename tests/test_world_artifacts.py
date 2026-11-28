@@ -133,6 +133,36 @@ class WorldArtifactsTest(unittest.TestCase):
                 self.assertFalse(any(n.startswith('CinterForge/Output/') for n in z.namelist()))
                 self.assertTrue(any('TileGroup0/' in n for n in z.namelist()))
 
+    def test_optional_world_soundtrack_publication_and_java_package(self):
+        from lifecycle.world_artifacts import package_java_world, prepare_web_output
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / 'Sample'; source.mkdir()
+            (source/'level.dat').write_bytes(b'fixture')
+            (source/'region').mkdir(); (source/'region/r.0.0.mca').write_bytes(b'fixture')
+            make_web_map(source)
+            local = source / 'CinterForge'
+            sounds = local / 'Sounds'; sounds.mkdir()
+            (sounds/'Atlas.mp3').write_bytes(b'ID3-atlas-fixture')
+            (sounds/'Updating.mp3').write_bytes(b'ID3-update-fixture')
+            (sounds/'Unrelated.mp3').write_bytes(b'private')
+            scratch = local/'Publication-test'; scratch.mkdir()
+            package_java_world(source, 'Sample', scratch/'save.zip')
+            with ZipFile(scratch/'save.zip') as z:
+                for name in ('Atlas.mp3','Updating.mp3'):
+                    self.assertEqual(z.read('CinterForge/Sounds/'+name), (sounds/name).read_bytes())
+            output = prepare_web_output(source, 'Sample', scratch)
+            self.assertEqual(json.loads((output/'Sounds/Tracks.json').read_text()),
+                             {'tracks':['Atlas.mp3','Updating.mp3'], 'updating':False})
+            manifest = json.loads((output/'AtlasManifest.json').read_text())['files']
+            for name in ('Atlas.mp3','Updating.mp3'):
+                self.assertEqual((output/'Sounds'/name).read_bytes(), (sounds/name).read_bytes())
+                self.assertIn('Sounds/'+name, manifest)
+            self.assertFalse((output/'Sounds/Unrelated.mp3').exists())
+            (sounds/'Atlas.mp3').unlink(); (sounds/'Updating.mp3').unlink()
+            output = prepare_web_output(source, 'Sample', scratch)
+            self.assertEqual(json.loads((output/'Sounds/Tracks.json').read_text())['tracks'], [])
+            self.assertFalse((output/'Sounds/Atlas.mp3').exists())
+
     def test_standalone_http_relative_paths_and_pff_ranges(self):
         from functools import partial
         from http.server import ThreadingHTTPServer
@@ -673,6 +703,46 @@ class LocalPreviewRangeTest(unittest.TestCase):
                     self.assertEqual(get('/Worlds/Candlewood/' + asset), (driver.REPO / 'data' / asset).read_bytes())
                 self.assertEqual(get('/Worlds/Candlewood/Candlewood.pff', 206,
                                      {'Range':'bytes=1052-1059'}), struct.pack('>II', 1, 1))
+                conn.close()
+
+    def test_world_soundtrack_scoped_ranges_and_update_state(self):
+        import http.client
+        from data.preview import TestPreview
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp)/'Sample'; source.mkdir(); (source/'level.dat').write_bytes(b'level')
+            root = source/'CinterForge'; make_world(root/'Worlds', 'Sample')
+            sounds = root/'Sounds'; sounds.mkdir(); (sounds/'Atlas.mp3').write_bytes(b'ID3-atlas-fixture')
+            (sounds/'Updating.mp3').write_bytes(b'ID3-update-fixture')
+            (sounds/'Other.mp3').write_bytes(b'private')
+            key = 'a'*24
+            row = {'id':key,'edition':'java','path':str(source),'export':'Sample','name':'Sample','current':False}
+            with TestPreview(Path(temp)/'Service','None','None',browser=False,hosted=True,
+                             hosted_catalog={'worlds':[row]},management=object()) as preview:
+                conn = http.client.HTTPConnection('127.0.0.1',preview.server.server_port,timeout=5)
+                prefix = '/atlas/'+key+'/Sounds/'
+                def get(path, status=200, headers=None):
+                    conn.request('GET',path,headers=headers or {})
+                    response=conn.getresponse(); self.assertEqual(response.status,status,path)
+                    body=response.read(); return body,response
+                self.assertEqual(json.loads(get(prefix+'Tracks.json')[0]),
+                                 {'tracks':['Atlas.mp3','Updating.mp3'],'updating':False})
+                live=preview.begin_live_conversion(row)
+                self.assertTrue(json.loads(get(prefix+'Tracks.json')[0])['updating'])
+                live_prefix='/atlas/'+key+'/live/Sounds/'
+                self.assertTrue(json.loads(get(live_prefix+'Tracks.json')[0])['updating'])
+                body,response=get(live_prefix+'Updating.mp3',206,{'Range':'bytes=0-2'})
+                self.assertEqual(body,b'ID3'); self.assertEqual(response.getheader('Content-Type'),'audio/mpeg')
+                self.assertEqual(get(live_prefix+'Updating.mp3',206,{'Range':'bytes=-7'})[0],b'fixture')
+                live.phase='failed'
+                self.assertFalse(json.loads(get(prefix+'Tracks.json')[0])['updating'])
+                live=preview.begin_live_conversion(row); live.phase='complete'
+                self.assertFalse(json.loads(get(prefix+'Tracks.json')[0])['updating'])
+                get(prefix+'Other.mp3',404); get(prefix+'../level.dat',404)
+                (sounds/'Atlas.mp3').unlink()
+                (sounds/'Atlas.mp3').symlink_to(source/'level.dat')
+                self.assertEqual(json.loads(get(prefix+'Tracks.json')[0])['tracks'],['Updating.mp3'])
+                get(prefix+'Atlas.mp3',404)
+                get('/atlas/'+'b'*24+'/Sounds/Updating.mp3',404)
                 conn.close()
 
     def test_range_handler_serves_only_requested_slice(self):

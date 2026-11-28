@@ -124,6 +124,117 @@
         }
     }
     polishHeader();
+    // World-local optional music. The same audio element is reused across
+    // tracks (important for WebKit's per-element autoplay permission).
+    function createSoundtrack() {
+        const header = document.querySelector('header');
+        if (!header || location.protocol === 'file:') return { setLiveState() {} };
+        const terminalMap = /^\/craftmaster-map\/[0-9a-f]{32}\//.test(location.pathname);
+        const base = new URL((standalone ? './' : terminalMap ? '../' : live ? '../../../' : '../../') + 'Sounds/', location.href);
+        const names = ['Atlas.mp3', 'Updating.mp3'];
+        const audio = new Audio(); audio.loop = true; audio.preload = 'none';
+        const button = document.createElement('button'); button.type = 'button'; button.hidden = true;
+        const preference = 'cinterforge.atlas.music.muted';
+        // Final/live managed URLs share the same session position.
+        const positionKey = 'cinterforge.atlas.music.position:' + base.href.replace(/\/live\/Sounds\/$/, '/Sounds/');
+        let muted = false, position = 0;
+        try { muted = localStorage.getItem(preference) === 'true'; position = Number(sessionStorage.getItem(positionKey)) || 0; } catch (_) {}
+        let tracks = [], current = '', updating = null, liveUpdating = false;
+        let blocked = false, failed = '', generation = 0, pending = false, loading = false, leaving = false;
+        function visible() {
+            if (leaving || document.hidden) return false;
+            try { if (window.frameElement && !window.frameElement.getClientRects().length) return false; } catch (_) {}
+            return true;
+        }
+        function remember() {
+            if (current === names[0] && audio.readyState >= 1 && Number.isFinite(audio.currentTime)) {
+                position = audio.currentTime;
+                try { sessionStorage.setItem(positionKey, String(position)); } catch (_) {}
+            }
+        }
+        function label() {
+            button.hidden = !tracks.length;
+            button.textContent = muted || blocked || failed === current && !!current ? '🔇' : '🔊';
+            button.title = muted ? 'Unmute music' : blocked ? 'Play music' : failed === current && current ? 'Retry music' : 'Mute music';
+            button.setAttribute('aria-label', button.title);
+            button.setAttribute('aria-pressed', String(!muted && !blocked && !(failed === current && current)));
+        }
+        function sync() {
+            const wanted = (updating === null ? liveUpdating : updating) ? names[1] : names[0];
+            const next = tracks.includes(wanted) ? wanted : '';
+            if (next !== current) {
+                remember(); audio.pause(); generation++; pending = false; blocked = false; failed = '';
+                current = next;
+                if (next) audio.src = new URL(next, base).href;
+                else { audio.removeAttribute('src'); audio.load(); }
+            }
+            if (!current || muted || !visible()) {
+                remember(); audio.pause(); label(); return;
+            }
+            if (!blocked && failed !== current && !pending && audio.paused) {
+                const token = generation; pending = true;
+                // The play call itself is synchronous with a user gesture when
+                // invoked from the speaker button or first map interaction.
+                Promise.resolve(audio.play()).then(() => {
+                    if (token !== generation) return;
+                    pending = false; if (muted || !visible()) audio.pause(); label();
+                }).catch(error => {
+                    if (token !== generation) return;
+                    pending = false;
+                    if (error?.name === 'NotAllowedError') blocked = true;
+                    else if (error?.name !== 'AbortError') failed = current;
+                    label();
+                });
+            }
+            label();
+        }
+        audio.addEventListener('loadedmetadata', () => {
+            if (current === names[0] && position > 0 && Number.isFinite(audio.duration)) {
+                try { audio.currentTime = position % audio.duration; } catch (_) {}
+            }
+        });
+        audio.addEventListener('error', () => { failed = current; pending = false; label(); });
+        button.addEventListener('click', () => {
+            if (blocked || failed === current && current) {
+                if (failed === current) { failed = ''; audio.load(); }
+                muted = false; blocked = false;
+            } else muted = !muted;
+            try { localStorage.setItem(preference, String(muted)); } catch (_) {}
+            sync();
+        });
+        header.append(button);
+        function gesture(event) {
+            if (event.target === button || muted || !blocked) return;
+            blocked = false; sync();
+        }
+        document.addEventListener('click', gesture);
+        document.addEventListener('keydown', gesture);
+        document.addEventListener('visibilitychange', sync);
+        window.addEventListener('pagehide', () => { leaving = true; remember(); audio.pause(); });
+        window.addEventListener('pageshow', () => { leaving = false; sync(); });
+        async function inventory() {
+            if (loading) return;
+            loading = true;
+            try {
+                const response = await fetch(new URL('Tracks.json', base), {cache:'no-store'});
+                if (!response.ok) throw Error('Soundtrack unavailable');
+                const data = await response.json();
+                tracks = names.filter(name => Array.isArray(data.tracks) && data.tracks.includes(name));
+                updating = typeof data.updating === 'boolean' ? data.updating : null;
+                sync();
+            } catch (_) {
+                // Missing optional audio or an unavailable status endpoint must
+                // never keep update music playing indefinitely.
+                tracks = []; updating = null; sync();
+            } finally { loading = false; }
+        }
+        void inventory();
+        if (!standalone) setInterval(inventory, 1000);
+        // A hidden iframe does not necessarily receive visibilitychange.
+        setInterval(sync, 1000);
+        return { setLiveState(value) { liveUpdating = value; sync(); } };
+    }
+    const soundtrack = createSoundtrack();
     const atlasStyle = document.createElement('style');
     atlasStyle.textContent = `
 html,body{height:100%;overflow:hidden;background:#e9d7ae!important;color:#47321f!important;font:14px Georgia,serif!important}
@@ -1448,6 +1559,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
                     state = 'failed';
                 const changed = state !== liveState;
                 liveState = state;
+                soundtrack.setLiveState(run ? run.phase === 'rendering' : state === 'rendering');
                 poi = null;
                 if (state === 'rendering' && cv.dataset.pois) {
                     try {

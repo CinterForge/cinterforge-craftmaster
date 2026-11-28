@@ -192,6 +192,16 @@ def prepare_web_output(source: Path, name: str, scratch: Path, *, public_name: s
     for asset in (VIEWER, *ATLAS_ASSETS):
         copy(assets / asset, asset)
     copy(result / (name + '.mcworld'), public_name + '.mcworld')
+    # Optional soundtrack belongs to the save, not to the converter or map cache.
+    # Always publish an explicit inventory: old CDN objects must not enable
+    # a track that the author removed from a later publication.
+    tracks = []
+    for filename in ('Atlas.mp3', 'Updating.mp3'):
+        track = local / 'Sounds' / filename
+        if track.is_file() and track.stat().st_size:
+            copy(track, Path('Sounds') / filename)
+            tracks.append(filename)
+    write_json(staged / 'Sounds/Tracks.json', {'tracks': tracks, 'updating': False})
     html = viewer_html(public_name, dimensions, source.name)
     html = html.replace('data-map-base="../../Maps/', 'data-map-base="Maps/').replace(
         '<canvas id="map"', '<canvas id="map" data-read-only="true"')

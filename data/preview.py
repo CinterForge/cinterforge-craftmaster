@@ -39,13 +39,13 @@ class RangeHandler(SimpleHTTPRequestHandler):
         requested = self.headers.get('Range')
         if not requested or not path.is_file():
             return super().send_head()
-        match = re.fullmatch(r'bytes=(\d+)-(\d*)', requested)
-        if not match:
+        match = re.fullmatch(r'bytes=(\d*)-(\d*)', requested)
+        if not match or not (match.group(1) or match.group(2)) or (not match.group(1) and path.suffix.lower() != '.mp3'):
             self.send_error(416, 'Unsupported byte range')
             return None
         length = path.stat().st_size
-        start = int(match.group(1))
-        stop = min(int(match.group(2)) if match.group(2) else length - 1, length - 1)
+        start = int(match.group(1)) if match.group(1) else max(0, length - int(match.group(2)))
+        stop = min(int(match.group(2)) if match.group(1) and match.group(2) else length - 1, length - 1)
         if start >= length or stop < start:
             self.send_response(416)
             self.send_header('Content-Range', f'bytes */{length}')
@@ -72,6 +72,22 @@ class RangeHandler(SimpleHTTPRequestHandler):
                 break
             output.write(data)
             remaining -= len(data)
+
+
+SOUND_FILES = ('Atlas.mp3', 'Updating.mp3')
+
+
+def sound_tracks(root: Path) -> list[str]:
+    """Expose only the two optional regular world-local MP3s, never links."""
+    tracks = []
+    for name in SOUND_FILES:
+        path = root / 'Sounds' / name
+        try:
+            if not any(p.is_symlink() for p in (path, *path.parents)) and path.is_file() and path.stat().st_size:
+                tracks.append(name)
+        except OSError:
+            pass
+    return tracks
 
 
 _annotation_lock = threading.RLock()
@@ -425,6 +441,8 @@ class TestPreview:
         parts = raw[1:].split('/')
         if any(p in ('', '.', '..') or p.startswith('.') for p in parts):
             return False
+        if len(parts) == 2 and parts[0] == 'Sounds':
+            return parts[1] in sound_tracks(self.root)
         if parts[:2] == ['Maps', self.world]:
             tail = parts[2:]
             if tail in (['LiveMap.json'], ['MapPlayers.json'], ['MapAnnotations.json']):
@@ -626,6 +644,7 @@ class TestPreview:
                 self.directory = str(owner.root)
                 path = urlsplit(self.path).path
                 live_scope = None
+                scoped_key = None
                 if owner.hosted:
                     # Preserve the existing host check for direct read-only shares.
                     # Management also accepts deployer/public hostnames.
@@ -691,9 +710,10 @@ class TestPreview:
                         self.send_header('Location', thumbnail if key == 'hosted' else '/atlas/' + key + thumbnail)
                         self.send_header('Content-Length', '0'); self.end_headers(); return None
                     if listener.management and path.startswith('/atlas/'):
-                        live_match = re.fullmatch(r'/atlas/([0-9a-f]{24})/live(/(?:test-state|Maps/.+)?)', path)
+                        live_match = re.fullmatch(r'/atlas/([0-9a-f]{24})/live(/(?:test-state|Maps/.+|Sounds/.+)?)', path)
                         if live_match:
                             key, path = live_match.groups()
+                            scoped_key = key
                             atlas = listener.live_conversions.get(key)
                             if atlas is None or any(p.is_symlink() for p in (atlas.root, *atlas.root.parents)):
                                 self.send_error(404); return None
@@ -711,7 +731,7 @@ class TestPreview:
                                 self.send_response(200); self.send_header('Content-Type', 'application/json')
                                 self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
                     if live_scope is None and path.startswith('/atlas/'):
-                        match = re.fullmatch(r'/atlas/([0-9a-f]{24})(/(?:Worlds|Maps)/.+)', path)
+                        match = re.fullmatch(r'/atlas/([0-9a-f]{24})(/(?:Worlds|Maps|Sounds)/.+)', path)
                         entry = owner.catalog.get(match.group(1)) if match else None
                         atlas = entry.get('atlas') if entry else None
                         if atlas is None or any(p.is_symlink() for p in (atlas.root, *atlas.root.parents)):
@@ -719,6 +739,7 @@ class TestPreview:
                         # Preserve the native relative URL layout, with a distinct
                         # root for each save. Never change listener-wide state.
                         owner = atlas
+                        scoped_key = match.group(1)
                         self.directory = str(owner.root)
                         path = match.group(2)
                         query = urlsplit(self.path).query
@@ -729,14 +750,23 @@ class TestPreview:
                         self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
                     if live_scope is None and owner.phase != 'complete':
                         self.send_error(404, 'Atlas not available'); return None
-                    # Managed Atlas must use the current UI and renderer together.
-                    # World-local exports can predate changes to their shared API.
-                    viewer_asset = path.rsplit('/', 1)[-1]
-                    if listener.management and viewer_asset in ('CinterForgeAtlas.js', 'zoomify-viewer.min.js') and owner.allowed(path):
-                        body = (Path(__file__).resolve().parent / viewer_asset).read_bytes()
-                        self.send_response(200); self.send_header('Content-Type', 'text/javascript; charset=utf-8')
-                        self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
-
+                # Use the current authored UI/renderer pair with existing maps,
+                # without requiring a conversion just to update their interface.
+                viewer_asset = path.rsplit('/', 1)[-1]
+                if viewer_asset in ('CinterForgeAtlas.js', 'zoomify-viewer.min.js') and owner.allowed(path):
+                    body = (Path(__file__).resolve().parent / viewer_asset).read_bytes()
+                    self.send_response(200); self.send_header('Content-Type', 'text/javascript; charset=utf-8')
+                    self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
+                if path == '/Sounds/Tracks.json':
+                    active = listener.live_conversions.get(scoped_key) if scoped_key else owner
+                    updating = bool(active and active.phase not in ('complete', 'failed'))
+                    body = json.dumps({'tracks': sound_tracks(owner.root), 'updating': updating}).encode('utf-8')
+                    self.send_response(200); self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
+                if path.startswith('/Sounds/'):
+                    if not owner.allowed(path):
+                        self.send_error(404); return None
+                    return super().send_head()
                 if path == '/':
                     body = b'''<!doctype html><html><head><meta charset="utf-8"><title>CraftMaster Test Preview</title>
 <style>html,body{margin:0;height:100%;background:#101927;color:white;font:16px system-ui}iframe{width:100%;height:100%;border:0}p{padding:20px}</style></head>
@@ -874,9 +904,18 @@ def serve(folder: Path, *, browser: bool = True,
             def log_message(self, *args):
                 pass
             def send_head(self):
+                if urlsplit(self.path).path == '/Sounds/Tracks.json':
+                    body = json.dumps({'tracks': sound_tracks(owner.root), 'updating': None}).encode('utf-8')
+                    self.send_response(200); self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
                 if not owner.allowed(self.path):
                     self.send_error(404)
                     return None
+                viewer_asset = urlsplit(self.path).path.rsplit('/', 1)[-1]
+                if viewer_asset in ('CinterForgeAtlas.js', 'zoomify-viewer.min.js'):
+                    body = (Path(__file__).resolve().parent / viewer_asset).read_bytes()
+                    self.send_response(200); self.send_header('Content-Type', 'text/javascript; charset=utf-8')
+                    self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
                 return super().send_head()
     else:
         name = folder.name
