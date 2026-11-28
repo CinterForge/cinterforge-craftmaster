@@ -117,6 +117,8 @@ class WorldArtifactsTest(unittest.TestCase):
             self.assertFalse(any('Zoomify' in p.name or 'TileGroup' in p.name for p in output.rglob('*')))
             html = (output/'Sample.htm').read_text()
             self.assertIn('data-read-only="true"',html)
+            for script in (VIEWER, 'CinterForgeAtlas.js'):
+                self.assertIn(f'src="{script}?v={sha256(output/script)}"',html)
             self.assertIn('href="../../catalog.json" data-java-world="Sample"',html)
             self.assertNotIn('href="Sample.mcworld" download',html)
             self.assertIn('href="Sample.mcworld" download', viewer_html('Sample'))
@@ -886,13 +888,13 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
             self.assertEqual(persisted['player:'+first]['number'],1)
             self.assertEqual(persisted[key]['order'], order[::-1])
 
-    def test_numbered_smoke_publication_has_stable_name_and_installs_exact_conversion(self):
+    def test_canonical_smoke_publication_installs_exact_conversion(self):
         import io
         from urllib.parse import unquote
         from lifecycle import world_artifacts as wa
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp); saves = root/'saves'; name = driver.JAVA_SMOKE_NAME
-            source = saves/(name+' 3'); source.mkdir(parents=True)
+            source = saves/name; source.mkdir(parents=True)
             (source/'level.dat').write_bytes(b'publication fixture')
             (source/'region').mkdir(); (source/'region/r.0.0.mca').write_bytes(b'fixture')
             result = make_web_map(source, source.name)
@@ -940,8 +942,7 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
                 driver.publish_world(name,'beta')
                 self.assertEqual(remote[web+name+'.pff'],(result/(source.name+'.pff')).read_bytes())
                 self.assertEqual(remote[web+name+'.mcworld'],(result/(source.name+'.mcworld')).read_bytes())
-                self.assertIn('Maps/CinterForge%20TestGrounds%203/Overworld/',remote[web+name+'.htm'].decode())
-                self.assertFalse(any(k.startswith(prefix+'/'+source.name+'/') for k in remote))
+                self.assertIn('Maps/CinterForge%20TestGrounds/Overworld/',remote[web+name+'.htm'].decode())
                 catalog=json.loads(remote[prefix+'/catalog.json'])['worlds']
                 self.assertEqual(set(catalog),{name}); entry=catalog[name]
                 self.assertEqual(entry['folder'],source.name)
@@ -974,7 +975,11 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
             def public(req,timeout):
                 url=req if isinstance(req,str) else req.full_url
                 if deny and url.endswith('.zip'): raise HTTPError(url,403,'Forbidden',{},None)
-                return io.BytesIO(remote[unquote(url.split('ucreg.io/',1)[1])])
+                key, _, query = unquote(url.split('ucreg.io/',1)[1]).partition('?')
+                if key.endswith(('/CinterForgeAtlas.js', '/zoomify-viewer.min.js')):
+                    import hashlib
+                    self.assertEqual(query, 'v=' + hashlib.sha256(remote[key]).hexdigest())
+                return io.BytesIO(remote[key])
             with (patch.object(driver,'java_saves_root',return_value=saves),
                   patch.object(driver,'published_world_inventory',return_value=inventory),
                   patch.object(driver,'cloudflare_config',return_value={}),
@@ -1000,3 +1005,12 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
                 self.assertTrue(uploads[-2].endswith('/Output/AtlasManifest.json'))
                 self.assertTrue(uploads[-1].endswith('/catalog.json'))
                 self.assertEqual(len([k for k in uploads if k.endswith('.zip')]),1)
+                uploads.clear()
+                original_catalog = next(v for k,v in remote.items() if k.endswith('/catalog.json'))
+                sounds = source/'CinterForge/Sounds'; sounds.mkdir(); (sounds/'Atlas.mp3').write_bytes(b'new soundtrack')
+                with patch('lifecycle.world_artifacts.package_java_world',side_effect=AssertionError('Atlas publish must not package a world')):
+                    driver.publish_world('Approved','beta',atlas_only=True)
+                self.assertTrue(any(k.endswith('/Sounds/Atlas.mp3') for k in uploads))
+                self.assertFalse(any(k.endswith(('.zip','.mcworld','/catalog.json')) for k in uploads))
+                self.assertEqual(next(v for k,v in remote.items() if k.endswith('/catalog.json')),original_catalog)
+

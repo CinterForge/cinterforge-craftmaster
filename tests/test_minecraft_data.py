@@ -633,7 +633,7 @@ class ReferenceDataTest(unittest.TestCase):
             self.assertFalse((root / 'Runtime').exists())
             self.assertFalse((root / 'Runtime.json').exists())
 
-    def test_smoke_new_world_names_preserve_previous_saves(self):
+    def test_smoke_reuses_canonical_save_and_preserves_numbered_saves(self):
         saves = driver.java_saves_root()
         previous = saves / driver.JAVA_SMOKE_NAME
         previous.mkdir()
@@ -641,7 +641,7 @@ class ReferenceDataTest(unittest.TestCase):
         # A failed/partial generation directory is also occupied.
         (saves / (driver.JAVA_SMOKE_NAME+' 2')).mkdir()
         with patch.object(driver.subprocess, 'check_output', return_value=driver.JAVA_SMOKE_NAME+'\n'):
-            self.assertEqual(driver.next_java_smoke_world(Path('cli')), saves/(driver.JAVA_SMOKE_NAME+' 3'))
+            self.assertEqual(driver.next_java_smoke_world(Path('cli')), previous)
         self.assertEqual((previous/'level.dat').read_bytes(), b'previous save')
         self.assertTrue(driver.java_smoke_name(driver.JAVA_SMOKE_NAME+' 12'))
         self.assertFalse(driver.java_smoke_name('Unapproved World'))
@@ -1081,7 +1081,7 @@ class ReferenceDataTest(unittest.TestCase):
         from lifecycle.world_artifacts import java_content_hashes
         root = driver.acceptance_root('mac')
         root.mkdir(parents=True, exist_ok=True)
-        world = driver.java_saves_root() / (driver.JAVA_SMOKE_NAME+' 2')
+        world = driver.java_saves_root() / driver.JAVA_SMOKE_NAME
         output = world / 'CinterForge/Worlds' / world.name
         output.mkdir(parents=True)
         (world/'level.dat').write_bytes(b'fixture')
@@ -1105,6 +1105,13 @@ class ReferenceDataTest(unittest.TestCase):
             for name in ('TestResult.json', 'IncrementalResult.json'):
                 driver.write_json(root/name, {'status':'PASS'})
             self.assertEqual(driver.verified_java_smoke_world()[0],world)
+            numbered = dict(receipt, world=str(world.with_name(world.name+' 2')))
+            driver.write_json(root/'JavaSmoke.json', numbered)
+            driver.write_json(root/'JavaSmoke'/'native-run'/'JavaSmoke.json', numbered)
+            with self.assertRaisesRegex(RuntimeError, 'not for canonical TestGrounds'):
+                driver.verified_java_smoke_world()
+            driver.write_json(root/'JavaSmoke.json', receipt)
+            driver.write_json(root/'JavaSmoke'/'native-run'/'JavaSmoke.json', receipt)
             self.assertFalse((root/'acceptance.json').exists())
             driver.write_json(root/'acceptance.json', {'result':{'java_server':{}}})
             with self.assertRaisesRegex(RuntimeError, 'acceptance is stale'):

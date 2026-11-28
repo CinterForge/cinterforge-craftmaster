@@ -137,8 +137,23 @@
         const preference = 'cinterforge.atlas.music.muted';
         // Final/live managed URLs share the same session position.
         const positionKey = 'cinterforge.atlas.music.position:' + base.href.replace(/\/live\/Sounds\/$/, '/Sounds/');
-        let muted = false, position = 0;
-        try { muted = localStorage.getItem(preference) === 'true'; position = Number(sessionStorage.getItem(positionKey)) || 0; } catch (_) {}
+        const experienceKey = positionKey + ':started';
+        // Every public page load and every explicit browser reload is a new
+        // experience. Only automatic managed live/final navigation resumes it.
+        const navigationType = window.performance?.getEntriesByType?.('navigation')?.[0]?.type;
+        const freshExperience = standalone || navigationType === 'reload' ||
+            (navigationType === undefined && window.performance?.navigation?.type === 1);
+        let muted = false, position = 0, started = false, welcome = null;
+        try { muted = localStorage.getItem(preference) === 'true'; } catch (_) {}
+        try {
+            if (freshExperience) {
+                sessionStorage.setItem(positionKey, '0');
+                sessionStorage.setItem(experienceKey, 'false');
+            } else {
+                position = Number(sessionStorage.getItem(positionKey)) || 0;
+                started = sessionStorage.getItem(experienceKey) === 'true';
+            }
+        } catch (_) {}
         let tracks = [], current = '', updating = null, liveUpdating = false;
         let blocked = false, failed = '', generation = 0, pending = false, loading = false, leaving = false;
         function visible() {
@@ -159,6 +174,43 @@
             button.setAttribute('aria-label', button.title);
             button.setAttribute('aria-pressed', String(!muted && !blocked && !(failed === current && current)));
         }
+        function dismissWelcome() {
+            if (!welcome) return;
+            if (welcome.open) welcome.close();
+            welcome.remove(); welcome = null;
+        }
+        function startExperience(silent) {
+            if (started) return;
+            started = true; muted = silent; blocked = false; position = 0;
+            if (current === names[0]) try { audio.currentTime = 0; } catch (_) {}
+            try { localStorage.setItem(preference, String(muted)); sessionStorage.setItem(positionKey, '0'); sessionStorage.setItem(experienceKey, 'true'); } catch (_) {}
+            // Do not await a network request before play(): WebKit requires
+            // the actual media play call in the trusted button click handler.
+            dismissWelcome(); sync();
+            startPlaceTour();
+        }
+        function showWelcome() {
+            if (started || welcome || (!standalone && !tracks.length) || !visible()) return;
+            welcome = document.createElement('dialog');
+            welcome.setAttribute('aria-label', 'Start the Atlas experience');
+            welcome.style.cssText = 'max-width:min(420px,calc(100vw - 48px));padding:30px 36px;text-align:center;background:#f3e5c3;color:#47321f;border:2px solid #a58a57;border-radius:8px;box-shadow:0 14px 60px #30251788;font:16px Georgia,serif';
+            const title = document.createElement('h2');
+            title.textContent = header.querySelector('h1')?.textContent || 'CraftMaster Atlas';
+            title.style.cssText = 'font:600 30px Georgia,serif;margin:0 0 10px';
+            const description = document.createElement('p');
+            description.textContent = 'Start the experience';
+            const play = document.createElement('button'); play.type = 'button';
+            play.textContent = '▶ Play'; play.style.cssText = 'display:block;width:100%;padding:14px 24px;font-size:21px;font-weight:bold;cursor:pointer';
+            const silent = document.createElement('button'); silent.type = 'button';
+            silent.textContent = 'Continue without music'; silent.hidden = !tracks.length; silent.style.cssText = 'margin-top:12px;padding:7px 12px;cursor:pointer';
+            play.addEventListener('click', () => startExperience(false));
+            silent.addEventListener('click', () => startExperience(true));
+            welcome.addEventListener('cancel', event => { event.preventDefault(); startExperience(true); });
+            welcome.append(title, description, play, silent);
+            document.body.append(welcome);
+            welcome.showModal();
+            play.focus();
+        }
         function sync() {
             const wanted = (updating === null ? liveUpdating : updating) ? names[1] : names[0];
             const next = tracks.includes(wanted) ? wanted : '';
@@ -167,6 +219,10 @@
                 current = next;
                 if (next) audio.src = new URL(next, base).href;
                 else { audio.removeAttribute('src'); audio.load(); }
+            }
+            if (!tracks.length && !standalone) dismissWelcome();
+            if (!started) {
+                showWelcome(); label(); return;
             }
             if (!current || muted || !visible()) {
                 remember(); audio.pause(); label(); return;
@@ -195,6 +251,7 @@
         });
         audio.addEventListener('error', () => { failed = current; pending = false; label(); });
         button.addEventListener('click', () => {
+            if (!started) { startExperience(false); return; }
             if (blocked || failed === current && current) {
                 if (failed === current) { failed = ''; audio.load(); }
                 muted = false; blocked = false;
@@ -204,7 +261,7 @@
         });
         header.append(button);
         function gesture(event) {
-            if (event.target === button || muted || !blocked) return;
+            if (event.target === button || !started || muted || !blocked) return;
             blocked = false; sync();
         }
         document.addEventListener('click', gesture);
@@ -237,6 +294,7 @@
     const soundtrack = createSoundtrack();
     const atlasStyle = document.createElement('style');
     atlasStyle.textContent = `
+dialog::backdrop{background:rgba(39,29,16,.62)}
 html,body{height:100%;overflow:hidden;background:#e9d7ae!important;color:#47321f!important;font:14px Georgia,serif!important}
 main{height:100%;min-height:0;overflow:hidden}main>header,main>footer{flex:none}
 .atlas-body{display:flex;flex:1 1 0;min-height:0;min-width:0;overflow:hidden}
@@ -1364,6 +1422,44 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     window.addEventListener('keydown',e=>{if(e.key==='Escape'&&boundsDrag){e.preventDefault();e.stopImmediatePropagation();const id=boundsDrag.id;boundsDrag=null;cv.style.cursor='';if(cv.hasPointerCapture(id))cv.releasePointerCapture(id);draw();}},true);
     let pendingFocus=new URLSearchParams(location.search).get('focus');
     function focusFromURL() {if(!pendingFocus||!worldOrigin||!map.viewport().w)return;const coords=pendingFocus.split(',').map(Number);pendingFocus=null;if(coords.length===2&&coords.every(Number.isFinite))frame(coords[0]-16,coords[1]-16,coords[0]+17,coords[1]+17);}
+    // Reuse the same ordered Places and camera flight as manual navigation.
+    let tourTimer = 0, touring = false, tourIndex = 0;
+    function stopPlaceTour() {
+        if (!touring) return;
+        touring = false; clearTimeout(tourTimer); tourTimer = 0;
+        const {w, px, py, scale} = map.viewport();
+        if (w && scale) map.center((cv.clientWidth/2-px)/scale, (cv.clientHeight/2-py)/scale);
+    }
+    function startPlaceTour() {
+        if (live || new URLSearchParams(location.search).has('focus') || editing || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+        touring = true; tourIndex = 0;
+        function visit() {
+            if (!touring) return;
+            if (document.hidden || !worldOrigin || !map.viewport().w || metadataBusy) {
+                tourTimer = setTimeout(visit, 500); return;
+            }
+            const candidates = orderedPlaces().filter(({v}) => !hiddenPlace(v));
+            if (!candidates.length) { stopPlaceTour(); return; }
+            const {v} = candidates[tourIndex++ % candidates.length];
+            selectedVillage = placeKey(v);
+            frame(v.minX-16, v.minZ-16, v.maxX+17, v.maxZ+17);
+            refreshSearch();
+            draw();
+            tourTimer = setTimeout(visit, 6500);
+        }
+        tourTimer = setTimeout(visit, 0);
+    }
+    // Capture before the renderer handles the same user gesture; don't swallow it.
+    for (const type of ['pointerdown','wheel','click']) {
+        cv.addEventListener(type, stopPlaceTour, {capture:true, passive:true});
+        navigatorCanvas.addEventListener(type, stopPlaceTour, {capture:true, passive:true});
+        sidebar.addEventListener(type, stopPlaceTour, {capture:true, passive:true});
+    }
+    window.addEventListener('keydown', event => {
+        if (['Escape','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','+','-','Home'].includes(event.key)) stopPlaceTour();
+    }, true);
+    document.querySelector('header')?.addEventListener('pointerdown', stopPlaceTour, true);
+    window.addEventListener('pagehide', stopPlaceTour);
     function worldPoint(e) {
         const { w, h, px, py, scale } = map.viewport();
         if (!worldOrigin || !w || !h)

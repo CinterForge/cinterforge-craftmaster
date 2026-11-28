@@ -146,7 +146,7 @@ def validated_worlds(worlds_root: Path, *, only: str | None = None) -> dict[str,
     return worlds
 
 
-def prepare_web_output(source: Path, name: str, scratch: Path, *, public_name: str | None = None) -> Path | None:
+def prepare_web_output(source: Path, name: str, scratch: Path, *, public_name: str | None = None, atlas_only: bool = False) -> Path | None:
     """Export the existing packed map and its read-only viewer, never ZFY tiles."""
     public_name = public_name or name
     local = source / 'CinterForge'
@@ -191,7 +191,8 @@ def prepare_web_output(source: Path, name: str, scratch: Path, *, public_name: s
     assets = Path(__file__).resolve().parents[1] / 'data'
     for asset in (VIEWER, *ATLAS_ASSETS):
         copy(assets / asset, asset)
-    copy(result / (name + '.mcworld'), public_name + '.mcworld')
+    if not atlas_only:
+        copy(result / (name + '.mcworld'), public_name + '.mcworld')
     # Optional soundtrack belongs to the save, not to the converter or map cache.
     # Always publish an explicit inventory: old CDN objects must not enable
     # a track that the author removed from a later publication.
@@ -203,6 +204,14 @@ def prepare_web_output(source: Path, name: str, scratch: Path, *, public_name: s
             tracks.append(filename)
     write_json(staged / 'Sounds/Tracks.json', {'tracks': tracks, 'updating': False})
     html = viewer_html(public_name, dimensions, source.name)
+    # A CDN purge cannot invalidate a browser's cached script URL. Change the
+    # public HTML reference whenever the actual viewer bytes change, without
+    # adding another copy of the script to the world or R2.
+    for script in (VIEWER, 'CinterForgeAtlas.js'):
+        original = f'src="{script}"'
+        if html.count(original) != 1:
+            raise RuntimeError('Unexpected public Atlas script reference: ' + script)
+        html = html.replace(original, f'src="{script}?v={sha256(staged / script)}"')
     html = html.replace('data-map-base="../../Maps/', 'data-map-base="Maps/').replace(
         '<canvas id="map"', '<canvas id="map" data-read-only="true"')
     # Resolve the current channel catalog at click time. The Atlas may be
@@ -246,6 +255,8 @@ def prepare_web_output(source: Path, name: str, scratch: Path, *, public_name: s
              for p in sorted(staged.rglob('*')) if p.is_file()}
     check_portable_paths(files)
     write_json(staged / 'AtlasManifest.json', {'schema': 'cinterforge.craftmaster.atlas.v1', 'files': files})
+    if atlas_only:
+        return staged  # Do not replace the previous full publication snapshot.
     output = local / 'Output'
     if output.is_symlink() or (output.exists() and not output.is_dir()):
         raise RuntimeError('Unsafe web Output directory')
@@ -260,7 +271,7 @@ def prepare_web_output(source: Path, name: str, scratch: Path, *, public_name: s
     return output
 
 
-def upload_web_output(cfg: dict, prefix: str, output: Path) -> None:
+def upload_web_output(cfg: dict, prefix: str, output: Path, *, atlas_only: bool = False) -> None:
     """Publish this separate static site using the existing R2 transport."""
     from lifecycle import r2_transport as r2
     manifest = output / 'AtlasManifest.json'
@@ -272,6 +283,13 @@ def upload_web_output(cfg: dict, prefix: str, output: Path) -> None:
         old = json.loads(raw)
         if old.get('schema') == document['schema'] and isinstance(old.get('files'), dict):
             previous = old['files']
+    if atlas_only:
+        # Keep the existing compatibility download in place; never transfer it here.
+        for rel, entry in previous.items():
+            if (rel.endswith('.mcworld') and '/' not in rel and isinstance(entry, dict)
+                    and remote.get(rel, {}).get('size') == entry.get('bytes')):
+                document['files'][rel] = entry
+        manifest.write_text(json.dumps(document, ensure_ascii=False, sort_keys=True), encoding='utf-8')
     for rel, entry in sorted(document['files'].items(), key=lambda pair: pair[0].endswith('.htm')):
         path = output / rel
         if previous.get(rel) == entry and remote.get(rel, {}).get('size') == entry['bytes']:
@@ -552,6 +570,8 @@ def install_catalog_world(saves: Path, name: str, entry: dict, channel: str, *, 
     catalog_entries({'schema':'cinterforge.craftmaster.java-catalog.v1', 'worlds':{name:entry}})
     if saves.is_symlink() or any(p.name.casefold() == 'builds' for p in (saves.resolve(), *saves.resolve().parents)):
         raise RuntimeError('Unsafe Java saves root: ' + str(saves))
+    if name == 'CinterForge TestGrounds' and entry['folder'] != name:
+        raise ValueError('Published TestGrounds catalog points to a noncanonical save; republish CinterForge TestGrounds')
     destination = saves / entry['folder']
     adopt_testgrounds = name == 'CinterForge TestGrounds' and channel == 'beta'
     if installed_world_current(destination, entry, allow_exact_local=adopt_testgrounds):
@@ -620,6 +640,8 @@ def installed_world_current(destination: Path, entry: dict, *, allow_exact_local
 def install_java_package(archive: Path, saves: Path, name: str, entry: dict, channel: str, *, report=None) -> Path:
     """Verify an exact package, then atomically install without losing authored saves."""
     catalog_entries({'schema':'cinterforge.craftmaster.java-catalog.v1', 'worlds':{name:entry}})
+    if name == 'CinterForge TestGrounds' and entry['folder'] != name:
+        raise ValueError('Published TestGrounds catalog points to a noncanonical save; republish CinterForge TestGrounds')
     destination = saves / entry['folder']
     if saves.is_dir() and any(p.name.casefold() == destination.name.casefold() and p.name != destination.name for p in saves.iterdir()):
         raise RuntimeError('Preserving case-conflicting Java save: ' + str(destination))
