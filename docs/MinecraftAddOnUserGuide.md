@@ -64,7 +64,7 @@ Want a Cinter of your own? Buy his Egg Card for twelve emeralds and use it on a 
 
 **Explore the live worlds:** [Explore CinterForge Test Grounds](https://cinterforge.ucreg.io/CinterForgeCraftMaster/Worlds/beta/CinterForge%20TestGrounds/Output/CinterForge%20TestGrounds.htm) · [Explore Candlewood](https://cinterforge.ucreg.io/CinterForgeCraftMaster/Worlds/beta/Candlewood/Output/Candlewood.htm).
 
-Open either public Atlas in your browser to explore the saved world without launching Minecraft.
+Open either public Atlas in your browser to explore the saved world without launching Minecraft, or download the complete published Java save and its portable CraftMaster maps and Bedrock export using the Atlas download button. In CinterForge Terminal, type `craftmaster Candlewood` or `craftmaster testgrounds` to check beta, install the world and open its management report. Start Java or Bedrock from that report when ready. Locally modified Java saves are preserved; an older or unavailable publication is reported rather than silently replacing your work.
 
 CinterForge Test Grounds is your playground for discovering everything Cinter sells. Select a designated Java TestGrounds save in CraftMaster, enable **Java Test Grounds**, and click **Start Java**. Join the server from Minecraft Java's multiplayer LAN list and accept its resource pack. The showroom is rebuilt on each enabled Java start, so use a disposable TestGrounds world, not a treasured save. Test Grounds runs in Creative mode; you can also spend the provided emeralds to try the real trading experience.
 
@@ -196,9 +196,13 @@ Inside a functional Terminal, the existing runtime provides the following comman
 | `games` | List the supported interactive-fiction stories. |
 | `play <title>` | Start an available story and enter its commands on the Terminal. |
 | `craftmaster` | Open the current world's Atlas map. |
-| `exit` | Leave Terminal input focus. |
+| `exit` | Leave Terminal input focus when at the command prompt (legacy shortcut). |
 
-A large Terminal can become a map display in your village hall. The standalone runtime provides map navigation controls for panning, zooming, fitting the map and selecting the Overworld, Nether or End. Returning to the Terminal restores the command view. Map and story state are designed to survive ordinary server restarts; this behavior is still being tested.
+**Enter** submits the typed command and clears the input for the next command. **Done** closes the interaction and returns control of your character without quitting the story or changing the display. Click the same Terminal again to resume its current session.
+
+A Terminal of any size can become an Atlas display. In Atlas mode, the text prompt is replaced by a scrollable 2D control panel: pan in four directions, zoom in or out, choose **Home / Fit map**, select Overworld, Nether or End, and show or hide Players, Places, World spawn, Chests, Signs, Books, Terminals, Binders, Cards, Graphic Novels, Collections, Magazine Racks and Arcades. The overlays use the existing saved Atlas index, not a live Bedrock inventory scan. The **5×4 Terminal** also has a Players and Places sidebar; use its paging buttons to browse all known players and the visible places in the selected dimension, including those outside the current viewport.
+
+**Done** leaves the Atlas exactly as it is, including zoom, map position, dimension, layers and list pages. Click the display again to continue. Choose **Return to Terminal** only when you want to leave Atlas mode and return to the command prompt. The Bedrock modal behavior and persistence still require live client confirmation.
 
 ### Read the original Graphic Novel
 

@@ -117,6 +117,9 @@ class WorldArtifactsTest(unittest.TestCase):
             self.assertFalse(any('Zoomify' in p.name or 'TileGroup' in p.name for p in output.rglob('*')))
             html = (output/'Sample.htm').read_text()
             self.assertIn('data-read-only="true"',html)
+            self.assertIn('href="../../catalog.json" data-java-world="Sample"',html)
+            self.assertNotIn('href="Sample.mcworld" download',html)
+            self.assertIn('href="Sample.mcworld" download', viewer_html('Sample'))
             self.assertIn('data-map-base="Maps/Sample%20%23%20%28Sample%29/Overworld/"',html)
             self.assertNotIn('../../Maps/',html)
             maps = output/'Maps'/source.name
@@ -872,6 +875,8 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
                 catalog=json.loads(remote[prefix+'/catalog.json'])['worlds']
                 self.assertEqual(set(catalog),{name}); entry=catalog[name]
                 self.assertEqual(entry['folder'],source.name)
+                self.assertIn('href="../../catalog.json" data-java-world="'+name+'"',remote[web+name+'.htm'].decode())
+                self.assertNotIn('.mcworld" download',remote[web+name+'.htm'].decode())
                 archive=root/'download.zip';archive.write_bytes(remote[prefix+'/'+name+'/'+entry['archive']])
                 installed=wa.install_java_package(archive,root/'receiver',name,entry,'beta')
                 self.assertEqual(wa.java_content_hashes(installed),smoke['java_files'])

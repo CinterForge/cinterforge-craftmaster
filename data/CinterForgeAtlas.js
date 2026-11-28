@@ -82,10 +82,43 @@
             if (link.dataset.pff)
                 dimensionThumb(link, label, link.dataset.pff.replace(/\.pff$/i, '.png'));
         }
-        const download = header.querySelector('a[download]');
+        const download = header.querySelector('a[data-java-world],a[download]');
         if (download) {
-            download.setAttribute('aria-label', 'Download Minecraft world');
-            download.title = 'Download Minecraft world';
+            const publishedWorld = standalone && download.dataset.javaWorld;
+            const label = publishedWorld ? 'Download complete Java save (including CraftMaster data)' : 'Download Minecraft world';
+            download.setAttribute('aria-label', label);
+            download.title = label;
+            if (publishedWorld) {
+                let pending = false;
+                download.addEventListener('click', async event => {
+                    event.preventDefault();
+                    if (pending) return;
+                    pending = true;
+                    download.setAttribute('aria-busy', 'true');
+                    try {
+                        const response = await fetch('../../catalog.json', {cache: 'no-store'});
+                        if (!response.ok) throw new Error('World catalog unavailable (HTTP ' + response.status + ')');
+                        const catalog = await response.json();
+                        const entry = Object.prototype.hasOwnProperty.call(catalog.worlds || {}, publishedWorld) ? catalog.worlds[publishedWorld] : null;
+                        if (catalog.schema !== 'cinterforge.craftmaster.java-catalog.v1' ||
+                            !entry || !/^[a-f0-9]{64}$/.test(entry.sha256) ||
+                            entry.archive !== entry.sha256 + '.zip' ||
+                            !Number.isSafeInteger(entry.bytes) || entry.bytes <= 0)
+                            throw new Error('No verified published Java save for ' + publishedWorld);
+                        const link = document.createElement('a');
+                        link.href = '../' + entry.archive;
+                        link.download = publishedWorld + '.zip';
+                        document.body.append(link);
+                        link.click();
+                        link.remove();
+                    } catch (error) {
+                        window.alert('Java save download unavailable: ' + error.message);
+                    } finally {
+                        pending = false;
+                        download.removeAttribute('aria-busy');
+                    }
+                });
+            }
             download.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;padding:0';
             download.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>';
         }

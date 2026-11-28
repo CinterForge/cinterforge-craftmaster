@@ -186,8 +186,8 @@ def prepare_web_output(source: Path, name: str, scratch: Path, *, public_name: s
             for path in sorted(depth.iterdir()):
                 if re.fullmatch(r'r\.-?\d+\.-?\d+\.bin', path.name):
                     copy(path, base / 'DepthY' / path.name)
-    # The current authored viewer is also used by Terminal; keep the original
-    # Bedrock download control working without modifying the Java package.
+    # Keep the separate Bedrock export available for existing consumers.
+    # The public Atlas download resolves the verified Java catalog entry instead.
     assets = Path(__file__).resolve().parents[1] / 'data'
     for asset in (VIEWER, *ATLAS_ASSETS):
         copy(assets / asset, asset)
@@ -195,6 +195,14 @@ def prepare_web_output(source: Path, name: str, scratch: Path, *, public_name: s
     html = viewer_html(public_name, dimensions, source.name)
     html = html.replace('data-map-base="../../Maps/', 'data-map-base="Maps/').replace(
         '<canvas id="map"', '<canvas id="map" data-read-only="true"')
+    # Resolve the current channel catalog at click time. The Atlas may be
+    # uploaded before the verified Java package/catalog, so do not advertise
+    # an unverified future ZIP. The native/local viewer remains unchanged.
+    old_link = f'<a href="{escape(quote(public_name, safe=""), quote=True)}.mcworld" download>Download Minecraft world</a>'
+    if html.count(old_link) != 1:
+        raise RuntimeError('Unexpected public Atlas download control')
+    html = html.replace(old_link, '<a href="../../catalog.json" data-java-world="' +
+                        escape(public_name, quote=True) + '">Download complete Java save</a>')
     (staged / (public_name + '.htm')).write_text(html, encoding='utf-8')
     base = Path('Maps') / source.name
     # Snapshot existing data without calling the mutable local player/profile APIs.

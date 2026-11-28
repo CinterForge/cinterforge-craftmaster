@@ -12,7 +12,7 @@ Explore your terrain from above, find friends and villages, hunt for supplies, r
 
 **Explore the live worlds:** [Explore CinterForge Test Grounds](https://cinterforge.ucreg.io/CinterForgeCraftMaster/Worlds/beta/CinterForge%20TestGrounds/Output/CinterForge%20TestGrounds.htm) · [Explore Candlewood](https://cinterforge.ucreg.io/CinterForgeCraftMaster/Worlds/beta/Candlewood/Output/Candlewood.htm).
 
-Open either public Atlas in your browser to explore the saved world without launching Minecraft.
+Open either public Atlas in your browser to explore the saved world without launching Minecraft. Its download button retrieves the latest verified Java save ZIP for that publication channel, including portable CraftMaster maps and the published Bedrock export. Local serving caches and diagnostics are not included.
 
 ## Quick start
 
@@ -25,7 +25,7 @@ Open either public Atlas in your browser to explore the saved world without laun
    craftmaster "My World"
    ```
 
-3. CraftMaster opens an interactive map tab and processes the world. Watch the terrain appear as the map tiles are generated.
+3. CraftMaster checks the beta catalog, selects the world and opens the management report. Try `craftmaster Candlewood` or `craftmaster testgrounds` to install a published world. Open **Map** for a completed Atlas, or **Update for Bedrock** to generate or refresh it. Watch the terrain appear as the map tiles are generated.
 4. Explore! Select a village, zoom into a favorite build, or search for a missing item.
 
 Already have a map? Open it again and use **Update for Bedrock** in Terminal's world toolbar when you want to refresh its terrain and searchable world data. CraftMaster reuses existing map tiles where possible, updating changed regions rather than rebuilding everything on every visit.
