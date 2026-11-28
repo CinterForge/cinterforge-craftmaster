@@ -196,7 +196,7 @@ class ReferenceDataTest(unittest.TestCase):
             changed = json.loads(original)
             changed['header']['version'] = [1, 0, 12]
             resource.write_text(json.dumps(changed))
-            with self.assertRaisesRegex(RuntimeError, r'pack dependency mismatch:.*1, 0, 13.*1, 0, 12'):
+            with self.assertRaisesRegex(RuntimeError, r'pack dependency mismatch:.*1, 0, 14.*1, 0, 12'):
                 validate_essentials_dependencies(data)
             with self.assertRaisesRegex(RuntimeError, 'pack dependency mismatch'):
                 driver.asset_check(data)
@@ -211,7 +211,7 @@ class ReferenceDataTest(unittest.TestCase):
             changed = json.loads(fixture.read_text())
             next(dep for dep in changed['dependencies'] if 'uuid' in dep)['version'] = [1, 0, 32]
             fixture.write_text(json.dumps(changed))
-            with self.assertRaisesRegex(RuntimeError, r'pack dependency mismatch:.*bedrock_testgrounds.*1, 0, 32.*1, 0, 33'):
+            with self.assertRaisesRegex(RuntimeError, r'pack dependency mismatch:.*bedrock_testgrounds.*1, 0, 32.*1, 0, 34'):
                 validate_essentials_dependencies(data)
 
     def test_converted_terminal_seed_manifest(self):

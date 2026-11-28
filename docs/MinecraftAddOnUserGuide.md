@@ -1,12 +1,82 @@
 # CinterForge Minecraft Add-On — Player's Guide
 
-Turn a Minecraft world into a place filled with stories, collectible artwork, useful objects and interactive displays. CinterForge adds six kinds of objects that connect the world you build in **Minecraft Java Edition** with the enhanced experience you can play in **Minecraft Bedrock Edition** through CraftMaster.
+## Meet Cinter — the most powerful villager ever!
 
-The idea is simple: build and organize your world in Java, then use CraftMaster to bring the same world and its content to life in Bedrock. A village might have a public Terminal with a map of the surrounding area, a shop stocked with collectible Cards, and a reading room with Graphic Novels and Binders.
+**Meet the master merchant with the coolest stuff you've ever seen in Minecraft.** With his signature blue face, orange hat and spectacular CinterForge Arcade, Cinter brings an entirely new world of possibilities to your village. Collect rare-looking Cards, fill your shelves with Graphic Novels, organize your treasures in Binders and Collections, and build a world filled with computer Terminals. All of it starts with Cinter.
 
-> **Availability:** This guide describes the intended complete add-on experience. The current Drop 78 contains Java artwork and models and basic Bedrock object definitions. Java placement, portable content identity, custom object conversion and the new reading and inventory interactions are still under development. The existing Bedrock Terminal is functional with the appropriate CinterForge hosting runtime; the new content objects are not yet playable as described below. See [What is available today?](#what-is-available-today) before trying these features in a world.
+![Cinter in close-up with his Arcade, Magazine Rack and Graphic Novel in Java Test Grounds](images/cinter-hero.jpg)
 
-## Meet the six CinterForge objects
+![Cinter beside his Arcade, Collection and Magazine Rack in Java Test Grounds](images/cinter-arcade.png)
+
+*Meet the star of the showroom: Cinter, his Arcade, and the incredible things you can buy from him.*
+
+### Cinter's Arcade — the coolest workstation in Minecraft
+
+Every great merchant needs a home base, and Cinter's is no ordinary lectern. His towering two-block Arcade has a bright blue-and-orange cabinet, a CinterForge marquee, a CRT screen and classic arcade controls. Put it in a shop, a library, or the center of your village to give Cinter a place to work.
+
+![Cinter's showroom, with wall Terminals, storage blocks and his Arcade](images/cinter-showroom.png)
+
+*From a tiny village shop to a whole arcade hall, Cinter's merchandise gives your world its own unmistakable style.*
+
+Buy the Arcade from Cinter for eight emeralds. Place it with a clear block above and room to approach it. It serves as his librarian workstation and is designed to replenish his stock during his working day. In Java it uses a native lectern job site, so other librarians can claim an unclaimed Arcade. In Bedrock, Cinter's resupply is tied to a valid Arcade and its two daytime work windows; restocking is still being tested in Bedrock. The cabinet itself is a workstation; the interactive games run on a CinterForge Terminal.
+
+### Shop with Cinter
+
+Bring emeralds, approach Cinter and interact with him just as you would with a Minecraft villager. His gold name appears as **Cinter – Master** in the trading window. Scroll through his fifteen offers, select the item you want, put the emeralds into the trade slot and collect your purchase. You do not need a command to shop with him.
+
+![Cinter's native Java trading screen](images/cinter-trades.png)
+
+*Spend emeralds on Cinter's remarkable inventory, from portable Terminals to the Arcade itself.*
+
+![A closer view of Cinter's trading screen](images/cinter-trades-detail.png)
+
+*The larger Terminals, Arcade and Egg Card are right there in his master-level trading menu.*
+
+### Everything Cinter sells
+
+The following are the starting emerald prices for one item, as defined in both the Java and Bedrock trade tables. Each offer has an initial stock limit of 64 uses; actual availability depends on the villager's trading state and restocking.
+
+| Artwork | Merchandise | Emeralds | What you get |
+| --- | --- | ---: | --- |
+| ![Graphic Novel](../data/java_object_resources/Artwork/graphic_novel.png) | **Graphic Novel** | 3 | An illustrated book for your reading room. |
+| ![Card](../data/java_object_resources/Artwork/card.png) | **Card** | 1 | Collect and organize portable content. |
+| ![Binder](../data/java_object_resources/Artwork/binder.png) | **Binder** | 3 | Keep your Cards together in an album. |
+| ![Collection](../data/java_object_resources/Artwork/collection.png) | **Collection** | 8 | A stackable box for your albums. |
+| ![Magazine Rack](../data/java_object_resources/Artwork/magazine_rack.png) | **Magazine Rack** | 6 | A six-slot display for your Graphic Novels. |
+| ![Terminal 1 × 1](../data/java_object_resources/Artwork/terminal_1.png) | **Terminal 1 × 1** | 2 | A compact square screen. |
+| ![Terminal 2 × 2](../data/java_object_resources/Artwork/terminal_2.png) | **Terminal 2 × 2** | 4 | A square wall display. |
+| ![Terminal 3 × 3](../data/java_object_resources/Artwork/terminal_3.png) | **Terminal 3 × 3** | 6 | A large square screen. |
+| ![Terminal 4 × 4](../data/java_object_resources/Artwork/terminal_4.png) | **Terminal 4 × 4** | 8 | An enormous square display. |
+| ![Terminal Small — 2 × 1](../data/java_object_resources/Artwork/terminal_sm.png) | **Terminal Small — 2 × 1** | 3 | A compact widescreen. |
+| ![Terminal Medium — 3 × 2](../data/java_object_resources/Artwork/terminal_med.png) | **Terminal Medium — 3 × 2** | 5 | A versatile wall Terminal. |
+| ![Terminal Large — 4 × 3](../data/java_object_resources/Artwork/terminal_lg.png) | **Terminal Large — 4 × 3** | 7 | A room-sized display. |
+| ![Terminal Extra Large — 5 × 4](../data/java_object_resources/Artwork/terminal_xl.png) | **Terminal Extra Large — 5 × 4** | 10 | The centerpiece of your village. |
+| ![Arcade](../data/bedrock_terminal_resources/textures/items/cinter_arcade.png) | **Arcade** | 8 | Cinter’s two-block-tall workstation. |
+| ![Egg Card](../data/bedrock_terminal_resources/textures/items/cinter_spawn_egg.png) | **Egg Card** | 12 | Spawn another Cinter. |
+
+### The Egg Card — bring Cinter to your world
+
+Want a Cinter of your own? Buy his Egg Card for twelve emeralds and use it on a suitable spot to spawn another Cinter. Give him an accessible Arcade and a place to walk, then turn that corner of your village into a CinterForge shop. In Java he uses the familiar native villager trading interface; the Bedrock version uses a custom animated character with the same fifteen initial offers.
+
+## Try the objects in Test Grounds
+
+**Download CinterForge Terminal (public alpha):** [macOS — Apple silicon](https://cinterforge.ucreg.io/CinterForgeTerminal/Distribution/beta/CinterForgeTerminal-mac.dmg) · [Windows — x64](https://cinterforge.ucreg.io/CinterForgeTerminal/Distribution/beta/CinterForgeTerminal-win-msi.zip) · [Linux — x64](https://cinterforge.ucreg.io/CinterForgeTerminal/Distribution/beta/CinterForgeTerminal-linux.zip).
+
+**Explore the live worlds:** [Explore CinterForge Test Grounds](https://cinterforge.ucreg.io/CinterForgeCraftMaster/Worlds/beta/CinterForge%20TestGrounds/Output/CinterForge%20TestGrounds.htm) · [Explore Candlewood](https://cinterforge.ucreg.io/CinterForgeCraftMaster/Worlds/beta/Candlewood/Output/Candlewood.htm).
+
+Open either public Atlas in your browser to explore the saved world without launching Minecraft.
+
+CinterForge Test Grounds is your playground for discovering everything Cinter sells. Select a designated Java TestGrounds save in CraftMaster, enable **Java Test Grounds**, and click **Start Java**. Join the server from Minecraft Java's multiplayer LAN list and accept its resource pack. The showroom is rebuilt on each enabled Java start, so use a disposable TestGrounds world, not a treasured save. Test Grounds runs in Creative mode; you can also spend the provided emeralds to try the real trading experience.
+
+![The Test Grounds showroom chest stocked with eight Terminal sizes, portable content, Arcade, Egg Cards and emeralds](images/cinter-stock-chest.png)
+
+*Open the showroom chest and discover Cinter's full range of merchandise, ready to try.*
+
+The chest contains samples of all eight Terminal sizes, Graphic Novels, Cards, Binders, Collections, Magazine Racks, Egg Cards, Arcades and emeralds. Take some items, try the shelves and storage, place a screen, and visit Cinter to see how trading works. Operators can also use `/function cinterforge:give/all` in Java to obtain the complete set, or `/function cinterforge:give/cinter_spawn_egg` for an Egg Card and `/function cinterforge:give/cinterforge` for an Arcade.
+
+## Meet the six CinterForge content objects
+
+Cinter's merchandise connects the world you build in **Minecraft Java Edition** with the enhanced experience you can play in **Minecraft Bedrock Edition** through CraftMaster. Ordinary Minecraft books, paper, bundles, shulker boxes and bookshelves retain their normal appearance and behavior.
 
 | Object | What it is for |
 | --- | --- |
@@ -17,11 +87,11 @@ The idea is simple: build and organize your world in Java, then use CraftMaster 
 | ![Collection](../data/java_object_resources/Artwork/collection.png) **Collection** | A stackable box of Binders, for keeping related card albums together. |
 | ![Magazine Rack](../data/java_object_resources/Artwork/magazine_rack.png) **Magazine Rack** | A stackable shelf displaying up to six Graphic Novels. |
 
-The add-on is designed to live alongside ordinary Minecraft items and blocks. Your regular books, paper, bundles, shulker boxes and bookshelves remain available and keep their normal appearance and behavior.
-
 ## Part 1 — Build and play in Java Edition
 
-Java is the starting point for creating the world and arranging its content. The goal is to let you use familiar Minecraft inventory and building interactions, with CinterForge artwork and content attached to specific objects. A compatible resource pack supplies the visuals; the accompanying data pack will supply the custom placement and object behavior. No client mod is intended.
+Java is the starting point for creating the world and arranging its content. Use familiar Minecraft inventory and building interactions, with CinterForge artwork and typed object metadata. CraftMaster installs the Java data pack and supplies the resource pack automatically when you join a managed Java server. No client mod is required for the existing Java showroom and native item interactions.
+
+To join a managed Java world, select it in CraftMaster and click **Start Java**. Open Minecraft Java Multiplayer and choose the LAN world, then accept the server resource pack.
 
 ### Terminal — a computer for your world
 
@@ -40,31 +110,31 @@ Place a flat Terminal screen against a wall. Use a small display beside a desk, 
 | ![Large](../data/java_object_resources/Artwork/terminal_lg.png) | Large (`lg`) | 4 × 3 |
 | ![Extra large](../data/java_object_resources/Artwork/terminal_xl.png) | Extra large (`xl`) | 5 × 4 |
 
-In Java, a placed Terminal is intended to be a recognizable screen with its own location, dimensions and orientation. It lets you design the room or building around the screen before conversion. The full interactive display is a Bedrock feature; Java is not expected to run the Bedrock Terminal software.
+In Java, a placed Terminal is a recognizable screen with its own location, dimensions and orientation. It lets you design the room or building around the screen before conversion. The full interactive display is a Bedrock feature; Java is not expected to run the Bedrock Terminal software.
 
 ### Graphic Novel — stories worth keeping
 
 A Graphic Novel is a CinterForge document presented in Java as a written book with a distinctive illustrated cover. It might contain a comic, a village history, an illustrated adventure, a travel guide or instructions for a treasure hunt.
 
-The intended authoring workflow starts with a PDF. In CraftMaster Atlas, associate the PDF with a book in your Java world. Java receives a readable written-book version of the document using supported text, formatting and links. You can open and read this version using the familiar Minecraft book interface.
+The planned authoring workflow starts with a PDF; current sample Graphic Novels are native written books, not assigned PDFs. In CraftMaster Atlas, associate the PDF with a book in your Java world. Java receives a readable written-book version of the document using supported text, formatting and links. You can open and read this version using the familiar Minecraft book interface.
 
-The original PDF is kept with the world, so illustrations and page layouts that cannot be displayed by the native Java book are not lost. Moving the book from a chest to a player's inventory, a lectern or a Magazine Rack is intended to preserve its connection to the original document.
+In the planned workflow, the original PDF will be kept with the world, so illustrations and page layouts that cannot be displayed by the native Java book are not lost. Moving the book from a chest to a player's inventory, a lectern or a Magazine Rack is intended to preserve its connection to the original document.
 
 Ordinary Minecraft books do not need a PDF and are not automatically turned into Graphic Novels.
 
 ### Card — collect something you can use
 
-Cards look like collectible trading cards and are intended to be carried in Java as custom-artwork paper items. Each refers to an actual CinterForge Card, which may contain a model, a structure, a world, a pack or another supported kind of content.
+Cards look like collectible trading cards and are carried in Java as custom-artwork paper items. In the planned content workflow, each will refer to an actual CinterForge Card, which may contain a model, a structure, a world, a pack or another supported kind of content.
 
 For example, collect a series of architectural Cards for buildings you want to add to a village. Keep them in a chest, exchange them with another player, or organize them in a Binder. A Card's identity and original content are meant to travel with it rather than depend on the chest where it was first found.
 
-The original CinterForge Card file is preserved with the world. The in-game artwork identifies the object; it is not a replacement for the original Card or its embedded payload. Deploying content from a Card requires the supported action and appropriate permissions. Not every Card is a building, and not every Card can be placed like a block.
+Preserving the original CinterForge Card file with the world is a planned content workflow. The in-game artwork identifies the object; it is not a replacement for the original Card or its embedded payload. Deploying content from a Card requires the supported action and appropriate permissions. Not every Card is a building, and not every Card can be placed like a block.
 
 ### Binder — organize your Cards
 
 A Binder looks like a traditional hardcover trading-card album, complete with binding rings and card-pocket pages. Inside Java it uses native Bundle inventory mechanics, not a new client inventory screen.
 
-The intended experience is to put Cards into the Binder, carry the album, and retrieve individual Cards when you need them. You might have a Binder for village buildings, another for creatures, and another for adventure supplies.
+Use the native Bundle interaction to put Cards into the Binder, carry the album, and retrieve individual Cards when you need them. You might have a Binder for village buildings, another for creatures, and another for adventure supplies.
 
 Java's native Bundle capacity and stacking rules apply to this representation. The album artwork does not turn it into an unlimited container, and the enhanced graphical card-page viewer belongs to the Bedrock experience.
 
@@ -74,7 +144,7 @@ Java's native Bundle capacity and stacking rules apply to this representation. T
 
 A Collection is a one-block box with upright Binder spines visible at the front. Its flat sides, top and bottom let you stack several Collections together to build a wall of albums or arrange them throughout a store or reading room.
 
-The intended Java storage mechanism is the Shulker Box: place a Collection, open it to organize Binders, then pick it up with its contents. The decorative binder positions in the artwork do not define the inventory capacity; native Shulker Box rules apply.
+In Java the storage mechanism is the Shulker Box: place a Collection, open it to organize Binders, then pick it up with its contents. The decorative binder positions in the artwork do not define the inventory capacity; native Shulker Box rules apply.
 
 A Collection groups Binders; a Binder groups Cards. This gives you a physical way to organize CinterForge content in a world, without turning your ordinary Minecraft storage into a different product.
 
@@ -85,11 +155,15 @@ A Collection groups Binders; a Binder groups Cards. This gives you a physical wa
 
 The Magazine Rack is a standard one-block shelf with two rows of three recessed, angled magazine slots. Nothing projects beyond the block, so you can stack racks side by side or one above another.
 
-It is intended to use the Chiseled Bookshelf's familiar six-slot interaction: insert a Graphic Novel into an available slot and remove it when you want to read it. Empty slots remain visible, and each slot's artwork follows whether it is occupied. The illustrated covers in the model are representative artwork; displaying an individual PDF's actual cover is not yet implemented.
+It uses the Chiseled Bookshelf's familiar six-slot interaction: insert a Graphic Novel into an available slot and remove it when you want to read it. Empty slots remain visible, and each slot's artwork follows whether it is occupied. The illustrated covers in the model are representative artwork; displaying an individual PDF's actual cover is not yet implemented.
 
 Build a village newsstand, a comic shop, a reading room or a wall of local histories. Unlike a Collection, which organizes Binders, the Magazine Rack is specifically designed for displaying readable Graphic Novels.
 
 ## Part 2 — Discover and organize your world with CraftMaster Atlas
+
+**Explore the live worlds:** [Explore CinterForge Test Grounds](https://cinterforge.ucreg.io/CinterForgeCraftMaster/Worlds/beta/CinterForge%20TestGrounds/Output/CinterForge%20TestGrounds.htm) · [Explore Candlewood](https://cinterforge.ucreg.io/CinterForgeCraftMaster/Worlds/beta/Candlewood/Output/Candlewood.htm).
+
+Open either public Atlas in your browser to explore the saved world without launching Minecraft.
 
 Atlas connects the objects in your world to their actual locations. Choose a dimension and explore the whole world or a selected village.
 
@@ -106,9 +180,11 @@ Once your Java world is ready, CraftMaster's **Update for Bedrock** workflow con
 
 Stop active servers and close the Java world before making offline save edits or conversion updates. Keep a backup, particularly before testing new content features. Use CinterForge Test Grounds or another disposable world rather than your only copy of an important world.
 
+To join a managed Bedrock world, select it in CraftMaster and click **Start Bedrock**. Open Minecraft Bedrock, look for the world in the Friends/LAN list, and accept the required resource pack. If the world is not listed, check that the Bedrock server is running; LAN discovery and direct connections depend on your platform and network.
+
 ### Interactive Terminals
 
-A Java Terminal is intended to become a functional Bedrock CinterForge Terminal at the corresponding location and size. You will also be able to place Terminals directly in Bedrock using the existing CinterForge add-on.
+Converted Java Terminals can be mounted as functional Bedrock CinterForge Terminals at the corresponding location and size. After converting and joining the managed Bedrock world as an operator, right-click the exposed backing wall with an empty hand and enough free inventory space to mount the converted display. You can also place Terminals directly in Bedrock using the existing CinterForge add-on. Converted display mounting is still being tested.
 
 On a compatible managed Bedrock installation, an authorized player can already use `/cinter:terminal med` to obtain the medium Terminal. Place it on a suitable wall and interact with the display. The add-on's existing command help lists the supported sizes.
 
@@ -120,15 +196,19 @@ Inside a functional Terminal, the existing runtime provides the following comman
 | `games` | List the supported interactive-fiction stories. |
 | `play <title>` | Start an available story and enter its commands on the Terminal. |
 | `craftmaster` | Open the current world's Atlas map. |
-| `exit` | Leave Terminal input focus. |
+| `exit` | Leave Terminal input focus when at the command prompt (legacy shortcut). |
 
-A large Terminal can become a map display in your village hall. The standalone runtime provides map navigation controls for panning, zooming, fitting the map and selecting the Overworld, Nether or End. Returning to the Terminal restores the command view. The implementation also supports saving the screen's map or story state across ordinary restarts of the same managed installation; full native acceptance of those behaviors remains pending.
+**Enter** submits the typed command and clears the input for the next command. **Done** closes the interaction and returns control of your character without quitting the story or changing the display. Click the same Terminal again to resume its current session.
+
+A Terminal of any size can become an Atlas display. In Atlas mode, the text prompt is replaced by a scrollable 2D control panel: pan in four directions, zoom in or out, choose **Home / Fit map**, select Overworld, Nether or End, and show or hide Players, Places, World spawn, Chests, Signs, Books, Terminals, Binders, Cards, Graphic Novels, Collections, Magazine Racks and Arcades. The overlays use the existing saved Atlas index, not a live Bedrock inventory scan. The **5×4 Terminal** also has a Players and Places sidebar; use its paging buttons to browse all known players and the visible places in the selected dimension, including those outside the current viewport.
+
+**Done** leaves the Atlas exactly as it is, including zoom, map position, dimension, layers and list pages. Click the display again to continue. Choose **Return to Terminal** only when you want to leave Atlas mode and return to the command prompt. The Bedrock modal behavior and persistence still require live client confirmation.
 
 ### Read the original Graphic Novel
 
 Instead of being limited to the native Java book's text representation, the enhanced Bedrock reader is intended to show the original PDF, including its illustrations and layout. Turn pages, zoom in on artwork and pan across a page.
 
-Internal document links and other supported link destinations should retain their meaning when the page is zoomed or panned. Whether a standard Bedrock client can open an external website directly remains unverified; the reader must not promise that behavior until it is supported.
+Internal document links and other supported link destinations should retain their meaning when the page is zoomed or panned. Opening external websites from the in-game reader is not currently a confirmed feature.
 
 The same Graphic Novel should remain recognizable whether carried in your inventory or retrieved from a Magazine Rack.
 
@@ -146,7 +226,7 @@ This richer viewer uses the same underlying collection organization as CinterFor
 
 ### Open a Collection or browse a Magazine Rack
 
-The matching Bedrock Collection is intended to retain its Binders and their contents, while the Magazine Rack retains its six Graphic Novel positions. Place them together to create stores, village archives, exhibition rooms and personal collections. The enhanced readers and Binder viewers should be accessible through the corresponding objects once implemented.
+A Bedrock Binder uses native bundle interactions and accepts up to 64 Cards. The Bedrock Collection uses a named native shulker box with 27 slots, and the Magazine Rack uses a native six-slot chiseled bookshelf. Click the Rack’s front positions to insert or retrieve Graphic Novels; empty it before breaking it. A Collection obtained from Cinter is a named native shulker; keep its name and use ordinary shulker placement and pickup. An older custom Collection token, if encountered, must be held singly and used once to acquire the native box before placement. The custom artwork, nested inventory persistence and filled storage portability remain subject to in-game testing. Place them together to create stores, village archives, exhibition rooms and personal collections. The enhanced readers and Binder viewers should be accessible through the corresponding objects once implemented.
 
 Both blocks keep their one-block, stackable appearance. A decorated block must not become an empty substitute for an occupied Java container during conversion.
 
@@ -158,80 +238,18 @@ In Atlas, adjust the village boundary to cover the entire building and turn on t
 
 ## What is available today?
 
-| Feature | Current Drop 78 status |
+The Java screenshots above show Cinter, his Arcade, native trading, the stocked chest, placed Terminals, Collection and Magazine Rack in Minecraft 26.3. The Bedrock add-on provides matching Cinter, trading, storage and Terminal features. The screenshots show Java gameplay; they are not evidence that every corresponding Bedrock feature has passed testing.
+
+| Feature | Current experience |
 | --- | --- |
-| Existing Bedrock Terminal | Existing placement, command and display implementation; standalone map and story acceptance still pending. |
-| Java object artwork | Included for all six object types and eight Terminal sizes; native visual acceptance pending. |
-| Java data pack | Custom placement, object identity and automatic installation not yet implemented. |
-| Bedrock Graphic Novel, Card and Binder | Basic inert item definitions; no enhanced reading or inventory functionality yet. |
-| Bedrock Collection and Magazine Rack | Empty block definitions; no functional storage or occupied-slot synchronization yet. |
-| Java-to-Bedrock conversion of custom objects | Not implemented; existing native conversion remains unchanged. |
-| Atlas village bounds and overlays | Existing coordinate editing, new drag editing and overlay controls; native visual acceptance pending. Custom content location indexes are pending. |
+| Cinter and his Arcade | Java showroom and trading shown above. Bedrock custom animated Cinter and cabinet implemented; height, movement, restocking and native persistence still need in-game testing. |
+| Eight Terminal sizes | Java placement and artwork; Bedrock interactive display, games and Atlas navigation implemented with compatible hosting runtime. |
+| Graphic Novels and Cards | Native Java book/paper samples and matching Bedrock inventory items; actual PDF and Card payload assignment and enhanced viewers are still planned. |
+| Binder | Java Bundle-based album; Bedrock storage implementation for Cards; rich visual album viewer still planned. |
+| Collection and Magazine Rack | Native backing storage and custom visuals implemented, with Bedrock placement and persistence still undergoing validation. |
+| Java-to-Bedrock conversion | Custom object recognition, placement anchors and many native storage records are implemented; conversion is not lossless and trade usage migration is incomplete. |
+| Atlas | Maps, saved Java object searches and village editing; live Bedrock inventory searches are not yet available. |
 
-For a visual preview on the project's supported Java 26.3 target, the [Java resource pack instructions](../data/java_object_resources/README.md) explain how to enable the artwork and preview an item model. This does not create a persistent CinterForge content object. The full Java data pack and lossless conversion must be completed before using the planned workflow with valuable world content.
+Use disposable worlds for testing. Java and Bedrock can be started independently from CraftMaster. To refresh a playable Bedrock copy after Java edits, stop the affected servers, select the Java world, click **Update for Bedrock**, and confirm replacement only when you intend to discard changes made in the separate playable Bedrock copy. Start Bedrock and join when it is available. Pack-only updates do not require reconverting the world. See the [Atlas User Guide](AtlasUserGuide.md) for map navigation and the [Java resource pack instructions](../data/java_object_resources/README.md) for artwork and manual inspection.
 
-**Build in Java. Discover with Atlas. Play in Bedrock.**
-
-## Drop 102 — Converted Terminals
-
-Update the disposable Java Test Grounds for Bedrock after refreshing the local Server deployment candidate and rebuilding/staging CraftMaster. CinterForge Essentials behavior pack 1.0.22 or newer is required. Start Bedrock, connect as an operator with sufficient free inventory slots, and right-click a converted Terminal backing wall on its exposed display face, with an empty hand. The existing provider creates the display frames; no additional Terminal item is consumed. The backing rectangle must satisfy the existing placement validation. Subsequent interaction uses the usual Terminal controls. The converted-world archive records placement anchors; the mounted world records completed imports to avoid repeated initialization.
-
-Atlas now distinguishes tagged stored Terminal variants and Arcades and uses canonical custom item labels in chest contents. Tagged Collections retain native top-level shulker inventories during conversion. Nested custom inventories, native Rack/Arcade behavior and Cinter's published asset integration remain incomplete. Native in-game mounting is pending acceptance; do not replace valuable worlds with this experimental conversion.
-
-### Bedrock conversion diagnostics and Binder storage
-
-The converter reports grouped diagnostic counts for rewritten chunks of each dimension; set `CINTER_CRAFTMASTER_TRACE_EXPORT=1` to retain individual chunk warnings. This is not a lossless-conversion certificate. Known vanilla lazy chest/minecart loot tables retain their Bedrock table references; randomized results can differ. Native records now retain ordinary lectern books, six bookshelf slots, pot decorations, basic spawners, furnace/brewing progress and initialized sculk listeners. Custom Binder accepts up to 64 Cards using native bundle interaction. Converted Binders inside placed Collection backing shulkers retain Card contents in the encoded data. Custom Collection and Rack placement/interaction, Cinter, Arcade, and other unmapped state still require native implementation and testing.
-
-
-## Drop 105 — Native Cinter and storage parity candidate
-
-Reconvert only the disposable Java Test Grounds after refreshing the Server local deployment and CraftMaster build. Behavior pack 1.0.25, resource pack 1.0.7 and optional Test Grounds 1.0.5 are required. The existing incremental export signature advances to v7; terrain tile caches are unchanged. No Java source or world edits are required.
-
-The canonical supplied Blockify Cinter geometry, textures, animation clips and controllers are reused in Essentials. Tagged Java Cinter villagers convert to `cinter:cinter`; their Java display followers are suppressed to avoid a duplicate actor. The `cinter:cinter_spawn_egg` placer uses the existing Java egg artwork and spawns that entity. Cinter has a native economy trade table with the same fifteen initial prices and quantities as the Java stock; existing per-villager trade use counts, worksite attraction, restock and other Java-specific state are not migrated. Native animation, actor loading, persistence and trading still require a real Bedrock client test.
-
-Chest, trapped chest and lectern facing now follows Java cardinal state. Chiseled bookshelves retain facing and the six-slot occupied mask, and Graphic Novels are tagged for native bookshelf eligibility. Shulker facing comes from the matching source voxel. Converted Collection and Rack inventory items use named native shulker and bookshelf backing items rather than the previously decorative custom blocks; filled Collection contents are recursively encoded, including Binders. This deliberately prioritizes actual native storage over custom item/block artwork. The native Collection/Rack skins, custom identity after ordinary placement/breaking, and custom rack rendering remain incomplete. There is no global vanilla resource override.
-
-The Arcade now has its canonical inventory identifier `cinter:cinterforge` and existing marquee artwork. It places a vanilla lectern backing only, not a complete Arcade cabinet or interactive Terminal. The Arcade geometry, custom placement identity and behavior remain outstanding. The existing Terminal, Graphic Novel, Card and Binder components are otherwise retained. Do not treat these source changes and offline fixtures as native Bedrock acceptance.
-
-
-## Drop 106 — Functional Bedrock storage candidate
-
-Essentials behavior 1.0.26, Resources 1.0.8, optional Test Grounds 1.0.6; incremental Bedrock export v8. The authored Java object models and textures supply the new Bedrock geometry. Persistent noncolliding visual entities are emitted only for Java block entities marked `collection` or `magazine_rack`; ordinary shulkers and bookshelves are not reskinned. Native block inventories remain authoritative. The script reads occupancy from those native containers; it does not copy, serialize, or reconstruct their contents. The 27-slot Collection displays up to four occupied Binder/Graphic Novel positions and the Rack displays each of its six native slot bits. Collection front follows the existing Java fixed-front design; Rack front follows native shelf direction.
-
-- Magazine Rack: place the custom `cinter:magazine_rack` inventory item (up to 64 per stack). The placement adapter installs a native six-slot chiseled bookshelf with the corresponding orientation and its persistent visual. Click the six front positions to insert or retrieve Graphic Novels using native interaction. To recover the custom item, first remove all books, then break the empty Rack. An occupied Rack deliberately refuses player pickup; Creative empty pickup removes it without producing a drop. This controlled pickup does not reproduce native axe durability/loot behavior, and protection-plugin interoperability has not been tested.
-- Collection: open the named native shulker to access all 27 slots; break and place again through native shulker mechanics so nested Binders and their Cards are not re-created. Its converted placed block receives the canonical name and visual marker; normal placement of a named Collection reattaches its marker. The older `cinter:collection` decorative item is an empty acquisition token: hold exactly one, click a block once to convert it to the native named Collection, then click again to place. Filled Collection item artwork and a distinct persistent item identifier independent of its name are not implemented. Do not rename it if it is to be recognized on placement.
-- Atlas remains Java-authoritative: existing custom indexes and original contents remain unchanged. Live Bedrock inventory indexing and external Collection import/export are still outstanding. This drop does not implement the Arcade cabinet.
-
-After applying the overlay, stop the managed servers, rebuild/stage/test the Server deployment candidate from the current CraftMaster assets, then Setup/Build/Stage CraftMaster mac. Start CraftMaster and update Bedrock on the disposable Java Test Grounds. Verify all four Rack facings, every slot including retrieval and reinsertion of actual Graphic Novels, filled pickup refusal and empty Rack pickup/replacement; open a converted Collection, verify the nested Binder/64 Cards, break/pick up/place and reopen it; restart the server and recheck both objects and ordinary containers. Verify the Cinter character and trading, egg and Arcade inventory item are installed (prior installer omitted these definitions), plus existing Terminal, Book, Card and Binder behavior. Native rendering, ray selection, custom item registration, actual native bookshelf insertion, shulker name survival and full inventory persistence through real BDS restarts remain acceptance gates. Explosions, command replacement and third-party plugins are not covered by the scripted Rack pickup path. Do not use valuable worlds until these checks pass.
-
-
-## Drop 107 — Arcade workstation candidate
-
-Essentials behavior 1.0.27, Resources 1.0.9, optional Test Grounds 1.0.7; incremental Bedrock export v9. The Arcade is Cinter's two-block-high librarian workstation, not a new game interpreter. The existing Java cabinet's 21 model elements and six textures supply the Bedrock visual. Place the canonical `cinter:cinterforge` item with both the destination and upper cell clear. The actual native Lectern is retained below the dedicated upper collision block. Converted tagged Lecterns get a persistent cabinet marker; only a Java barrier with matching source ownership evidence may be replaced. Ordinary Lecterns and unrelated blocks are unaffected. An obstructed cabinet retains its native backing and reports the obstruction rather than overwriting another block.
-
-The native Lectern remains the book inventory owner. Empty pickup returns the custom Arcade in Survival; Creative produces no item. If the native inventory is occupied or cannot be inspected, pickup is refused. Remove the book first. Cinter now has a native movement goal for the dedicated Arcade upper cell. Trade prices and original character assets remain unchanged; restocking and remaining trade-use migration are not implemented. There is no independent Arcade game engine. Test placement and pickup in four directions, occupation/refusal, obstruction without overwriting, native lectern interaction, Cinter attraction, and persistence through restart on the disposable Java Test Grounds. Native client rendering, ray selection, lectern inventory API, block collision, pathfinding and plugin behavior have not been accepted. Continue to preserve Drop 106 storage semantics; no new filled-storage portability or live Bedrock Atlas indexing was added.
-
-## Drop 108 — Cinter workstation restocking candidate
-
-Essentials behavior 1.0.28, unchanged Resources 1.0.9, optional Test Grounds 1.0.8. Cinter's existing native movement goal reports a completed stay at an Arcade. The bridge checks that a nearby marked cabinet still has its native Lectern and dedicated upper collision cell, then requests Bedrock's native `minecraft:trade_resupply` component. The existing fifteen offers, persistent economy trade table and canonical character files are unchanged. Restock is limited to one attempt during each of two daytime work windows (ticks 2000–5999 and 6000–9999); the persistent actor-local window prevents duplicate attempts after restart or backward time changes. Missed work windows are not replayed. Ordinary Lecterns, an obstructed Arcade or an isolated upper collision block cannot resupply Cinter. Native restock, actual stock usage, pathfinding, day scheduling and persistence still require real BDS/client acceptance. Existing Java trade-use migration and filled Rack/Collection portability remain outstanding. No conversion output format changed; existing v9 conversion cache remains valid.
-
-Carried native Collections now also receive a `cinterforge:collection` item dynamic property on empty token acquisition, or on initial player join and receipt of a canonically named native shulker. The adapter changes only the existing native inventory slot's metadata, never rebuilds a filled stack or moves its contents. Placement recognizes this property even if the carried item's name differs; the original name is still recognized for compatibility. Preservation of the property through an anvil operation, native block placement and pickup, other inventories, and restart needs native testing. Do not rely on renaming filled Collections yet. Fully custom filled-item artwork and lossless name-independent identity across the entire place/break cycle remain outstanding.
-
-
-## Drop 111 — live Bedrock rendering and trade regression candidate
-
-Essentials behavior 1.0.29, Resources 1.0.10, Test Grounds 1.0.9; conversion v12. The user’s live run confirmed Cinter and the Arcade cabinet appear, but the cabinet faced backwards relative to the native chest and shelf, the Rack still showed vanilla bookshelf artwork, and Cinter’s native trade screen repeatedly dismissed itself. Cinter’s size is intentionally unchanged. The cabinet and Rack use native facing values without the previous half-turn, while Collection retains its observed front. The Rack’s visual is lifted one cell (matching the existing Java approach) and its model translated back down; a legacy marker can migrate without changing the real shelf or books. A matching tagged lifted Java Rack display supplies identity only if the native bookshelf lacks custom metadata. Ordinary shelves remain unchanged. The native Cinter movement component is constant; the original Idle/Walk keyframes now loop according to actual movement, without periodic server-side movement group removal. The original 15 trades, geometry and texture are retained. These changes target the reported issues; actual stock-client rendering (including stacked Racks) and sustained trading are not yet verified. Rebuild/stage/test the Server candidate, Setup/Build/Stage CraftMaster, update the disposable Java Test Grounds, and verify front orientation, occupied/empty Rack, insertion and retrieval, and a completed trade.
-
-
-## Drop 115 — Cinter walking speed
-
-Essentials behavior 1.0.31, unchanged Resources 1.0.11, optional Test Grounds 1.0.11. Reduce constant native movement from 0.25 to 0.10 for both wandering and Arcade approach (goal multipliers remain 1.0). Retain movement-driven Idle/Walk animation selection, native trading and restocking without timer-driven movement component replacement. The new speed is a tuning candidate requiring live Bedrock testing. The supplied original one-block Blockify export remains unchanged; a newly saved two-block canonical export is required for size correction. No world reconversion required for this behavior-only update.
-
-
-## Drop 116 — Cinter's two-block export
-
-The latest user-supplied canonical Blockify export has actual geometry bounds 28 × 32 × 10 model units, with a native collision box 1.75 blocks wide and two blocks tall. Essentials uses the exported geometry, texture and both animation clips; the existing movement-driven controller, constant 0.10 movement value, native trading and restocking remain intact. No scale multiplier is applied. The wider collision box may require additional clearance for pathfinding. Essentials behavior 1.0.32, Resources 1.0.12 and optional Test Grounds 1.0.12 refresh the existing pack identities. No conversion format change; refresh the local deployment and reconnect, then verify the existing and newly spawned Cinter actors, movement, trade, and Arcade approach.
-
-### Cinter body migration (Drop 118)
-
-Essentials behavior 1.0.33, Resources 1.0.13, Test Grounds 1.0.13. Cinter uses movement 0.17, full scale 1.0 and the canonical two-block model under a revised client geometry binding. The existing storage bridge applies the matching body components once to each loaded Cinter and verifies native movement/scale before recording completion. No actor replacement or trade reset; unloaded Cinter actors migrate as their chunks load. Inspect `CINTERFORGE_CINTER_BODY_READY` in the BDS log, and `CINTER_PACK_VERIFIED` in CraftMaster output. Actual native rendering and saved-actor migration require live confirmation; if the client still displays the old model, remove only the obsolete cached Essentials resource pack in the client and reconnect. Do not replace a world solely for this update.
+**Meet Cinter. Build in Java. Discover with Atlas. Play in Bedrock.**
