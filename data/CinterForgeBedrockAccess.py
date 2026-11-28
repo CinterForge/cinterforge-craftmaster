@@ -358,17 +358,56 @@ def _pack_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def direct_world_name(source: Path) -> str:
+    """Use the portable actual save folder, never a hash, for direct hosting."""
+    name = Path(source).name
+    if (not name or name in ('.', '..') or name != name.strip() or name.endswith('.')
+            or any(ord(c) < 32 or c in '\\/:*?"<>|' for c in name)
+            or len(name.encode('utf-8')) > 240):
+        raise ValueError('Invalid direct Bedrock save folder: ' + repr(name))
+    return name
+
+
+def direct_world_references(server_root: Path, source: Path) -> tuple[Path, Path]:
+    source = Path(source)
+    worlds = server_root / 'worlds'
+    legacy = 'CinterForge-' + hashlib.sha256(str(source).encode('utf-8')).hexdigest()[:12]
+    return worlds / direct_world_name(source), worlds / legacy
+
+
+def managed_world_target(server_root: Path, target: Path, *, direct_source: Path | None = None) -> Path:
+    """Resolve only the exact, explicitly selected Linux hosting alias.
+
+    Ordinary desktop managed-world paths retain the original no-link policy.
+    The alias lives outside the portable save; pack and NBT edits use the real
+    world directory, never an arbitrary or transitively linked path.
+    """
+    if (any(p.is_symlink() for p in (server_root, *server_root.parents, target.parent))
+            or not server_root.is_dir() or target.parent != server_root / 'worlds'):
+        raise RuntimeError('Expected a managed Bedrock world directly inside the server worlds directory')
+    if direct_source is None:
+        if target.is_symlink() or not target.is_dir():
+            raise RuntimeError('Expected a managed Bedrock world directly inside the server worlds directory')
+        return target
+    source = Path(direct_source)
+    named, legacy = direct_world_references(server_root, source)
+    if (not source.is_absolute() or any(p.is_symlink() for p in (source, *source.parents))
+            or not target.is_symlink() or target not in (named, legacy)
+            or target.resolve(strict=True) != source or not source.is_dir()
+            or not (source/'level.dat').is_file() or not (source/'db').is_dir()
+            or any(p.is_symlink() for p in source.rglob('*'))):
+        raise RuntimeError('Unsafe direct Bedrock world alias')
+    return source
+
+
 def install_selected_world_pack(server_root: Path, target: Path, record: dict | None,
-                                source: Path | None = None, *, report=lambda message: None) -> None:
+                                source: Path | None = None, *, report=lambda message: None, direct_source: Path | None = None) -> None:
     """Install/remove a verified Add-On on a stopped, backed-up managed world.
 
     Retain the existing selection receipt and unrelated world-native packs.
     Both desktop and standalone preparation call this implementation.
     """
-    if (server_root.is_symlink() or target.is_symlink() or not server_root.is_dir()
-            or not target.is_dir() or target.parent != server_root / 'worlds'
-            or target.parent.is_symlink()):
-        raise RuntimeError('Expected a managed Bedrock world directly inside the server worlds directory')
+    target = managed_world_target(server_root, target, direct_source=direct_source)
     if record is not None and (not isinstance(record, dict)
             or not isinstance(record.get('name'), str) or not record['name'].strip()
             or not re.fullmatch(r'[0-9a-f]{64}', str(record.get('sha256', '')))
@@ -509,17 +548,14 @@ def copy_managed_world(source: Path, destination: Path) -> None:
             shutil.rmtree(temp)
 
 
-def install_cinter_utility_pack(server_root: Path, target: Path, *, report=lambda message: None) -> dict:
+def install_cinter_utility_pack(server_root: Path, target: Path, *, report=lambda message: None, direct_source: Path | None = None) -> dict:
     """Install the existing Cinter chest command AFTER the selected Add-On.
 
-    Generate the function in the stopped managed BDS copy, never in a Java save.
+    Generate the function in the stopped managed Bedrock world, never in Java terrain.
     Only item definitions belonging to the selected, registered behavior
     modules are included; an unrelated server pack cannot contaminate it.
     """
-    if (server_root.is_symlink() or target.is_symlink() or not server_root.is_dir()
-            or not target.is_dir() or target.parent != server_root / 'worlds'
-            or target.parent.is_symlink()):
-        raise RuntimeError('Expected a managed Bedrock world directly inside the server worlds directory')
+    target = managed_world_target(server_root, target, direct_source=direct_source)
     pack_id = str(uuid.uuid5(uuid.NAMESPACE_URL,
         'https://cinterforge.com/minecraft/cinter-utility-pack'))
     module_id = str(uuid.uuid5(uuid.NAMESPACE_URL,

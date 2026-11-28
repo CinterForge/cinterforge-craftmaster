@@ -248,13 +248,16 @@ def _download(url: str, path: Path, log, *, sha1=None, validator=None, force=Fal
                 raise RuntimeError('Download request URL differs from verified acquisition URL')
             with urllib.request.urlopen(request, timeout=120) as response:
                 total = 0
-                next_report = time.monotonic() + 10
+                expected_header = response.headers.get('Content-Length') if hasattr(response, 'headers') else None
+                expected_bytes = int(expected_header) if expected_header and expected_header.isdecimal() else 0
+                next_report = time.monotonic() + 5
                 for chunk in iter(lambda: response.read(1024 * 1024), b''):
                     stream.write(chunk)
                     total += len(chunk)
                     if time.monotonic() >= next_report:
-                        log(f"Downloading {path.name}: {total // (1024 * 1024)} MiB")
-                        next_report = time.monotonic() + 10
+                        log(f"Downloading {path.name}: {total:,}/{expected_bytes:,} bytes ({100*total/expected_bytes:.1f}%)" if expected_bytes else f"Downloading {path.name}: {total:,} bytes")
+                        next_report = time.monotonic() + 5
+                log(f"Downloaded {path.name}: {total:,} bytes; verifying")
             stream.close()
             if not valid(pending):
                 raise RuntimeError('Download integrity failure: ' + url)

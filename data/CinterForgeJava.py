@@ -31,6 +31,24 @@ BASE = 'https://github.com/adoptium/temurin25-binaries/releases/download/' + quo
 VERIFY_ERRORS = (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError)
 
 
+def hosting_directory(server_root: Path, world: Path) -> Path:
+    """Same per-save server runtime used by java_server.prepare."""
+    import hashlib
+    identity = hashlib.sha256(os.fsencode(os.path.normcase(str(world.absolute())))).hexdigest()
+    return server_root.absolute() / identity / 'Hosting'
+
+
+def hosting_properties_defaults(port=25565):
+    # CraftMaster's first-launch configuration; the native JAR adds its full
+    # property catalog when it starts. Do not guess version-specific defaults.
+    return {'server-port': str(port), 'server-ip': '', 'online-mode': 'true',
+            'white-list': 'false', 'enable-rcon': 'false', 'enable-query': 'false',
+            'motd': 'CinterForge', 'level-type': 'minecraft:normal', 'level-seed': '',
+            'generate-structures': 'true', 'gamemode': 'survival', 'difficulty': 'normal',
+            'pause-when-empty-seconds': '-1', 'region-file-compression': 'deflate',
+            'spawn-protection': '16'}
+
+
 def log(message):
     print('[Java] ' + str(message), flush=True)
 

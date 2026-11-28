@@ -135,6 +135,44 @@ class WorldArtifactsTest(unittest.TestCase):
                 self.assertFalse(any(n.startswith('CinterForge/Output/') for n in z.namelist()))
                 self.assertTrue(any('TileGroup0/' in n for n in z.namelist()))
 
+    def test_share_metadata_uses_generated_map_and_selected_channel(self):
+        from html.parser import HTMLParser
+        from urllib.parse import quote
+        from lifecycle.world_artifacts import prepare_web_output, set_atlas_share_metadata, sha256
+        class Metadata(HTMLParser):
+            def __init__(self, html):
+                super().__init__(); self.tags = {}; self.feed(html)
+            def handle_starttag(self, tag, attrs):
+                attrs = dict(attrs)
+                if tag == 'meta' and 'content' in attrs:
+                    key = attrs.get('property', attrs.get('name'))
+                    if key in self.tags:
+                        raise AssertionError('Duplicate share tag: ' + key)
+                    self.tags[key] = attrs['content']
+        with tempfile.TemporaryDirectory() as temp:
+            name = 'Sample & Friends'; source = Path(temp) / 'Sample'; source.mkdir()
+            result = make_web_map(source)
+            scratch = source / 'CinterForge/Publication-test'; scratch.mkdir()
+            output = prepare_web_output(source, 'Sample', scratch, public_name=name, atlas_only=True)
+            image = output / (name + '.png'); page = output / (name + '.htm')
+            self.assertEqual(image.read_bytes(), (result / 'Sample.png').read_bytes())
+            for host, channel in (('cdn-dev.ucreg.io', ''), ('cinterforge.ucreg.io', '/beta'), ('cinterforge.ucreg.io', '')):
+                base = 'https://' + host + '/CinterForgeCraftMaster/Worlds' + channel + '/' + quote(name, safe='') + '/Output'
+                urls = set_atlas_share_metadata(output, name, base)
+                html = page.read_text('utf-8'); tags = Metadata(html).tags
+                self.assertEqual(tags['og:title'], name + ' | CinterForge Atlas')
+                self.assertEqual(tags['og:url'], base + '/' + quote(page.name, safe=''))
+                self.assertEqual(tags['og:image'], base + '/' + quote(image.name, safe='') + '?v=' + sha256(image))
+                self.assertEqual(tags['og:image'], tags['twitter:image'])
+                self.assertEqual(tags['og:image:type'], 'image/png')
+                self.assertEqual(tags['twitter:card'], 'summary_large_image')
+                self.assertEqual((tags['og:image:width'], tags['og:image:height']), ('1', '1'))
+                self.assertEqual(urls[image.name], tags['og:image'])
+                self.assertIn('data-read-only="true"', html)
+                self.assertEqual(json.loads((output/'AtlasManifest.json').read_text())['files'][page.name]['sha256'], sha256(page))
+                set_atlas_share_metadata(output, name, base)
+                self.assertEqual(html, page.read_text('utf-8'))
+
     def test_optional_world_soundtrack_publication_and_java_package(self):
         from lifecycle.world_artifacts import package_java_world, prepare_web_output
         with tempfile.TemporaryDirectory() as temp:
@@ -916,7 +954,9 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
             def public(req,timeout):
                 from urllib.error import HTTPError
                 self.assertEqual(req.get_header('User-agent'),'CinterForgeCraftMaster/0.2')
-                key=unquote(req.full_url.split('ucreg.io/',1)[1]); requests.append(key)
+                key, _, query = unquote(req.full_url.split('ucreg.io/',1)[1]).partition('?'); requests.append(key)
+                if key.endswith('/'+name+'.png'):
+                    self.assertEqual(query, 'v=' + wa.sha256(result/(name+'.png')))
                 if deny and key.endswith('.htm'):
                     raise HTTPError(req.full_url,403,'Forbidden',{'CF-Ray':'fixture-ray'},None)
                 return io.BytesIO(remote[key])
@@ -976,7 +1016,7 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
                 url=req if isinstance(req,str) else req.full_url
                 if deny and url.endswith('.zip'): raise HTTPError(url,403,'Forbidden',{},None)
                 key, _, query = unquote(url.split('ucreg.io/',1)[1]).partition('?')
-                if key.endswith(('/CinterForgeAtlas.js', '/zoomify-viewer.min.js')):
+                if key.endswith(('/CinterForgeAtlas.js', '/zoomify-viewer.min.js', '/Approved.png')):
                     import hashlib
                     self.assertEqual(query, 'v=' + hashlib.sha256(remote[key]).hexdigest())
                 return io.BytesIO(remote[key])

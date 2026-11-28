@@ -27,6 +27,10 @@ import uuid
 
 import minecraft_data
 from world_artifacts import require_closed_java_save
+try:
+    from CinterForgeJava import hosting_directory, hosting_properties_defaults
+except ModuleNotFoundError:
+    from data.CinterForgeJava import hosting_directory, hosting_properties_defaults
 
 
 def log(text):
@@ -61,12 +65,11 @@ def java_properties(root, args, *, generating):
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
-    values = {'server-port': port, 'server-ip': '127.0.0.1' if isolated else '',
-              'online-mode': 'true', 'white-list': 'true' if isolated else 'false', 'enable-rcon': 'false', 'enable-query': 'false',
-              'motd': 'CinterForge', 'level-type': 'minecraft:normal',
-              'level-seed': args.seed if generating else '', 'generate-structures': 'true',
-              'gamemode': 'survival', 'difficulty': 'normal', 'pause-when-empty-seconds': -1,
-              'region-file-compression': 'deflate', 'spawn-protection': 0 if generating else 16}
+    values = hosting_properties_defaults(port)
+    if isolated:
+        values.update({'server-ip': '127.0.0.1', 'white-list': 'true'})
+    if generating:
+        values.update({'level-seed': args.seed, 'spawn-protection': '0'})
     # --world selects the save directory; the server's level-name supplies
     # the new world's internal LevelName shown by Minecraft Singleplayer.
     # Never rename an existing save when hosting it.
@@ -197,8 +200,16 @@ def java_resource_pack(root, data, *, isolated=False):
             pass
     properties = root / 'server.properties'
     bind, address = pack_address(properties, isolated)
+    port = 0
+    if not isolated and os.environ.get('CINTER_DEPLOY_PUBLIC_HOST'):
+        address = os.environ['CINTER_DEPLOY_PUBLIC_HOST']
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}', address):
+            raise RuntimeError('Invalid configured public Java resource pack host')
+        bind = '0.0.0.0'
+        port = int(os.environ.get('CINTER_DEPLOY_JAVA_PACK_PORT', '20331'))
+        if not 1 <= port <= 65535: raise RuntimeError('Invalid Java resource pack port')
     # Serve only the immutable pack bytes, never the save, runtime or source directory.
-    with ThreadingHTTPServer((bind, 0), Handler) as server:
+    with ThreadingHTTPServer((bind, port), Handler) as server:
         url = f'http://{address}:{server.server_port}{route}'
         pack_properties(properties, url, digest)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -230,8 +241,7 @@ def prepare(args, *, generating):
         raise RuntimeError('Linked server runtime path')
     if server_root == world or world in server_root.parents:
         raise RuntimeError('Java server runtime must be outside the world save')
-    identity = hashlib.sha256(os.fsencode(os.path.normcase(str(world)))).hexdigest()
-    base = server_root / identity
+    base = hosting_directory(server_root, world).parent
     root = base / ('Generation' if generating else 'HostingCheck' if args.check else 'Hosting')
     if any(p.is_symlink() for p in (server_root, base, root, root/'eula.txt')):
         raise RuntimeError('Linked server runtime path')

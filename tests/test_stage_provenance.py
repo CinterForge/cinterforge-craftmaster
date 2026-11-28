@@ -705,7 +705,12 @@ class HostedRuntimeTest(unittest.TestCase):
                     response = conn.getresponse(); return response.status, response.read()
                 status, report = get('/')
                 self.assertEqual(status, 200)
-                self.assertIn('CraftMaster · Bedrock Worlds'.encode(), report)
+                self.assertIn(b'<h1>CinterForge CraftMaster</h1>', report)
+                self.assertIn(b'id="worlds"', report)
+                self.assertIn(b'class="admin-panel"', report)
+                self.assertIn(b'class="status-bar"', report)
+                self.assertNotIn(b'Java Worlds</h2>', report)
+                self.assertNotIn(b'Bedrock Worlds</h2>', report)
                 self.assertIn(b'Current World', report)
                 self.assertIn(b'data-hosted', report)
                 self.assertIn(b'cf-world-grid', report)
@@ -850,9 +855,25 @@ class HostedRuntimeTest(unittest.TestCase):
                 no_map=next(r for r in rows if r['command_name']=='Unconverted')
                 native_row=report['worlds'][0]
                 self.assertFalse(no_map['atlas_ready']); self.assertFalse(native_row['atlas_ready'])
-                for row in (other,no_map,native_row):
+                for row in (no_map,native_row):
                     self.assertEqual(request('/api/bedrock/world/icon?id='+row['id']),(200,image))
                 prefix='/atlas/'+other['id']
+                # Distinguish the generated Atlas from the original Minecraft icon.
+                map_thumb=second/'CinterForge/Worlds/Same/Same.png'
+                new_image=(driver.REPO/'data/BedrockReport/cards/WorldCard.png').read_bytes()
+                self.assertNotEqual(image,new_image)
+                map_thumb.write_bytes(new_image)
+                conn.request('GET','/api/bedrock/world/icon?id='+other['id'])
+                response=conn.getresponse()
+                self.assertEqual(response.status,302)
+                self.assertEqual(response.getheader('Cache-Control'),'no-store')
+                location=response.getheader('Location');response.read()
+                self.assertEqual(location,prefix+'/Worlds/Same/Same.png')
+                self.assertEqual(request(location),(200,new_image))
+                map_thumb.write_bytes(image)
+                self.assertEqual(request(location),(200,image))
+                map_thumb.unlink()
+                self.assertEqual(request('/api/bedrock/world/icon?id='+other['id']),(200,image))
                 self.assertEqual(other['atlas_url'],prefix+'/Worlds/Same/Same.htm')
                 self.assertEqual(request(other['atlas_url']),(200,viewer_html('Same',folder=second.name).encode()))
                 self.assertEqual(request(prefix+'/Worlds/Same/Same.pff'),(200,second.name.encode()))
@@ -1028,6 +1049,59 @@ def test_hosting_tree_only_exempts_unlisted_regular_finder_sidecars(tmp_path):
 
 
 class CraftMasterManagementTest(unittest.TestCase):
+    def test_update_bedrock_restores_exact_running_sessions(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); manager=Mock(); manager._world_settings.return_value={}
+            control=driver.CraftMasterManagement('linux',root/'binary',root,manager)
+            rows={}
+            for key,edition,name in [('a','java','Java'),('b','bedrock','Bedrock'),('c','java','Target')]:
+                world=root/name; world.mkdir(); (world/'level.dat').touch()
+                rows[key]={'id':key,'name':name,'edition':edition,'path':str(world),'export':name}
+            control.rows=rows; control.selected='c'; control.java_key='a'; control.bedrock_key='b'
+            control.preview=Mock(); live=control.preview.begin_live_conversion.return_value
+            live.completed_atlas.return_value=True
+            events=[]
+            with (patch.object(control,'java_status',return_value='running'),
+                  patch.object(control,'bedrock_status',return_value='starting'),
+                  patch.object(control,'require_stopped',side_effect=lambda: events.append('verified stopped')),
+                  patch.object(control,'stop_java',side_effect=lambda: events.append('stop Java')),
+                  patch.object(control,'stop_bedrock',side_effect=lambda: events.append('stop Bedrock')),
+                  patch.object(control,'convert',side_effect=lambda row,**kw: events.append(('convert',row['id'],kw['replace_gameplay'])) or 'Updated'),
+                  patch.object(control,'refresh',side_effect=lambda: events.append('refresh')),
+                  patch.object(control,'start_java',side_effect=lambda row:events.append(('start Java',row['id']))),
+                  patch.object(control,'start_bedrock',side_effect=lambda row:events.append(('start Bedrock',row['id'])))):
+                message=control.convert_and_resume(rows['c'],replace_gameplay=True)
+            self.assertEqual(events,['stop Java','stop Bedrock','verified stopped',('convert','c',True),'refresh',('start Java','a'),('start Bedrock','b')])
+            self.assertEqual(control.selected,'c'); self.assertEqual(live.phase,'complete')
+            self.assertIn('Restart requested: Java, Bedrock',message)
+
+    def test_update_bedrock_restores_stopped_services_on_failure_and_blocks_external(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); manager=Mock(); manager._world_settings.return_value={}
+            control=driver.CraftMasterManagement('linux',root/'binary',root,manager)
+            world=root/'Java'; world.mkdir(); (world/'level.dat').touch()
+            row={'id':'a','name':'Java','edition':'java','path':str(world),'export':'Java'}
+            control.rows={'a':row}; control.selected='a'; control.java_key='a'
+            control.preview=Mock(); live=control.preview.begin_live_conversion.return_value
+            with (patch.object(control,'java_status',return_value='running'),
+                  patch.object(control,'bedrock_status',return_value='stopped') as bedrock,
+                  patch.object(control,'require_stopped'),
+                  patch.object(control,'stop_java') as stop,
+                  patch.object(control,'stop_bedrock') as stop_bedrock,
+                  patch.object(control,'convert',side_effect=RuntimeError('conversion failed')) as convert,
+                  patch.object(control,'start_java') as restart,
+                  patch.object(control,'start_bedrock') as restart_bedrock):
+                with self.assertRaisesRegex(RuntimeError,'conversion failed.*Restart requested: Java'):
+                    control.convert_and_resume(row)
+                self.assertEqual(live.phase,'failed'); restart.assert_called_once_with(row)
+                stop.assert_called_once(); stop_bedrock.assert_not_called(); restart_bedrock.assert_not_called()
+                bedrock.return_value='external'; stop.reset_mock(); convert.reset_mock()
+                with self.assertRaisesRegex(RuntimeError,'externally managed'):
+                    control.convert_and_resume(row)
+                stop.assert_not_called(); convert.assert_not_called()
+
     def test_conversion_replacement_discards_only_successful_rollback_saves(self):
         import hashlib
         from zipfile import ZipFile

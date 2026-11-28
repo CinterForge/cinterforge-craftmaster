@@ -271,6 +271,63 @@ def prepare_web_output(source: Path, name: str, scratch: Path, *, public_name: s
     return output
 
 
+def set_atlas_share_metadata(output: Path, name: str, base_url: str) -> dict[str, str]:
+    """Describe the actual generated map for crawlers without running the viewer.
+
+    The same output may be published to several channels; regenerate only the
+    metadata for the selected channel and reseal its HTML in the Atlas manifest.
+    The existing bounded Overworld thumbnail is the social image, not a second
+    full-world render. All URLs are absolute, with a content-versioned image.
+    """
+    page_name = name + '.htm'
+    image_name = name + '.png'
+    page = output / page_name
+    thumbnail = output / image_name
+    with thumbnail.open('rb') as stream:
+        header = stream.read(24)
+    if len(header) != 24 or header[:16] != b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR':
+        raise RuntimeError('Invalid Atlas share thumbnail: ' + str(thumbnail))
+    width, height = struct.unpack('>II', header[16:24])
+    if not width or not height:
+        raise RuntimeError('Empty Atlas share thumbnail: ' + str(thumbnail))
+    page_url = base_url.rstrip('/') + '/' + quote(page_name, safe='')
+    image_url = base_url.rstrip('/') + '/' + quote(image_name, safe='') + '?v=' + sha256(thumbnail)
+    title = name + ' | CinterForge Atlas'
+    description = 'Explore ' + name + ' in the interactive CinterForge Atlas.'
+    alt = 'Overworld map of ' + name
+    def meta(attribute: str, key: str, value: str) -> str:
+        return f'<meta {attribute}="{key}" content="{escape(value, quote=True)}">'
+    begin, end = '<!-- Atlas share metadata -->', '<!-- /Atlas share metadata -->'
+    block = '\n'.join([begin,
+        meta('name', 'description', description),
+        meta('name', 'theme-color', '#b59a6c'),
+        f'<link rel="canonical" href="{escape(page_url, quote=True)}">',
+        *[meta('property', key, value) for key, value in (
+            ('og:type', 'website'), ('og:site_name', 'CinterForge Atlas'),
+            ('og:title', title), ('og:description', description), ('og:url', page_url),
+            ('og:image', image_url), ('og:image:type', 'image/png'),
+            ('og:image:width', str(width)), ('og:image:height', str(height)),
+            ('og:image:alt', alt))],
+        *[meta('name', key, value) for key, value in (
+            ('twitter:card', 'summary_large_image'), ('twitter:title', title),
+            ('twitter:description', description), ('twitter:image', image_url),
+            ('twitter:image:alt', alt))], end])
+    html = page.read_text('utf-8')
+    if begin in html:
+        if html.count(begin) != 1 or html.count(end) != 1:
+            raise RuntimeError('Invalid existing Atlas share metadata')
+        html = re.sub(re.escape(begin) + r'.*?' + re.escape(end) + r'\n?', '', html, flags=re.S)
+    if html.count('</head>') != 1:
+        raise RuntimeError('Unexpected Atlas HTML head')
+    html = html.replace('</head>', block + '\n</head>')
+    page.write_text(html, encoding='utf-8')
+    manifest = output / 'AtlasManifest.json'
+    document = json.loads(manifest.read_text('utf-8'))
+    document['files'][page_name] = {'bytes': page.stat().st_size, 'sha256': sha256(page)}
+    manifest.write_text(json.dumps(document, ensure_ascii=False, sort_keys=True), encoding='utf-8')
+    return {page_name: page_url, image_name: image_url}
+
+
 def upload_web_output(cfg: dict, prefix: str, output: Path, *, atlas_only: bool = False) -> None:
     """Publish this separate static site using the existing R2 transport."""
     from lifecycle import r2_transport as r2
@@ -329,7 +386,7 @@ def package_java_world(source: Path, export: str, archive: Path, *, conversion_n
                 if (folder / name).is_symlink():
                     raise RuntimeError('Linked world member: ' + str(folder / name))
             if folder == local:
-                dirs[:] = [n for n in dirs if not n.startswith('Publication-') and n not in ('Bedrock', 'Diagnostics', 'Packs', 'Output')]
+                dirs[:] = [n for n in dirs if not n.startswith('Publication-') and n not in ('Bedrock', 'Diagnostics', 'Packs', 'Output', 'HostedAtlas') and not n.startswith('HostedAtlas-')]
             for name in names:
                 path = folder / name
                 rel = path.relative_to(source).as_posix()
@@ -351,6 +408,8 @@ def package_java_world(source: Path, export: str, archive: Path, *, conversion_n
     if not any(n.endswith('.mca') and not n.startswith('CinterForge/') for n in files):
         raise RuntimeError('Java world has no region data')
     records = {}
+    total_bytes = sum(v[0] for v in files.values()); done_bytes = 0; last_report = 0.0
+    print(f'[CraftMaster] Packaging {len(files):,} files, {total_bytes:,} source bytes', flush=True)
     with ZipFile(archive, 'w', compression=ZIP_DEFLATED, compresslevel=1, allowZip64=True) as bundle:
         for i, (rel, (size, mtime)) in enumerate(sorted(files.items())):
             path = source / rel
@@ -361,6 +420,10 @@ def package_java_world(source: Path, export: str, archive: Path, *, conversion_n
                 for chunk in iter(lambda: inp.read(1024 * 1024), b''):
                     digest.update(chunk)
                     out.write(chunk)
+                    done_bytes += len(chunk)
+                    if time.monotonic() - last_report >= 5:
+                        print(f'[CraftMaster] Packaging {i+1}/{len(files)} files: {done_bytes:,}/{total_bytes:,} bytes ({100*done_bytes/max(total_bytes,1):.1f}%)', flush=True)
+                        last_report = time.monotonic()
             records[rel] = {'bytes': size, 'mtime_ns': mtime, 'sha256': digest.hexdigest()}
             if i % 1000 == 0:
                 print(f'[CraftMaster] Packaging {i+1}/{len(files)} files', flush=True)
@@ -386,6 +449,7 @@ def package_java_world(source: Path, export: str, archive: Path, *, conversion_n
                 # A missing/invalid receipt does not prevent publishing the save.
                 pass
         bundle.writestr(manifest_info, json.dumps(manifest, sort_keys=True))
+    print(f'[CraftMaster] Packaging complete: {done_bytes:,}/{total_bytes:,} source bytes; ZIP {archive.stat().st_size:,} bytes', flush=True)
     if archive.stat().st_size > 32 * 1024**3:
         raise RuntimeError('Java world exceeds 32 GiB compressed package limit')
     return {'sha256': sha256(archive), 'bytes': archive.stat().st_size}
@@ -558,7 +622,7 @@ def download_public_package(channel: str, name: str, entry: dict, archive: Path,
                 raise RuntimeError('Oversized published Java world: ' + name)
             out.write(chunk)
             if time.monotonic() - last_report >= 5:
-                report(f'Downloading {name}: {total:,}/{entry["bytes"]:,} bytes')
+                report(f'Downloading {name}: {total:,}/{entry["bytes"]:,} bytes ({100*total/entry["bytes"]:.1f}%)')
                 last_report = time.monotonic()
     if total != entry['bytes']:
         raise RuntimeError('Incomplete published Java world: ' + name)
@@ -684,6 +748,12 @@ def install_java_package(archive: Path, saves: Path, name: str, entry: dict, cha
                     not isinstance(records, dict) or set(records) != set(members) - {PACKAGE_MANIFEST} or
                     'level.dat' not in records or 'session.lock' in records or INSTALL_RECEIPT in records):
                 raise RuntimeError('Java package manifest mismatch')
+            done_bytes = 0; last_progress = 0.0
+            def install_progress(message):
+                if report is None: print('[CraftMaster] ' + message, flush=True)
+                else: report(message)
+            install_progress(f'Installing {name}: {len(records):,} files, {sum(members[r].file_size for r in records):,} bytes')
+            source_bytes = sum(members[r].file_size for r in records)
             for index, (rel, record) in enumerate(records.items()):
                 info = members[rel]
                 if (not isinstance(record, dict) or record.get('bytes') != info.file_size or
@@ -698,6 +768,10 @@ def install_java_package(archive: Path, saves: Path, name: str, entry: dict, cha
                     for chunk in iter(lambda: inp.read(1024*1024), b''):
                         digest.update(chunk)
                         out.write(chunk)
+                        done_bytes += len(chunk)
+                        if time.monotonic() - last_progress >= 5:
+                            install_progress(f'Installing {name}: {index+1}/{len(records)} files, {done_bytes:,}/{source_bytes:,} bytes ({100*done_bytes/max(source_bytes,1):.1f}%)')
+                            last_progress = time.monotonic()
                 if digest.hexdigest() != record['sha256'] or target.stat().st_size != record['bytes']:
                     raise RuntimeError('Java member verification failed: ' + rel)
                 os.utime(target, ns=(record['mtime_ns'], record['mtime_ns']))
@@ -707,6 +781,7 @@ def install_java_package(archive: Path, saves: Path, name: str, entry: dict, cha
                         print('[CraftMaster] ' + message, flush=True)
                     else:
                         report(message)
+            install_progress(f'Extraction complete: {done_bytes:,}/{source_bytes:,} bytes; world files verified')
         if (pending / 'db').exists() or not any(p.endswith('.mca') and not p.startswith('CinterForge/') for p in records):
             raise RuntimeError('Package does not contain a Java world')
         # A published save may contain no conversion, or an older conversion.

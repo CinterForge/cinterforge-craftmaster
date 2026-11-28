@@ -28,6 +28,19 @@ import zipfile
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 
+_SERVER_LOG_PAGE = b"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CinterForge CraftMaster - Server Log</title><style>
+:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#111c29;color:#edf4fb}*{box-sizing:border-box}
+body{margin:0;height:100vh;height:100dvh;display:flex;flex-direction:column}header{background:#172639;border-bottom:1px solid #344c65;padding:14px 18px;display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+h1{font-size:1.15rem;margin:0;flex:1 1 220px}select,button{font:inherit;color:inherit;background:#304f71;border:1px solid #6687a9;padding:7px;border-radius:5px}a{color:#9edcff}pre{flex:1;min-height:0;overflow:auto;margin:0;padding:14px 18px;font:13px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}footer{padding:9px 18px;background:#172639;color:#b0c6d7;font-size:.82rem}
+</style></head><body><header><h1>CinterForge CraftMaster | Server Log</h1><label>Log <select id="source"><option value="management">CraftMaster</option><option value="java">Java</option><option value="bedrock">Bedrock</option><option value="bedrock-install">Bedrock installation</option><option value="display">Display provider</option></select></label><label><input id="follow" type="checkbox" checked> Live</label><button id="refresh">Refresh</button><a href="/">Report</a></header>
+<pre id="output" aria-label="Server log">Loading...</pre><footer id="status" role="status">Connecting...</footer>
+<script>(()=>{'use strict';const source=document.getElementById('source'),out=document.getElementById('output'),status=document.getElementById('status'),follow=document.getElementById('follow');let busy=false,sequence=0,pending=false;
+async function refresh(){if(busy){pending=true;return;}busy=true;const current=source.value,request=++sequence;try{const r=await fetch('/api/craftmaster/logs?source='+encodeURIComponent(current),{cache:'no-store',signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error('HTTP '+r.status);const j=await r.json();if(request!==sequence||source.value!==current)return;const bottom=out.scrollHeight-out.scrollTop-out.clientHeight<48;const text=j.available?(j.text||'(Log is empty)'):'No log available for this source yet.';if(out.textContent!==text){out.textContent=text;if(bottom&&follow.checked)out.scrollTop=out.scrollHeight;}status.textContent=(j.truncated?'Showing latest 128 KiB. ':'')+'Updated '+new Date().toLocaleTimeString();}catch(e){if(source.value===current)status.textContent='Log unavailable: '+e.message;}finally{busy=false;if(pending){pending=false;void refresh();}}}
+source.onchange=()=>{out.textContent='Loading...';void refresh();};document.getElementById('refresh').onclick=()=>void refresh();follow.onchange=()=>{if(follow.checked){out.scrollTop=out.scrollHeight;void refresh();}};void refresh();setInterval(()=>{if(follow.checked&&!busy)void refresh();},2000);})();</script></body></html>"""
+
+
 class RangeHandler(SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header('Cache-Control', 'no-store')
@@ -477,8 +490,14 @@ class TestPreview:
 
     def hosted_report(self) -> bytes:
         # Actual desktop report; management controls enabled for the service.
-        return self.hosted_report_asset('views/BedrockReport.html').replace(
+        html = self.hosted_report_asset('views/BedrockReport.html').replace(
             b'<html lang="en">', b'<html lang="en" data-hosted data-management>' if self.management else b'<html lang="en" data-hosted>', 1)
+        if self.management:
+            link = b'<a id="server-log-link" class="download" style="display:block;text-align:center;margin-top:12px" href="/server-log/" target="_blank" rel="noopener noreferrer">Server Log &#8599;</a>'
+            # Controller supplies the link even when reusing the verified Stage.
+            marker = next((m for m in (b'<!-- management-log -->', b'<!-- host-resources -->', b'</body>') if m in html), b'</body>')
+            html = html.replace(marker, link + marker, 1)
+        return html
 
     def hosted_thumbnail(self) -> str | None:
         export = quote(self.export, safe='')
@@ -545,10 +564,17 @@ class TestPreview:
         self.live_conversions[row['id']] = candidate
         return candidate
 
+    def private_host_allowed(self, handler):
+        if not self.management or self.bind_address != '127.0.0.1':
+            return True
+        hosts = handler.headers.get_all('Host', [])
+        return len(hosts) == 1 and hosts[0].lower() in (
+            f'127.0.0.1:{self.server.server_port}', f'localhost:{self.server.server_port}')
+
     def management_authorized(self, handler, *, write=False):
         # Management is available on LAN and through the deployment proxy.
         # Deployment access control is external; this is not authentication.
-        if not self.management:
+        if not self.management or not self.private_host_allowed(handler):
             return False
         if not write:
             return True
@@ -623,6 +649,7 @@ class TestPreview:
                             self.send_error(404); return
                         body = json.dumps(result).encode('utf-8'); status = 200
                     except (ValueError, OSError, RuntimeError, TypeError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
+                        print('[CRAFTMASTER] Management request failed: ' + str(exc), flush=True)
                         body = json.dumps({'error': str(exc)}).encode('utf-8'); status = 409
                     self.send_response(status); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
                     return
@@ -643,8 +670,52 @@ class TestPreview:
                 owner = listener
                 self.directory = str(owner.root)
                 path = urlsplit(self.path).path
+                if not owner.private_host_allowed(self):
+                    self.send_error(403, 'Private deployment management requires a loopback Host'); return None
+                if path in ('/server-log/', '/api/craftmaster/logs'):
+                    if not owner.management_authorized(self):
+                        self.send_error(404); return None
+                    if path == '/server-log/':
+                        body = _SERVER_LOG_PAGE; ctype = 'text/html; charset=utf-8'
+                    else:
+                        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                        source = query.get('source', [''])[0]
+                        if query != {'source': [source]}:
+                            self.send_error(400, 'Select one log source'); return None
+                        try:
+                            body = json.dumps(owner.management.server_logs(source)).encode('utf-8')
+                        except ValueError:
+                            self.send_error(400, 'Unknown log source'); return None
+                        ctype = 'application/json; charset=utf-8'
+                    self.send_response(200); self.send_header('Content-Type', ctype)
+                    self.send_header('X-Content-Type-Options', 'nosniff')
+                    self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
+                if owner.management and path == '/api/craftmaster/resources':
+                    body = json.dumps(owner.management.resources.snapshot()).encode('utf-8')
+                    self.send_response(200); self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
                 live_scope = None
                 scoped_key = None
+                if owner.management and path.startswith('/published/') and (os.environ.get('CINTER_DEPLOY_PUBLIC_HOST') or owner.bind_address == '127.0.0.1'):
+                    # A deployment's independent read-only Atlas snapshot lives in the
+                    # selected save, not in the application or a public writable directory.
+                    parts = unquote(path).split('/')
+                    if len(parts) < 5 or parts[3] != 'Output' or any(not owner.safe_component(part) for part in parts[2:]):
+                        self.send_error(404); return None
+                    rows = [row for row in owner.management.rows.values() if row['edition'] == 'java' and Path(row['path']).name == parts[2]]
+                    if len(rows) != 1:
+                        self.send_error(404); return None
+                    snapshot = Path(rows[0]['path']) / 'CinterForge/HostedAtlas'
+                    relative = '/'.join(parts[4:]); file = snapshot.joinpath(*parts[4:])
+                    try:
+                        manifest = snapshot / 'AtlasManifest.json'
+                        if not owner.safe_file(manifest) or not owner.safe_file(file): raise ValueError('Missing Atlas asset')
+                        if relative not in json.loads(manifest.read_text('utf-8'))['files']: raise ValueError('Unlisted Atlas asset')
+                    except (OSError, ValueError, KeyError, TypeError):
+                        self.send_error(404); return None
+                    self.directory = str(snapshot)
+                    self.path = '/' + quote(relative, safe='/')
+                    return super().send_head()
                 if owner.hosted:
                     # Preserve the existing host check for direct read-only shares.
                     # Management also accepts deployer/public hostnames.
@@ -693,9 +764,9 @@ class TestPreview:
                         atlas = owner if key == 'hosted' else entry.get('atlas')
                         thumbnail = atlas.hosted_thumbnail() if atlas else None
                         icon = owner.current_icon if key == 'hosted' else entry.get('icon')
-                        # Keep the current Atlas thumbnail; other worlds use the
-                        # same save icons as the desktop report when available.
-                        if icon is not None and (key != 'hosted' or not thumbnail) and owner.safe_file(icon):
+                        # Every Java world with a completed Atlas uses its latest
+                        # generated map thumbnail; save icons are a fallback only.
+                        if icon is not None and not thumbnail and owner.safe_file(icon):
                             try:
                                 if icon.stat().st_size > 4 * 1024 * 1024:
                                     raise OSError('Oversized world icon')

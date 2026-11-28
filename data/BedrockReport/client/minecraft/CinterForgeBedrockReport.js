@@ -10,6 +10,170 @@
   let busy = false;
   let refreshSequence = 0;
   let lastNoticeAt = 0;
+  const adminWorkspace=managed && !document.documentElement.hasAttribute('data-card-capture') && !!$('property-list');
+  let workspace='worlds',propertyEdition='bedrock',workspaceWorld=null,workspaceChange=null;
+  const editors={bedrock:null,java:null};
+  const editorRequests={bedrock:0,java:0};
+  const editorLoading={bedrock:false,java:false};
+  const editorErrors={bedrock:'',java:''};
+  const editorStatus={bedrock:null,java:null};
+  let shownEditor=null;
+  const consoleHistory={java:[],bedrock:[]},historyIndex={java:0,bedrock:0};
+  let logPolling=false;
+  const commandSending={java:false,bedrock:false};
+  const currentId=()=>inventory?.selected || null;
+  const selectedWorld=()=>[...(inventory?.java_worlds||[]),...(inventory?.worlds||[])].find(w=>w.id===currentId());
+  const runningEdition=e=>['running','starting','external'].includes(inventory?.[e+'_status']);
+  const hasDraft=e=>!!editors[e] && Object.keys(editors[e].changes).length>0;
+
+  function switchWorkspace(name){
+    workspace=name;
+    for(const tab of document.querySelectorAll('[data-workspace]')){
+      tab.setAttribute('aria-selected',String(tab.dataset.workspace===name));
+      $(tab.dataset.workspace+'-workspace').hidden=tab.dataset.workspace!==name;
+    }
+    void pollConsole();
+  }
+  function switchProperties(edition){
+    propertyEdition=edition;shownEditor=null;
+    for(const tab of document.querySelectorAll('[data-properties]'))tab.setAttribute('aria-selected',String(tab.dataset.properties===edition));
+    renderPropertyPanel();
+    if(currentId()&&!editors[edition]&&!editorLoading[edition])void loadProperties(edition);
+  }
+  async function loadProperties(edition){
+    const world=currentId();if(!world||!inventory?.authorized)return;
+    if(edition==='java'&&selectedWorld()?.edition!=='java')return;
+    const request=++editorRequests[edition];editorLoading[edition]=true;editorErrors[edition]='';renderPropertyPanel();
+    try{
+      const result=await management('properties-load',{edition});
+      if(request!==editorRequests[edition]||world!==currentId())return;
+      if(result.world!==world||result.edition!==edition||!Array.isArray(result.properties))throw new Error('Invalid server properties response');
+      editors[edition]={...result,changes:Object.create(null)};
+      editorStatus[edition]=inventory?.[edition+'_status'];
+    }catch(error){if(request===editorRequests[edition])editorErrors[edition]=error.message;}
+    finally{if(request===editorRequests[edition]){editorLoading[edition]=false;renderPropertyPanel();}}
+  }
+  function renderPropertyPanel(){
+    if(!adminWorkspace)return;
+    const edition=propertyEdition,state=editors[edition],list=$('property-list'),note=$('property-note');
+    const allowed=!!inventory?.authorized,selected=!!currentId(),valid=selected&&(edition!=='java'||selectedWorld()?.edition==='java');
+    const active=runningEdition(edition),loading=editorLoading[edition];
+    const source=$(edition+'-server'),toggle=$('property-toggle');
+    toggle.textContent=active?'Stop':'Start';toggle.title=(active?'Stop ':'Start ')+edition;
+    toggle.className=active?'stop':'primary';toggle.disabled=!allowed||!source||source.disabled;
+    $('property-load').disabled=!allowed||!valid||busy||loading;
+    $('property-update').disabled=!allowed||!valid||busy||active||loading||!hasDraft(edition);
+    if(shownEditor!==state || list.dataset.edition!==edition){
+      shownEditor=state;list.dataset.edition=edition;list.replaceChildren();list.scrollTop=0;
+      if(state){
+        for(const [index,prop] of state.properties.entries()){
+          const row=document.createElement('div');row.className='property-row';
+          const label=document.createElement('label');label.textContent=prop.name;label.htmlFor='property-field-'+index;
+          const field=document.createElement('input');field.id=label.htmlFor;field.type=prop.secret?'password':'text';field.autocomplete='off';field.spellcheck=false;field.maxLength=4096;
+          const edited=Object.prototype.hasOwnProperty.call(state.changes,prop.name);
+          field.value=edited?state.changes[prop.name]:prop.value;
+          field.dataset.editable=String(prop.editable);field.setAttribute('aria-label',prop.name);
+          if(prop.secret)field.placeholder=prop.secret_set?'Saved value hidden; type to replace':'Not set';
+          if(prop.allowed)field.title=prop.allowed;
+          row.classList.toggle('dirty',edited);row.dataset.name=prop.name;
+          const help=[prop.description,prop.allowed].filter(Boolean).join(' ');
+          if(help){label.title=help;field.title=help;}
+          let clearSecret=null;
+          field.addEventListener('input',()=>{
+            if(clearSecret)clearSecret.checked=false;
+            if(prop.secret ? !!field.value : field.value!==prop.value)state.changes[prop.name]=field.value;
+            else delete state.changes[prop.name];
+            row.classList.toggle('dirty',Object.prototype.hasOwnProperty.call(state.changes,prop.name));
+            renderPropertyPanel();
+          });
+          row.append(label,field);
+          if(prop.secret&&prop.secret_set&&prop.editable){
+            const clearLabel=document.createElement('label');clearLabel.className='secret-clear';clearSecret=document.createElement('input');clearSecret.type='checkbox';clearSecret.dataset.editable='true';clearSecret.checked=edited&&state.changes[prop.name]==='';
+            clearSecret.onchange=()=>{field.value='';if(clearSecret.checked)state.changes[prop.name]='';else delete state.changes[prop.name];row.classList.toggle('dirty',clearSecret.checked);renderPropertyPanel();};
+            clearLabel.append(clearSecret,document.createTextNode('Clear saved value'));row.append(clearLabel);
+          }
+          if(!prop.editable&&prop.description){const desc=document.createElement('small');desc.textContent=prop.description;row.append(desc);}
+          list.append(row);
+        }
+      }
+    }
+    const filter=$('property-filter').value.trim().toLowerCase();
+    for(const row of list.querySelectorAll('.property-row'))row.hidden=!!filter&&!row.dataset.name.toLowerCase().includes(filter);
+    for(const input of list.querySelectorAll('input'))input.disabled=!allowed||!valid||busy||loading||input.dataset.editable!=='true';
+    const count=state?Object.keys(state.changes).length:0;
+    note.textContent=editorErrors[edition]||(!selected?'Select a world first.':!valid?'Select a Java world to view Java settings.':!allowed?'Read-only.':loading?'Loading saved properties…':count?`${count} unsaved ${count===1?'change':'changes'}. ${active?'Stop '+edition+' before Update.':'Update saves; Load discards edits.'}`:!state?'Click Load to inspect saved properties.':!state.native_catalog?'Initial settings shown; the complete native catalog appears after the first successful start.':active?'Saved properties · stop '+edition+' before Update.':'Saved properties · edit and click Update.');
+    note.classList.toggle('error',!!editorErrors[edition]);
+  }
+  function refreshWorkspace(){
+    if(!adminWorkspace||!inventory)return;
+    const world=selectedWorld(),thumb=$('current-world-thumb');
+    const thumbnailWorld=world||inventory.java_worlds?.[0]||inventory.worlds?.[0];
+    if(thumbnailWorld?.thumbnail){
+      thumb.hidden=false;thumb.alt=thumbnailWorld.name+' map thumbnail';
+      thumb.src='/api/bedrock/world/icon?id='+encodeURIComponent(thumbnailWorld.id);
+    }else{thumb.hidden=true;thumb.removeAttribute('src');}
+    for(const e of ['java','bedrock']){
+      const enabled=inventory.authorized&&!busy&&!commandSending[e]&&inventory[e+'_status']==='running';
+      $(e+'-command').disabled=!enabled;$(e+'-send').disabled=!enabled;
+    }
+    if(workspaceWorld!==currentId()){
+      workspaceWorld=currentId();shownEditor=null;
+      for(const e of ['java','bedrock']){editors[e]=null;editorRequests[e]++;editorLoading[e]=false;editorErrors[e]='';editorStatus[e]=null;}
+    }
+    renderPropertyPanel();
+    const e=propertyEdition;
+    if(!busy&&inventory.authorized&&currentId()&&(e!=='java'||world?.edition==='java')&&!editorLoading[e]&&!editorErrors[e]&&!hasDraft(e)&&(!editors[e]||editorStatus[e]!==inventory[e+'_status']))void loadProperties(e);
+  }
+  async function pollConsole(){
+    const edition=workspace;
+    if(!adminWorkspace||edition==='worlds'||logPolling)return;
+    logPolling=true;
+    const pre=$(edition+'-console-log'),status=$(edition+'-console-status');
+    try{
+      const log=await api('/api/craftmaster/logs?source='+edition);
+      const text=log.available?(log.truncated?'[Showing latest log output]\n':'')+log.text:'No log output yet.';
+      if(pre.textContent!==text){const scroll=pre.scrollTop;pre.textContent=text;pre.scrollTop=$(edition+'-follow').checked?pre.scrollHeight:scroll;}
+      status.textContent=edition[0].toUpperCase()+edition.slice(1)+' · '+(inventory?.[edition+'_status']||'unknown')+' · '+(log.available?'Live log':'Waiting for log');
+    }catch(error){status.textContent=error.message;}
+    finally{logPolling=false;}
+  }
+  function setupWorkspace(change){
+    if(!adminWorkspace)return;
+    workspaceChange=change;
+    for(const tab of document.querySelectorAll('[data-workspace]'))tab.onclick=()=>switchWorkspace(tab.dataset.workspace);
+    for(const tab of document.querySelectorAll('[data-properties]'))tab.onclick=()=>switchProperties(tab.dataset.properties);
+    $('property-toggle').onclick=()=>void workspaceChange(propertyEdition,runningEdition(propertyEdition));
+    $('property-load').onclick=()=>void loadProperties(propertyEdition);
+    $('property-filter').oninput=()=>renderPropertyPanel();
+    $('property-update').onclick=()=>{
+      const edition=propertyEdition,state=editors[edition];if(!state||!hasDraft(edition))return;
+      void operation('Updating '+edition+' properties…',async()=>{
+        const result=await management('properties-update',{edition,world:state.world,revision:state.revision,changes:state.changes});
+        editors[edition]={...result,changes:Object.create(null)};editorStatus[edition]=inventory?.[edition+'_status'];editorErrors[edition]='';
+        return edition[0].toUpperCase()+edition.slice(1)+' properties saved.';
+      });
+    };
+    for(const e of ['java','bedrock']){
+      const input=$(e+'-command');
+      $(e+'-follow').onchange=()=>{if($(e+'-follow').checked){const log=$(e+'-console-log');log.scrollTop=log.scrollHeight;}};
+      $(e+'-command-form').onsubmit=async event=>{
+        event.preventDefault();const command=input.value.trim();if(!command||input.disabled)return;
+        commandSending[e]=true;input.disabled=$(e+'-send').disabled=true;
+        try{
+          const result=await management('command',{edition:e,world:currentId(),command});
+          consoleHistory[e].push(command);if(consoleHistory[e].length>100)consoleHistory[e].shift();historyIndex[e]=consoleHistory[e].length;
+          input.value='';report(result.message);void pollConsole();
+        }catch(error){report(error.message,true);}
+        finally{commandSending[e]=false;refreshWorkspace();input.focus();}
+      };
+      input.onkeydown=event=>{
+        if(!['ArrowUp','ArrowDown'].includes(event.key)||!consoleHistory[e].length)return;
+        event.preventDefault();historyIndex[e]=Math.min(consoleHistory[e].length,Math.max(0,historyIndex[e]+(event.key==='ArrowUp'?-1:1)));
+        input.value=consoleHistory[e][historyIndex[e]]||'';
+      };
+    }
+    setInterval(()=>void pollConsole(),2000);
+  }
   const report = (text, error = false) => {
     notice.textContent = String(text || '');notice.classList.toggle('error', error);
     lastNoticeAt = Date.now();
@@ -31,7 +195,7 @@
     node.addEventListener('click', () => void act(action));return node;
   }
   async function operation(message, task) {
-    if (busy) { report('An operation is already running; see the progress above.');return; }
+    if (busy) { report('An operation is already running; see the status bar.');return; }
     busy=true;report(message);
     if (inventory) render();
     const started=Date.now();
@@ -128,8 +292,8 @@
     const [type,world] = action;
     await operation(type === 'update' ? 'Updating '+world.command_name+'…' : 'Working…', async () => {
       if(managed){
-        if(type==='select') {await management('select',{id:world.id});return 'Current World: '+world.command_name;}
-        if(type==='update') {if(!confirm('Update this Java world for Bedrock? Both servers must be stopped.'))return 'Cancelled';const replace_gameplay=confirm('Also replace the playable Bedrock save with the new Java conversion? This permanently replaces the old Bedrock gameplay after a successful update; it is not merged or archived. Cancel keeps the existing Bedrock gameplay.');return await managedConvert(world,replace_gameplay);}
+        if(type==='select') {if(adminWorkspace&&(hasDraft('java')||hasDraft('bedrock'))&&!confirm('Switch worlds and discard unsaved server property edits?'))return 'Cancelled';await management('select',{id:world.id});return 'Current World: '+world.command_name;}
+        if(type==='update') {if(!confirm('Update this Java world for Bedrock? Running servers will save, stop, and restart after the update.'))return 'Cancelled';const replace_gameplay=confirm(inventory.direct_bedrock?'Deploy this Java conversion to the single playable Bedrock save? The previous save is moved to Backups, not merged or copied. Cancel keeps the existing playable save.':'Also replace the playable Bedrock save with the new Java conversion? This permanently replaces the old Bedrock gameplay after a successful update; it is not merged or archived. Cancel keeps the existing Bedrock gameplay.');return await managedConvert(world,replace_gameplay);}
       }
       if(type==='select'){
         await api('/api/bedrock/world/select',{name:world.id});
@@ -152,7 +316,7 @@
   function worldCard(world) {
     const card=document.createElement('article');card.className='cf-card cf-card--world';if(world.current)card.classList.add('current-world');
     const thumb = world.thumbnail ? document.createElement('img') : document.createElement('div');
-    if(world.thumbnail){thumb.src='/api/bedrock/world/icon?id='+encodeURIComponent(world.id);thumb.alt='Minecraft world thumbnail';thumb.className='thumb cf-card__media';}
+    if(world.thumbnail){thumb.src='/api/bedrock/world/icon?id='+encodeURIComponent(world.id);thumb.alt=world.atlas_ready?'Latest Atlas map thumbnail':'Minecraft world thumbnail';thumb.className='thumb cf-card__media';}
     else{thumb.className='fallback cf-card__media';thumb.textContent='🌍';thumb.setAttribute('aria-label','No Minecraft world thumbnail');}
     card.append(thumb);
     const info=document.createElement('div');info.className='cf-card__details';
@@ -167,6 +331,7 @@
         'Bedrock conversion present · freshness unverified';
       if(world.conversion?.needs_update)state.classList.add('stale');
     }else state.textContent='Bedrock save ready';
+    state.textContent=(world.edition==='java'?'Java':'Bedrock')+' · '+state.textContent;
     info.append(state);
     if(!hosted && world.edition==='java'){
       const meta=document.createElement('div');meta.className='meta';
@@ -179,14 +344,18 @@
     card.append(info);
     const actions=document.createElement('div');actions.className='actions cf-card__actions';
     if(hosted){
-      const map=document.createElement('button');map.type='button';map.textContent='Map';
+      const map=document.createElement('button');map.type='button';map.className='map-action';map.textContent='Map';
       map.disabled=!world.atlas_ready;
       if(world.atlas_ready)map.addEventListener('click',()=>{location.assign(world.atlas_url);});
       if(managed && inventory.authorized){
         actions.append(button(world.current?'✓ Current World':'Set Current',['select',world],world.current||busy||inventory.running));
-        if(world.edition==='java')actions.append(button('Update for Bedrock',['update',world],busy||inventory.running));
+        if(world.edition==='java')actions.append(button('Update for Bedrock',['update',world],busy));
       }
-      actions.append(map);card.append(actions);return card;
+      actions.append(map);
+      if (managed && world.current) for (const edition of ['java','bedrock']) {
+        const address=inventory.server_addresses?.[edition]; if(address)actions.append(serverCopyButton(edition,address));
+      }
+      card.append(actions);return card;
     }
     actions.append(button(world.current?'✓ Current World':'Set Current',['select',world],world.current));
     if(world.edition==='java'){
@@ -197,14 +366,31 @@
     card.append(actions);
     return card;
   }
+  function copyServerAddress(address, label) {
+        const field = document.createElement('textarea');
+        field.value = address; field.style.cssText = 'position:fixed;left:-9999px;top:0';
+        document.body.append(field); field.select();
+        let copied = false;
+        try { copied = document.execCommand('copy'); } catch (_) {} finally { field.remove(); }
+        if (!copied) window.prompt('Copy '+label+' server address', address);
+        return copied;
+    }
+  function serverCopyButton(edition,address) {
+    address=location.hostname+(edition==='java'?':25565':':19132');
+    const node=document.createElement('button');node.type='button';
+    const label=edition==='java'?'Java':'Bedrock';
+    node.title='Copy '+label+' server address: '+address;node.setAttribute('aria-label',node.title);
+    node.style.cssText='display:inline-flex;align-items:center;gap:2px;padding:4px 6px';
+    node.innerHTML='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>' + (edition==='java'?'J':'B');
+    node.addEventListener('click',()=>{if(copyServerAddress(address,label))report('Copied '+label+': '+address);});
+    return node;
+  }
   function render(){
     if (!inventory)return;
     $('current-world').textContent=inventory.current_world||'None';$('current-pack').textContent=inventory.current_pack||'None';
     if(managed){
       const allowed=inventory.authorized;
       $('manage-status').textContent='Java: '+inventory.java_status+' · Bedrock: '+inventory.bedrock_status+(allowed?'':' · Read-only');
-      $('server').textContent=inventory.running?'Stop Server':'Start Server';
-      $('server').disabled=!allowed||busy||(!inventory.running&&!inventory.current_world);
       $('packs').disabled=!allowed||busy||!inventory.current_world;
       // Do not revert a user selection during the operation's initial redraw.
       if(!busy)$('java-testgrounds').checked=!!inventory.testgrounds_enabled;
@@ -219,14 +405,18 @@
       $('refresh').disabled=!allowed||busy;
       for(const edition of ['java','bedrock']){const status=inventory[edition+'_status'], node=$(edition+'-server');const active=['running','starting','external'].includes(status);node.textContent=(active?'Stop ':'Start ')+(edition==='java'?'Java':'Bedrock');node.disabled=!allowed||busy||(!active&&!inventory.current_world)||(edition==='java'&&!active&&!inventory.java_worlds.some(w=>w.current))||status==='external';}
     }else if(!hosted){
-      const server=$('server');server.textContent=inventory.running?'Stop Server':'Start Server';
+      const server=$('server');server.textContent=inventory.running?'Stop Bedrock':'Start Bedrock';
       server.className=inventory.running?'stop':'primary';server.disabled=busy || (!inventory.current_world && !inventory.running);
       $('packs').disabled=busy;$('refresh').disabled=busy;
+      $('manage-status').textContent='Bedrock: '+(inventory.running?'running':'stopped');
     }
-    for(const [id,worlds] of [['java',inventory.java_worlds],['bedrock',inventory.worlds]]){
-      const root=$(id);root.replaceChildren(...worlds.map(worldCard));
-      if(!worlds.length){const p=document.createElement('p');p.textContent=(id==='java'?inventory.java_error:inventory.bedrock_error)||'No worlds found';root.append(p);}
-    }
+    const worlds=[...inventory.java_worlds,...inventory.worlds];
+    const root=$('worlds');root.replaceChildren(...worlds.map(worldCard));
+    if(!worlds.length){const p=document.createElement('p');p.textContent='No worlds found';root.append(p);}
+    const errors=[inventory.java_error,inventory.bedrock_error].filter(Boolean);
+    $('inventory-status').textContent=errors.join(' · ');
+    $('inventory-status').classList.toggle('error',errors.length>0);
+    refreshWorkspace();
   }
   async function refresh(){
     const sequence=++refreshSequence;
@@ -236,14 +426,14 @@
     render();
   }
   if(managed){
-    const toolbar=document.querySelector('.toolbar');
-    for(const [id,label] of [['java-server','Start Java'],['bedrock-server','Start Bedrock']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;toolbar.append(b);}
-    const status=document.createElement('span');status.id='manage-status';toolbar.append(status);
-    for(const [id,label] of [['test-comms','Test Communications'],['op-player','Op Bedrock Player'],['op-java-player','Op Java Player']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;toolbar.append(b);}
-    const details=document.createElement('div');details.style.cssText='display:flex;flex-wrap:wrap;gap:8px 20px;font-size:.85rem;margin-top:8px';
-    for(const id of ['comms-status','testgrounds-status']){const n=document.createElement('span');n.id=id;details.append(n);}
-    document.querySelector('header').append(details);
-    const testLabel=document.createElement('label');const testgrounds=document.createElement('input');testgrounds.id='java-testgrounds';testgrounds.type='checkbox';testgrounds.disabled=true;testLabel.append(testgrounds,document.createTextNode(' Java Test Grounds'));toolbar.append(testLabel);
+    const serverControls=$('server-controls'), operatorControls=$('operator-controls');
+    // The legacy Terminal-only report has one Bedrock control. Managed
+    // CraftMaster uses the two independent controls exclusively.
+    $('server')?.remove();
+    operatorControls.hidden=false;
+    for(const [id,label] of [['java-server','Start Java'],['bedrock-server','Start Bedrock']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;serverControls.append(b);}
+    for(const [id,label] of [['test-comms','Test Communications'],['op-player','Op Bedrock Player'],['op-java-player','Op Java Player']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;operatorControls.append(b);}
+    const testLabel=document.createElement('label');const testgrounds=document.createElement('input');testgrounds.id='java-testgrounds';testgrounds.type='checkbox';testgrounds.disabled=true;testLabel.append(testgrounds,document.createTextNode(' Java Test Grounds'));operatorControls.append(testLabel);
     testgrounds.onchange=()=>{
       // Capture the click before operation() renders or refreshes inventory.
       const enabled=testgrounds.checked;
@@ -256,9 +446,12 @@
     $('test-comms').onclick=()=>void operation('Testing Essentials communications…',async()=>{const result=await management('comms');return result.message;});
     $('op-player').onclick=()=>{const player=window.prompt('Bedrock gamertag (join the server first):');if(player?.trim())void operation('Granting Bedrock operator permission…',async()=>{const result=await management('op',{player:player.trim()});return result.message;});};
     $('op-java-player').onclick=()=>{const player=window.prompt('Java player name (join the server first):');if(player?.trim())void operation('Granting Java operator permission…',async()=>{const result=await management('java-op',{player:player.trim()});return result.message;});};
-    for(const id of ['server','packs','refresh'])$(id).disabled=true;
-    const change=(edition,stop)=>operation('Changing '+edition+' server state…',async()=>{await management(stop?'stop':'start',{edition});return 'Server request completed.';});
-    $('server').onclick=()=>void change('both',inventory.running);
+    for(const id of ['packs','refresh'])$(id).disabled=true;
+    const change=(edition,stop)=>{
+      if(!stop&&adminWorkspace&&hasDraft(edition)&&!confirm('Start using saved '+edition+' properties? Unsaved edits will not be applied.'))return;
+      return operation('Changing '+edition+' server state…',async()=>{await management(stop?'stop':'start',{edition});return 'Server request completed.';});
+    };
+    setupWorkspace(change);
     for(const edition of ['java','bedrock'])$(edition+'-server').onclick=()=>void change(edition,['running','starting','external'].includes(inventory[edition+'_status']));
     $('refresh').onclick=()=>void operation('Refreshing worlds…',async()=>{await management('refresh');return 'World inventory refreshed.';});
     $('packs').onclick=()=>void operation('Loading packs…',async()=>{

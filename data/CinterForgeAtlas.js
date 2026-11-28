@@ -124,6 +124,34 @@
         }
     }
     polishHeader();
+    function copyServerAddress(address, label) {
+        const field = document.createElement('textarea');
+        field.value = address; field.style.cssText = 'position:fixed;left:-9999px;top:0';
+        document.body.append(field); field.select();
+        let copied = false;
+        try { copied = document.execCommand('copy'); } catch (_) {} finally { field.remove(); }
+        if (!copied) window.prompt('Copy '+label+' server address', address);
+        return copied;
+    }
+    // Only the managed VPS Atlas advertises live game addresses, never public R2 snapshots.
+    if (!standalone && /^\/atlas\//.test(location.pathname)) {
+        fetch('/api/bedrock/report', {cache:'no-store'}).then(r => r.ok ? r.json() : null).then(report => {
+            const addresses = report?.server_addresses, header = document.querySelector('header');
+            if (!addresses || !header) return;
+            let anchor = header.querySelector('a[data-java-world],a[download]');
+            for (const edition of ['java','bedrock']) {
+                const configured = addresses[edition]; if (!configured) continue;
+                const address = location.hostname + (edition === 'java' ? ':25565' : ':19132');
+                const label = edition === 'java' ? 'Java' : 'Bedrock';
+                const button = document.createElement('button'); button.type='button';
+                button.title='Copy '+label+' server address: '+address; button.setAttribute('aria-label',button.title);
+                button.style.cssText='display:inline-flex;align-items:center;justify-content:center;gap:2px;padding:4px 6px;min-height:32px';
+                button.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>' + (edition === 'java' ? 'J' : 'B');
+                button.addEventListener('click', () => { if (copyServerAddress(address,label)) msg('Copied '+label+': '+address); });
+                if (anchor) anchor.after(button); else header.append(button); anchor=button;
+            }
+        }).catch(() => {});
+    }
     // World-local optional music. The same audio element is reused across
     // tracks (important for WebKit's per-element autoplay permission).
     function createSoundtrack() {
@@ -187,7 +215,7 @@
             // Do not await a network request before play(): WebKit requires
             // the actual media play call in the trusted button click handler.
             dismissWelcome(); sync();
-            startPlaceTour();
+            if (!muted) startPlaceTour();
         }
         function showWelcome() {
             if (started || welcome || (!standalone && !tracks.length) || !visible()) return;
@@ -256,6 +284,7 @@
                 if (failed === current) { failed = ''; audio.load(); }
                 muted = false; blocked = false;
             } else muted = !muted;
+            if (muted) stopPlaceTour();
             try { localStorage.setItem(preference, String(muted)); } catch (_) {}
             sync();
         });
@@ -353,9 +382,9 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             const result=await manageAPI();if(!result.authorized)return;
             const id=location.pathname.split('/')[2], current=result.java_worlds.some(w=>w.id===id&&w.current);
             managePanel.replaceChildren(manageStatus);manageStatus.textContent='Java: '+result.java_status+' · Bedrock: '+result.bedrock_status;
-            const add=(label,action,payload,disabled=false)=>{const b=document.createElement('button');b.textContent=label;b.disabled=disabled;b.onclick=async()=>{if(managing)return;managing=true;for(const node of managePanel.querySelectorAll('button'))node.disabled=true;try{const r=await manageAPI(action,payload());msg(r.message||label+' completed');}catch(e){msg(e.message);}finally{managing=false;void renderManagement();}};managePanel.append(b);};
+            const add=(label,action,payload,disabled=false)=>{const b=document.createElement('button');b.textContent=label;b.disabled=disabled;b.onclick=async()=>{if(managing)return;managing=true;for(const node of managePanel.querySelectorAll('button'))node.disabled=true;try{const request=payload();if(request===null)return;const r=await manageAPI(action,request);msg(r.message||label+' completed');}catch(e){msg(e.message);}finally{managing=false;void renderManagement();}};managePanel.append(b);};
             if(!current)add('Set Current','select',()=>({id}),result.running);
-            add('Update for Bedrock','convert',()=>({id,replace_gameplay:confirm('Replace the playable Bedrock save with this Java conversion? The previous Bedrock save will be backed up. Cancel only updates the conversion.') }),result.running);
+            add('Update for Bedrock','convert',()=>{if(!confirm('Update this Java world for Bedrock? Running servers will save, stop, and restart after the update.'))return null;return {id,replace_gameplay:confirm(result.direct_bedrock?'Deploy this Java conversion to the single playable Bedrock save? The previous save is moved to Backups, not merged or copied. Cancel keeps the existing playable save.':'Replace the playable Bedrock save with this Java conversion? Cancel only updates the conversion.')};});
             for(const edition of ['java','bedrock','both']){const running=edition==='both'?result.running:['running','starting','external'].includes(result[edition+'_status']);add((running?'Stop ':'Start ')+(edition==='both'?'Server':edition==='java'?'Java':'Bedrock'),running?'stop':'start',()=>({edition}),!running&&!current);}
         }catch(e){manageStatus.textContent=e.message;}
     }

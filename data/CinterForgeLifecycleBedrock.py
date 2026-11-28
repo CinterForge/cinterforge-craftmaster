@@ -47,11 +47,11 @@ def _sha256(path: Path) -> str:
 # used by the lifecycle consumer and the staged runtime data closure.
 if __package__:
     from .CinterForgeBedrockAccess import (MAX_DOWNLOAD_BYTES, DOWNLOAD_URL,
-        _checked_url, discover_lan_bedrock, extract_bedrock_archive, copy_managed_world, sync_package_run_tree,
+        _checked_url, discover_lan_bedrock, extract_bedrock_archive, copy_managed_world, sync_package_run_tree, managed_world_target, direct_world_references,
         compatible_bds_entry, verified_bds_receipt, download_official_bedrock, mac_bedrock_run_command)
 else:
     from CinterForgeBedrockAccess import (MAX_DOWNLOAD_BYTES, DOWNLOAD_URL,
-        _checked_url, discover_lan_bedrock, extract_bedrock_archive, copy_managed_world, sync_package_run_tree,
+        _checked_url, discover_lan_bedrock, extract_bedrock_archive, copy_managed_world, sync_package_run_tree, managed_world_target, direct_world_references,
         compatible_bds_entry, verified_bds_receipt, download_official_bedrock, mac_bedrock_run_command)
 
 
@@ -410,7 +410,7 @@ class CinterForgeLifecycleBedrock:
 
     _safe_world_copy = staticmethod(copy_managed_world)
 
-    def run_world(self, name: str, *, launch: bool = True, source_world: dict | None = None) -> dict:
+    def run_world(self, name: str, *, launch: bool = True, source_world: dict | None = None, direct: bool = False) -> dict:
         with self._lock:
             # `bedrock run ""` explicitly reuses the previously chosen save;
             # never guess a world when no selection has been made.
@@ -433,12 +433,17 @@ class CinterForgeLifecycleBedrock:
             key = hashlib.sha256(str(source).encode('utf-8')).hexdigest()[:12]
             managed_name = 'CinterForge-' + key
             target = self.run_root / 'worlds' / managed_name
+            if direct:
+                target, legacy = direct_world_references(self.run_root, source)
+                managed_name = target.name
             if not self.accepted() or not self.installed():
                 raise RuntimeError('Install the official Bedrock server and accept its EULA before running a saved world')
             existing_pid, _, _ = self._live_session_locked()
             if existing_pid is not None:
                 current = self._server_configuration().get('level-name', '')
                 if current == managed_name:
+                    if direct:
+                        managed_world_target(self.run_root, target, direct_source=source)
                     return {**self.status(), 'source_world': str(source),
                             'active_world': str(self.run_root / 'worlds' / managed_name),
                             'world_name': world['name']}
@@ -446,12 +451,32 @@ class CinterForgeLifecycleBedrock:
             self.run_root.mkdir(parents=True, exist_ok=True)
             # Install normally before the world copy, so default server.properties exists.
             self._prepare_run_tree()
-            if target.is_symlink():
-                raise RuntimeError('Refusing symlinked managed Bedrock world: ' + str(target))
-            if not target.exists():
-                self._safe_world_copy(source, target)
-            elif not (target / 'level.dat').is_file() or not (target / 'db').is_dir():
-                raise RuntimeError('Managed Bedrock world is incomplete: ' + str(target))
+            if direct:
+                if (self.platform != 'linux' or not source.is_absolute()
+                        or any(p.is_symlink() for p in (source, *source.parents, target.parent, *target.parent.parents))
+                        or any(p.is_symlink() for p in source.rglob('*'))):
+                    raise RuntimeError('Direct Bedrock hosting requires a real Linux world directory')
+                # Migrate only a legacy link to this exact save. Never remove a
+                # real gameplay directory or redirect another world's link.
+                for reference in dict.fromkeys((target, legacy)):
+                    if reference.is_symlink():
+                        managed_world_target(self.run_root, reference, direct_source=source)
+                    elif reference.exists():
+                        raise RuntimeError('Existing independent Bedrock gameplay copy; preserve and reconcile it before direct hosting: ' + str(reference))
+                if not target.is_symlink():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.symlink_to(source, target_is_directory=True)
+                managed_world_target(self.run_root, target, direct_source=source)
+                if legacy != target and legacy.is_symlink():
+                    legacy.unlink()
+                self._append_log('Direct Bedrock world: ' + str(target) + ' -> ' + str(source))
+            else:
+                if target.is_symlink():
+                    raise RuntimeError('Refusing symlinked managed Bedrock world: ' + str(target))
+                if not target.exists():
+                    self._safe_world_copy(source, target)
+                elif not (target / 'level.dat').is_file() or not (target / 'db').is_dir():
+                    raise RuntimeError('Managed Bedrock world is incomplete: ' + str(target))
             config = self.run_root / 'server.properties'
             original = config.read_text('utf-8') if config.is_file() else ''
             lines = [line for line in original.splitlines() if not line.strip().startswith('level-name=')]

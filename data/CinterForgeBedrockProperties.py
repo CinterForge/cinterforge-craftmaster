@@ -405,6 +405,30 @@ class BedrockProperties:
         _atomic_write(self.path,(json.dumps({'schema':'cinterforge.bedrock.properties.v1',**policy},indent=2)+'\n').encode())
         return {'name':key,'value':value,'scope':scope,'applies':'next server start'}
 
+    def set_server_batch(self, updates: dict) -> None:
+        """Validate every changed field before committing the existing policy.
+
+        Update the native stopped configuration when it exists; before the
+        first launch the saved policy is applied by the normal preparation path.
+        No level.dat mutations or new property store.
+        """
+        catalog=self._catalog(); policy=self._policy()
+        for key,value in updates.items():
+            if (key not in catalog or key=='level-name' or not isinstance(value,str)
+                    or len(value)>4096 or any(ord(c)<32 or ord(c)==127 for c in value)):
+                raise ValueError('Invalid Bedrock server property: '+str(key))
+            policy['server'][key]=_validate_server(key,value,catalog[key][2])
+        if not updates: return
+        previous=_read_text(self.path); existed=self.path.is_file()
+        raw=(json.dumps({'schema':'cinterforge.bedrock.properties.v1',**policy},indent=2)+'\n').encode()
+        _atomic_write(self.path,raw)
+        try:
+            if self.run.is_file(): self.apply_server()
+        except BaseException:
+            if existed: _atomic_write(self.path,previous.encode('utf-8'))
+            else: self.path.unlink(missing_ok=True)
+            raise
+
     def apply_server(self, *, level_name: str | None = None) -> None:
         if not self.run.is_file(): raise RuntimeError('Bedrock server.properties is missing')
         text=_read_text(self.run); current=_assignments(text)
