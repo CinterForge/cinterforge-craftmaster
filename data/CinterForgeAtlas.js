@@ -18,10 +18,19 @@
         return;
     const mapBase = selected?.dataset.mapBase || cv.dataset.mapBase || (live ? "./" : ""), dimName = live ? decodeURIComponent(location.pathname.split("/").slice(-2, -1)[0] || "Overworld").toLowerCase() : dim;
     const root = cv.dataset.zfy, s = document.querySelector('#status'), ctx = cv.getContext('2d');
+    let normalStatus = s?.textContent || '', tpStatusTimer = 0;
     const msg = t => {
-        if (s)
+        normalStatus = t;
+        if (s && !s.dataset.tp)
             s.textContent = t;
     };
+    function tpStatus(text, duration = 0) {
+        clearTimeout(tpStatusTimer);
+        if (!s) return;
+        if (text) { s.dataset.tp = 'true'; s.textContent = text; }
+        else { delete s.dataset.tp; s.textContent = normalStatus; }
+        if (duration) tpStatusTimer = setTimeout(() => tpStatus(''), duration);
+    }
     let poi = null, liveState = 'waiting', lastTiles = 0, refreshing = false;
     const map = CinterForgeMap.create({ canvas: cv, pff: p, zfy: root, background: '#e8d6a9', onStatus: msg, onDraw: () => {
             drawWorldPOIs();
@@ -392,6 +401,7 @@ html,body{height:100%;height:100dvh}main{height:100%;height:100dvh}
 .atlas-layer-controls{display:none;flex:none;max-height:18dvh;overflow:auto}
 .atlas-overlay-bar[data-mobile-layers=open] .atlas-layer-controls{display:flex}
 main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overflow:hidden}
+#status[data-tp]{flex:1;white-space:normal!important;overflow:visible!important}#status[data-tp]+span{display:none}
 #status{padding:4px 0!important;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}main>footer>span{white-space:nowrap;margin-left:0!important}
 }
 `;
@@ -485,6 +495,10 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
     cv.style.height = '100%';
     cv.style.minHeight = '0';
     cv.style.flex = '1';
+    cv.style.webkitTouchCallout = 'none';
+    cv.style.userSelect = 'none';
+    cv.style.webkitUserSelect = 'none';
+    s?.setAttribute('aria-live', 'polite');
     coords.style.cssText = 'float:right;margin-left:12px';
     s?.after(coords);
     if (s?.parentNode) {
@@ -1600,49 +1614,105 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
         hoverSerial++;
         coords.textContent = '';
     });
-    cv.addEventListener('dblclick', async (e) => {
-        const p = worldPoint(e);
-        if (!p)
-            return;
-        const result = depthAt(...p).then(y => y === null ? null : `tp @s ${p[0]} ${y + 1} ${p[1]}`);
-        let command;
+    const terrainCommand = p => depthAt(...p).then(y => y === null ? null : `tp @s ${p[0]} ${y + 1} ${p[1]}`);
+    async function copyTerrainTP(result, readyCommand) {
+        let command = readyCommand;
         try {
-            if (navigator.clipboard?.write && typeof ClipboardItem === 'function') {
+            // Invoke the clipboard API before awaiting anything: Safari requires
+            // transient user activation from the actual click or touch release.
+            if (command && navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(command);
+            } else if (navigator.clipboard?.write && typeof ClipboardItem === 'function') {
                 await navigator.clipboard.write([new ClipboardItem({ 'text/plain': result.then(value => {
-                            if (!value)
-                                throw Error('Terrain height unavailable');
+                            if (!value) throw Error('Terrain height unavailable');
                             return new Blob([value], { type: 'text/plain' });
                         }) })]);
                 command = await result;
-            }
-            else {
-                command = await result;
-                if (!command) {
-                    msg('Terrain height unavailable; update the map first.');
-                    return;
-                }
-                if (navigator.clipboard?.writeText)
+            } else {
+                command = command || await result;
+                if (!command) throw Error('Terrain height unavailable');
+                if (navigator.clipboard?.writeText) {
                     await navigator.clipboard.writeText(command);
-                else {
+                } else {
                     const field = document.createElement('textarea');
                     field.value = command;
                     document.body.append(field);
                     field.select();
                     const ok = document.execCommand('copy');
                     field.remove();
-                    if (!ok)
-                        throw Error('Clipboard unavailable');
+                    if (!ok) throw Error('Clipboard unavailable');
                 }
             }
-            msg(`Copied: ${command} (terrain Y + 1; current dimension)`);
-        }
-        catch (_) {
+            tpStatus(`Copied: ${command} (terrain Y + 1; current dimension)`, 10000);
+        } catch (_) {
             command = await result;
-            if (command)
+            if (command) {
+                tpStatus('Clipboard unavailable; copy the command manually.', 10000);
                 prompt('Copy teleport command (terrain Y + 1; current dimension)', command);
-            else
-                msg('Terrain height unavailable; update the map first.');
+            } else tpStatus('Terrain height unavailable; update the map first.', 10000);
         }
+    }
+    // Native touch events retain Safari's release activation while the existing
+    // pointer-based renderer continues to handle pan, pinch and bounds editing.
+    let tpHold = null, lastTouchEnd = -Infinity;
+    const holdDelay = 600, holdSlop = 8;
+    function cancelTPHold() {
+        if (!tpHold) return;
+        clearTimeout(tpHold.timer);
+        tpHold = null;
+        tpStatus('');
+    }
+    const moved = (hold, touch) => Math.hypot(touch.clientX - hold.x, touch.clientY - hold.y) > holdSlop;
+    cv.addEventListener('touchstart', e => {
+        cancelTPHold();
+        if (e.touches.length !== 1 || boundsDrag) return;
+        const touch = e.changedTouches[0], p = worldPoint(touch);
+        if (!p || boundsHit(touch)) return;
+        const hold = { id: touch.identifier, x: touch.clientX, y: touch.clientY, armed: false, command: undefined, result: terrainCommand(p) };
+        tpHold = hold;
+        tpStatus('Hold to copy TP…');
+        hold.timer = setTimeout(() => {
+            if (tpHold !== hold) return;
+            hold.armed = true;
+            tpStatus(hold.command === undefined ? 'Reading terrain… keep holding' : hold.command ? 'Release to copy TP' : 'Terrain height unavailable; update the map first.');
+        }, holdDelay);
+        hold.result.then(command => {
+            hold.command = command;
+            if (tpHold === hold && hold.armed)
+                tpStatus(command ? 'Release to copy TP' : 'Terrain height unavailable; update the map first.');
+        });
+    }, { passive: true });
+    // A second finger anywhere cancels the hold (including across map edges).
+    document.addEventListener('touchstart', e => { if (e.touches.length > 1) cancelTPHold(); }, { capture: true, passive: true });
+    cv.addEventListener('touchmove', e => {
+        if (!tpHold) return;
+        const touch = [...e.touches].find(t => t.identifier === tpHold.id);
+        if (e.touches.length !== 1 || !touch || moved(tpHold, touch)) cancelTPHold();
+    }, { passive: true });
+    cv.addEventListener('touchend', e => {
+        lastTouchEnd = performance.now();
+        const hold = tpHold;
+        if (!hold) return;
+        const touch = [...e.changedTouches].find(t => t.identifier === hold.id);
+        if (!touch || e.touches.length || moved(hold, touch) || !hold.armed) { cancelTPHold(); return; }
+        clearTimeout(hold.timer);
+        tpHold = null;
+        // Prevent a compatibility mouse click following a successful hold.
+        if (e.cancelable) e.preventDefault();
+        if (hold.command === null) { tpStatus('Terrain height unavailable; update the map first.', 10000); return; }
+        tpStatus('Copying TP…');
+        void copyTerrainTP(hold.result, hold.command);
+    }, { passive: false });
+    cv.addEventListener('touchcancel', () => { lastTouchEnd = performance.now(); cancelTPHold(); });
+    cv.addEventListener('pointercancel', cancelTPHold);
+    cv.addEventListener('contextmenu', e => { if (tpHold || performance.now() - lastTouchEnd < 800) e.preventDefault(); });
+    window.addEventListener('blur', cancelTPHold);
+    window.addEventListener('pagehide', cancelTPHold);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) cancelTPHold(); });
+    cv.addEventListener('dblclick', e => {
+        if (e.sourceCapabilities?.firesTouchEvents || e.pointerType === 'touch' || performance.now() - lastTouchEnd < 800) return;
+        const p = worldPoint(e);
+        if (p) void copyTerrainTP(terrainCommand(p));
     });
     void refreshMetadata();
     if (!standalone) setInterval(refreshMetadata, 5000);

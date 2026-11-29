@@ -54,7 +54,7 @@ Use the dimension buttons at the top of the Atlas to switch between the **Overwo
 - **Navigate:** click a location in the small map at the upper-left to center the main map there.
 - **Locate:** click a player or village in the left panel to frame its position in the current dimension.
 - **Coordinates:** hover over the map to see X, Y and Z in the status bar. Y is shown when terrain height is available.
-- **Teleport:** double-click a terrain location to copy a teleport command when its height is known. Run that command in the corresponding Minecraft dimension.
+- **Teleport:** double-click a terrain location on desktop, or press and hold on a touch screen until the status bar says **Release to copy TP**, then lift your finger. A short tap, drag or pinch does not copy. The status bar confirms a successful copy; if the terrain height is unavailable or clipboard access is blocked, it reports the problem. Run the command in the corresponding Minecraft dimension.
 
 The ungenerated areas blend into the parchment background rather than appearing as black borders. Zoom in close and follow the rivers, roads and buildings you recognize from your adventures.
 
