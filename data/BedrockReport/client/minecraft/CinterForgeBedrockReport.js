@@ -24,7 +24,7 @@
   const currentId=()=>inventory?.selected || null;
   let inspectedWorldId=null;
   const inspectedWorld=()=>[...(inventory?.java_worlds||[]),...(inventory?.worlds||[])].find(w=>w.id===(inspectedWorldId||currentId()))||selectedWorld();
-  function selectCard(world){inspectedWorldId=world.id;for(const card of $('worlds').querySelectorAll('.world-slot-card')){card.classList.toggle('selected',card.dataset.worldId===world.id);}renderWorldActions();}
+  function selectCard(world){inspectedWorldId=world.id;for(const card of $('worlds').querySelectorAll('.world-slot-card')){card.classList.toggle('selected',card.dataset.worldId===world.id);}renderWorldActions();if(matchMedia('(max-width:900px), (max-width:1100px) and (any-pointer:coarse)').matches)showMobileManage();}
   function downloadSave(world){if(world?.last_save?.url){const link=document.createElement('a');link.href=world.last_save.url;link.download='';document.body.append(link);link.click();link.remove();report('Downloading the last complete save for '+world.command_name+'…');}}
   function renderWorldActions(){
     if(!adminWorkspace||!$('world-management'))return;
@@ -58,8 +58,16 @@
   const runningEdition=e=>['running','starting','external'].includes(inventory?.[e+'_status']);
   const hasDraft=e=>!!editors[e] && Object.keys(editors[e].changes).length>0;
 
+  function showMobileManage(){
+    const layout=$('admin-layout'),tab=$('mobile-manage-tab');if(!layout||!tab)return;
+    layout.dataset.mobilePane='manage';tab.setAttribute('aria-selected','true');
+    for(const other of document.querySelectorAll('[data-workspace]'))other.setAttribute('aria-selected','false');
+    if(matchMedia('(max-width:900px), (max-width:1100px) and (any-pointer:coarse)').matches)window.scrollTo(0,0);
+  }
   function switchWorkspace(name){
     workspace=name;
+    $('admin-layout')?.removeAttribute('data-mobile-pane');
+    $('mobile-manage-tab')?.setAttribute('aria-selected','false');
     for(const tab of document.querySelectorAll('[data-workspace]')){
       tab.setAttribute('aria-selected',String(tab.dataset.workspace===name));
       $(tab.dataset.workspace+'-workspace').hidden=tab.dataset.workspace!==name;
@@ -379,6 +387,9 @@
     setupHosting();
     setupWorldActions();
     for(const tab of document.querySelectorAll('[data-workspace]'))tab.onclick=()=>switchWorkspace(tab.dataset.workspace);
+    if($('mobile-manage-tab'))$('mobile-manage-tab').onclick=showMobileManage;
+    if($('mobile-properties-toggle'))$('mobile-properties-toggle').onclick=()=>{const button=$('mobile-properties-toggle'),open=button.closest('.property-panel').classList.toggle('mobile-properties-open');button.setAttribute('aria-expanded',String(open));button.textContent=open?'Server properties ▴':'Server properties ▾';};
+    matchMedia('(max-width:900px), (max-width:1100px) and (any-pointer:coarse)').addEventListener('change',event=>{if(!event.matches&&$('admin-layout')?.dataset.mobilePane==='manage')switchWorkspace(workspace);});
     for(const tab of document.querySelectorAll('[data-properties]'))tab.onclick=()=>switchProperties(tab.dataset.properties);
     $('property-toggle').onclick=()=>void workspaceChange(propertyEdition,runningEdition(propertyEdition));
     $('property-load').onclick=()=>void loadProperties(propertyEdition);

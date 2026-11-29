@@ -193,6 +193,55 @@ class Players:
     def __init__(self, control, root):
         self.control=control;self.root=Path(root);self.registry=self.root/'Players.json';self.online={};self.sessions={}
         self.position_lock=threading.Lock();self.position_cache={}
+        self.presence_logs={};self.position_failures={};self.position_query_notes={}
+
+    @staticmethod
+    def _java_messages(raw):
+        # Native server log only. Strip terminal styling, not chat prefixes.
+        for line in raw.splitlines():
+            line=re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]|§[0-9a-fk-orA-FK-OR]', '', line)
+            match=re.fullmatch(r'\[[^\r\n]+?\] \[Server thread/INFO\](?: \[[^\r\n]+?\])?: (.*)',line)
+            if match:
+                message=match.group(1)
+                # Java 26.3 logs native command feedback and join/leave as
+                # System chat. Only strip the exact prefix after the trusted
+                # native server-thread log envelope, never player chat markup.
+                yield message.removeprefix('System chat: ')
+
+    @staticmethod
+    def _java_marker(token, phase):
+        return 'cinterforge:atlas_'+token+'_'+phase
+
+    def _java_sample(self, raw, token):
+        # Query each dimension in execution context, not the player's serialized
+        # Dimension tag. Read-only unique storage queries delimit the batch; no
+        # storage is created or changed. An old list response cannot finish it.
+        phases=('start','overworld','nether','end','rotation','done')
+        stage=0; rows={}; present=None
+        for message in self._java_messages(raw):
+            if stage<len(phases) and message.startswith('Storage '+self._java_marker(token,phases[stage])+' has the following contents:'):
+                stage+=1
+                if stage==len(phases): break
+                continue
+            if stage==0 or stage==len(phases): continue
+            if stage==5:
+                match=re.fullmatch(r'There are (\d+) (?:of a max of|out of maximum) \d+ players online: ?(.*)',message)
+                if match:
+                    names=[name.strip() for name in match[2].split(',') if name.strip()]
+                    if len(names)==int(match[1]) and all(JAVA_NAME.fullmatch(name) for name in names):
+                        present=names
+                continue
+            match=re.fullmatch(r'([A-Za-z0-9_]{1,16}) has the following entity data: (\[[0-9eE+., dDfF-]+\])',message)
+            if not match: continue
+            name,value=match.groups()
+            try: values=[float(v.strip().rstrip('dDfF')) for v in value[1:-1].split(',')]
+            except ValueError: continue
+            row=rows.setdefault(name,{'name':name,'edition':'java'})
+            if stage in (1,2,3) and len(values)==3:
+                row.update(zip(('x','y','z'),values));row['dimension']=phases[stage]
+            elif stage==4 and len(values)==2: row['yaw']=values[0]
+        if stage!=len(phases) or present is None: return None
+        return [rows[name] for name in present if name in rows], present
 
     def _position_rows(self, edition, raw, token=None):
         """Parse only bounded native console replies; never expose raw log text."""
@@ -200,23 +249,10 @@ class Players:
         dimensions = {'minecraft:overworld':'overworld', 'minecraft:the_nether':'nether',
                       'minecraft:nether':'nether', 'minecraft:the_end':'end'}
         if edition == 'java':
-            for line in raw.splitlines():
-                match = re.fullmatch(r'\[[^\r\n]+\] \[Server thread/INFO\]: ([A-Za-z0-9_]{1,16}) has the following entity data: (.+)', line)
-                if not match: continue
-                name, value = match.groups()
-                row = rows.setdefault(name, {'name':name, 'edition':edition})
-                if value.startswith('"') and value.endswith('"'):
-                    row['dimension'] = dimensions.get(value[1:-1])
-                elif re.fullmatch(r'\[[0-9eE+., dDfF-]+\]', value):
-                    try: values = [float(v.strip().rstrip('dDfF')) for v in value[1:-1].split(',')]
-                    except ValueError: continue
-                    if len(values)==3: row.update(zip(('x','y','z'),values))
-                    elif len(values)==2: row['yaw']=values[0]
-            # The list reply is the batch terminator and verifies presence.
-            lists = re.findall(r'\[Server thread/INFO\]: There are \d+ of a max of \d+ players online: ?([^\r\n]*)',raw)
-            if not lists: return []
-            present = {name.strip() for name in lists[-1].split(',')}
-            rows = {name:row for name,row in rows.items() if name in present}
+            sample=self._java_sample(raw,token)
+            if sample is None: return None
+            positions,present=sample
+            rows={row['name']:row for row in positions}
         else:
             if not token or f'CINTERFORGE_ATLAS_END:{token}' not in raw: return []
             for line in raw.splitlines():
@@ -235,29 +271,103 @@ class Players:
             if not all(type(row.get(k)) in (int,float) and math.isfinite(row[k]) and abs(row[k])<=30_000_000 for k in ('x','y','z')): continue
             if type(row.get('yaw')) not in (int,float) or not math.isfinite(row['yaw']): row.pop('yaw',None)
             result.append(row)
+        if edition=='java':
+            return result[:200], present[:200]
         return result[:200]
 
     def _query_positions(self, edition, path, send):
+        self.position_query_notes[edition]='native position log unavailable'
         path=safe(path)
         if not path.is_file(): return None
         offset=path.stat().st_size
         token=uuid.uuid4().hex
         if edition=='java':
-            # Console-only, read-only NBT paths; never dump player inventories.
-            send('execute as @a run data get entity @s Pos\nexecute as @a run data get entity @s Dimension\nexecute as @a run data get entity @s Rotation\nlist')
-            end=re.compile(r'\[Server thread/INFO\]: There are \d+ of a max of \d+ players online:')
+            marker=lambda phase:'data get storage '+self._java_marker(token,phase)
+            commands=[marker('start')]
+            for phase,dimension in (('overworld','overworld'),('nether','the_nether'),('end','the_end')):
+                commands.extend((f'execute as @a at @s if dimension minecraft:{dimension} run data get entity @s Pos',marker(phase)))
+            commands.extend(('execute as @a run data get entity @s Rotation',marker('rotation'),'list',marker('done')))
+            send('\n'.join(commands))
+            end=re.compile('Storage '+self._java_marker(token,'done')+' has the following contents:')
         else:
             send('scriptevent cinter:atlas_positions '+token)
             end=re.compile('CINTERFORGE_ATLAS_END:'+token)
-        deadline=time.monotonic()+0.85
+        deadline=time.monotonic()+(2.0 if edition=='java' else 0.85)
+        raw=''
         while time.monotonic()<deadline:
             with path.open('rb') as stream:
                 stream.seek(offset); raw=stream.read(256*1024).decode('utf-8','replace')
             # Only complete lines. Do not reuse positions from earlier requests.
             raw=raw[:raw.rfind('\n')+1]
-            if end.search(raw): return self._position_rows(edition,raw,token)
+            if end.search(raw):
+                rows=self._position_rows(edition,raw,token)
+                self.position_query_notes[edition]='native reply could not be parsed' if rows is None else ''
+                return rows
             time.sleep(.05)
+        self.position_query_notes[edition]=('native reply missing completion marker' if token in raw else
+                                            'no response containing current request marker')
         return None
+
+    def _native_presence(self, edition, path, session, start):
+        """Read only current owned-session join/leave events, not saved identities.
+
+        A complete startup-to-current roster proves absences. With incomplete
+        logs, only observed current connections are evidence, never absences.
+        Do not persist this ephemeral public Atlas state or run access lookups.
+        """
+        if path is None: return set(),False
+        path=safe(path)
+        if not path.is_file(): return set(),False
+        stat=path.stat(); key=(session,str(path),stat.st_dev,stat.st_ino)
+        state=self.presence_logs.get(edition)
+        if state is None or state['key']!=key or stat.st_size<state['offset']:
+            # Java has a new log for each launch. BDS appends to its shared log.
+            # A rotated/truncated BDS log cannot use the old offset.
+            offset=start if state is None or state['key'][0]!=session else 0
+            if offset>stat.st_size: offset=0
+            state={'key':key,'offset':offset,'names':set(),'started':False}
+            self.presence_logs[edition]=state
+        with path.open('rb') as stream:
+            stream.seek(state['offset']);raw=stream.read(1024*1024)
+            end=stream.tell()
+        last=raw.rfind(b'\n')
+        if last>=0:
+            state['offset']+=last+1
+            for line in raw[:last+1].decode('utf-8','replace').splitlines():
+                if edition=='java':
+                    message=next(self._java_messages(line),None)
+                    if message is None: continue
+                    if message.startswith('Done (') and 'For help' in message:
+                        state['started']=True
+                    match=JAVA_EVENT.fullmatch(message)
+                    if match:
+                        name,kind=match.groups()
+                        if kind=='joined': state['names'].add(name)
+                        else: state['names'].discard(name)
+                else:
+                    if re.fullmatch(r'(?:\[[^\]\r\n]* INFO\]\s*)?Server started\.',line):
+                        state['started']=True
+                    match=BDS_EVENT.fullmatch(line)
+                    if match:
+                        kind,name,_=match.groups();name=name.strip()
+                        if not valid_name(edition,name): continue
+                        if kind.lower()=='disconnected': state['names'].discard(name)
+                        else: state['names'].add(name)
+        # Never return stale partial history while catching up on a large log.
+        caught_up=end>=stat.st_size and (not raw or last==len(raw)-1)
+        return (set(state['names']),state['started']) if caught_up else (set(),False)
+
+    def _sample_diagnostic(self, edition, failure, roster_known):
+        # Once per state transition, not one line per browser poll. Do not log
+        # player names, tokens, raw console messages or credentials here.
+        status=(failure,roster_known)
+        if self.position_failures.get(edition)==status: return
+        self.position_failures[edition]=status
+        if failure:
+            print('[CRAFTMASTER] Atlas '+edition+' GPS sample unavailable ('+failure+'); native presence '+
+                  ('available' if roster_known else 'incomplete')+'.',flush=True)
+        else:
+            print('[CRAFTMASTER] Atlas '+edition+' GPS sample responding.',flush=True)
 
     def live_positions(self, world_id):
         """Demand-driven and coalesced; never start a game or wait on conversion."""
@@ -275,21 +385,43 @@ class Players:
                 cached=self.position_cache.get(session)
                 now=time.monotonic()
                 if cached and now-cached[0]<1.0: return cached[1]
-                result=[]; unavailable=[]
-                def collect(edition, query):
-                    try: rows=query()
-                    except (OSError,ValueError,RuntimeError): rows=None
-                    if rows is None: unavailable.append(edition)
-                    else: result.extend(rows)
+                result=[]; unavailable=[]; connected=[]; position_unavailable=[]
+                def collect(edition, path, edition_session, offset, send):
+                    failure=None
+                    try:
+                        rows=self._query_positions(edition,path,send) if path is not None else None
+                        if rows is None: failure=self.position_query_notes.get(edition) or 'no complete native position reply'
+                    except (OSError,ValueError,RuntimeError) as exc:
+                        rows=None;failure=type(exc).__name__
+                    try: native_names,roster_known=self._native_presence(edition,path,edition_session,offset)
+                    except (OSError,ValueError): native_names,roster_known=set(),False
+                    if rows is None:
+                        # An absent GPS reply does NOT mean nobody is connected.
+                        positions=[];names=native_names
+                        if not roster_known: unavailable.append(edition)
+                        position_unavailable.append(edition)
+                    elif edition=='java':
+                        positions,names=rows
+                    else:
+                        positions=rows;names={row['name'] for row in positions}|native_names
+                    sampled={row['name'].casefold() for row in positions}
+                    if failure is None and any(name.casefold() not in sampled for name in names):
+                        failure='some connected players have no usable coordinates'
+                    result.extend(positions)
+                    connected.extend({'name':name,'edition':edition} for name in (names if isinstance(names,list) else sorted(names,key=str.casefold))
+                                     if name.casefold() not in sampled)
+                    self._sample_diagnostic(edition,failure,roster_known)
                 if java_active:
                     def java_send(command):
                         c.java.stdin.write((command+'\n').encode('utf-8'));c.java.stdin.flush()
-                    collect('java',lambda:self._query_positions('java',c.java_log,java_send))
+                    collect('java',c.java_log,(world_id,id(c.java)),0,java_send)
                 if bedrock_active:
-                    collect('bedrock',lambda:self._query_positions('bedrock',c.manager._log_path(),c.manager.console_command))
+                    collect('bedrock',c.manager._log_path(),(world_id,c.bedrock_started),c.bedrock_offset,c.manager.console_command)
                 self.position_cache={key:value for key,value in self.position_cache.items() if time.monotonic()-value[0]<3}
                 payload={'players':result}
+                if connected: payload['connected']=connected
                 if unavailable: payload['unavailable']=unavailable
+                if position_unavailable: payload['position_unavailable']=position_unavailable
                 self.position_cache[session]=(time.monotonic(),payload)
                 return payload
             finally: c.lock.release()

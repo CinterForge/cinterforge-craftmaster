@@ -80,7 +80,11 @@
         logoLink.setAttribute('aria-label', 'CinterForge downloads');
         logoLink.style.cssText = 'display:flex;padding:0;border:0!important;background:transparent!important;box-shadow:none';
         logoLink.append(logo);
-        brand.append(logoLink, title);
+        const worldStats = document.createElement('div');
+        worldStats.className = 'atlas-world-stats';
+        worldStats.hidden = true;
+        worldStats.setAttribute('aria-label', 'World statistics');
+        brand.append(logoLink, title, worldStats);
         if (old)
             old.replaceWith(brand);
         else
@@ -376,6 +380,8 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
 `;
     atlasStyle.textContent += `
 .mobile-atlas-tools{display:none}
+.atlas-world-stats{font:13px/1.35 Georgia,serif;color:#614a30;white-space:nowrap}
+@media(max-width:760px),(pointer:coarse) and (max-width:1100px){.atlas-world-stats{display:none!important}}
 @media(max-width:760px){
 html,body{height:100%;height:100dvh}main{height:100%;height:100dvh}
 .atlas-header{gap:5px;padding:6px 8px;max-height:28dvh;overflow:auto;box-shadow:none}
@@ -438,11 +444,11 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     let editable = false, editing = false, selectedVillage = '', worldPOIs = [], searchKey = '', worldFolder = '';
     const managedAtlas = /^\/atlas\/[0-9a-f]{24}\//.test(location.pathname);
     const gpsScope = location.pathname.match(/^\/atlas\/[0-9a-f]{24}\//)?.[0];
-    const livePeople = new Map();
+    const livePeople = new Map(), connectedPeople = new Map();
     let gpsScale = 0, gpsBusy = false, gpsSeen = 0, gpsAnimation = 0, gpsReleased = -Infinity, presenceKnown = false;
     const reducedMotion=()=>window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     let unavailableEditions=new Set();
-    const presence=p=>p.online?'online':presenceKnown&&!unavailableEditions.has(p.edition||'java')?'offline':'unknown';
+    const presence=p=>p.online||p.connected?'online':presenceKnown&&!unavailableEditions.has(p.edition||'java')?'offline':'unknown';
     const gpsPointers = new Set();
     if (managedAtlas && !live) {
         const params = new URLSearchParams(location.search);
@@ -459,6 +465,11 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             const fields={liveId:id,online:p.online,hasPosition:true,dimension:p.dimension,posX:p.x,posY:p.y,posZ:p.z,yaw:p.yaw,edition:p.edition};
             if(matches.length===1) Object.assign(matches[0],fields);
             else result.push({uuid:'live:'+id,playerName:p.name,liveOnly:true,...fields});
+        }
+        for (const [id,p] of connectedPeople) {
+            const matches=result.filter(q=>q.liveId===id||(!q.liveId&&(q.edition||'java')===p.edition&&q.playerName?.toLowerCase()===p.name.toLowerCase()));
+            if(matches.length===1)Object.assign(matches[0],{connected:true});
+            else result.push({uuid:'live:'+id,playerName:p.name,edition:p.edition,liveId:id,liveOnly:true,connected:true,hasPosition:false});
         }
         return result;
     }
@@ -515,7 +526,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     }
     function followPlayer(p) {
         setMobilePanel('');
-        if (!p.online||!p.liveId) {if(gpsFollow)releaseGPS();if(visiblePlayer(p))frame(p.posX-32,p.posZ-32,p.posX+32,p.posZ+32);return;}
+        if (!p.online||!p.liveId) {if(gpsFollow)releaseGPS();if(visiblePlayer(p))frame(p.posX-32,p.posZ-32,p.posX+32,p.posZ+32);if(p.connected)tpStatus('Online — live position unavailable',3500);return;}
         stopPlaceTour();gpsFollow=p.liveId;gpsScale=0;tpStatus('');syncGPSLayout();metadataKey='';refreshLists();
         updateGPS();draw();
     }
@@ -528,6 +539,10 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             const result=await response.json();
             if(result.busy){if(performance.now()-gpsSeen<3500)return;throw Error('Live positions unavailable');}
             if(!Array.isArray(result.players))throw Error('Invalid positions');
+            connectedPeople.clear();
+            for(const p of Array.isArray(result.connected)?result.connected:[]){
+                if(['java','bedrock'].includes(p.edition)&&typeof p.name==='string'&&p.name.length>0&&p.name.length<=16)connectedPeople.set(playerLiveId(p),p);
+            }
             for(const p of livePeople.values())p.online=false;
             for(const p of result.players) {
                 if(!['java','bedrock'].includes(p.edition)||typeof p.name!=='string'||!['overworld','nether','end'].includes(p.dimension)||![p.x,p.y,p.z].every(Number.isFinite))continue;
@@ -538,7 +553,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             if(livePeople.size>400)for(const [id,p] of livePeople){if(!p.online&&id!==gpsFollow)livePeople.delete(id);if(livePeople.size<=400)break;}
         } catch (_) {
             if(performance.now()-gpsSeen<3500)return;
-            presenceKnown=false;unavailableEditions.clear();for(const p of livePeople.values())p.online=false;
+            presenceKnown=false;unavailableEditions.clear();connectedPeople.clear();for(const p of livePeople.values())p.online=false;
         } finally {gpsBusy=false;}
         refreshLists();updateGPS();draw();
     }
@@ -1193,7 +1208,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         peopleSection.list.replaceChildren();
         const ordered = orderedPlaces().filter(({v}) => shownPlace(v));
         placesSection.title.textContent = `Places (${ordered.length})`;
-        peopleSection.title.textContent = `People (${shownPeople.length}${presenceKnown?` · ${shownPeople.filter(p=>p.online).length} online${unavailableEditions.size?' · partial':''}`: ''})`;
+        peopleSection.title.textContent = `People (${shownPeople.length}${presenceKnown?` · ${shownPeople.filter(p=>presence(p)==='online').length} online${unavailableEditions.size?' · partial':''}`: ''})`;
         ordered.forEach(({ v, i }) => {
             const k = placeKey(v), r = row(placesSection.list), name = townName(v);
             r.classList.add('place-row');
@@ -1234,8 +1249,8 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             });
             b.classList.add('atlas-player-name');b.dataset.state=state;
             b.setAttribute('aria-label',`${b.textContent} · ${stateLabel}`);
-            b.title = p.online ? 'Online — follow live position' : p.hasPosition ? `${stateLabel} — ${p.dimension}: last known position` : `${stateLabel} — last position unavailable`;
-            b.disabled = !p.online&&!visiblePlayer(p);
+            b.title = p.online ? 'Online — follow live position' : p.connected ? 'Online — live position unavailable' : p.hasPosition ? `${stateLabel} — ${p.dimension}: last known position` : `${stateLabel} — last position unavailable`;
+            b.disabled = !p.online&&!p.connected&&!visiblePlayer(p);
             if(p.liveId&&p.liveId===gpsFollow){b.setAttribute('aria-pressed','true');b.style.background='#c9e2b0';b.style.fontWeight='bold';}
             const badge=document.createElement('span');badge.className='atlas-player-presence';badge.dataset.state=state;badge.textContent=stateLabel;badge.setAttribute('aria-hidden','true');r.append(b,badge);
             if (editing&&!p.liveOnly) {
@@ -1255,6 +1270,46 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         }
         sidebar.scrollTop = scrollTop;
     }
+    // World statistics use the existing save snapshot, not the selected village
+    // or the live player feed. PFF bounds are the mapped Overworld rectangle.
+    let overworldArea = null, worldStatsBusy = false;
+    const compactStats = matchMedia('(max-width:760px), (pointer:coarse) and (max-width:1100px)');
+    async function refreshWorldStats() {
+        const node = document.querySelector('.atlas-world-stats');
+        if (!node || compactStats.matches || worldStatsBusy || live) return;
+        if (dimName === 'overworld') {
+            const {w,h} = map.viewport();
+            if (w>0 && h>0) overworldArea = w*h;
+        } else if (overworldArea === null) {
+            const url = links.find(link=>link.dataset.dimension==='overworld')?.dataset.pff;
+            if (url && CinterForgeMap.pffDimensions) {
+                worldStatsBusy = true;
+                try { const {w,h} = await CinterForgeMap.pffDimensions(url); overworldArea = w*h; }
+                catch (_) { /* unavailable map geometry is not a zero area */ }
+                finally { worldStatsBusy = false; }
+            }
+        }
+        const records = worldPOIs.filter(({record}) => Array.isArray(record.villages));
+        const villages = new Map();
+        for (const {record,dimension} of records) for (const v of record.villages) {
+            if (Number.isFinite(v.bellX) && Number.isFinite(v.bellZ))
+                villages.set(placeKey({...v,dimension}),v);
+        }
+        const population = [...villages.values()].reduce((total,v)=>total+(Number.isFinite(v.villagerCount)?v.villagerCount:0),0);
+        const dates = [...villages.values()].map(v=>v.firstSeen).filter(v=>typeof v==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(v)).sort();
+        const populationText = document.createElement('span');
+        populationText.textContent = 'Population: '+(records.length?population.toLocaleString():'Unknown');
+        populationText.title = 'Indexed villager population across detected villages, from the last map scan';
+        const areaText = document.createElement('span');
+        areaText.textContent = 'Area: '+(overworldArea===null?'Unknown':overworldArea.toLocaleString()+' m²');
+        areaText.title = 'Mapped Overworld bounding rectangle, including gaps';
+        const dateText = document.createElement('div');
+        dateText.textContent = 'Discovered: '+(dates[0]||'Unknown');
+        dateText.title = 'Earliest recorded village discovery; not the world creation date';
+        node.replaceChildren(populationText,document.createTextNode(' · '),areaText,dateText);
+        node.hidden = false;
+    }
+    compactStats.addEventListener('change',()=>void refreshWorldStats());
     // Fetch the current dimension’s POIs, players and persisted annotation overrides.
     async function refreshMetadata() {
         if (metadataBusy || !mapBase)
@@ -1317,6 +1372,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             if (!annotationWrites && revision === annotationRevision && edits && typeof edits === 'object')
                 annotations = edits;
             refreshEffectivePlaces();
+            void refreshWorldStats();
             refreshLists();
             refreshSearch();
             draw();
@@ -2032,7 +2088,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         msg('Open this map through the CraftMaster HTTP preview server. Local file URLs do not support PFF byte ranges.');
     }
     else
-        map.initialize().catch(e => {
+        map.initialize().then(refreshWorldStats).catch(e => {
             msg(e.message);
         });
 })();

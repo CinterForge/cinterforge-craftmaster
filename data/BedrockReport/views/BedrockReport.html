@@ -91,6 +91,49 @@
     #world-management{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;flex:none}
     #world-management h3,#world-management p{grid-column:1/-1;margin:0}#world-management button{min-height:36px;font-size:.82rem}
     @media(max-width:760px){html[data-management] .join-panel,html[data-management] .mobile-admin-toggle{display:none!important}html[data-management] .report-layout:not(.mobile-expanded){display:grid!important}header:has(.logout-form){grid-template-columns:44px minmax(0,1fr) 44px auto;padding:8px;gap:5px}.logout-form button{font-size:.75rem;padding:6px}}
+
+    /* Phone administration: one workspace at a time, same controls as desktop. */
+    .mobile-manage-tab,.mobile-properties-toggle{display:none!important}
+    @media(max-width:900px), (max-width:1100px) and (any-pointer:coarse){
+      html[data-management] body{overflow-x:hidden;overflow-y:auto;min-height:100dvh;height:auto}
+      html[data-management] .join-panel,html[data-management] .mobile-admin-toggle,html[data-management] .resource-strip{display:none!important}
+      html[data-management] main>.admin-tabs{position:sticky;top:0;z-index:4;background:#111c29}
+      html[data-management] .admin-panel .summary{min-height:0}
+      html[data-management] .current-world-thumb{display:none!important}
+      html[data-management] .status-bar{flex-shrink:0}
+      html[data-management] .admin-tabs button[hidden]{display:none!important}
+      html[data-management] header{position:relative;min-height:56px;padding:8px;gap:6px;grid-template-columns:36px minmax(0,1fr) 36px}
+      html[data-management] header:has(.logout-form){grid-template-columns:36px minmax(0,1fr) 36px auto}
+      html[data-management] header .brand{width:34px;height:34px}
+      html[data-management] header h1{font-size:clamp(.85rem,4vw,1.12rem);overflow-wrap:anywhere}
+      html[data-management] .logout-form button{min-height:40px;padding:5px 7px}
+      html[data-management] .report-layout,html[data-management] .report-layout:not(.mobile-expanded){display:flex!important;flex-direction:column;min-width:0;min-height:0;flex:1 0 auto;overflow:visible}
+      html[data-management] main{display:flex;min-width:0;width:100%;padding:10px 12px;overflow:visible}
+      html[data-management] main>.admin-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;padding-bottom:10px}
+      html[data-management] main>.admin-tabs button{min-width:0;min-height:44px;font-size:.9rem;padding:8px 4px}
+      html[data-management] .mobile-manage-tab{display:block!important}
+      html[data-management] .admin-panel,html[data-management] .property-panel{display:none}
+      html[data-management] .report-layout[data-mobile-pane="manage"] main>.workspace-content{display:none!important}
+      html[data-management] .report-layout[data-mobile-pane="manage"] .property-panel{display:flex;order:1;width:100%;min-height:0;max-height:none;overflow:visible;padding:14px 12px;border-left:0;border-top:1px solid #344c65}
+      html[data-management] .report-layout[data-mobile-pane="manage"] .admin-panel{display:block;order:2;width:100%;overflow:visible;padding:14px 12px}
+      html[data-management] .mobile-properties-toggle{display:block!important;min-height:44px}
+      html[data-management] .property-panel:not(.mobile-properties-open)>:not(#world-management):not(.mobile-properties-toggle){display:none!important}
+      html[data-management] .property-list{overflow:visible;flex:none;padding:0}
+      html[data-management] .admin-panel .toolbar .tool-group{grid-template-columns:repeat(2,minmax(0,1fr))}
+      html[data-management] .property-actions button,html[data-management] #world-management button,html[data-management] .hosting-actions button,html[data-management] .tool-group button{min-height:44px}
+      html[data-management] .property-row input,html[data-management] .property-row select,html[data-management] .hosting-form input,html[data-management] .hosting-form select,html[data-management] .player-tools input,html[data-management] .players-table select,html[data-management] .console-command input{font-size:16px;min-height:40px}
+      html[data-management] .group.cf-world-grid{grid-template-columns:minmax(0,1fr);justify-items:center;gap:12px}
+      html[data-management] .group.cf-world-grid .world-slot-card{width:100%;max-width:340px}
+      html[data-management] .console-panel{height:56dvh;min-height:260px;max-height:none}
+      html[data-management] .status-bar{position:sticky;bottom:0;padding:7px 12px max(7px,env(safe-area-inset-bottom));font-size:.75rem;gap:4px;max-height:26dvh;overflow:auto}
+      html[data-management] .status-bar #comms-status,html[data-management] .status-bar #testgrounds-status{display:none}
+      html[data-management] #notice{flex-basis:100%}
+      html[data-management] .hosting-form{grid-template-columns:minmax(0,1fr)}
+      html[data-management] .hosting-section{padding:12px}
+      html[data-management] .hosting-section select{margin:4px 0 10px}
+      html[data-management] .players-table th:first-child{width:42%}
+      html[data-management] .players-table select{max-width:100%;padding:4px 2px}
+    }
     </style>
   <link rel="stylesheet" href="../css/card-frames.css">
 </head>
@@ -112,6 +155,7 @@
   <main aria-label="Worlds and server consoles">
     <nav class="admin-tabs management-only" aria-label="Workspace" role="tablist">
       <button type="button" role="tab" data-workspace="worlds" aria-selected="true" aria-controls="worlds-workspace">Worlds</button>
+      <button type="button" role="tab" class="mobile-manage-tab" id="mobile-manage-tab" aria-selected="false" aria-controls="world-management">Manage</button>
       <button type="button" role="tab" data-workspace="bedrock" aria-selected="false" aria-controls="bedrock-workspace">Bedrock</button>
       <button type="button" role="tab" data-workspace="java" aria-selected="false" aria-controls="java-workspace">Java</button>
       <button type="button" role="tab" data-workspace="players" aria-selected="false" aria-controls="players-workspace">Players</button>
@@ -184,7 +228,7 @@
     <!-- management-log -->
   </aside>
   <aside class="property-panel management-only" aria-label="Server properties">
-    <section id="world-management" aria-label="Selected world controls"><h3 id="selected-world-name">World actions</h3><button id="set-current" type="button">Set Current</button><button id="world-update" type="button">Update for Bedrock</button><button id="save-world" type="button">Save World</button><button id="world-download" type="button">Download</button><button id="world-pull" type="button">Pull</button><button id="world-push" type="button">Push</button><p id="world-save-status" class="property-note"></p></section><h2>Server properties</h2>
+    <section id="world-management" aria-label="Selected world controls"><h3 id="selected-world-name">World actions</h3><button id="set-current" type="button">Set Current</button><button id="world-update" type="button">Update for Bedrock</button><button id="save-world" type="button">Save World</button><button id="world-download" type="button">Download</button><button id="world-pull" type="button">Pull</button><button id="world-push" type="button">Push</button><p id="world-save-status" class="property-note"></p></section><button type="button" id="mobile-properties-toggle" class="mobile-properties-toggle" aria-expanded="false" aria-controls="property-list">Server properties ▾</button><h2>Server properties</h2>
     <nav class="admin-tabs" role="tablist" aria-label="Properties edition">
       <button type="button" role="tab" data-properties="bedrock" aria-selected="true">Bedrock</button>
       <button type="button" role="tab" data-properties="java" aria-selected="false">Java</button>

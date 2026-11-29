@@ -511,6 +511,13 @@ class TestPreview:
         html = self.hosted_report_asset('views/BedrockReport.html').replace(
             b'<html lang="en">', b'<html lang="en" data-hosted data-management>' if self.management else b'<html lang="en" data-hosted>', 1)
         if self.management:
+            # A fresh HTML response must load matching staged JS and CSS, not
+            # older unversioned assets from an earlier mobile Admin release.
+            for name, url in (('client/minecraft/CinterForgeBedrockReport.js', '/client/minecraft/CinterForgeBedrockReport.js'),
+                              ('css/card-frames.css', '../css/card-frames.css')):
+                revision = hashlib.sha256(self.hosted_report_asset(name)).hexdigest()[:16]
+                raw = url.encode('ascii')
+                html = html.replace(raw + b'"', raw + b'?v=' + revision.encode('ascii') + b'"', 1)
             link = b'<a id="server-log-link" class="download" style="display:block;text-align:center;margin-top:12px" href="/server-log/" target="_blank" rel="noopener noreferrer">Server Log &#8599;</a>'
             # Controller supplies the link even when reusing the verified Stage.
             marker = next((m for m in (b'<!-- management-log -->', b'<!-- host-resources -->', b'</body>') if m in html), b'</body>')

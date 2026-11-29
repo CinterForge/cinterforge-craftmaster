@@ -383,23 +383,51 @@ def test_hosting_routes_are_local_only(tmp_path,monkeypatch):
         conn.close()
 
 
-def test_atlas_live_positions_from_managed_console(tmp_path,monkeypatch):
+@pytest.mark.parametrize("native_prefix", ["", "System chat: "])
+def test_atlas_live_positions_from_managed_console(tmp_path,monkeypatch,native_prefix):
     c,m,_=owner(tmp_path,monkeypatch)
     c.java=Mock();c.java.poll.return_value=None;c.java_key=c.selected;c.java_ready=True
     c.java_log=tmp_path/'java.log';c.java_log.write_text('previous session\n')
     c.bedrock_key=c.selected; c.bedrock_started=1
     m._log_path.return_value=tmp_path/'bedrock.log';m._log_path.return_value.write_text('previous session\n')
     monkeypatch.setattr(c,'bedrock_status',lambda:'running')
+    mode={'missing':False,'empty':False,'stale':False}
     def java_write(data):
-        assert data.decode().splitlines()==['execute as @a run data get entity @s Pos','execute as @a run data get entity @s Dimension','execute as @a run data get entity @s Rotation','list']
+        commands=data.decode().splitlines()
+        token=commands[0].split()[-1].removeprefix('cinterforge:atlas_').removesuffix('_start')
+        assert len(token)==32
+        marker=lambda phase:'data get storage cinterforge:atlas_'+token+'_'+phase
+        assert commands==[marker('start'),'execute as @a at @s if dimension minecraft:overworld run data get entity @s Pos',marker('overworld'),
+            'execute as @a at @s if dimension minecraft:the_nether run data get entity @s Pos',marker('nether'),
+            'execute as @a at @s if dimension minecraft:the_end run data get entity @s Pos',marker('end'),
+            'execute as @a run data get entity @s Rotation',marker('rotation'),'list',marker('done')]
+        responses={
+            commands[1]:['Steve has the following entity data: [10.5d, 65.0d, -20.0d]',
+                '<Steve> Steve has the following entity data: [999d,999d,999d]'],
+            commands[3]:['NetherPlayer has the following entity data: [8.0d, 70.0d, 9.0d]'],
+            commands[5]:['EndPlayer has the following entity data: [1.0d, 62.0d, -3.0d]',
+                         'Gone has the following entity data: [1.0d, 2.0d, 3.0d]'],
+            commands[7]:['Steve has the following entity data: [-45.0f, 2.0f]',
+                         'NetherPlayer has the following entity data: [90.0f, 0.0f]',
+                         'EndPlayer has the following entity data: [180.0f, 0.0f]'],
+            'list':['There are 3 of a max of 20 players online: Steve, NetherPlayer, EndPlayer']}
+        if mode['missing']:
+            responses[commands[1]]=[]
+            responses['list']=['There are 4 of a max of 20 players online: Steve, NetherPlayer, EndPlayer, NewPlayer']
+        if mode['empty']:
+            responses={command:[] for command in responses}
+            responses['list']=['There are 0 of a max of 20 players online: ']
         with c.java_log.open('a') as log:
-            log.write('[19:00:00] [Server thread/INFO]: Steve has the following entity data: [10.5d, 65.0d, -20.0d]\n')
-            log.write('[19:00:00] [Server thread/INFO]: Steve has the following entity data: "minecraft:overworld"\n')
-            log.write('[19:00:00] [Server thread/INFO]: Steve has the following entity data: [-45.0f, 2.0f]\n')
-            log.write('[19:00:00] [Server thread/INFO]: Gone has the following entity data: [1.0d, 2.0d, 3.0d]\n')
-            log.write('[19:00:00] [Server thread/INFO]: Gone has the following entity data: "minecraft:the_end"\n')
-            log.write('[19:00:00] [Server thread/INFO]: <Steve> Steve has the following entity data: [999d,999d,999d]\n')
-            log.write('[19:00:00] [Server thread/INFO]: There are 1 of a max of 20 players online: Steve\n')
+            def native(message):log.write('[19:00:00] [Server thread/INFO]: '+native_prefix+message+'\n')
+            # An unrelated earlier list must not terminate the current batch.
+            native('There are 0 of a max of 20 players online: ')
+            for command in commands:
+                if command.startswith('data get storage '):
+                    key=command.split()[-1]
+                    if mode['stale'] and key.endswith('_done'): key=key.replace(token,'0'*32)
+                    native('Storage '+key+' has the following contents: {}')
+                else:
+                    for message in responses[command]:native(message)
     c.java.stdin.write.side_effect=java_write
     def bedrock_write(command):
         assert command.startswith('scriptevent cinter:atlas_positions ')
@@ -412,16 +440,67 @@ def test_atlas_live_positions_from_managed_console(tmp_path,monkeypatch):
             log.write('[Scripting] CINTERFORGE_ATLAS_END:'+token+'\n')
     m.console_command.side_effect=bedrock_write
     result=c.players.live_positions(c.selected)
-    assert result=={'players':[{'name':'Steve','edition':'java','dimension':'overworld','x':10.5,'y':65.0,'z':-20.0,'yaw':-45.0}, {'name':'Alex','edition':'bedrock','dimension':'nether','x':-100.5,'y':42,'z':99,'yaw':90}]}
+    java=[{'name':'Steve','edition':'java','dimension':'overworld','x':10.5,'y':65.0,'z':-20.0,'yaw':-45.0},
+          {'name':'NetherPlayer','edition':'java','dimension':'nether','x':8.0,'y':70.0,'z':9.0,'yaw':90.0},
+          {'name':'EndPlayer','edition':'java','dimension':'end','x':1.0,'y':62.0,'z':-3.0,'yaw':180.0}]
+    bedrock={'name':'Alex','edition':'bedrock','dimension':'nether','x':-100.5,'y':42,'z':99,'yaw':90}
+    assert result=={'players':java+[bedrock]}
     assert c.players.live_positions(c.selected)==result
     c.java.stdin.write.assert_called_once();m.console_command.assert_called_once()
     assert c.players.live_positions('b'*24)=={'players':[]}
-    # A missed native reply is not a confirmed empty server; keep the other edition's sample.
-    c.players.position_cache.clear()
+    # A missing coordinate reply cannot turn a connected Java player offline.
+    c.players.position_cache.clear();mode['missing']=True
+    assert c.players.live_positions(c.selected)=={'players':java[1:]+[bedrock],
+        'connected':[{'name':'Steve','edition':'java'},{'name':'NewPlayer','edition':'java'}]}
+    c.players.position_cache.clear();mode['missing']=False;mode['stale']=True
+    assert c.players.live_positions(c.selected)=={'players':[bedrock],'unavailable':['java'],'position_unavailable':['java']}
+    c.players.position_cache.clear();mode['stale']=False;mode['empty']=True
+    assert c.players.live_positions(c.selected)=={'players':[bedrock]}
+    c.players.position_cache.clear();mode['empty']=False
     m._log_path.return_value=tmp_path/'missing-bedrock.log'
     partial=c.players.live_positions(c.selected)
-    assert partial=={'players':[result['players'][0]],'unavailable':['bedrock']}
+    assert partial=={'players':java,'unavailable':['bedrock'],'position_unavailable':['bedrock']}
     assert c.players.live_positions(c.selected)==partial
     c.bedrock_key=None;c.java_key=None
     assert c.players.live_positions(c.selected)=={'players':[]}
+    assert not c.players.registry.exists()
+
+
+@pytest.mark.parametrize('edition', ['java','bedrock'])
+def test_atlas_presence_independent_of_gps_replies(tmp_path,monkeypatch,edition):
+    c,m,_=owner(tmp_path,monkeypatch)
+    log=tmp_path/(edition+'.log')
+    if edition=='java':
+        c.java=Mock();c.java.poll.return_value=None;c.java_ready=True
+        c.java_key=c.selected;c.java_log=log
+        start='[20:00:00] [Server thread/INFO]: Done (1.0s)! For help, type "help"\n'
+        join='[20:00:01] [Server thread/INFO]: System chat: Steve joined the game\n'
+        leave='[20:00:02] [Server thread/INFO]: System chat: Steve left the game\n'
+        spoof='[20:00:01] [Server thread/INFO]: System chat: <Steve> FakePlayer joined the game\n'
+        name='Steve'
+    else:
+        c.bedrock_key=c.selected;c.bedrock_started=1
+        monkeypatch.setattr(c,'bedrock_status',lambda:'running')
+        m._log_path.return_value=log
+        start='[2026-11-28 20:00:00:000 INFO] Server started.\n'
+        join='[2026-11-28 20:00:01:000 INFO] Player connected: Alex Player, xuid: 12345\n'
+        leave='[2026-11-28 20:00:02:000 INFO] Player disconnected: Alex Player, xuid: 12345\n'
+        spoof='[2026-11-28 20:00:01:000 INFO] <Alex Player> Player connected: Fake, xuid: 1234\n'
+        name='Alex Player'
+    historical='[old session]\n'+join+leave
+    if edition=='bedrock': c.bedrock_offset=len(historical.encode());log.write_text(historical+start+join+spoof)
+    else: log.write_text(start+join+spoof)
+    monkeypatch.setattr(c.players,'_query_positions',lambda *args:None)
+    def poll():
+        c.players.position_cache.clear();return c.players.live_positions(c.selected)
+    assert poll()=={'players':[],'connected':[{'edition':edition,'name':name}],'position_unavailable':[edition]}
+    with log.open('a') as f:f.write(leave)
+    assert poll()=={'players':[],'position_unavailable':[edition]}
+    with log.open('a') as f:f.write(join)
+    assert poll()['connected']==[{'edition':edition,'name':name}]
+    # A log from a different world cannot appear in this one.
+    assert c.players.live_positions('b'*24)=={'players':[]}
+    # Truncated log without startup or events cannot prove everybody offline.
+    log.write_text('log truncated\n')
+    assert poll()=={'players':[],'unavailable':[edition],'position_unavailable':[edition]}
     assert not c.players.registry.exists()

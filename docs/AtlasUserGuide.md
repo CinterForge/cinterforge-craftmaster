@@ -50,6 +50,8 @@ The Atlas is divided into three areas:
 | Center map | Interactive terrain, player markers, village boundaries and a miniature navigation map. |
 | Right panel | Selected village information and searchable content across all ten indexed layers. |
 
+On desktop, the world title includes the indexed villager population across detected villages, mapped Overworld bounding area (including unexplored gaps), and earliest recorded village discovery date. These are snapshot statistics; the discovery date is not the world creation date. Unknown data stays Unknown. The extra statistics are hidden on phones in both orientations, and the whole header remains hidden during GPS.
+
 Drag the divider between the map and the right panel to make more room for your search results. Scroll the lists independently without moving the entire map. The bottom status bar reports map progress and coordinates.
 
 ### Explore all three dimensions

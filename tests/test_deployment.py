@@ -902,6 +902,22 @@ def test_current_atlas_is_entry_for_local_and_remote(tmp_path,monkeypatch):
         assert code==303 and location=='/admin/'
         session={**proxy,'Cookie':cookie.split(';')[0]}
         assert request('/admin/',session)[0]==200 and b'id="current-world-thumb"' in request('/admin/',session)[1]
+        # Exercise the actual staged HTTP responses, not an inline browser fixture.
+        import hashlib, re
+        def admin_response(path, headers=session):
+            conn=http.client.HTTPConnection('127.0.0.1',view.server.server_port,timeout=5)
+            conn.request('GET',path,headers=headers); res=conn.getresponse()
+            result=(res.status,res.read(),res.getheader('Cache-Control'));conn.close();return result
+        status,admin,cache=admin_response('/admin/')
+        assert status==200 and cache=='no-store' and b'id="mobile-manage-tab"' in admin
+        for path in (b'/client/minecraft/CinterForgeBedrockReport.js',b'/css/card-frames.css'):
+            match=re.search(re.escape(path)+rb'\?v=([a-f0-9]{16})',admin)
+            assert match, path
+            status,asset,cache=admin_response(path.decode()+'?v='+match.group(1).decode())
+            assert status==200 and cache=='no-store' and hashlib.sha256(asset).hexdigest()[:16]==match.group(1).decode()
+        assert admin_response('/api/bedrock/report')[2]=='no-store'
+        assert admin_response('/admin/',proxy)[2]=='no-store'
+
         assert request('/',session)[0]==200 and private.encode() in request('/',session)[1]
         assert request('/admin/logout',session,'POST')[2]=='/'
         assert request('/',proxy)[0]==200 and private.encode() in request('/',proxy)[1]
