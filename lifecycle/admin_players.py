@@ -239,7 +239,7 @@ class Players:
 
     def _query_positions(self, edition, path, send):
         path=safe(path)
-        if not path.is_file(): return []
+        if not path.is_file(): return None
         offset=path.stat().st_size
         token=uuid.uuid4().hex
         if edition=='java':
@@ -257,7 +257,7 @@ class Players:
             raw=raw[:raw.rfind('\n')+1]
             if end.search(raw): return self._position_rows(edition,raw,token)
             time.sleep(.05)
-        return []
+        return None
 
     def live_positions(self, world_id):
         """Demand-driven and coalesced; never start a game or wait on conversion."""
@@ -274,19 +274,24 @@ class Players:
                          c.bedrock_key if bedrock_active else None,c.bedrock_started if bedrock_active else None)
                 cached=self.position_cache.get(session)
                 now=time.monotonic()
-                if cached and now-cached[0]<1.0: return {'players':cached[1]}
-                result=[]
+                if cached and now-cached[0]<1.0: return cached[1]
+                result=[]; unavailable=[]
+                def collect(edition, query):
+                    try: rows=query()
+                    except (OSError,ValueError,RuntimeError): rows=None
+                    if rows is None: unavailable.append(edition)
+                    else: result.extend(rows)
                 if java_active:
                     def java_send(command):
                         c.java.stdin.write((command+'\n').encode('utf-8'));c.java.stdin.flush()
-                    try: result.extend(self._query_positions('java',c.java_log,java_send))
-                    except (OSError,ValueError,RuntimeError): pass
+                    collect('java',lambda:self._query_positions('java',c.java_log,java_send))
                 if bedrock_active:
-                    try: result.extend(self._query_positions('bedrock',c.manager._log_path(),c.manager.console_command))
-                    except (OSError,ValueError,RuntimeError): pass
+                    collect('bedrock',lambda:self._query_positions('bedrock',c.manager._log_path(),c.manager.console_command))
                 self.position_cache={key:value for key,value in self.position_cache.items() if time.monotonic()-value[0]<3}
-                self.position_cache[session]=(time.monotonic(),result)
-                return {'players':result}
+                payload={'players':result}
+                if unavailable: payload['unavailable']=unavailable
+                self.position_cache[session]=(time.monotonic(),payload)
+                return payload
             finally: c.lock.release()
         finally: self.position_lock.release()
 

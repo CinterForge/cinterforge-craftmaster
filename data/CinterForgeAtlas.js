@@ -406,6 +406,31 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
 #status{padding:4px 0!important;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}main>footer>span{white-space:nowrap;margin-left:0!important}
 }
 `;
+    // GPS is a map-only presentation, independent of viewport orientation.
+    atlasStyle.textContent += `
+main[data-gps=active]>header,main[data-gps=active]>footer,main[data-gps=active]>.atlas-overlay-bar,
+main[data-gps=active] .atlas-body>.atlas-sidebar,main[data-gps=active] .atlas-body>.atlas-right,
+main[data-gps=active] .atlas-body>.atlas-divider{display:none!important}
+main[data-gps=active] .atlas-map-pane{padding:0!important}
+main[data-gps=active] .atlas-nav{left:max(8px,env(safe-area-inset-left));top:max(8px,env(safe-area-inset-top));width:clamp(132px,24vw,210px);max-width:40%;padding:5px;pointer-events:none}
+main[data-gps=active] .atlas-nav canvas{height:auto;aspect-ratio:320/208}
+main[data-gps=active] .atlas-nav figcaption{font-size:13px;font-style:normal;font-weight:600;overflow-wrap:anywhere}
+.atlas-player-presence{flex-shrink:0;font:600 11px/1.2 system-ui,sans-serif;white-space:nowrap;color:#665c50}
+.atlas-player-presence[data-state=online]{color:#226b36}
+.atlas-player-swatch{width:14px;height:14px;box-sizing:border-box;flex-shrink:0;border-radius:50%;border:2px solid var(--player-color);position:relative}
+.atlas-player-swatch[data-state=online]{background:var(--player-color);box-shadow:0 0 0 2px #fff8}
+.atlas-player-swatch[data-state=online]::after{content:'';position:absolute;right:-4px;bottom:-3px;width:7px;height:7px;border:1px solid #fff;border-radius:50%;background:#259545}
+.atlas-player-swatch:not([data-state=online]){opacity:.55}
+.atlas-player-name:not([data-state=online]){color:#746b60}
+.atlas-gps-state{display:none;text-align:center;font:600 11px/1.25 system-ui,sans-serif;color:#3e5e31;margin-top:3px;overflow-wrap:anywhere}
+main[data-gps=active] .atlas-gps-state{display:block}
+.atlas-gps-zoom{display:none;position:absolute;right:max(12px,env(safe-area-inset-right));bottom:max(12px,env(safe-area-inset-bottom));z-index:5;flex-direction:column;gap:6px}
+main[data-gps=active] .atlas-gps-zoom{display:flex}
+.atlas-gps-zoom button{width:48px;height:48px;padding:0;border:1px solid #967b50;border-radius:8px;background:#f4e7c6;color:#47321f;font:600 27px/1 system-ui,sans-serif;box-shadow:0 2px 8px #392b2140;touch-action:manipulation;cursor:pointer}
+.atlas-gps-zoom button:active{background:#d9c292}
+
+@media(orientation:landscape) and (max-height:520px){main[data-gps=active] .atlas-nav{width:clamp(112px,20vw,170px);max-width:32%}main[data-gps=active] .atlas-nav canvas{max-height:25dvh;object-fit:contain}}
+`;
     document.head.append(atlasStyle);
     const palette = ['#f97316', '#38bdf8', '#a3e635', '#f472b6', '#a78bfa', '#facc15', '#2dd4bf', '#fb7185'];
     let worldOrigin = null, places = [], people = [], annotations = {}, metadataBusy = false, metadataKey = '', mapRoot = '';
@@ -414,7 +439,10 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
     const managedAtlas = /^\/atlas\/[0-9a-f]{24}\//.test(location.pathname);
     const gpsScope = location.pathname.match(/^\/atlas\/[0-9a-f]{24}\//)?.[0];
     const livePeople = new Map();
-    let gpsScale = 0, gpsBusy = false, gpsSeen = 0, gpsAnimation = 0, gpsReleased = -Infinity;
+    let gpsScale = 0, gpsBusy = false, gpsSeen = 0, gpsAnimation = 0, gpsReleased = -Infinity, presenceKnown = false;
+    const reducedMotion=()=>window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    let unavailableEditions=new Set();
+    const presence=p=>p.online?'online':presenceKnown&&!unavailableEditions.has(p.edition||'java')?'offline':'unknown';
     const gpsPointers = new Set();
     if (managedAtlas && !live) {
         const params = new URLSearchParams(location.search);
@@ -435,23 +463,43 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
         return result;
     }
     function gpsMessage(text) { gpsText=text; if(s&&!s.dataset.tp)s.textContent=text; }
+    function syncGPSLayout() {
+        const main=body.closest('main');
+        if (!main) return;
+        if(gpsFollow){
+            setMobilePanel('');
+            overlayRow.dataset.mobileLayers='';
+            for(const [key,node] of mobileToggles)if(key==='layers')node.setAttribute('aria-expanded','false');
+            main.dataset.gps='active';
+        } else {
+            delete main.dataset.gps;
+            navigatorCaption.textContent=navigatorDimension;
+            gpsOverviewState.textContent='';
+            navigatorCanvas.setAttribute('aria-label', `${navigatorDimension} map overview; click to navigate`);
+        }
+    }
     function releaseGPS() {
         if (!gpsFollow) return false;
+        const v=map.viewport(), center=v.scale>0?[(cv.clientWidth/2-v.px)/v.scale,(cv.clientHeight/2-v.py)/v.scale]:null;
         gpsFollow='';gpsScale=0;gpsReleased=performance.now();cancelAnimationFrame(gpsAnimation);gpsAnimation=0;
+        syncGPSLayout();
+        if(center&&center.every(Number.isFinite))map.center(...center,0);
         const url=new URL(location.href);if(url.searchParams.has('gps')){url.searchParams.delete('gps');url.searchParams.delete('gpsScale');history.replaceState(history.state,'',url);}
-        metadataKey='';refreshLists();tpStatus('GPS released',2500);draw();return true;
+        metadataKey='';refreshLists();tpStatus('GPS off — released',2500);draw();return true;
     }
     function centerGPS(p) {
         if (!worldOrigin||!map.viewport().w||gpsPointers.size) return;
         const view=map.viewport(), x=p.x-worldOrigin.x,z=p.z-worldOrigin.z;
         if (gpsScale>0) {map.zoom(gpsScale/view.scale);gpsScale=0;}
         const v=map.viewport(), sx=(cv.clientWidth/2-v.px)/v.scale, sz=(cv.clientHeight/2-v.py)/v.scale;
+        // Minecraft yaw 0 faces +Z (south). Rotate terrain so the facing vector
+        // points up; choose the shortest turn across the ±180° boundary.
+        const a=v.rotation||0,target=Number.isFinite(p.yaw)?Math.PI-p.yaw*Math.PI/180:a;
+        const turn=Math.atan2(Math.sin(target-a),Math.cos(target-a));
         cancelAnimationFrame(gpsAnimation);
-        // Smooth only the followed viewport; keep the live marker itself at the
-        // latest reported coordinate. Pinch/scroll may change zoom at any time.
-        if (Math.hypot(x-sx,z-sz)>64||window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {map.center(x,z);return;}
+        if (Math.hypot(x-sx,z-sz)>64||reducedMotion()) {map.center(x,z,target);return;}
         const start=performance.now(), id=gpsFollow;
-        const tick=now=>{if(gpsFollow!==id||gpsPointers.size)return;const t=Math.min(1,(now-start)/180);map.center(sx+(x-sx)*t,sz+(z-sz)*t);if(t<1)gpsAnimation=requestAnimationFrame(tick);};
+        const tick=now=>{if(gpsFollow!==id||gpsPointers.size)return;const t=Math.min(1,(now-start)/180);map.center(sx+(x-sx)*t,sz+(z-sz)*t,a+turn*t);if(t<1)gpsAnimation=requestAnimationFrame(tick);};
         gpsAnimation=requestAnimationFrame(tick);
     }
     function updateGPS() {
@@ -466,9 +514,9 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
         centerGPS(p);
     }
     function followPlayer(p) {
-        if (!p.online||!p.liveId) {if(visiblePlayer(p))frame(p.posX-32,p.posZ-32,p.posX+32,p.posZ+32);return;}
-        stopPlaceTour();gpsFollow=p.liveId;gpsScale=0;tpStatus('');metadataKey='';refreshLists();
-        if(body.dataset.mobilePanel==='places')mobilePanel('places');
+        setMobilePanel('');
+        if (!p.online||!p.liveId) {if(gpsFollow)releaseGPS();if(visiblePlayer(p))frame(p.posX-32,p.posZ-32,p.posX+32,p.posZ+32);return;}
+        stopPlaceTour();gpsFollow=p.liveId;gpsScale=0;tpStatus('');syncGPSLayout();metadataKey='';refreshLists();
         updateGPS();draw();
     }
     async function refreshPositions() {
@@ -485,12 +533,12 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
                 if(!['java','bedrock'].includes(p.edition)||typeof p.name!=='string'||!['overworld','nether','end'].includes(p.dimension)||![p.x,p.y,p.z].every(Number.isFinite))continue;
                 livePeople.set(playerLiveId(p),{...p,online:true,seen:performance.now()});
             }
-            gpsSeen=performance.now();
+            gpsSeen=performance.now();presenceKnown=true;unavailableEditions=new Set(Array.isArray(result.unavailable)?result.unavailable:[]);
             for(const [id,p] of livePeople)if(!p.online&&id!==gpsFollow&&gpsSeen-p.seen>900000)livePeople.delete(id);
             if(livePeople.size>400)for(const [id,p] of livePeople){if(!p.online&&id!==gpsFollow)livePeople.delete(id);if(livePeople.size<=400)break;}
         } catch (_) {
             if(performance.now()-gpsSeen<3500)return;
-            for(const p of livePeople.values())p.online=false;
+            presenceKnown=false;unavailableEditions.clear();for(const p of livePeople.values())p.online=false;
         } finally {gpsBusy=false;}
         refreshLists();updateGPS();draw();
     }
@@ -606,8 +654,7 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
     placesSection.title.after(orderStatus);
     // Project world coordinates onto the generic renderer’s image-space viewport.
     function point(x, z) {
-        const { px, py, scale } = map.viewport();
-        return [px + (x - worldOrigin.x) * scale, py + (z - worldOrigin.z) * scale];
+        return map.imageToScreen(x-worldOrigin.x,z-worldOrigin.z);
     }
     function frame(x0, z0, x1, z1) {
         if (worldOrigin)
@@ -631,7 +678,7 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
             ctx.restore();
         }
     }
-    const navigatorBox = document.createElement('figure'), navigatorCanvas = document.createElement('canvas'), navigatorCaption = document.createElement('figcaption');
+    const navigatorBox = document.createElement('figure'), navigatorCanvas = document.createElement('canvas'), navigatorCaption = document.createElement('figcaption'), gpsOverviewState = document.createElement('div');
     navigatorBox.className = 'atlas-nav';
     navigatorBox.style.margin = '0';
     navigatorCanvas.width = 320;
@@ -639,12 +686,21 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
     const navigatorDimension = { overworld: 'Overworld', nether: 'Nether', end: 'The End' }[dimName] || dimName;
     navigatorCanvas.setAttribute('aria-label', `${navigatorDimension} map overview; click to navigate`);
     navigatorCaption.textContent = navigatorDimension;
-    navigatorBox.append(navigatorCanvas, navigatorCaption);
+    gpsOverviewState.className='atlas-gps-state';gpsOverviewState.setAttribute('role','status');
+    navigatorBox.append(navigatorCanvas, navigatorCaption, gpsOverviewState);
     mapPane.append(navigatorBox);
     const navCtx = navigatorCanvas.getContext('2d');
     let navGeometry = null;
     function drawNavigator() {
         const { w, h, px, py, scale } = map.viewport();
+        const followed=gpsFollow?livePeople.get(gpsFollow):null;
+        const here=followed?.online&&followed.dimension===dimName&&worldOrigin?followed:null;
+        if(gpsFollow){
+            const nearest=here?closestVillage(here,places.filter(v=>!hiddenPlace(v))):null;
+            navigatorCaption.textContent=nearest?townName(nearest):here?'No mapped village':'Locating village…';
+            gpsOverviewState.textContent=here?'GPS · You are here':followed?.online?'GPS · Map unavailable':'GPS · Waiting for player';
+            navigatorCanvas.setAttribute('aria-label',nearest?`GPS overview near ${townName(nearest)}`:'GPS map overview');
+        }
         if (!w || !h || !navCtx)
             return;
         const nw = navigatorCanvas.width, nh = navigatorCanvas.height, ratio = Math.min(nw / w, nh / h), x = (nw - w * ratio) / 2, z = (nh - h * ratio) / 2;
@@ -658,20 +714,29 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
         navCtx.beginPath();
         navCtx.rect(x, z, w * ratio, h * ratio);
         navCtx.clip();
-        const left = Math.max(x, x - px / scale * ratio), top = Math.max(z, z - py / scale * ratio), right = Math.min(x + w * ratio, x + (cv.clientWidth - px) / scale * ratio), bottom = Math.min(z + h * ratio, z + (cv.clientHeight - py) / scale * ratio), vw = right - left, vh = bottom - top;
-        if (vw <= 0 || vh <= 0) {
-            navCtx.restore();
-            return;
+        // Keep the overview north-up, with the rotated viewport footprint.
+        if(map.viewport().rotation){
+            const corners=[[0,0],[cv.clientWidth,0],[cv.clientWidth,cv.clientHeight],[0,cv.clientHeight]].map(([sx,sy])=>map.screenToImage(sx,sy)).map(([mx,mz])=>[x+mx*ratio,z+mz*ratio]);
+            navCtx.beginPath();corners.forEach(([nx,nz],i)=>i?navCtx.lineTo(nx,nz):navCtx.moveTo(nx,nz));navCtx.closePath();
+            navCtx.strokeStyle='#fff5d5';navCtx.lineWidth=5;navCtx.stroke();navCtx.strokeStyle='#805120';navCtx.lineWidth=2;navCtx.stroke();
+        }else{
+            const left=Math.max(x,x-px/scale*ratio),top=Math.max(z,z-py/scale*ratio),right=Math.min(x+w*ratio,x+(cv.clientWidth-px)/scale*ratio),bottom=Math.min(z+h*ratio,z+(cv.clientHeight-py)/scale*ratio);
+            if(right>left&&bottom>top){navCtx.strokeStyle='#fff5d5';navCtx.lineWidth=5;navCtx.strokeRect(left,top,right-left,bottom-top);navCtx.strokeStyle='#805120';navCtx.lineWidth=2;navCtx.strokeRect(left,top,right-left,bottom-top);}
         }
-        navCtx.strokeStyle = '#fff5d5';
-        navCtx.lineWidth = 5;
-        navCtx.strokeRect(left, top, vw, vh);
-        navCtx.strokeStyle = '#805120';
-        navCtx.lineWidth = 2;
-        navCtx.strokeRect(left, top, vw, vh);
         navCtx.restore();
+        // The PiP marker is the live coordinate, not the viewport center.
+        // Draw outside the clip so the ring remains visible at a map edge.
+        if(here){
+            const mx=here.x-worldOrigin.x,mz=here.z-worldOrigin.z;
+            if(mx>=0&&mz>=0&&mx<w&&mz<h){
+                const nx=x+mx*ratio,nz=z+mz*ratio;
+                navCtx.save();navCtx.beginPath();navCtx.arc(nx,nz,12,0,2*Math.PI);
+                navCtx.fillStyle='#1684f5';navCtx.fill();navCtx.strokeStyle='#fff';navCtx.lineWidth=5;navCtx.stroke();navCtx.restore();
+            }else gpsOverviewState.textContent='GPS · Outside mapped area';
+        }
     }
     navigatorCanvas.addEventListener('pointerdown', e => {
+        if(gpsFollow)return;
         const { w, h } = map.viewport();
         if (!navGeometry || !w || !h)
             return;
@@ -831,38 +896,38 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
         const labels = [], occupied = [];
         places.forEach((v, i) => {
             if (!shownPlace(v)) return;
-            const [x, y] = point(v.minX, v.minZ), [x1, y1] = point(v.maxX + 1, v.maxZ + 1), key = placeKey(v), name = townName(v);
+            const corners=[[v.minX,v.minZ],[v.maxX+1,v.minZ],[v.maxX+1,v.maxZ+1],[v.minX,v.maxZ+1]].map(([x,z])=>point(x,z));
+            const xs=corners.map(p=>p[0]),ys=corners.map(p=>p[1]),x=Math.min(...xs),y=Math.min(...ys),x1=Math.max(...xs),y1=Math.max(...ys),key=placeKey(v),name=townName(v);
             const color = colorFor(key, i);
-            ctx.strokeStyle = color;
-            ctx.strokeRect(x, y, Math.max(2, x1 - x), Math.max(2, y1 - y));
+            ctx.strokeStyle=color;ctx.beginPath();corners.forEach(([sx,sy],i)=>i?ctx.lineTo(sx,sy):ctx.moveTo(sx,sy));ctx.closePath();ctx.stroke();
             if (name && x1 >= 0 && y1 >= 0 && x <= cv.clientWidth && y <= cv.clientHeight)
                 labels.push({ x, y, right: x1, bottom: y1, name, color });
         });
         drawContentMarkers(ctx, point, cv.clientWidth, cv.clientHeight, contentMarkers);
         drawBoundsHandles();
-        orderedPeople().forEach(({ p, seed }, i) => {
-            if (!visiblePlayer(p))
-                return;
-            const [x, y] = point(p.posX, p.posZ);
-            // Reserve the circle, its outline and a small clearance around it.
-            occupied.push({ x: x - 13, y: y - 13, w: 26, h: 26 });
-            ctx.fillStyle = colorFor(playerKey(p), seed - 1);
-            ctx.beginPath();
-            ctx.arc(x, y, 10, 0, 2 * Math.PI);
-            ctx.fill();
-            ctx.strokeStyle = p.online ? '#ffffff' : '#152235';
-            ctx.stroke();
-            if (p.online && Number.isFinite(p.yaw)) {
-                const a=p.yaw*Math.PI/180, dx=-Math.sin(a),dy=Math.cos(a);
-                ctx.beginPath();ctx.moveTo(x+dx*19,y+dy*19);ctx.lineTo(x+dx*11-dy*4,y+dy*11+dx*4);ctx.lineTo(x+dx*11+dy*4,y+dy*11-dx*4);ctx.closePath();ctx.fill();ctx.stroke();
+        // Paint offline markers first so a live player at the same position wins.
+        const markers=orderedPeople().map((entry,i)=>({...entry,i})).sort((a,b)=>Number(!!a.p.online)-Number(!!b.p.online));
+        for(const {p,seed,i} of markers){
+            if(!visiblePlayer(p))continue;
+            const [x,y]=point(p.posX,p.posZ),color=colorFor(playerKey(p),seed-1),online=!!p.online;
+            if(x < -25 || x > cv.clientWidth+25 || y < -25 || y > cv.clientHeight+25)continue;
+            occupied.push({x:x-20,y:y-20,w:40,h:40});ctx.save();
+            if(online){
+                const pulse=reducedMotion()?0:(1+Math.sin(performance.now()/550))/2;
+                ctx.globalAlpha=.15+.10*(1-pulse);ctx.fillStyle=color;ctx.beginPath();ctx.arc(x,y,14+4*pulse,0,2*Math.PI);ctx.fill();ctx.globalAlpha=1;
             }
-            ctx.fillStyle = '#101927';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(String(i + 1), x, y);
-            ctx.textAlign = 'left';
-            ctx.textBaseline = 'alphabetic';
-        });
+            ctx.beginPath();ctx.arc(x,y,10,0,2*Math.PI);
+            if(online){ctx.fillStyle=color;ctx.fill();ctx.strokeStyle='#fff';}
+            else{ctx.globalAlpha=.55;ctx.strokeStyle=color;}
+            ctx.lineWidth=2;ctx.stroke();
+            if(online&&Number.isFinite(p.yaw)){
+                const a=p.yaw*Math.PI/180+(map.viewport().rotation||0),dx=-Math.sin(a),dy=Math.cos(a);
+                ctx.fillStyle=color;ctx.beginPath();ctx.moveTo(x+dx*21,y+dy*21);ctx.lineTo(x+dx*11-dy*5,y+dy*11+dx*5);ctx.lineTo(x+dx*11+dy*5,y+dy*11-dx*5);ctx.closePath();ctx.fill();ctx.stroke();
+            }
+            ctx.fillStyle=online?'#101927':'#30271f';ctx.textAlign='center';ctx.textBaseline='middle';
+            if(!online){ctx.globalAlpha=.9;ctx.strokeStyle='#fff5dd';ctx.lineWidth=3;ctx.strokeText(String(i+1),x,y);}
+            ctx.fillText(String(i+1),x,y);ctx.restore();
+        }
         // Labels are painted last: a player indicator must never hide a town name.
         ctx.font = 'bold 13px Georgia,serif';
         ctx.strokeStyle = '#2f2319';
@@ -1116,7 +1181,7 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
     }
     function refreshLists() {
         const shownPeople=displayedPeople();
-        const key = JSON.stringify([places, shownPeople.map(p=>p.liveId?{...p,posX:0,posY:0,posZ:0,yaw:0}:p), annotations, editing,gpsFollow]);
+        const key = JSON.stringify([presenceKnown,[...unavailableEditions], places, shownPeople.map(p=>p.liveId?{...p,posX:0,posY:0,posZ:0,yaw:0}:p), annotations, editing,gpsFollow]);
         if (key === metadataKey)
             return;
         // Metadata polling must never replace an open editor or discard a draft.
@@ -1128,7 +1193,7 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
         peopleSection.list.replaceChildren();
         const ordered = orderedPlaces().filter(({v}) => shownPlace(v));
         placesSection.title.textContent = `Places (${ordered.length})`;
-        peopleSection.title.textContent = `People (${shownPeople.length})`;
+        peopleSection.title.textContent = `People (${shownPeople.length}${presenceKnown?` · ${shownPeople.filter(p=>p.online).length} online${unavailableEditions.size?' · partial':''}`: ''})`;
         ordered.forEach(({ v, i }) => {
             const k = placeKey(v), r = row(placesSection.list), name = townName(v);
             r.classList.add('place-row');
@@ -1152,7 +1217,7 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
             const k = playerKey(p), n = i + 1, r = row(peopleSection.list);
             r.classList.add("place-row"); r.dataset.placeKey = k; if(p.liveOnly)r.dataset.liveOnly="true";
             if (editing&&!p.liveOnly) r.append(placeDragHandle(p,r,"player"), inputColor(k, seed - 1));
-            else r.append(colorSwatch(k, seed - 1));
+            else {const swatch=document.createElement('span');swatch.className='atlas-player-swatch';swatch.dataset.state=presence(p);swatch.style.setProperty('--player-color',colorFor(k,seed-1));swatch.setAttribute('aria-hidden','true');r.append(swatch);}
             if (p.skin) {
                 const face = document.createElement('span'), im = document.createElement('img');
                 face.style.cssText = 'width:28px;height:28px;position:relative;overflow:hidden;flex-shrink:0';
@@ -1162,14 +1227,17 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
                 face.append(im);
                 r.append(face);
             }
-            const b = labelButton(`${n}. ${p.playerName || p.uuid}${p.online?' · Live'+(p.edition==='bedrock'?' (Bedrock)':''):''}`, () => {
+            const state=presence(p),stateLabel=state==='online'?'Online':state==='offline'?'Offline':managedAtlas&&!live?'Unknown':'Saved';
+            const b = labelButton(`${n}. ${p.playerName || p.uuid}${p.edition==='bedrock'?' (Bedrock)':''}`, () => {
                 const current=displayedPeople().find(q=>p.liveId?q.liveId===p.liveId:q.uuid===p.uuid);
                 if(current)followPlayer(current);
             });
-            b.title = p.online ? 'Follow live position' : p.hasPosition ? `${p.dimension}: last known position` : 'Last position unavailable';
+            b.classList.add('atlas-player-name');b.dataset.state=state;
+            b.setAttribute('aria-label',`${b.textContent} · ${stateLabel}`);
+            b.title = p.online ? 'Online — follow live position' : p.hasPosition ? `${stateLabel} — ${p.dimension}: last known position` : `${stateLabel} — last position unavailable`;
             b.disabled = !p.online&&!visiblePlayer(p);
             if(p.liveId&&p.liveId===gpsFollow){b.setAttribute('aria-pressed','true');b.style.background='#c9e2b0';b.style.fontWeight='bold';}
-            r.append(b);
+            const badge=document.createElement('span');badge.className='atlas-player-presence';badge.dataset.state=state;badge.textContent=stateLabel;badge.setAttribute('aria-hidden','true');r.append(b,badge);
             if (editing&&!p.liveOnly) {
                 const actions=row(peopleSection.list); actions.style.justifyContent="flex-end";
                 actions.append(smallButton("Reset Spawn",()=>playerAction(p,"reset-spawn")),smallButton("Delete",()=>playerAction(p,"delete")));
@@ -1282,7 +1350,8 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
     layerControls.className='atlas-layer-controls';layerControls.setAttribute('role','group');layerControls.setAttribute('aria-label','Map content overlays');
     const mobileTools=document.createElement('div');mobileTools.className='mobile-atlas-tools';
     const mobileToggles=[];
-    function mobilePanel(name){const opened=body.dataset.mobilePanel===name;body.dataset.mobilePanel=opened?'':name;for(const [key,node] of mobileToggles)if(key!=='layers')node.setAttribute('aria-expanded',String(body.dataset.mobilePanel===key));}
+    function setMobilePanel(name){body.dataset.mobilePanel=name;for(const [key,node] of mobileToggles)if(key!=='layers')node.setAttribute('aria-expanded',String(name===key));}
+    function mobilePanel(name){setMobilePanel(body.dataset.mobilePanel===name?'':name);}
     for(const [name,label,controls] of [['places','People / Places','atlas-places'],['search','Search','atlas-right'],['layers','Layers','atlas-layers']]){
         const button=document.createElement('button');button.type='button';button.textContent=label;button.setAttribute('aria-controls',controls);button.setAttribute('aria-expanded','false');
         button.onclick=()=>{if(name==='layers'){const open=overlayRow.dataset.mobileLayers!=='open';overlayRow.dataset.mobileLayers=open?'open':'';button.setAttribute('aria-expanded',String(open));}else mobilePanel(name);};
@@ -1315,6 +1384,14 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
     ]) {
         const b=smallButton(text,action);b.title=label;b.setAttribute('aria-label',label);controller.append(b);
     }
+    // GPS retains only these two map controls. Their events do not reach the canvas.
+    const gpsZoom=document.createElement('div');gpsZoom.className='atlas-gps-zoom';
+    gpsZoom.setAttribute('role','group');gpsZoom.setAttribute('aria-label','GPS zoom');
+    for(const [text,label,factor] of [['+','Zoom in',1.3],['−','Zoom out',1/1.3]]){
+        const b=smallButton(text,()=>{if(gpsFollow){map.zoom(factor);updateGPS();draw();}});
+        b.title=label;b.setAttribute('aria-label',label);gpsZoom.append(b);
+    }
+    mapPane.append(gpsZoom);
     function updateSearchControls() {
         for (const [k,b] of scopeButtons) b.setAttribute('aria-pressed',String(scope===k));
         for (const [k,b] of tabButtons) b.setAttribute('aria-pressed',String(searchTab===k));
@@ -1541,7 +1618,7 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
         pageRow.replaceChildren();const prev=smallButton('‹',()=>{state.page--;refreshSearch(true);}),next=smallButton('›',()=>{state.page++;refreshSearch(true);}),first=smallButton('«',()=>{state.page=0;refreshSearch(true);}),last=smallButton('»',()=>{state.page=pages-1;refreshSearch(true);});first.disabled=prev.disabled=state.page===0;last.disabled=next.disabled=state.page===pages-1;const indicator=document.createElement('span');indicator.style.fontSize='11px';indicator.textContent=`${results.length?state.page*20+1:0}–${Math.min(results.length,(state.page+1)*20)} of ${results.length} · ${state.page+1}/${pages}`;pageRow.append(first,prev,indicator,next,last);resultPane.scrollTop=0;
     }
     function boundsHandles() {
-        if (!editable||!editing||!worldOrigin||!map.viewport().w||annotationWrites) return null;
+        if (gpsFollow||!editable||!editing||!worldOrigin||!map.viewport().w||annotationWrites) return null;
         const v=activeVillage()?.v;
         if (!v) return null;
         const b=boundsDrag?.draft||v;
@@ -1646,7 +1723,7 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
         const { w, h, px, py, scale } = map.viewport();
         if (!worldOrigin || !w || !h)
             return null;
-        const box = cv.getBoundingClientRect(), x = (e.clientX - box.left - px) / scale, z = (e.clientY - box.top - py) / scale;
+        const box = cv.getBoundingClientRect(), [x,z]=map.screenToImage(e.clientX-box.left,e.clientY-box.top);
         if (x < 0 || z < 0 || x >= w || z >= h)
             return null;
         return [Math.floor(worldOrigin.x + x), Math.floor(worldOrigin.z + z)];
@@ -1766,7 +1843,7 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
         cancelTPTap();
         if (e.touches.length !== 1 || boundsDrag) return;
         const touch = e.changedTouches[0], p = worldPoint(touch);
-        if ((!p&&!gpsFollow) || boundsHit(touch)) return;
+        if (!gpsFollow&&(!p||boundsHit(touch))) return;
         const tap = { id: touch.identifier, x: touch.clientX, y: touch.clientY, command: undefined, result: gpsFollow?Promise.resolve(null):terrainCommand(p) };
         tpTap = tap;
         tap.result.then(command => { tap.command = command; });
@@ -1812,8 +1889,13 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
         const p = worldPoint(e);
         if (p) void copyTerrainTP(terrainCommand(p));
     });
+    syncGPSLayout();
+    // Recenter immediately after viewport rotation, without changing zoom.
+    new ResizeObserver(()=>{if(gpsFollow)updateGPS();}).observe(cv);
     void refreshMetadata();
-    if(managedAtlas&&!live){void refreshPositions();setInterval(refreshPositions,1000);}
+    if(managedAtlas&&!live){void refreshPositions();setInterval(refreshPositions,1000);
+        setInterval(()=>{if(!document.hidden&&!reducedMotion()&&[...livePeople.values()].some(p=>p.online&&p.dimension===dimName))draw();},180);
+    }
     if (!standalone) setInterval(refreshMetadata, 5000);
     // Follow the conversion’s dimension/status and refresh live tiles without resetting pan/zoom.
     async function initializeLive() {

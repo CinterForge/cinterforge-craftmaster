@@ -416,6 +416,12 @@ def test_atlas_live_positions_from_managed_console(tmp_path,monkeypatch):
     assert c.players.live_positions(c.selected)==result
     c.java.stdin.write.assert_called_once();m.console_command.assert_called_once()
     assert c.players.live_positions('b'*24)=={'players':[]}
+    # A missed native reply is not a confirmed empty server; keep the other edition's sample.
+    c.players.position_cache.clear()
+    m._log_path.return_value=tmp_path/'missing-bedrock.log'
+    partial=c.players.live_positions(c.selected)
+    assert partial=={'players':[result['players'][0]],'unavailable':['bedrock']}
+    assert c.players.live_positions(c.selected)==partial
     c.bedrock_key=None;c.java_key=None
     assert c.players.live_positions(c.selected)=={'players':[]}
     assert not c.players.registry.exists()
