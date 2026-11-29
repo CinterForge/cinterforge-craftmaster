@@ -130,6 +130,21 @@ def remember_hosting(name, settings):
     settings = {k:v for k,v in settings.items() if k not in ('publicHost','sshKey') or v}
     cfg = _validate_target(name, settings)
     entries = remembered_targets(); entries[name] = settings
+    _write_hosting_targets(entries)
+    return cfg
+
+
+def delete_hosting(name):
+    if not isinstance(name,str) or not NAME.fullmatch(name) or name in RESERVED:
+        raise ValueError('Invalid or reserved deployment name')
+    if name in developer_targets(): raise ValueError('Developer deployment settings are read-only in Hosting')
+    entries = remembered_targets()
+    if name not in entries: raise ValueError('Unknown remembered hosting profile: ' + name)
+    del entries[name]
+    _write_hosting_targets(entries)
+
+
+def _write_hosting_targets(entries):
     path = hosting_path(); path.parent.mkdir(parents=True,exist_ok=True)
     if path.is_symlink() or any(p.is_symlink() for p in path.parents): raise RuntimeError('Linked hosting preferences')
     fd,tmp = tempfile.mkstemp(prefix='Hosting-',dir=path.parent)
@@ -137,7 +152,6 @@ def remember_hosting(name, settings):
         with os.fdopen(fd,'w',encoding='utf-8') as out: json.dump(entries,out,sort_keys=True)
         os.replace(tmp,path)
     finally: Path(tmp).unlink(missing_ok=True)
-    return cfg
 
 
 def _root(value):
@@ -663,8 +677,10 @@ print(json.dumps(sorted(x.name for x in r.iterdir() if x.is_dir() and not x.is_s
             return worlds
         if action=='pull-saved':
             return _local_pull(ssh,driver,None,_sync_name(folder),scratch,saved=True,host_locked=host_locked,replace_existing=replace_existing)
-        if action not in ('push','pull'): raise ValueError('Unknown Hosting operation')
+        if action not in ('push','pull','unpublish'): raise ValueError('Unknown Hosting operation')
         controller=ssh.controller(scratch)
+        if action=='unpublish':
+            return ssh.operation(controller,'sync-unpublish',_sync_name(folder))
         if action=='pull':
             return _local_pull(ssh,driver,controller,_sync_name(folder),scratch,host_locked=host_locked,replace_existing=replace_existing)
         if source is None: raise ValueError('Select a local Java world')
@@ -981,6 +997,57 @@ def _remote_push(cfg,archive,folder,expected):
             _sync_swap(pending/'Java',destination,backups,current,_say,preserve_admin=True)
     _say('Complete world deployed; convert on VPS before replacing playable Bedrock from Java.')
 
+
+
+def _remote_unpublish(cfg, folder):
+    """Withdraw the exact installed world and its saved archives from hosting.
+
+    Called with the management service stopped under Deployment.lock. Keep
+    a private recovery directory outside Worlds and the public ZIP pointers.
+    """
+    from lifecycle import driver
+    destination=_push_destination(cfg,folder)
+    backups=Path(cfg['dataRoot'])/'Backups'
+    if not backups.is_dir() or any(p.is_symlink() for p in (backups,*backups.parents)):
+        raise RuntimeError('Unsafe or missing deployment backup directory')
+    with driver.bedrock_host_lock(), driver.bedrock_host_lock('Java'):
+        if not destination.is_dir() or not (destination/'level.dat').is_file() or (destination/'level.dat').is_symlink():
+            raise RuntimeError('Remote Java save not found')
+        _assert_no_legacy_played(destination,driver)
+        from lifecycle.world_artifacts import require_closed_java_save
+        require_closed_java_save(destination)
+        pointer=_saved_pointer(backups,folder)
+        if pointer.is_symlink(): raise RuntimeError('Unsafe saved snapshot pointer')
+        entries=[]
+        for transfer in sorted(backups.glob('Transfer-*')):
+            if not re.fullmatch(r'Transfer-[a-f0-9]{32}',transfer.name): continue
+            if transfer.is_symlink() or not transfer.is_dir(): raise RuntimeError('Unsafe saved transfer directory')
+            meta=transfer/'WorldSnapshot.json'
+            if meta.is_symlink(): raise RuntimeError('Unsafe snapshot metadata')
+            if not meta.is_file(): continue
+            doc=json.loads(meta.read_text('utf-8'))
+            if not isinstance(doc,dict) or doc.get('schema')!=SYNC_SCHEMA: raise RuntimeError('Invalid snapshot metadata')
+            if doc.get('folder')==folder: entries.append(transfer)
+        if pointer.exists():
+            record=json.loads(pointer.read_text('utf-8'))
+            if (not isinstance(record,dict) or record.get('folder')!=folder or
+                not re.fullmatch(r'[a-f0-9]{32}',str(record.get('token',''))) or
+                backups/('Transfer-'+record['token']) not in entries):
+                raise RuntimeError('Last save cannot be identified safely; no files removed')
+            entries.append(pointer)
+        recovery=backups/('Unpublished-'+uuid.uuid4().hex)
+        recovery.mkdir(mode=0o700)
+        moved=[]
+        try:
+            for path in [*entries,destination]:
+                target=recovery/('Java' if path==destination else path.name)
+                path.rename(target);moved.append((path,target))
+            _write_atomic(recovery/'Unpublished.json',json.dumps({'folder':folder,'saved_at':int(time.time()),'members':[p.name for p in entries]},sort_keys=True))
+        except BaseException:
+            for path,target in reversed(moved): target.rename(path)
+            (recovery/'Unpublished.json').unlink(missing_ok=True)
+            recovery.rmdir();raise
+        _say('Unpublished '+folder+' and '+str(sum(p.is_dir() for _,p in moved)-1)+' saved transfers; private recovery: '+str(recovery))
 
 def _saved_pointer(backups, folder):
     return backups / ('SavedWorld-'+hashlib.sha256(_sync_name(folder).encode()).hexdigest()+'.json')
@@ -1711,6 +1778,7 @@ def remote(action,cfg,args):
         if action=='_sync-push-check': return _remote_push_check(cfg,*args)
         if action=='_sync-push': return _remote_push(cfg,Path(args[0]),args[1],None if args[2]=='-' else args[2])
         if action=='_sync-pull': return _remote_retrieve(cfg,*args)
+        if action=='_sync-unpublish': return _remote_unpublish(cfg,*args)
         if action=='_atlas': return _atlas(cfg,Path(args[0]),args[1],json.loads(args[2]))
         if action=='_test': return _test(cfg,Path(args[0]))
         if action=='_serve':
@@ -1755,11 +1823,11 @@ def remote(action,cfg,args):
             archive=_incoming(cfg,*args[:2])
             _as_service(cfg,'_sync-push',str(archive),args[2],expected)
             archive.unlink(); _refresh_world_inventory();return
-        if action=='sync-pull':
+        if action in ('sync-pull','sync-unpublish'):
             _release(cfg); _require_idle()
             running=_unit_active()
             if running: _run('systemctl','stop',SERVICE)
-            try: _as_service(cfg,'_sync-pull',*args)
+            try: _as_service(cfg,'_'+action,*args)
             finally:
                 if running: _run('systemctl','start',SERVICE)
             if running: _ready()

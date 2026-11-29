@@ -346,6 +346,7 @@ def test_hosting_routes_are_local_only(tmp_path,monkeypatch):
     monkeypatch.setattr(deployment,'targets',lambda:{'interserver':{'host':'example.org'}})
     monkeypatch.setattr(deployment,'hosting_profiles',lambda:[{'name':'interserver'}])
     transfer=Mock(return_value=['Remote only']);monkeypatch.setattr(deployment,'hosting_worlds',transfer)
+    delete=Mock();monkeypatch.setattr(deployment,'delete_hosting',delete)
     monkeypatch.setattr(c,'refresh',lambda:None)
     with Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=c) as view:
         port=view.server.server_port;conn=http.client.HTTPConnection('127.0.0.1',port,timeout=3)
@@ -354,12 +355,29 @@ def test_hosting_routes_are_local_only(tmp_path,monkeypatch):
             res=conn.getresponse();return res.status,res.read()
         assert post('hosting-profiles',{})[0]==200
         assert post('hosting-profiles',{}, {'X-Forwarded-For':'192.0.2.9'})[0]==403
+        assert post('hosting-delete',{'target':'interserver'})[0]==409
+        assert post('hosting-delete',{'target':'interserver','confirm':True},{'X-Forwarded-For':'192.0.2.9'})[0]==403
+        delete.assert_not_called()
+        assert post('hosting-delete',{'target':'interserver','confirm':True})[0]==200
+        delete.assert_called_once_with('interserver')
         assert post('hosting-list',{'target':'interserver'})[0]==200
         assert post('hosting-pull',{'target':'interserver','folder':'Remote only'})[0]==200
         assert transfer.call_args.args[2]=='pull' and transfer.call_args.kwargs['folder']=='Remote only'
         assert post('hosting-push',{'target':'interserver','world':'wrong'})[0]==409
         assert post('hosting-push',{'target':'interserver','world':c.selected})[0]==200
         assert transfer.call_args.args[2]=='push' and transfer.call_args.kwargs['source']==world
+        other=tmp_path/'Non-current local';other.mkdir();(other/'level.dat').touch()
+        key='b'*24;c.rows[key]={'id':key,'edition':'java','path':str(other),'name':other.name}
+        assert post('hosting-push',{'target':'interserver','world':key,'replace':True})[0]==200
+        assert transfer.call_args.kwargs['source']==other and c.selected=='a'*24
+        assert post('hosting-pull-saved',{'target':'interserver','folder':'Remote only','replace':True})[0]==200
+        assert transfer.call_args.args[2]=='pull-saved' and transfer.call_args.kwargs['folder']=='Remote only'
+        assert post('hosting-unpublish',{'target':'interserver','folder':'Remote only'})[0]==409
+        assert post('hosting-unpublish',{'target':'interserver','folder':'Remote only','confirm':True})[0]==200
+        assert transfer.call_args.args[2]=='unpublish' and transfer.call_args.kwargs['folder']=='Remote only'
         monkeypatch.setenv('CINTER_DEPLOY_PUBLIC_HOST','example.org')
         assert post('hosting-profiles',{})[0]==409
+        assert post('hosting-delete',{'target':'interserver','confirm':True})[0]==409
+        delete.assert_called_once_with('interserver')
+        assert post('hosting-unpublish',{'target':'interserver','folder':'Remote only','confirm':True})[0]==409
         conn.close()

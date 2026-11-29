@@ -718,6 +718,26 @@ def test_hosting_remembered_and_developer_profiles(tmp_path,monkeypatch):
     with pytest.raises(ValueError,match='read-only'): dep.remember_hosting('interserver',{'host':'different.example'})
 
 
+def test_delete_remembered_hosting_profile(tmp_path,monkeypatch):
+    config=tmp_path/'config.json';prefs=tmp_path/'Builds/Hosting.json'
+    monkeypatch.setattr(dep,'config_path',lambda:config)
+    monkeypatch.setattr(dep,'hosting_path',lambda:prefs)
+    dep.remember_hosting('first',{'host':'first.example'})
+    dep.remember_hosting('second',{'host':'second.example'})
+    config.write_text(json.dumps({'deployments':{'developer':{'host':'dev.example'}}}))
+    original=config.read_bytes()
+    dep.delete_hosting('first')
+    assert set(dep.remembered_targets())=={'second'}
+    assert {p['name'] for p in dep.hosting_profiles()}=={'second','developer'}
+    for name in ('first',None,'../second'):
+        with pytest.raises(ValueError): dep.delete_hosting(name)
+    with pytest.raises(ValueError,match='read-only'): dep.delete_hosting('developer')
+    assert config.read_bytes()==original
+    dep.delete_hosting('second')
+    assert dep.remembered_targets()=={}
+    assert [p['name'] for p in dep.hosting_profiles()]==['developer']
+
+
 def test_hosting_direct_transfer_no_cloudflare(tmp_path,monkeypatch):
     monkeypatch.delenv('CINTER_DEPLOY_PUBLIC_HOST',raising=False)
     monkeypatch.setattr(dep,'targets',lambda:{'interserver':{'host':'example.org'}})
@@ -736,6 +756,8 @@ def test_hosting_direct_transfer_no_cloudflare(tmp_path,monkeypatch):
     assert pull.call_args.kwargs['saved'] and pull.call_args.args[2] is None
     dep.hosting_worlds(driver,'interserver','push',source=tmp_path/'Candlewood',host_locked=True)
     assert push.call_args.args[3]==tmp_path/'Candlewood' and push.call_args.kwargs['host_locked']
+    dep.hosting_worlds(driver,'interserver','unpublish',folder='Remote only')
+    fake.operation.assert_called_with('/controller','sync-unpublish','Remote only')
 
 
 def test_admin_http_login_and_public_boundary(tmp_path,monkeypatch):
@@ -1027,3 +1049,50 @@ def test_local_timestamped_saves_and_download(tmp_path,monkeypatch):
     assert dep.saved_hosted_world(source)[0].name=='World.zip'
     second['archive']='../../escape.zip';pointer.write_text(json.dumps(second))
     with pytest.raises(RuntimeError,match='Invalid saved archive name'):dep.saved_hosted_world(source)
+
+
+def test_pull_new_world_and_unpublish_all_saves(tmp_path,monkeypatch):
+    from accept_atest import extract_fixture
+    from contextlib import nullcontext
+    from shutil import copyfile
+    saves=tmp_path/'local';saves.mkdir()
+    remote_data=tmp_path/'remote';worlds=remote_data/'Worlds';worlds.mkdir(parents=True)
+    backups=remote_data/'Backups';backups.mkdir()
+    source=extract_fixture(driver.REPO/'tests/fixtures/atest.zip',worlds/'Extracted').rename(worlds/'Remote only')
+    other=extract_fixture(driver.REPO/'tests/fixtures/atest.zip',worlds/'OtherExtracted').rename(worlds/'Other')
+    cfg={'dataRoot':str(remote_data),'host':'example.org','sshPort':22,'installRoot':'/opt/cinterforge'}
+    monkeypatch.setattr(driver,'bedrock_host_lock',lambda *a:nullcontext())
+    monkeypatch.setattr(dep,'_assert_no_legacy_played',lambda *a,**kw:None)
+    monkeypatch.setattr(driver,'java_saves_root',lambda:worlds)
+    monkeypatch.setenv('CINTER_DEPLOY_PUBLIC_HOST','example.org')
+    first=dep.save_hosted_world(source,lambda _:None)
+    (source/'edited.txt').write_text('latest remote save')
+    second=dep.save_hosted_world(source,lambda _:None)
+    unrelated=dep.save_hosted_world(other,lambda _:None)
+    pointer=dep._saved_pointer(backups,source.name)
+    # Download the actual saved archive through a filesystem-backed SSH fixture.
+    ssh=Mock();ssh.cfg=cfg;ssh.data=str(remote_data);ssh.process_options.return_value={}
+    ssh.download.side_effect=copyfile
+    monkeypatch.setattr(dep.subprocess,'check_output',lambda *a,**kw:pointer.read_bytes())
+    monkeypatch.delenv('CINTER_DEPLOY_PUBLIC_HOST')
+    monkeypatch.setattr(driver,'java_saves_root',lambda:saves)
+    scratch=tmp_path/'scratch';scratch.mkdir()
+    assert not (saves/source.name).exists()
+    result=dep._local_pull(ssh,driver,None,source.name,scratch,saved=True,replace_existing=True)
+    assert result==saves/source.name and (result/'edited.txt').read_text()=='latest remote save'
+    assert dep._world_revision(result)==second['revision']
+    assert pointer.is_file() and source.is_dir()
+    # Unpublish removes every saved version and the installed remote world,
+    # without affecting a different world or the downloaded local copy.
+    dep._remote_unpublish(cfg,source.name)
+    assert not source.exists() and not pointer.exists()
+    assert other.exists() and dep._saved_pointer(backups,other.name).is_file()
+    assert (backups/('Transfer-'+unrelated['token'])).is_dir()
+    recovery,=backups.glob('Unpublished-*')
+    assert (recovery/'Java/edited.txt').read_text()=='latest remote save'
+    for record in (first,second):
+        name='Transfer-'+record['token']
+        assert not (backups/name).exists()
+        assert (recovery/name/record['archive']).is_file()
+    assert (result/'edited.txt').read_text()=='latest remote save'
+    assert dep.saved_hosted_world(source) is None

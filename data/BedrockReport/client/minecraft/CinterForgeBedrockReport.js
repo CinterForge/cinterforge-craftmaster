@@ -286,16 +286,24 @@
     $('hosting-profile').disabled=!allowed||busy||hostingLoading;
     for(const id of Object.values(hostingFields))$(id).disabled=!allowed||busy||hostingLoading||!!profile?.developer;
     $('hosting-save').disabled=!allowed||busy||hostingLoading||!!profile?.developer;
+    $('hosting-delete').disabled=!allowed||busy||hostingLoading||!profile||!!profile.developer;
+    $('hosting-delete').title=profile?.developer?'Imported developer profiles are read-only.':'Remove saved connection settings only';
     $('hosting-list').disabled=!allowed||busy||hostingLoading||!profile||hostingDirty;
     const connected=allowed&&!!profile&&!hostingDirty&&hostingConnected===profile.name;
-    const local=selectedWorld();
+    const localSelector=$('hosting-local'), localWorlds=inventory?.java_worlds||[];
+    const previous=localSelector.value;
+    const desired=localWorlds.some(w=>w.id===previous)?previous:(inspectedWorld()?.edition==='java'?inspectedWorld().id:'');
+    const items=JSON.stringify(localWorlds.map(w=>[w.id,w.command_name||w.name]));
+    if(localSelector.dataset.items!==items){localSelector.replaceChildren(new Option('Select local world',''),...localWorlds.map(w=>new Option(w.command_name||w.name,w.id)));localSelector.dataset.items=items;localSelector.value=desired;}
+    const local=localWorlds.find(w=>w.id===localSelector.value);
+    localSelector.disabled=!allowed||busy;
     const pw=$('hosting-admin-password'), confirmPw=$('hosting-admin-confirm');
     pw.disabled=confirmPw.disabled=!allowed||busy||!profile||hostingDirty;
     $('hosting-deploy').disabled=pw.disabled||!!inventory?.running||!pw.value||pw.value!==confirmPw.value;
-    $('hosting-local').textContent='Local world: '+(local?.edition==='java'?(local.command_name||local.name):'none selected');
     $('hosting-remote').disabled=!connected||busy;
-    $('hosting-push').disabled=!connected||busy||!!inventory?.running||local?.edition!=='java';
+    $('hosting-push').disabled=!connected||busy||!!inventory?.running||!local;
     $('hosting-pull').disabled=$('hosting-pull-saved').disabled=!connected||busy||!!inventory?.running||!remote;
+    $('hosting-unpublish').disabled=!connected||busy||!remote;
   }
   function hostingSelect(name){
     hostingConnected='';hostingDirty=false;
@@ -324,7 +332,12 @@
     if(!$('hosting-profile'))return;
     $('hosting-profile').onchange=()=>hostingSelect($('hosting-profile').value);
     for(const id of Object.values(hostingFields))$(id).oninput=()=>{hostingDirty=true;hostingConnected='';renderHosting();};
-    $('hosting-remote').onchange=renderHosting;
+    $('hosting-remote').onchange=$('hosting-local').onchange=renderHosting;
+    $('hosting-unpublish').onclick=()=>{
+      const target=hostingProfile()?.name,folder=$('hosting-remote').value;
+      if(!target||!folder||!confirm('Unpublish '+folder+' from '+target+'? Both remote Minecraft servers must be stopped. The world and all saved ZIPs will disappear from hosting. A private recovery copy remains; local saves are unchanged.'))return;
+      void operation('Unpublishing remote world…',async()=>{const r=await management('hosting-unpublish',{target,folder,confirm:true});const result=await management('hosting-list',{target});$('hosting-remote').replaceChildren(new Option('Select remote world',''),...result.worlds.map(w=>new Option(w,w)));$('hosting-note').textContent=r.message;return r.message;});
+    };
     $('hosting-admin-password').oninput=$('hosting-admin-confirm').oninput=renderHosting;
     $('hosting-deploy').onclick=()=>{
       const target=hostingProfile()?.name,password=$('hosting-admin-password').value,confirmation=$('hosting-admin-confirm').value;
@@ -337,18 +350,24 @@
       const target=$('hosting-name').value.trim();
       void operation('Saving hosting settings…',async()=>{const result=await management('hosting-save',{target,settings});showHostingProfiles(result.profiles,target);$('hosting-note').textContent='Settings saved. Connect to verify the server.';return 'Hosting settings saved.';});
     };
+    $('hosting-delete').onclick=()=>{
+      const profile=hostingProfile();
+      if(!profile||profile.developer||!confirm('Delete hosting profile '+profile.name+'? Only local connection settings will be removed. No remote server, worlds or saves will be changed.'))return;
+      void operation('Deleting hosting profile…',async()=>{const result=await management('hosting-delete',{target:profile.name,confirm:true});showHostingProfiles(result.profiles);hostingSelect('');$('hosting-note').textContent='Hosting profile deleted. No server data changed.';return 'Hosting profile deleted.';});
+    };
     $('hosting-list').onclick=()=>{
       const target=hostingProfile()?.name;if(!target)return;
       hostingConnected='';renderHosting();
       void operation('Connecting to '+target+'…',async()=>{const result=await management('hosting-list',{target});$('hosting-remote').replaceChildren(new Option('Select remote world',''),...result.worlds.map(w=>new Option(w,w)));hostingConnected=target;$('hosting-note').textContent='Connected · '+result.worlds.length+' remote Java worlds.';return 'SSH connection verified.';});
     };
     for(const action of ['push','pull','pull-saved'])$('hosting-'+action).onclick=()=>{
-      const target=hostingProfile()?.name,folder=$('hosting-remote').value,world=currentId();
-      const label=action==='push'?(selectedWorld()?.name||'local world')+' → '+target:target+' / '+folder+' → local saves';
-      if(!confirm(label+'\nTransfer the complete Java + Bedrock world and replace the destination? Its previous world will be backed up. '+(action==='pull'?'Remote Minecraft servers must be stopped.':'')))return;
+      const target=hostingProfile()?.name,folder=$('hosting-remote').value,world=$('hosting-local').value;
+      if(!target||(action==='push'?!world:!folder))return;
+      const label=action==='push'?((inventory.java_worlds||[]).find(w=>w.id===world)?.command_name||'local world')+' → '+target:target+' / '+folder+' → local saves';
+      if(!confirm(label+'\nTransfer the complete Java + Bedrock world? A new world will be installed if missing. An existing destination of the same folder name will be backed up and replaced. '+(action==='pull'?'Remote Minecraft servers must be stopped.':'')))return;
       void operation((action==='push'?'Publishing':'Pulling')+' complete world…',async()=>{
         const result=await management('hosting-'+action,{target,folder,world,replace:true});
-        if(action==='push'){hostingConnected='';$('hosting-remote').replaceChildren(new Option('Reconnect to refresh worlds',''));}
+        if(action==='push'){const updated=await management('hosting-list',{target});$('hosting-remote').replaceChildren(new Option('Select remote world',''),...updated.worlds.map(w=>new Option(w,w)));}
         $('hosting-note').textContent=result.message;return result.message;
       });
     };

@@ -44,7 +44,7 @@
     .admin-tabs button[aria-selected="true"]{background:#304f71;border-color:#6687a9;color:#fff}
     .hosting-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin:12px 0}
     .hosting-form label{display:grid;gap:5px;color:#d0e0ec;font-size:.78rem;font-weight:600}
-    .hosting-form input,.hosting-form select,#hosting-profile,#hosting-remote{min-width:0;width:100%;font:inherit;color:#edf4fb;background:#101c29;border:1px solid #46617a;border-radius:4px;padding:8px}
+    .hosting-form input,.hosting-form select,#hosting-profile,#hosting-remote,#hosting-local{min-width:0;width:100%;font:inherit;color:#edf4fb;background:#101c29;border:1px solid #46617a;border-radius:4px;padding:8px}
     .hosting-section{border:1px solid #344c65;border-radius:8px;padding:14px;margin-bottom:12px;background:#172639}
     .hosting-section h3{margin:0 0 8px;font-size:1rem}.hosting-section p{font-size:.82rem;color:#b6cbdc;line-height:1.45}
     .hosting-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}.hosting-actions button{min-height:36px;flex:1 1 120px}
@@ -150,7 +150,7 @@
           <label>SSH key path (optional)<input id="hosting-key" autocomplete="off" spellcheck="false"></label>
         </div>
         <p id="hosting-auth">Use a trusted SSH key or SSH agent. Developer profiles use their existing credentials; passwords are not displayed or saved here.</p>
-        <div class="hosting-actions"><button id="hosting-save" type="button">Remember settings</button><button id="hosting-list" type="button">Connect &amp; list worlds</button></div>
+        <div class="hosting-actions"><button id="hosting-save" type="button">Remember settings</button><button id="hosting-delete" type="button" disabled>Delete Profile</button><button id="hosting-list" type="button">Connect &amp; list worlds</button></div>
       </section>
       <section class="hosting-section">
         <h3>Deploy CraftMaster</h3>
@@ -160,10 +160,10 @@
       </section>
       <section class="hosting-section">
         <h3>World synchronization</h3>
-        <p>Transfer complete Java and Bedrock saves directly over SSH. Cloudflare is not involved. Stop local servers before transferring.</p>
-        <p id="hosting-local">Local world: none selected</p>
+        <p>Transfer complete Java and Bedrock saves directly over SSH. Push any local world; Pull any remote world, including ones not installed locally. Unpublish withdraws a remote world and its saved ZIPs. Cloudflare is not involved. Stop local servers before transferring.</p>
+        <label for="hosting-local">Local Java world</label><select id="hosting-local"><option value="">Select local world</option></select>
         <label for="hosting-remote">Remote world</label><select id="hosting-remote"><option value="">Connect to list worlds</option></select>
-        <div class="hosting-actions"><button id="hosting-push" type="button">Push local world →</button><button id="hosting-pull" type="button">← Pull remote world</button><button id="hosting-pull-saved" type="button">← Pull last save</button></div>
+        <div class="hosting-actions"><button id="hosting-push" type="button">Push local world →</button><button id="hosting-pull" type="button">← Pull stopped world</button><button id="hosting-pull-saved" type="button">← Pull last save</button><button id="hosting-unpublish" type="button">Unpublish remote world</button></div>
         <p id="hosting-note" role="status">Choose a hosting profile to begin.</p>
         <a href="/server-log/" target="_blank" rel="noopener">View server log and transfer progress</a>
       </section>

@@ -3220,6 +3220,10 @@ class CraftMasterManagement:
                 if action=='hosting-save':
                     deployment.remember_hosting(payload.get('target'),payload.get('settings'))
                     return {'profiles':deployment.hosting_profiles()}
+                if action=='hosting-delete':
+                    if payload.get('confirm') is not True: raise ValueError('Confirm deletion of the remembered hosting profile')
+                    deployment.delete_hosting(payload.get('target'))
+                    return {'profiles':deployment.hosting_profiles()}
                 target=payload.get('target')
                 if not isinstance(target,str) or target not in deployment.targets(): raise ValueError('Select a configured deployment')
                 if action=='hosting-list':
@@ -3231,6 +3235,10 @@ class CraftMasterManagement:
                     self.require_stopped()
                     deployment.local(sys.modules[__name__],'publish',target,admin_password=password)
                     return {'message':'CraftMaster deployed directly to '+target+'. Administrator sessions reset.'}
+                if action=='hosting-unpublish':
+                    if payload.get('confirm') is not True or not isinstance(payload.get('folder'),str): raise ValueError('Confirm the remote world to unpublish')
+                    deployment.hosting_worlds(sys.modules[__name__],target,'unpublish',folder=payload['folder'])
+                    return {'message':'Remote world and saves unpublished from '+target+'. Private recovery retained.'}
                 if action not in ('hosting-push','hosting-pull','hosting-pull-saved'): raise ValueError('Unknown Hosting operation')
                 self.require_stopped()
                 if action=='hosting-push':
