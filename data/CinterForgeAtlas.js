@@ -18,17 +18,18 @@
         return;
     const mapBase = selected?.dataset.mapBase || cv.dataset.mapBase || (live ? "./" : ""), dimName = live ? decodeURIComponent(location.pathname.split("/").slice(-2, -1)[0] || "Overworld").toLowerCase() : dim;
     const root = cv.dataset.zfy, s = document.querySelector('#status'), ctx = cv.getContext('2d');
-    let normalStatus = s?.textContent || '', tpStatusTimer = 0;
+    let normalStatus = s?.textContent || '', tpStatusTimer = 0, gpsFollow = '', gpsText = '';
+    const statusText = () => gpsFollow ? gpsText : normalStatus;
     const msg = t => {
         normalStatus = t;
         if (s && !s.dataset.tp)
-            s.textContent = t;
+            s.textContent = statusText();
     };
     function tpStatus(text, duration = 0) {
         clearTimeout(tpStatusTimer);
         if (!s) return;
         if (text) { s.dataset.tp = 'true'; s.textContent = text; }
-        else { delete s.dataset.tp; s.textContent = normalStatus; }
+        else { delete s.dataset.tp; s.textContent = statusText(); }
         if (duration) tpStatusTimer = setTimeout(() => tpStatus(''), duration);
     }
     let poi = null, liveState = 'waiting', lastTiles = 0, refreshing = false;
@@ -411,6 +412,88 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
     const profiles = new Map();
     let editable = false, editing = false, selectedVillage = '', worldPOIs = [], searchKey = '', worldFolder = '';
     const managedAtlas = /^\/atlas\/[0-9a-f]{24}\//.test(location.pathname);
+    const gpsScope = location.pathname.match(/^\/atlas\/[0-9a-f]{24}\//)?.[0];
+    const livePeople = new Map();
+    let gpsScale = 0, gpsBusy = false, gpsSeen = 0, gpsAnimation = 0, gpsReleased = -Infinity;
+    const gpsPointers = new Set();
+    if (managedAtlas && !live) {
+        const params = new URLSearchParams(location.search);
+        gpsFollow = params.get('gps') || ''; gpsScale = Number(params.get('gpsScale')) || 0;
+        if (gpsFollow) gpsText = 'GPS — Finding player…';
+    }
+    function playerLiveId(p) { return p.edition+':'+p.name.toLowerCase(); }
+    function displayedPeople() {
+        const result=people.map(p=>({...p}));
+        for (const [id,p] of livePeople) {
+            // Match Java's existing saved name only if unique; Bedrock and Java
+            // identities remain distinct. Never write synthetic IDs to save edits.
+            const matches=p.edition==='java'?result.filter(q=>!q.liveId&&q.playerName?.toLowerCase()===p.name.toLowerCase()):[];
+            const fields={liveId:id,online:p.online,hasPosition:true,dimension:p.dimension,posX:p.x,posY:p.y,posZ:p.z,yaw:p.yaw,edition:p.edition};
+            if(matches.length===1) Object.assign(matches[0],fields);
+            else result.push({uuid:'live:'+id,playerName:p.name,liveOnly:true,...fields});
+        }
+        return result;
+    }
+    function gpsMessage(text) { gpsText=text; if(s&&!s.dataset.tp)s.textContent=text; }
+    function releaseGPS() {
+        if (!gpsFollow) return false;
+        gpsFollow='';gpsScale=0;gpsReleased=performance.now();cancelAnimationFrame(gpsAnimation);gpsAnimation=0;
+        const url=new URL(location.href);if(url.searchParams.has('gps')){url.searchParams.delete('gps');url.searchParams.delete('gpsScale');history.replaceState(history.state,'',url);}
+        metadataKey='';refreshLists();tpStatus('GPS released',2500);draw();return true;
+    }
+    function centerGPS(p) {
+        if (!worldOrigin||!map.viewport().w||gpsPointers.size) return;
+        const view=map.viewport(), x=p.x-worldOrigin.x,z=p.z-worldOrigin.z;
+        if (gpsScale>0) {map.zoom(gpsScale/view.scale);gpsScale=0;}
+        const v=map.viewport(), sx=(cv.clientWidth/2-v.px)/v.scale, sz=(cv.clientHeight/2-v.py)/v.scale;
+        cancelAnimationFrame(gpsAnimation);
+        // Smooth only the followed viewport; keep the live marker itself at the
+        // latest reported coordinate. Pinch/scroll may change zoom at any time.
+        if (Math.hypot(x-sx,z-sz)>64||window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {map.center(x,z);return;}
+        const start=performance.now(), id=gpsFollow;
+        const tick=now=>{if(gpsFollow!==id||gpsPointers.size)return;const t=Math.min(1,(now-start)/180);map.center(sx+(x-sx)*t,sz+(z-sz)*t);if(t<1)gpsAnimation=requestAnimationFrame(tick);};
+        gpsAnimation=requestAnimationFrame(tick);
+    }
+    function updateGPS() {
+        if (!gpsFollow) return;
+        const p=livePeople.get(gpsFollow);
+        if (!p?.online) {gpsMessage('GPS — '+(p?.name||gpsFollow.split(':').slice(1).join(':'))+' · waiting for live position');return;}
+        gpsMessage('GPS — Following '+p.name+' · '+[p.x,p.y,p.z].map(Math.floor).join(', ')+' · '+p.dimension);
+        if(p.dimension!==dimName) {
+            if(!links.some(link=>link.dataset.dimension===p.dimension&&link.dataset.pff)){gpsMessage('GPS — '+p.name+' · '+p.dimension+' map unavailable');return;}
+            const url=new URL(location.href);url.searchParams.set('dimension',p.dimension);url.searchParams.set('gps',gpsFollow);url.searchParams.set('gpsScale',String(map.viewport().scale));location.assign(url.href);return;
+        }
+        centerGPS(p);
+    }
+    function followPlayer(p) {
+        if (!p.online||!p.liveId) {if(visiblePlayer(p))frame(p.posX-32,p.posZ-32,p.posX+32,p.posZ+32);return;}
+        stopPlaceTour();gpsFollow=p.liveId;gpsScale=0;tpStatus('');metadataKey='';refreshLists();
+        if(body.dataset.mobilePanel==='places')mobilePanel('places');
+        updateGPS();draw();
+    }
+    async function refreshPositions() {
+        if (!gpsScope||live||gpsBusy||document.hidden) return;
+        gpsBusy=true;
+        try {
+            const response=await fetch(gpsScope+'positions',{cache:'no-store',signal:AbortSignal.timeout(4000)});
+            if(!response.ok)throw Error('Live positions unavailable');
+            const result=await response.json();
+            if(result.busy){if(performance.now()-gpsSeen<3500)return;throw Error('Live positions unavailable');}
+            if(!Array.isArray(result.players))throw Error('Invalid positions');
+            for(const p of livePeople.values())p.online=false;
+            for(const p of result.players) {
+                if(!['java','bedrock'].includes(p.edition)||typeof p.name!=='string'||!['overworld','nether','end'].includes(p.dimension)||![p.x,p.y,p.z].every(Number.isFinite))continue;
+                livePeople.set(playerLiveId(p),{...p,online:true,seen:performance.now()});
+            }
+            gpsSeen=performance.now();
+            for(const [id,p] of livePeople)if(!p.online&&id!==gpsFollow&&gpsSeen-p.seen>900000)livePeople.delete(id);
+            if(livePeople.size>400)for(const [id,p] of livePeople){if(!p.online&&id!==gpsFollow)livePeople.delete(id);if(livePeople.size<=400)break;}
+        } catch (_) {
+            if(performance.now()-gpsSeen<3500)return;
+            for(const p of livePeople.values())p.online=false;
+        } finally {gpsBusy=false;}
+        refreshLists();updateGPS();draw();
+    }
     const manageButton=document.createElement('button');manageButton.textContent='World Report';manageButton.hidden=true;
     const managePanel=document.createElement('div');managePanel.hidden=true;managePanel.style.cssText='display:flex;flex-wrap:wrap;gap:5px;align-items:center';
     const manageStatus=document.createElement('span');managePanel.append(manageStatus);
@@ -705,7 +788,7 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
     }
     function orderedPeople() {
         const ranks = new Map((annotations["player-order"]?.order || []).map((key, i) => [key, i]));
-        return people.map((p, i) => ({ p, seed: playerSeed(p, i) }))
+        return displayedPeople().map((p, i) => ({ p, seed: playerSeed(p, i) }))
             .sort((a, b) => (ranks.get(playerKey(a.p)) ?? Infinity) - (ranks.get(playerKey(b.p)) ?? Infinity) || a.seed - b.seed);
     }
     function visiblePlayer(p) {
@@ -767,8 +850,12 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
             ctx.beginPath();
             ctx.arc(x, y, 10, 0, 2 * Math.PI);
             ctx.fill();
-            ctx.strokeStyle = '#152235';
+            ctx.strokeStyle = p.online ? '#ffffff' : '#152235';
             ctx.stroke();
+            if (p.online && Number.isFinite(p.yaw)) {
+                const a=p.yaw*Math.PI/180, dx=-Math.sin(a),dy=Math.cos(a);
+                ctx.beginPath();ctx.moveTo(x+dx*19,y+dy*19);ctx.lineTo(x+dx*11-dy*4,y+dy*11+dx*4);ctx.lineTo(x+dx*11+dy*4,y+dy*11-dx*4);ctx.closePath();ctx.fill();ctx.stroke();
+            }
             ctx.fillStyle = '#101927';
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
@@ -919,7 +1006,7 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
         input.select();
     }
     function visiblePlaceRows(kind = "place") {
-        return [...(kind === "player" ? peopleSection : placesSection).list.querySelectorAll(".place-row")];
+        return [...(kind === "player" ? peopleSection : placesSection).list.querySelectorAll(".place-row")].filter(r=>kind!=="player"||r.dataset.liveOnly!=="true");
     }
     async function persistPlaceMove(key, destination, restoreFocus = false, kind = "place") {
         if (orderSaving || activePlaceEditor) return;
@@ -1028,7 +1115,8 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
         dialog.append(description,status,cancel,confirm);dialog.addEventListener('close',()=>dialog.remove());dialog.addEventListener('cancel',event=>{if(confirm.disabled)event.preventDefault();});document.body.append(dialog);dialog.showModal();
     }
     function refreshLists() {
-        const key = JSON.stringify([places, people, annotations, editing]);
+        const shownPeople=displayedPeople();
+        const key = JSON.stringify([places, shownPeople.map(p=>p.liveId?{...p,posX:0,posY:0,posZ:0,yaw:0}:p), annotations, editing,gpsFollow]);
         if (key === metadataKey)
             return;
         // Metadata polling must never replace an open editor or discard a draft.
@@ -1040,7 +1128,7 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
         peopleSection.list.replaceChildren();
         const ordered = orderedPlaces().filter(({v}) => shownPlace(v));
         placesSection.title.textContent = `Places (${ordered.length})`;
-        peopleSection.title.textContent = `People (${people.length})`;
+        peopleSection.title.textContent = `People (${shownPeople.length})`;
         ordered.forEach(({ v, i }) => {
             const k = placeKey(v), r = row(placesSection.list), name = townName(v);
             r.classList.add('place-row');
@@ -1062,8 +1150,8 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
         });
         orderedPeople().forEach(({ p, seed }, i) => {
             const k = playerKey(p), n = i + 1, r = row(peopleSection.list);
-            r.classList.add("place-row"); r.dataset.placeKey = k;
-            if (editing) r.append(placeDragHandle(p,r,"player"), inputColor(k, seed - 1));
+            r.classList.add("place-row"); r.dataset.placeKey = k; if(p.liveOnly)r.dataset.liveOnly="true";
+            if (editing&&!p.liveOnly) r.append(placeDragHandle(p,r,"player"), inputColor(k, seed - 1));
             else r.append(colorSwatch(k, seed - 1));
             if (p.skin) {
                 const face = document.createElement('span'), im = document.createElement('img');
@@ -1074,14 +1162,15 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
                 face.append(im);
                 r.append(face);
             }
-            const b = labelButton(`${n}. ${p.playerName || p.uuid}`, () => {
-                if (visiblePlayer(p))
-                    frame(p.posX - 32, p.posZ - 32, p.posX + 32, p.posZ + 32);
+            const b = labelButton(`${n}. ${p.playerName || p.uuid}${p.online?' · Live'+(p.edition==='bedrock'?' (Bedrock)':''):''}`, () => {
+                const current=displayedPeople().find(q=>p.liveId?q.liveId===p.liveId:q.uuid===p.uuid);
+                if(current)followPlayer(current);
             });
-            b.title = p.hasPosition ? `${p.dimension}: ${Math.floor(p.posX)}, ${Math.floor(p.posY)}, ${Math.floor(p.posZ)}` : 'Last position unavailable';
-            b.disabled = !visiblePlayer(p);
+            b.title = p.online ? 'Follow live position' : p.hasPosition ? `${p.dimension}: last known position` : 'Last position unavailable';
+            b.disabled = !p.online&&!visiblePlayer(p);
+            if(p.liveId&&p.liveId===gpsFollow){b.setAttribute('aria-pressed','true');b.style.background='#c9e2b0';b.style.fontWeight='bold';}
             r.append(b);
-            if (editing) {
+            if (editing&&!p.liveOnly) {
                 const actions=row(peopleSection.list); actions.style.justifyContent="flex-end";
                 actions.append(smallButton("Reset Spawn",()=>playerAction(p,"reset-spawn")),smallButton("Delete",()=>playerAction(p,"delete")));
             }
@@ -1091,7 +1180,7 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
             e.textContent = 'No detected villages';
             placesSection.list.append(e);
         }
-        if (!people.length) {
+        if (!shownPeople.length) {
             const e = document.createElement('p');
             e.textContent = 'No player records available';
             peopleSection.list.append(e);
@@ -1383,7 +1472,7 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
     }
     async function copyResult(p) {
         const d={overworld:'overworld',nether:'the_nether',end:'the_end'}[p.dimension];const command=`/execute in minecraft:${d} run tp @s ${p.x} ${p.y} ${p.z}`;
-        try {if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(command);else{const e=document.createElement('textarea');e.value=command;document.body.append(e);e.select();const ok=document.execCommand('copy');e.remove();if(!ok)throw Error();}msg('Copied: '+command);}catch(_){prompt('Copy teleport command',command);}
+        await copyTerrainTP(Promise.resolve(command), command);
     }
     function addLocation(entry,text,p) {
         const caption=document.createElement('div');caption.className='atlas-result-location';caption.textContent=`${p.town} · ${p.dimension} · ${p.x}, ${p.y}, ${p.z}`;text.append(caption);
@@ -1524,7 +1613,7 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
         if (w && scale) map.center((cv.clientWidth/2-px)/scale, (cv.clientHeight/2-py)/scale);
     }
     function startPlaceTour() {
-        if (live || new URLSearchParams(location.search).has('focus') || editing || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+        if (gpsFollow || live || new URLSearchParams(location.search).has('focus') || editing || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
         touring = true; tourIndex = 0;
         function visit() {
             if (!touring) return;
@@ -1615,13 +1704,36 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
         coords.textContent = '';
     });
     const terrainCommand = p => depthAt(...p).then(y => y === null ? null : `tp @s ${p[0]} ${y + 1} ${p[1]}`);
+    // A selected, attached field gives iOS a synchronous clipboard path even
+    // when the asynchronous Clipboard API is unavailable or rejects the write.
+    function copySelectedText(command) {
+        const field = document.createElement('textarea'), previous = document.activeElement;
+        field.value = command;
+        field.readOnly = true;
+        field.setAttribute('aria-hidden', 'true');
+        field.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;font-size:16px';
+        document.body.append(field);
+        try {
+            field.focus({ preventScroll: true });
+            field.select();
+            field.setSelectionRange(0, command.length);
+            return document.execCommand('copy') === true;
+        } catch (_) {
+            return false;
+        } finally {
+            field.remove();
+            if (previous && previous !== document.body && previous.isConnected)
+                previous.focus({ preventScroll: true });
+        }
+    }
     async function copyTerrainTP(result, readyCommand) {
         let command = readyCommand;
         try {
-            // Invoke the clipboard API before awaiting anything: Safari requires
-            // transient user activation from the actual click or touch release.
-            if (command && navigator.clipboard?.writeText) {
-                await navigator.clipboard.writeText(command);
+            if (command) {
+                if (navigator.clipboard?.writeText) {
+                    try { await navigator.clipboard.writeText(command); }
+                    catch (error) { if (!copySelectedText(command)) throw error; }
+                } else if (!copySelectedText(command)) throw Error('Clipboard unavailable');
             } else if (navigator.clipboard?.write && typeof ClipboardItem === 'function') {
                 await navigator.clipboard.write([new ClipboardItem({ 'text/plain': result.then(value => {
                             if (!value) throw Error('Terrain height unavailable');
@@ -1629,92 +1741,79 @@ main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overf
                         }) })]);
                 command = await result;
             } else {
-                command = command || await result;
+                command = await result;
                 if (!command) throw Error('Terrain height unavailable');
-                if (navigator.clipboard?.writeText) {
+                if (!copySelectedText(command)) {
+                    if (!navigator.clipboard?.writeText) throw Error('Clipboard unavailable');
                     await navigator.clipboard.writeText(command);
-                } else {
-                    const field = document.createElement('textarea');
-                    field.value = command;
-                    document.body.append(field);
-                    field.select();
-                    const ok = document.execCommand('copy');
-                    field.remove();
-                    if (!ok) throw Error('Clipboard unavailable');
                 }
             }
-            tpStatus(`Copied: ${command} (terrain Y + 1; current dimension)`, 10000);
+            if (!command) throw Error('Terrain height unavailable');
+            tpStatus(`Copied: ${command}`, 10000);
         } catch (_) {
-            command = await result;
-            if (command) {
-                tpStatus('Clipboard unavailable; copy the command manually.', 10000);
-                prompt('Copy teleport command (terrain Y + 1; current dimension)', command);
-            } else tpStatus('Terrain height unavailable; update the map first.', 10000);
+            command = command || await result;
+            tpStatus(command ? `Copy failed: ${command}` : 'Terrain height unavailable; update the map first.', 10000);
         }
     }
-    // Native touch events retain Safari's release activation while the existing
-    // pointer-based renderer continues to handle pan, pinch and bounds editing.
-    let tpHold = null, lastTouchEnd = -Infinity;
-    const holdDelay = 600, holdSlop = 8;
-    function cancelTPHold() {
-        if (!tpHold) return;
-        clearTimeout(tpHold.timer);
-        tpHold = null;
-        tpStatus('');
-    }
-    const moved = (hold, touch) => Math.hypot(touch.clientX - hold.x, touch.clientY - hold.y) > holdSlop;
+    // Resolve height as soon as a finger touches terrain. Copy on touchend,
+    // using the same clipboard helper as the explicit Copy TP buttons.
+    // Keep gesture tracking separate from the renderer's pan/pinch handling.
+    let tpTap = null, lastTouchEnd = -Infinity;
+    const tapSlop = 8;
+    function cancelTPTap() { tpTap = null; }
+    const moved = (tap, touch) => Math.hypot(touch.clientX - tap.x, touch.clientY - tap.y) > tapSlop;
     cv.addEventListener('touchstart', e => {
-        cancelTPHold();
+        cancelTPTap();
         if (e.touches.length !== 1 || boundsDrag) return;
         const touch = e.changedTouches[0], p = worldPoint(touch);
-        if (!p || boundsHit(touch)) return;
-        const hold = { id: touch.identifier, x: touch.clientX, y: touch.clientY, armed: false, command: undefined, result: terrainCommand(p) };
-        tpHold = hold;
-        tpStatus('Hold to copy TP…');
-        hold.timer = setTimeout(() => {
-            if (tpHold !== hold) return;
-            hold.armed = true;
-            tpStatus(hold.command === undefined ? 'Reading terrain… keep holding' : hold.command ? 'Release to copy TP' : 'Terrain height unavailable; update the map first.');
-        }, holdDelay);
-        hold.result.then(command => {
-            hold.command = command;
-            if (tpHold === hold && hold.armed)
-                tpStatus(command ? 'Release to copy TP' : 'Terrain height unavailable; update the map first.');
-        });
+        if ((!p&&!gpsFollow) || boundsHit(touch)) return;
+        const tap = { id: touch.identifier, x: touch.clientX, y: touch.clientY, command: undefined, result: gpsFollow?Promise.resolve(null):terrainCommand(p) };
+        tpTap = tap;
+        tap.result.then(command => { tap.command = command; });
     }, { passive: true });
-    // A second finger anywhere cancels the hold (including across map edges).
-    document.addEventListener('touchstart', e => { if (e.touches.length > 1) cancelTPHold(); }, { capture: true, passive: true });
+    // A second finger anywhere cancels the tap, including across map edges.
+    document.addEventListener('touchstart', e => { if (e.touches.length > 1) cancelTPTap(); }, { capture: true, passive: true });
     cv.addEventListener('touchmove', e => {
-        if (!tpHold) return;
-        const touch = [...e.touches].find(t => t.identifier === tpHold.id);
-        if (e.touches.length !== 1 || !touch || moved(tpHold, touch)) cancelTPHold();
+        if (!tpTap) return;
+        const touch = [...e.touches].find(t => t.identifier === tpTap.id);
+        if (e.touches.length !== 1 || !touch || moved(tpTap, touch)) cancelTPTap();
     }, { passive: true });
     cv.addEventListener('touchend', e => {
         lastTouchEnd = performance.now();
-        const hold = tpHold;
-        if (!hold) return;
-        const touch = [...e.changedTouches].find(t => t.identifier === hold.id);
-        if (!touch || e.touches.length || moved(hold, touch) || !hold.armed) { cancelTPHold(); return; }
-        clearTimeout(hold.timer);
-        tpHold = null;
-        // Prevent a compatibility mouse click following a successful hold.
+        const tap = tpTap;
+        cancelTPTap();
+        if (!tap) return;
+        const touch = [...e.changedTouches].find(t => t.identifier === tap.id);
+        if (!touch || e.touches.length || moved(tap, touch)) return;
         if (e.cancelable) e.preventDefault();
-        if (hold.command === null) { tpStatus('Terrain height unavailable; update the map first.', 10000); return; }
+        if(releaseGPS())return;
+        if (tap.command === null) { tpStatus('Terrain height unavailable; update the map first.', 10000); return; }
         tpStatus('Copying TP…');
-        void copyTerrainTP(hold.result, hold.command);
+        // A pending sample uses a promised ClipboardItem where supported,
+        // so the clipboard request itself starts during the user's gesture.
+        void copyTerrainTP(tap.result, tap.command);
     }, { passive: false });
-    cv.addEventListener('touchcancel', () => { lastTouchEnd = performance.now(); cancelTPHold(); });
-    cv.addEventListener('pointercancel', cancelTPHold);
-    cv.addEventListener('contextmenu', e => { if (tpHold || performance.now() - lastTouchEnd < 800) e.preventDefault(); });
-    window.addEventListener('blur', cancelTPHold);
-    window.addEventListener('pagehide', cancelTPHold);
-    document.addEventListener('visibilitychange', () => { if (document.hidden) cancelTPHold(); });
+    cv.addEventListener('touchcancel', () => { lastTouchEnd = performance.now(); cancelTPTap(); });
+    cv.addEventListener('pointercancel', cancelTPTap);
+    cv.addEventListener('contextmenu', e => { if (tpTap || performance.now() - lastTouchEnd < 800) e.preventDefault(); });
+    window.addEventListener('blur', cancelTPTap);
+    window.addEventListener('pagehide', cancelTPTap);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) cancelTPTap(); });
+    // Pointer tracking is independent of the existing renderer. A tap releases
+    // following; a two-finger gesture or wheel zoom keeps following enabled.
+    let gpsDown=null;
+    cv.addEventListener('pointerdown',e=>{gpsPointers.add(e.pointerId);if(gpsPointers.size===1)gpsDown={id:e.pointerId,x:e.clientX,y:e.clientY};else gpsDown=null;cancelAnimationFrame(gpsAnimation);});
+    cv.addEventListener('pointermove',e=>{if(gpsDown?.id===e.pointerId&&Math.hypot(e.clientX-gpsDown.x,e.clientY-gpsDown.y)>8)gpsDown=null;});
+    cv.addEventListener('pointerup',e=>{const tap=gpsDown?.id===e.pointerId;gpsPointers.delete(e.pointerId);gpsDown=null;if(tap&&e.pointerType!=='touch'&&gpsFollow)releaseGPS();});
+    for(const type of ['pointercancel','lostpointercapture'])cv.addEventListener(type,e=>{gpsPointers.delete(e.pointerId);gpsDown=null;});
     cv.addEventListener('dblclick', e => {
-        if (e.sourceCapabilities?.firesTouchEvents || e.pointerType === 'touch' || performance.now() - lastTouchEnd < 800) return;
+        if (e.sourceCapabilities?.firesTouchEvents || e.pointerType === 'touch' || performance.now() - lastTouchEnd < 800 || performance.now()-gpsReleased<500) return;
+        if(releaseGPS())return;
         const p = worldPoint(e);
         if (p) void copyTerrainTP(terrainCommand(p));
     });
     void refreshMetadata();
+    if(managedAtlas&&!live){void refreshPositions();setInterval(refreshPositions,1000);}
     if (!standalone) setInterval(refreshMetadata, 5000);
     // Follow the conversion’s dimension/status and refresh live tiles without resetting pan/zoom.
     async function initializeLive() {

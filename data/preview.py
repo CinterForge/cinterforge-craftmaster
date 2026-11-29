@@ -915,6 +915,18 @@ class TestPreview:
                 path = urlsplit(self.path).path
                 if not owner.private_host_allowed(self):
                     self.send_error(403, 'Private deployment management requires a loopback Host'); return None
+                positions = re.fullmatch(r'/atlas/([0-9a-f]{24})/positions',path)
+                if owner.management and positions:
+                    key=positions.group(1)
+                    # Same visibility boundary as the current public Atlas. Other
+                    # worlds require admin access; published static snapshots are offline.
+                    if key not in owner.management.rows or (not owner.management_authorized(self) and
+                            (key != owner.management.selected or not owner.editable_atlas_url(key))):
+                        self.send_error(403); return None
+                    body=json.dumps(owner.management.players.live_positions(key),allow_nan=False).encode('utf-8')
+                    self.send_response(200); self.send_header('Content-Type','application/json')
+                    self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(body)))
+                    self.end_headers(); return io.BytesIO(body)
                 if owner.management and path == '/':
                     body = owner.current_world_card(self)
                     if body is None:

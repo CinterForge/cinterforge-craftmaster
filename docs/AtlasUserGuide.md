@@ -30,7 +30,15 @@ Open either public Atlas in your browser to explore the saved world without laun
 
 Already have a map? Open it again and use **Update for Bedrock** in Terminal's world toolbar when you want to refresh its terrain and searchable world data. CraftMaster reuses existing map tiles where possible, updating changed regions rather than rebuilding everything on every visit.
 
-The map is a snapshot of saved Minecraft data, not a live tracker of every movement or inventory change. Save your changes in Minecraft before updating.
+The terrain, villages and searchable content are snapshots of saved Minecraft data. Save your changes in Minecraft before updating the terrain. Live player positions are a separate overlay on the managed Atlas; they do not regenerate the map.
+
+### GPS — second-screen navigation
+
+Open the hosted world's Atlas on your phone beside Minecraft. In **People / Places**, tap an online player (marked **Live**) to follow their character. The map centers on the player and follows live positions at approximately one-second intervals, retaining the current zoom. The status bar displays the followed name, coordinates and dimension. Where a mapped dimension is available, following continues into that dimension. Pinch to zoom without releasing GPS.
+
+Tap the map once to release GPS; that tap does not copy a teleport command. Further terrain taps copy TP as before (desktop uses double-click). Tap another online player to follow them instead. If the position feed stops responding or a player leaves, GPS waits for a fresh position rather than claiming the stale marker is live. Saved positions remain available when a player is offline.
+
+The live feed is available on the managed current-world Atlas, including its public read-only view; other managed worlds require administrator access. Standalone published map exports remain snapshots. Both managed Java and Bedrock are supported by the candidate implementation; actual native position sampling and iPhone acceptance must be verified on the host.
 
 ## Your world at a glance
 
@@ -54,7 +62,7 @@ Use the dimension buttons at the top of the Atlas to switch between the **Overwo
 - **Navigate:** click a location in the small map at the upper-left to center the main map there.
 - **Locate:** click a player or village in the left panel to frame its position in the current dimension.
 - **Coordinates:** hover over the map to see X, Y and Z in the status bar. Y is shown when terrain height is available.
-- **Teleport:** double-click a terrain location on desktop, or press and hold on a touch screen until the status bar says **Release to copy TP**, then lift your finger. A short tap, drag or pinch does not copy. The status bar confirms a successful copy; if the terrain height is unavailable or clipboard access is blocked, it reports the problem. Run the command in the corresponding Minecraft dimension.
+- **Teleport:** double-click a terrain location on desktop, or single-tap terrain on a touch screen. Dragging, pinching and editing bounds do not copy. The status bar confirms a successful copy, with no dialog. If the terrain height is unavailable or the browser denies clipboard access, the status bar reports the failure instead of claiming success. Run the command in the corresponding Minecraft dimension.
 
 The ungenerated areas blend into the parchment background rather than appearing as black borders. Zoom in close and follow the rivers, roads and buildings you recognize from your adventures.
 

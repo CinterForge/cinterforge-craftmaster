@@ -381,3 +381,41 @@ def test_hosting_routes_are_local_only(tmp_path,monkeypatch):
         delete.assert_called_once_with('interserver')
         assert post('hosting-unpublish',{'target':'interserver','folder':'Remote only','confirm':True})[0]==409
         conn.close()
+
+
+def test_atlas_live_positions_from_managed_console(tmp_path,monkeypatch):
+    c,m,_=owner(tmp_path,monkeypatch)
+    c.java=Mock();c.java.poll.return_value=None;c.java_key=c.selected;c.java_ready=True
+    c.java_log=tmp_path/'java.log';c.java_log.write_text('previous session\n')
+    c.bedrock_key=c.selected; c.bedrock_started=1
+    m._log_path.return_value=tmp_path/'bedrock.log';m._log_path.return_value.write_text('previous session\n')
+    monkeypatch.setattr(c,'bedrock_status',lambda:'running')
+    def java_write(data):
+        assert data.decode().splitlines()==['execute as @a run data get entity @s Pos','execute as @a run data get entity @s Dimension','execute as @a run data get entity @s Rotation','list']
+        with c.java_log.open('a') as log:
+            log.write('[19:00:00] [Server thread/INFO]: Steve has the following entity data: [10.5d, 65.0d, -20.0d]\n')
+            log.write('[19:00:00] [Server thread/INFO]: Steve has the following entity data: "minecraft:overworld"\n')
+            log.write('[19:00:00] [Server thread/INFO]: Steve has the following entity data: [-45.0f, 2.0f]\n')
+            log.write('[19:00:00] [Server thread/INFO]: Gone has the following entity data: [1.0d, 2.0d, 3.0d]\n')
+            log.write('[19:00:00] [Server thread/INFO]: Gone has the following entity data: "minecraft:the_end"\n')
+            log.write('[19:00:00] [Server thread/INFO]: <Steve> Steve has the following entity data: [999d,999d,999d]\n')
+            log.write('[19:00:00] [Server thread/INFO]: There are 1 of a max of 20 players online: Steve\n')
+    c.java.stdin.write.side_effect=java_write
+    def bedrock_write(command):
+        assert command.startswith('scriptevent cinter:atlas_positions ')
+        token=command.split()[-1]
+        player={'token':token,'name':'Alex','dimension':'minecraft:nether','x':-100.5,'y':42,'z':99,'yaw':90}
+        with m._log_path.return_value.open('a') as log:
+            log.write('[Scripting] CINTERFORGE_ATLAS_PLAYER:'+json.dumps({**player,'token':'wrong','name':'Old'})+'\n')
+            log.write('[Scripting] CINTERFORGE_ATLAS_PLAYER:'+json.dumps(player)+'\n')
+            log.write('[Scripting] CINTERFORGE_ATLAS_PLAYER:'+json.dumps({**player,'name':'Invalid','x':None})+'\n')
+            log.write('[Scripting] CINTERFORGE_ATLAS_END:'+token+'\n')
+    m.console_command.side_effect=bedrock_write
+    result=c.players.live_positions(c.selected)
+    assert result=={'players':[{'name':'Steve','edition':'java','dimension':'overworld','x':10.5,'y':65.0,'z':-20.0,'yaw':-45.0}, {'name':'Alex','edition':'bedrock','dimension':'nether','x':-100.5,'y':42,'z':99,'yaw':90}]}
+    assert c.players.live_positions(c.selected)==result
+    c.java.stdin.write.assert_called_once();m.console_command.assert_called_once()
+    assert c.players.live_positions('b'*24)=={'players':[]}
+    c.bedrock_key=None;c.java_key=None
+    assert c.players.live_positions(c.selected)=={'players':[]}
+    assert not c.players.registry.exists()

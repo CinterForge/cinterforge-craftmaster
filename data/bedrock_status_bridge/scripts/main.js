@@ -534,6 +534,19 @@ system.afterEvents.scriptEventReceive.subscribe(event => {
   if (!event.id.startsWith('cinter:')) return;
   const sender = event.sourceEntity?.name ?? event.initiator?.name ??
     (event.sourceBlock ? 'CommandBlock' : 'World');
+  if (event.id === 'cinter:atlas_positions') {
+    // Explicitly reserved: never forward a player-supplied request to the host.
+    if (event.sourceType !== ScriptEventSource.Server || !/^[a-f0-9]{32}$/.test(event.message)) return;
+    const token=event.message;
+    for (const player of world.getAllPlayers().slice(0,200)) {
+      try {
+        const {x,y,z}=player.location;
+        console.warn('CINTERFORGE_ATLAS_PLAYER:'+JSON.stringify({token,name:player.name,dimension:player.dimension.id,x,y,z,yaw:player.getRotation().y}));
+      } catch (_) {} // A player can disconnect during the sample.
+    }
+    console.warn('CINTERFORGE_ATLAS_END:'+token);
+    return;
+  }
   if (event.id === 'cinter:status') {
     emit('status', sender, event.message);
     return;

@@ -6,6 +6,8 @@ materialized into each native server only for its selected session.
 from __future__ import annotations
 import base64
 import json
+import math
+import threading
 import re
 import time
 import uuid
@@ -190,6 +192,103 @@ def _set_record(rows, edition, key, name, value):
 class Players:
     def __init__(self, control, root):
         self.control=control;self.root=Path(root);self.registry=self.root/'Players.json';self.online={};self.sessions={}
+        self.position_lock=threading.Lock();self.position_cache={}
+
+    def _position_rows(self, edition, raw, token=None):
+        """Parse only bounded native console replies; never expose raw log text."""
+        rows = {}
+        dimensions = {'minecraft:overworld':'overworld', 'minecraft:the_nether':'nether',
+                      'minecraft:nether':'nether', 'minecraft:the_end':'end'}
+        if edition == 'java':
+            for line in raw.splitlines():
+                match = re.fullmatch(r'\[[^\r\n]+\] \[Server thread/INFO\]: ([A-Za-z0-9_]{1,16}) has the following entity data: (.+)', line)
+                if not match: continue
+                name, value = match.groups()
+                row = rows.setdefault(name, {'name':name, 'edition':edition})
+                if value.startswith('"') and value.endswith('"'):
+                    row['dimension'] = dimensions.get(value[1:-1])
+                elif re.fullmatch(r'\[[0-9eE+., dDfF-]+\]', value):
+                    try: values = [float(v.strip().rstrip('dDfF')) for v in value[1:-1].split(',')]
+                    except ValueError: continue
+                    if len(values)==3: row.update(zip(('x','y','z'),values))
+                    elif len(values)==2: row['yaw']=values[0]
+            # The list reply is the batch terminator and verifies presence.
+            lists = re.findall(r'\[Server thread/INFO\]: There are \d+ of a max of \d+ players online: ?([^\r\n]*)',raw)
+            if not lists: return []
+            present = {name.strip() for name in lists[-1].split(',')}
+            rows = {name:row for name,row in rows.items() if name in present}
+        else:
+            if not token or f'CINTERFORGE_ATLAS_END:{token}' not in raw: return []
+            for line in raw.splitlines():
+                match = re.search(r'CINTERFORGE_ATLAS_PLAYER:(\{[^\r\n]{1,1024}\})',line)
+                if not match: continue
+                try: record=json.loads(match.group(1))
+                except ValueError: continue
+                if not isinstance(record,dict) or record.get('token')!=token: continue
+                name=record.get('name')
+                if not isinstance(name,str) or not valid_name(edition,name) or not isinstance(record.get('dimension'),str): continue
+                rows[name]={'name':name,'edition':edition,'dimension':dimensions.get(record.get('dimension')),
+                            **{k:record.get(k) for k in ('x','y','z','yaw')}}
+        result=[]
+        for row in rows.values():
+            if row.get('dimension') not in ('overworld','nether','end'): continue
+            if not all(type(row.get(k)) in (int,float) and math.isfinite(row[k]) and abs(row[k])<=30_000_000 for k in ('x','y','z')): continue
+            if type(row.get('yaw')) not in (int,float) or not math.isfinite(row['yaw']): row.pop('yaw',None)
+            result.append(row)
+        return result[:200]
+
+    def _query_positions(self, edition, path, send):
+        path=safe(path)
+        if not path.is_file(): return []
+        offset=path.stat().st_size
+        token=uuid.uuid4().hex
+        if edition=='java':
+            # Console-only, read-only NBT paths; never dump player inventories.
+            send('execute as @a run data get entity @s Pos\nexecute as @a run data get entity @s Dimension\nexecute as @a run data get entity @s Rotation\nlist')
+            end=re.compile(r'\[Server thread/INFO\]: There are \d+ of a max of \d+ players online:')
+        else:
+            send('scriptevent cinter:atlas_positions '+token)
+            end=re.compile('CINTERFORGE_ATLAS_END:'+token)
+        deadline=time.monotonic()+0.85
+        while time.monotonic()<deadline:
+            with path.open('rb') as stream:
+                stream.seek(offset); raw=stream.read(256*1024).decode('utf-8','replace')
+            # Only complete lines. Do not reuse positions from earlier requests.
+            raw=raw[:raw.rfind('\n')+1]
+            if end.search(raw): return self._position_rows(edition,raw,token)
+            time.sleep(.05)
+        return []
+
+    def live_positions(self, world_id):
+        """Demand-driven and coalesced; never start a game or wait on conversion."""
+        c=self.control
+        if not self.position_lock.acquire(blocking=False): return {'players':[], 'busy':True}
+        try:
+            if not c.lock.acquire(blocking=False): return {'players':[], 'busy':True}
+            try:
+                if world_id not in c.rows or c.closing: return {'players':[]}
+                java_active=c.java_key==world_id and c.java is not None and c.java_status()=='running'
+                bedrock_active=c.bedrock_key==world_id and c.bedrock_status()=='running'
+                if not java_active and not bedrock_active: return {'players':[]}
+                session=(world_id,c.java_key if java_active else None,id(c.java) if java_active else None,
+                         c.bedrock_key if bedrock_active else None,c.bedrock_started if bedrock_active else None)
+                cached=self.position_cache.get(session)
+                now=time.monotonic()
+                if cached and now-cached[0]<1.0: return {'players':cached[1]}
+                result=[]
+                if java_active:
+                    def java_send(command):
+                        c.java.stdin.write((command+'\n').encode('utf-8'));c.java.stdin.flush()
+                    try: result.extend(self._query_positions('java',c.java_log,java_send))
+                    except (OSError,ValueError,RuntimeError): pass
+                if bedrock_active:
+                    try: result.extend(self._query_positions('bedrock',c.manager._log_path(),c.manager.console_command))
+                    except (OSError,ValueError,RuntimeError): pass
+                self.position_cache={key:value for key,value in self.position_cache.items() if time.monotonic()-value[0]<3}
+                self.position_cache[session]=(time.monotonic(),result)
+                return {'players':result}
+            finally: c.lock.release()
+        finally: self.position_lock.release()
 
     def persisted(self):
         raw=read_json(self.registry,{})

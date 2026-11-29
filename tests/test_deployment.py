@@ -845,6 +845,13 @@ def test_current_atlas_is_entry_for_local_and_remote(tmp_path,monkeypatch):
         status,body,_,_=request(private,proxy)
         assert status==200 and b'id="atlas-public-edit"' in body and b'id="atlas-admin"' in body
         assert request('/atlas/'+key+'/Maps/Candlewood/MapCapabilities.json',proxy)[1]==b'{"editable":false}'
+        management.players.live_positions.return_value={'players':[{'edition':'java','name':'Steve','dimension':'overworld','x':1,'y':65,'z':2}]}
+        assert json.loads(request('/atlas/'+key+'/positions',proxy)[1])==management.players.live_positions.return_value
+        management.players.live_positions.assert_called_once_with(key)
+        assert request('/atlas/'+'b'*24+'/positions',proxy)[0]==403
+        assert request('/atlas/'+'c'*24+'/positions',proxy)[0]==403
+        assert request('/atlas/'+'b'*24+'/positions')[0]==200
+
         assert b'href="/published/Candlewood/Output/last-save.zip" download' in body
         assert b'href="Candlewood.mcworld"' not in body
         assert request('/atlas/'+key+'/Worlds/Candlewood/Candlewood.pff',{**proxy,'Range':'bytes=2-5'})[:2]==(206,b'2345')
