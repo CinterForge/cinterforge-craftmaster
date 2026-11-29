@@ -170,10 +170,10 @@ def test_roundtrip_complete_world_and_conflicts(tmp_path,monkeypatch):
                 transfer=remote_data/'Backups'/('Transfer-'+args[0]);(transfer/'World.zip').unlink();(transfer/'WorldSnapshot.json').unlink();transfer.rmdir()
             else:raise AssertionError(action)
     ssh=Transport()
-    def push():
-        with tempfile.TemporaryDirectory(dir=scratch) as d:dep._local_push(ssh,driver,None,source,Path(d))
-    def pull():
-        with tempfile.TemporaryDirectory(dir=scratch) as d:dep._local_pull(ssh,driver,None,'atest',Path(d))
+    def push(replace=False):
+        with tempfile.TemporaryDirectory(dir=scratch) as d:dep._local_push(ssh,driver,None,source,Path(d),replace_existing=replace)
+    def pull(replace=False):
+        with tempfile.TemporaryDirectory(dir=scratch) as d:dep._local_pull(ssh,driver,None,'atest',Path(d),replace_existing=replace)
     push();assert dep._world_revision(source)==dep._world_revision(remote)
     (remote/'collaboration.txt').write_text('remote edit')
     # Actual template world files are stored only in the world-local Bedrock directory.
@@ -194,6 +194,11 @@ def test_roundtrip_complete_world_and_conflicts(tmp_path,monkeypatch):
     assert (remote/'collaboration.txt').read_text()=='conflicting remote edit'
     assert list((remote_data/'Worlds/CinterForge/Backups').iterdir())
     assert list((local_saves/'CinterForge/Backups').iterdir())
+    pull(replace=True);assert (source/'collaboration.txt').read_text()=='conflicting remote edit'
+    assert any((d/'local-edit.txt').is_file() and (d/'local-edit.txt').read_text()=='conflicting local edit' for d in (local_saves/'CinterForge/Backups').iterdir())
+    (remote/'collaboration.txt').write_text('new remote edit');(source/'local-edit.txt').write_text('force push edit')
+    push(replace=True);assert (remote/'local-edit.txt').read_text()=='force push edit'
+    assert any((d/'collaboration.txt').is_file() and (d/'collaboration.txt').read_text()=='new remote edit' for d in (remote_data/'Worlds/CinterForge/Backups').iterdir())
 
 
 def test_direct_reconversion_preserves_or_moves_played_save(tmp_path,monkeypatch):
@@ -341,7 +346,7 @@ def test_deployed_world_registry_and_owned_dns(monkeypatch):
             item={**data,'id':hashlib.md5(data['name'].encode()).hexdigest()};records[item['id']]=item;return item
         if method=='DELETE':return records.pop(suffix[1:])
         raise AssertionError(method)
-    report={'java_worlds':[{'name':'Candlewood','command_name':'Candlewood','id':'a'*24,'edition':'java','thumbnail':True,'atlas_url':'/atlas/'+'a'*24+'/Candlewood'}]}
+    report={'java_worlds':[{'name':'Candlewood','command_name':'Candlewood','id':'a'*24,'edition':'java','thumbnail':True,'atlas_url':'/atlas/'+'a'*24+'/Candlewood','public_atlas_url':'/published/Candlewood/Output/Candlewood.htm'}]}
     monkeypatch.setattr(reg.r2,'_request',r2_request);monkeypatch.setattr(reg,'dns',dns)
     monkeypatch.setattr(reg,'fetch',lambda host,path,limit:json.dumps(report).encode() if path=='/api/bedrock/report' else b'\x89PNG\r\n\x1a\nthumb')
     monkeypatch.setattr(reg.report_share,'capture',lambda d,report,icon:b'fixture card PNG')
@@ -349,7 +354,7 @@ def test_deployed_world_registry_and_owned_dns(monkeypatch):
     assert reg.publish(d,cfg,'interserver',['Candlewood'],settings)==['candlewood.ucreg.io']
     entry=json.loads(objects[reg.REGISTRY])['worlds'][0]
     assert entry['javaAddress']=='candlewood.ucreg.io:25565' and entry['bedrockAddress']=='candlewood.ucreg.io:19132'
-    assert entry['atlasUrl'].startswith('http://candlewood.ucreg.io:20330/atlas/')
+    assert entry['atlasUrl'].startswith('http://candlewood.ucreg.io:20330/published/')
     assert reg.PREFIX+'/'+entry['thumbnail'] in objects and reg.INDEX in objects
     assert b'not-a-real-token' not in objects[reg.REGISTRY]
     share_key=reg.PREFIX+'/shares/candlewood.ucreg.io.html'
@@ -376,11 +381,14 @@ def test_deployed_world_registry_and_owned_dns(monkeypatch):
 def test_deployment_all_is_setup_publish_without_build_or_test(monkeypatch):
     monkeypatch.setattr(dep,'targets',lambda:{'interserver':{}})
     actions=[]
-    monkeypatch.setattr(dep,'local',lambda driver,action,name,world=None:actions.append((action,name,world)))
-    driver.dispatch(['all','linux','publish','interserver'])
-    assert actions==[('setup','interserver',None),('publish','interserver',None)]
+    monkeypatch.setattr(dep,'local',lambda driver,action,name,world=None,**kwargs:actions.append((action,name,world,kwargs)))
+    with pytest.raises(ValueError,match='password'): driver.dispatch(['all','linux','publish','interserver'])
+    with pytest.raises(ValueError,match='password'): driver.dispatch(['publish','interserver'])
+    assert not actions
+    driver.dispatch(['all','linux','publish','interserver','fixture-password'])
+    assert actions==[('setup','interserver',None,{}),('publish','interserver',None,{'admin_password':'fixture-password'})]
     actions.clear();driver.dispatch(['unpublish','world','Candlewood','interserver'])
-    assert actions==[('unpublish','interserver','Candlewood')]
+    assert actions==[('unpublish','interserver','Candlewood',{})]
 
 
 def test_published_linux_download_verified(tmp_path,monkeypatch):
@@ -401,15 +409,26 @@ def test_published_linux_download_verified(tmp_path,monkeypatch):
     with pytest.raises(RuntimeError,match='checksum'):dep._published_build({'dataRoot':str(tmp_path),'sourceChannel':'beta'})
 
 
-def test_public_management_bind_and_same_origin(tmp_path):
+def test_public_management_bind_and_same_origin(tmp_path,monkeypatch):
     management=Mock()
     preview=Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=management)
     assert preview.bind_address=='0.0.0.0'
     from email.message import Message
-    handler=Mock();handler.headers=Message();handler.headers['Host']='candlewood.ucreg.io:20330';handler.headers['Origin']='http://candlewood.ucreg.io:20330'
-    assert preview.management_authorized(handler,write=True)
-    handler.headers.replace_header('Origin','http://other.example')
+    handler=Mock();handler.client_address=('192.0.2.5',1234);handler.headers=Message();handler.headers['Host']='candlewood.ucreg.io';handler.headers['Origin']='https://candlewood.ucreg.io';handler.headers['X-Forwarded-Proto']='https'
+    monkeypatch.setenv('CINTER_DEPLOY_PUBLIC_HOST','candlewood.ucreg.io');monkeypatch.setenv('CINTER_DEPLOY_ADMIN_HTTPS_PROXY','1')
     assert not preview.management_authorized(handler,write=True)
+    assert not preview.admin_https(handler)
+    handler.client_address=('127.0.0.1',1234)
+    preview.server=Mock(server_port=20330)
+    preview.admin_verifier=dep.admin_verifier('test-pass')
+    assert preview.admin_verifier!=dep.admin_verifier('test-pass')
+    assert preview.login(handler,'wrong')[0]==403
+    status,token=preview.login(handler,'test-pass');assert status==303
+    handler.headers['Cookie']='craftmaster_admin='+token
+    assert preview.management_authorized(handler,write=True)
+    handler.headers.replace_header('Origin','https://other.example')
+    assert not preview.management_authorized(handler,write=True)
+    preview.admin_sessions.clear();assert not preview.management_authorized(handler)
 
 
 def test_report_share_metadata_and_first_card():
@@ -639,3 +658,372 @@ def test_upload_preserves_destination_admin_and_rejects_gameplay_conflict(tmp_pa
     with pytest.raises(RuntimeError,match='Remote world has changed'):dep._remote_push(cfg,archive,'Target','content:'+dep._sync_revision(second['java'],content_only=True))
     assert (destination/'region/r.0.0.mca').read_bytes()==b'remote played'
     assert (destination/'CinterForge/PlayerAccess/bedrock.json').read_text()=='remote permission'
+
+
+def test_last_save_download_shared_public_and_private(tmp_path, monkeypatch):
+    from accept_atest import extract_fixture
+    saves=tmp_path/'Worlds';saves.mkdir();(tmp_path/'Backups').mkdir()
+    source=extract_fixture(driver.REPO/'tests/fixtures/atest.zip',saves/'Extracted').rename(saves/'atest')
+    monkeypatch.setattr(driver,'java_saves_root',lambda:saves)
+    monkeypatch.setattr(dep,'_assert_no_legacy_played',lambda *a:None)
+    monkeypatch.setenv('CINTER_DEPLOY_PUBLIC_HOST','example.org')
+    marker=source/'CinterForge/HostedAtlas/AtlasManifest.json';marker.parent.mkdir(parents=True);marker.write_text(json.dumps({'files':{'atest.htm':{}}})); (marker.parent/'atest.htm').write_text('<html data-read-only="true"><header><h1>atest</h1></header></html>')
+    record=dep.save_hosted_world(source,lambda _:None)
+    archive,_=dep.saved_hosted_world(source)
+    assert dep.saved_hosted_world(source,public=True) is None
+    key='a'*24; management=Mock();management.selected=key
+    row={'id':key,'edition':'java','path':str(source),'export':'atest','name':'atest','current':False}
+    management.rows={key:row};management.inventory.return_value={'selected':key}
+    preview=Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=management,hosted_catalog={'worlds':[row]})
+    def fetch(path,headers=None):
+        conn=http.client.HTTPConnection('127.0.0.1',preview.server.server_port,timeout=10)
+        conn.request('GET',path,headers=headers or {});r=conn.getresponse();result=(r.status,r.read());conn.close();return result
+    private='/api/craftmaster/world/save/'+key
+    public='/published/atest/Output/last-save.zip'
+    with preview:
+        assert fetch(private)==(200,archive.read_bytes())
+        assert fetch(private,{'Host':'example.org'})[0]==403
+        assert fetch(private,{'X-Forwarded-For':'192.0.2.1'})[0]==403
+        assert fetch(public)[0]==404
+        assert public.encode() not in fetch('/',{'Host':'example.org'})[1]
+        assert private.encode() in fetch('/')[1]
+        assert fetch('/api/bedrock/world/icon?id='+key,{'Host':'example.org'})[0]==200
+        assert b'last-save.zip' not in fetch('/published/atest/Output/atest.htm')[1]
+        record=dep.save_hosted_world(source,lambda _:None,public=True)
+        archive,_=dep.saved_hosted_world(source)
+        assert fetch(public,{'Host':'example.org'})==fetch(private)==(200,archive.read_bytes())
+        assert public.encode() in fetch('/',{'Host':'example.org'})[1]
+        status,html=fetch('/published/atest/Output/atest.htm'); assert status==200 and b'href="last-save.zip" download' in html
+        with patch.object(dep,'_snapshot',side_effect=RuntimeError('injected failure')):
+            with pytest.raises(RuntimeError,match='injected failure'):dep.save_hosted_world(source,lambda _:None)
+        assert dep.saved_hosted_world(source)[1]==record
+        marker.unlink()
+        assert fetch(public)[0]==404
+        assert fetch(private)[0]==200
+
+
+def test_hosting_remembered_and_developer_profiles(tmp_path,monkeypatch):
+    config=tmp_path/'config.json'; prefs=tmp_path/'Builds/Hosting.json'
+    monkeypatch.setattr(dep,'config_path',lambda:config)
+    monkeypatch.setattr(dep,'hosting_path',lambda:prefs)
+    assert dep.hosting_profiles()==[]
+    dep.remember_hosting('interserver',{'host':'example.org','sshUser':'root','sshPort':22})
+    assert dep.target('interserver')['host']=='example.org'
+    assert dep.hosting_profiles()[0]['developer'] is False
+    with pytest.raises(ValueError): dep.remember_hosting('interserver',{'host':'example.org','sshPassword':'secret'})
+    config.write_text(json.dumps({'deployments':{'interserver':{'host':'192.0.2.10','sshPassword':'private-secret'}}}))
+    profile=dep.hosting_profiles()[0]
+    assert profile['host']=='192.0.2.10' and profile['developer'] and profile['password_configured']
+    assert 'private-secret' not in json.dumps(profile) and 'private-secret' not in prefs.read_text()
+    with pytest.raises(ValueError,match='read-only'): dep.remember_hosting('interserver',{'host':'different.example'})
+
+
+def test_hosting_direct_transfer_no_cloudflare(tmp_path,monkeypatch):
+    monkeypatch.delenv('CINTER_DEPLOY_PUBLIC_HOST',raising=False)
+    monkeypatch.setattr(dep,'targets',lambda:{'interserver':{'host':'example.org'}})
+    monkeypatch.setattr(driver,'ROOT',tmp_path/'Builds')
+    fake=Mock();fake.authentication.side_effect=lambda _:__import__('contextlib').nullcontext();fake.controller.return_value='/controller';fake.process_options.return_value={}
+    monkeypatch.setattr(dep,'SSH',lambda *a,**kw:fake)
+    monkeypatch.setattr(dep.subprocess,'check_output',lambda *a,**kw:b'["Candlewood", "Remote only", "../invalid"]')
+    assert dep.hosting_worlds(driver,'interserver')==['Candlewood','Remote only']
+    fake.controller.assert_not_called()
+    pull=Mock();push=Mock();monkeypatch.setattr(dep,'_local_pull',pull);monkeypatch.setattr(dep,'_local_push',push)
+    monkeypatch.setattr('lifecycle.world_artifacts.require_closed_java_save',lambda _:None)
+    monkeypatch.setattr('lifecycle.deployment_registry.settings',Mock(side_effect=AssertionError('No Cloudflare')))
+    dep.hosting_worlds(driver,'interserver','pull',folder='Remote only',host_locked=True)
+    assert pull.call_args.args[3]=='Remote only' and pull.call_args.kwargs['host_locked']
+    dep.hosting_worlds(driver,'interserver','pull-saved',folder='Remote only',host_locked=True)
+    assert pull.call_args.kwargs['saved'] and pull.call_args.args[2] is None
+    dep.hosting_worlds(driver,'interserver','push',source=tmp_path/'Candlewood',host_locked=True)
+    assert push.call_args.args[3]==tmp_path/'Candlewood' and push.call_args.kwargs['host_locked']
+
+
+def test_admin_http_login_and_public_boundary(tmp_path,monkeypatch):
+    from urllib.parse import urlencode
+    monkeypatch.setenv('CINTER_DEPLOY_PUBLIC_HOST','example.org')
+    monkeypatch.setenv('CINTER_DEPLOY_ADMIN_HTTPS_PROXY','1')
+    management=Mock(); management.rows={}; management.inventory.return_value={}
+    view=Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=management)
+    view.admin_verifier=dep.admin_verifier('fixture-password')
+    with view:
+        def request(method,path,headers=None,body=None):
+            conn=http.client.HTTPConnection('127.0.0.1',view.server.server_port,timeout=5)
+            conn.request(method,path,body=body,headers=headers or {}); res=conn.getresponse()
+            status,data,cookie=res.status,res.read(),res.getheader('Set-Cookie');conn.close();return status,data,cookie
+        plain={'Host':'example.org'}
+        proxy={**plain,'X-Forwarded-Proto':'https','Origin':'https://example.org'}
+        assert request('GET','/api/bedrock/report',plain)[0]==403
+        assert request('GET','/api/craftmaster/resources',plain)[0]==403
+        assert request('GET','/server-log/',plain)[0]==403
+        assert request('GET','/atlas/'+'a'*24+'/Worlds/Private/Private.htm',plain)[0]==403
+        assert b'type="password"' not in request('GET','/admin/',plain)[1]
+        assert b'type="password"' in request('GET','/admin/',proxy)[1]
+        form={'Content-Type':'application/x-www-form-urlencoded'}
+        body=urlencode({'password':'fixture-password'})
+        assert request('POST','/admin/login',{**plain,**form,'Origin':'http://example.org'},body)[0]==403
+        assert request('POST','/admin/login',{**proxy,**form},urlencode({'password':'bad'}))[0]==403
+        code,_,cookie=request('POST','/admin/login',{**proxy,**form},body)
+        assert code==303 and all(x in cookie for x in ('Secure','HttpOnly','SameSite=Strict'))
+        session={**proxy,'Cookie':cookie.split(';')[0]}
+        assert request('GET','/api/bedrock/report',session)[0]==200
+        assert request('GET','/api/bedrock/report',{**plain,'Cookie':session['Cookie']})[0]==403
+        assert request('POST','/api/craftmaster/manage/hosting-profiles',{**session,'Content-Type':'application/json'},'{}')[0]==403
+        assert request('POST','/api/craftmaster/manage/refresh',{**session,'Origin':'https://wrong.org','Content-Type':'application/json'},'{}')[0]==403
+        assert request('POST','/admin/logout',session)[0]==303
+        assert request('GET','/api/bedrock/report',session)[0]==403
+        assert request('GET','/api/bedrock/report')[0]==200
+        monkeypatch.setenv('CINTER_DEPLOY_ADMIN_HTTPS_PROXY','0')
+        assert request('POST','/admin/login',{**proxy,**form},body)[0]==403
+
+
+
+def test_current_atlas_is_entry_for_local_and_remote(tmp_path,monkeypatch):
+    from urllib.parse import urlencode
+    monkeypatch.setenv('CINTER_DEPLOY_PUBLIC_HOST','example.org')
+    monkeypatch.setenv('CINTER_DEPLOY_ADMIN_HTTPS_PROXY','1')
+    key='a'*24
+    world=tmp_path/'Candlewood'; world.mkdir(); (world/'level.dat').touch()
+    root=world/'CinterForge'; output=root/'Worlds/Candlewood'; output.mkdir(parents=True)
+    from lifecycle.world_artifacts import viewer_html
+    page=output/'Candlewood.htm'; html=viewer_html('Candlewood'); page.write_text(html)
+    (output/'Candlewood.pff').write_bytes(b'0123456789')
+    (output/'Candlewood.mcworld').write_bytes(b'private-world-archive')
+    maps=root/'Maps/Candlewood'; (maps/'Overworld').mkdir(parents=True)
+    (maps/'MapPlayers.json').write_text('{"players":[]}')
+    (maps/'Overworld/LiveMap POIs.json').write_text('{"originX":0,"originZ":0}')
+    (maps/'Overworld/Live Map.htm').write_text('private live conversion')
+    other=tmp_path/'Other'; other.mkdir(); (other/'level.dat').touch()
+    other_output=other/'CinterForge/Worlds/Other'; other_output.mkdir(parents=True)
+    (other_output/'Other.htm').write_text(viewer_html('Other')); (other_output/'Other.pff').touch()
+    other_row={'id':'b'*24,'edition':'java','path':str(other),'export':'Other','name':'Other','current':False}
+    management=Mock(); management.selected=key
+    row={'id':key,'edition':'java','path':str(world),'export':'Candlewood','name':'Candlewood','current':False}
+    management.rows={key:row,other_row['id']:other_row}; management.inventory.return_value={'selected':key}
+    view=Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=management,
+                 hosted_catalog={'worlds':[row,other_row]})
+    view.admin_verifier=dep.admin_verifier('fixture-password')
+    private='/atlas/'+key+'/Worlds/Candlewood/Candlewood.htm'
+    public='/published/Candlewood/Output/Candlewood.htm'
+    proxy={'Host':'example.org','X-Forwarded-Proto':'https','Origin':'https://example.org'}
+    with view:
+        def request(path,headers=None,method='GET',body=None):
+            conn=http.client.HTTPConnection('127.0.0.1',view.server.server_port,timeout=5)
+            conn.request(method,path,body=body,headers=headers or {}); res=conn.getresponse()
+            status,data,location,cookie=res.status,res.read(),res.getheader('Location'),res.getheader('Set-Cookie');conn.close()
+            return status,data,location,cookie
+        assert request('/')[0]==200 and private.encode() in request('/')[1]
+        status,body,_,_=request(private)
+        assert status==200 and body.count(b'id="atlas-admin"')==1 and b'href="/admin/">Admin' in body
+        assert page.read_text()==html
+        assert request('/admin/')[0]==200 and b'id="current-world-thumb"' in request('/admin/')[1]
+        # Current Atlas is public even with stopped games and no HostedAtlas.
+        management.inventory.return_value.update(java_status='stopped',bedrock_status='stopped')
+        assert request('/',proxy)[0]==200 and private.encode() in request('/',proxy)[1]
+        assert request('/',{'Host':'example.org:20330'})[0]==200
+        status,body,_,_=request(private,proxy)
+        assert status==200 and b'id="atlas-public-edit"' in body and b'id="atlas-admin"' in body
+        assert request('/atlas/'+key+'/Maps/Candlewood/MapCapabilities.json',proxy)[1]==b'{"editable":false}'
+        assert b'href="/published/Candlewood/Output/last-save.zip" download' in body
+        assert b'href="Candlewood.mcworld"' not in body
+        assert request('/atlas/'+key+'/Worlds/Candlewood/Candlewood.pff',{**proxy,'Range':'bytes=2-5'})[:2]==(206,b'2345')
+        assert request('/atlas/'+key+'/Worlds/Candlewood/Candlewood.pff',proxy,'HEAD')[0]==200
+        assert request('/atlas/'+key+'/Worlds/Candlewood/CinterForgeAtlas.js',proxy)[0]==200
+        assert request('/atlas/'+key+'/Maps/Candlewood/MapPlayers.json',proxy)[:2]==(200,b'{"players": []}')
+        assert request('/atlas/'+key+'/Maps/Candlewood/Overworld/LiveMap%20POIs.json',proxy)[0]==200
+        assert request('/atlas/'+key+'/Maps/Candlewood/Overworld/Live%20Map.htm',proxy)[0]==403
+        assert request('/atlas/'+key+'/Worlds/Candlewood/Candlewood.mcworld',proxy)[0]==403
+        assert request('/atlas/'+key+'/Worlds/Candlewood/Candlewood%2emcworld',proxy)[0]==403
+        assert request('/atlas/'+key+'/Worlds/Candlewood/../../level.dat',proxy)[0]==403
+        assert request('/published/Candlewood/Output/last-save.zip',proxy)[0]==404
+        assert request('/atlas/'+key+'/live/test-state',proxy)[0]==403
+        assert request('/atlas/'+'b'*24+'/Worlds/Other/Other.htm',proxy)[0]==403
+        assert request('/admin/',{'Host':'example.org:20330'})[2]=='https://example.org/admin/'
+        assert b'type="password"' in request('/admin/',proxy)[1]
+        snapshot=root/'HostedAtlas';snapshot.mkdir();(snapshot/'Candlewood.htm').write_text(html)
+        manifest=snapshot/'AtlasManifest.json';manifest.write_text(json.dumps({'files':{'Candlewood.htm':{}}}))
+        assert request('/',proxy)[0]==200 and private.encode() in request('/',proxy)[1]
+        status,body,_,_=request(public,proxy)
+        assert status==200 and body.count(b'id="atlas-admin"')==1 and b'href="/admin/">Admin' in body
+        assert (snapshot/'Candlewood.htm').read_text()==html
+        edit='/admin/edit/'+key
+        assert b'id="atlas-public-edit"' in body and ('href="'+edit+'"').encode() in body
+        assert request(edit)[2]==private+'?edit=1'
+        assert b'type="password"' in request(edit,proxy)[1]
+        assert ('name="next" value="'+edit+'"').encode() in request(edit,proxy)[1]
+        assert request(edit,{'Host':'example.org'})[2]=='https://example.org'+edit
+        form={**proxy,'Content-Type':'application/x-www-form-urlencoded'}
+        assert request('/admin/login',form,'POST',urlencode({'password':'fixture-password','next':'//evil.example'}))[0]==400
+        assert request('/admin/login',form,'POST',urlencode({'password':'fixture-password','next':'/api/bedrock/report'}))[0]==400
+        assert request('/atlas/'+key+'/Maps/Candlewood/MapAnnotations.json', {**proxy,'Content-Type':'application/json'}, 'POST','{}')[0]==403
+        code,_,destination,edit_cookie=request('/admin/login',form,'POST',urlencode({'password':'fixture-password','next':edit}))
+        assert code==303 and destination==edit
+        edit_session={**proxy,'Cookie':edit_cookie.split(';')[0]}
+        assert request(edit,edit_session)[2]==private+'?edit=1'
+        assert request('/atlas/'+key+'/Maps/Candlewood/MapCapabilities.json',edit_session)[1]==b'{"editable":true}'
+        assert request('/admin/edit/'+'c'*24,edit_session)[0]==404
+        assert request('/admin/logout',edit_session,'POST')[2]=='/'
+        assert request(edit,edit_session)[2] is None
+        assert request('/api/bedrock/report',proxy)[0]==403
+        assert request('/cards/WorldCard.png',proxy)[0]==200
+        assert request('/api/bedrock/world/icon?id='+'b'*24,proxy)[0]==403
+        landing=request('/',proxy)[1]
+        assert b'id="world-card"' in landing and b'prefers-reduced-motion' in landing and b'Multiplayer' in landing
+        assert b'private-world-archive' not in landing and b'Other.htm' not in landing
+        code,_,location,cookie=request('/admin/login',{**proxy,'Content-Type':'application/x-www-form-urlencoded'},'POST',urlencode({'password':'fixture-password'}))
+        assert code==303 and location=='/admin/'
+        session={**proxy,'Cookie':cookie.split(';')[0]}
+        assert request('/admin/',session)[0]==200 and b'id="current-world-thumb"' in request('/admin/',session)[1]
+        assert request('/',session)[0]==200 and private.encode() in request('/',session)[1]
+        assert request('/admin/logout',session,'POST')[2]=='/'
+        assert request('/',proxy)[0]==200 and private.encode() in request('/',proxy)[1]
+        manifest.unlink()
+        assert request('/',proxy)[0]==200 and private.encode() in request('/',proxy)[1]
+        assert request(public,proxy)[0]==404
+        management.selected=other_row['id']
+        other_url='/atlas/'+other_row['id']+'/Worlds/Other/Other.htm'
+        assert request('/',proxy)[0]==200 and other_url.encode() in request('/',proxy)[1] and request(other_url,proxy)[0]==200
+        assert request(private,proxy)[0]==403
+        management.selected=key
+        page.unlink()
+        assert request('/')[2]=='/admin/'
+        management.selected=None
+        assert request('/')[2]=='/admin/' and request('/',proxy)[2]=='/admin/'
+
+
+def test_admin_password_redaction(tmp_path,monkeypatch):
+    import os
+    monkeypatch.setattr(tempfile,'tempdir',tempfile.tempdir)
+    for key in ('TMPDIR','TMP','TEMP','XDG_CACHE_HOME','PIP_CACHE_DIR','PYTHONDONTWRITEBYTECODE'):
+        monkeypatch.setenv(key,os.environ.get(key,''))
+    monkeypatch.setattr(driver,'LOGS',tmp_path/'Logs');monkeypatch.setattr(driver,'ROOT',tmp_path/'Builds')
+    monkeypatch.setattr(driver,'dispatch',lambda argv:None)
+    password='fixture-very-private-password'
+    assert driver.main(['publish','interserver',password])==0
+    for path in (tmp_path/'Logs').iterdir():
+        assert password not in path.name and password not in path.read_text()
+
+
+def test_automatic_https_config_and_verified_download(tmp_path,monkeypatch):
+    import io, tarfile, hashlib
+    dns=dep._caddyfile('Candlewood.example.org')
+    ip=dep._caddyfile('8.8.8.8')
+    assert 'profile shortlived' not in dns and 'profile shortlived' in ip
+    for conf,host in ((dns,'candlewood.example.org'),(ip,'8.8.8.8')):
+        assert 'admin off' in conf and 'skip_install_trust' in conf and 'default_sni '+host in conf
+        assert 'https://'+host+' {' in conf and 'reverse_proxy 127.0.0.1:20330' in conf
+        assert 'header_up Host '+host in conf and 'header_up X-Forwarded-Proto https' in conf
+        assert 'header_up -Forwarded' in conf and 'header_up -X-Real-IP' in conf
+        assert 'tls internal' not in conf and 'acme-v02.api.letsencrypt.org' in conf
+    for host in ('127.0.0.1','192.168.1.2','localhost','example.org\nadmin off','bad..example.org','239.0.0.1'):
+        with pytest.raises(ValueError): dep._caddyfile(host)
+    payload=io.BytesIO()
+    with tarfile.open(fileobj=payload,mode='w:gz') as f:
+        for name,value in (('caddy',b'fixture binary'),('LICENSE',b'fixture license'),('../../escape',b'not extracted')):
+            info=tarfile.TarInfo(name);info.size=len(value);f.addfile(info,io.BytesIO(value))
+    data=payload.getvalue()
+    monkeypatch.setattr(dep,'CADDY_SHA256',hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(dep,'_owned_https_path',lambda *a,**kw:None) # user-owned test scratch, never /etc
+    calls=[]
+    def download(*args):
+        calls.append(args); Path(args[args.index('--output')+1]).write_bytes(data)
+    monkeypatch.setattr(dep,'_run',download)
+    binary=dep._caddy_binary(tmp_path)
+    assert binary.read_bytes()==b'fixture binary' and binary.stat().st_mode&0o777==0o755
+    assert not (tmp_path.parent/'escape').exists() and not (tmp_path/'LICENSE').exists()
+    assert dep._caddy_binary(tmp_path)==binary and len(calls)==1
+    binary.write_bytes(b'corrupt');assert dep._caddy_binary(tmp_path).read_bytes()==b'fixture binary' and len(calls)==1
+    (tmp_path/dep.CADDY_ASSET).write_bytes(b'bad archive')
+    monkeypatch.setattr(dep,'_run',lambda *a:Path(a[a.index('--output')+1]).write_bytes(b'bad download'))
+    with pytest.raises(RuntimeError,match='checksum'):dep._caddy_binary(tmp_path)
+
+
+def test_automatic_https_provision_rollback_and_reuse(tmp_path,monkeypatch):
+    cfg={'installRoot':str(tmp_path/'Install'),'publicHost':'example.org'}
+    Path(cfg['installRoot']).mkdir()
+    unit=tmp_path/'craftmaster-https.service'; monkeypatch.setattr(dep,'HTTPS_UNIT',unit)
+    monkeypatch.setattr(dep,'_owned_https_path',lambda *a,**kw:None)
+    monkeypatch.setattr(dep,'_caddy_binary',lambda root:root/'caddy-fixture')
+    commands=[]; state={'running':False,'enabled':False}
+    def run(*args,**kwargs):
+        if len(args)==1 and isinstance(args[0],list):args=tuple(args[0])
+        commands.append(args)
+        if args[:2]==('systemctl','is-active'):return Mock(returncode=0 if state['running'] else 3)
+        if args[:2]==('systemctl','is-enabled'):return Mock(returncode=0 if state['enabled'] else 1)
+        if args[:2]==('systemctl','enable'):state['enabled']=True
+        if args[:2]==('systemctl','disable'):state['enabled']=False
+        if args[:2] in (('systemctl','start'),('systemctl','restart')):state['running']=True
+        if args[:2]==('systemctl','stop'):state['running']=False
+        return Mock(returncode=0)
+    monkeypatch.setattr(dep,'_run',run);monkeypatch.setattr(dep.subprocess,'run',run)
+    monkeypatch.setattr(dep,'_https_request',lambda *a,**kw:(502,b'backend not yet deployed'))
+    config=Path(cfg['installRoot'])/'HTTPS/Caddyfile'
+    with pytest.raises(RuntimeError,match='application failure'):
+        with dep._provision_https(cfg):
+            assert state=={'running':True,'enabled':True}
+            raise RuntimeError('application failure')
+    assert not unit.exists() and not config.exists() and not any(state.values())
+    with dep._provision_https(cfg):pass
+    assert state=={'running':True,'enabled':True} and 'DynamicUser=yes' in unit.read_text()
+    original=config.read_text();original_unit=unit.read_text();commands.clear()
+    with dep._provision_https(cfg):pass
+    assert not any(c[:2] in (('systemctl','restart'),('systemctl','stop')) for c in commands)
+    with pytest.raises(RuntimeError,match='application failure'):
+        with dep._provision_https({**cfg,'publicHost':'other.example.org'}):
+            raise RuntimeError('application failure')
+    assert config.read_text()==original and unit.read_text()==original_unit and all(state.values())
+    unit.write_text('Unrelated service')
+    with pytest.raises(RuntimeError,match='another installation'):
+        with dep._provision_https(cfg):pass
+    assert unit.read_text()=='Unrelated service'
+
+
+def test_https_verification_fails_closed_and_firewall(monkeypatch):
+    requests=[]
+    def request(host,path,**kwargs):
+        requests.append((host,path,kwargs));return (200,b'<input type="password">') if path=='/admin/' else (403,b'')
+    monkeypatch.setattr(dep,'_https_request',request)
+    dep._verify_https_console('example.org',loopback=True)
+    assert requests[1][2]['headers']['X-Forwarded-Host']=='localhost:20330'
+    monkeypatch.setattr(dep,'_https_request',lambda *a,**kw:(200,b'private world inventory'))
+    with pytest.raises(RuntimeError,match='password boundary'):dep._verify_https_console('example.org')
+    monkeypatch.setattr(dep,'_https_request',Mock(side_effect=OSError('certificate invalid')))
+    with pytest.raises(RuntimeError,match='HTTPS verification failed'):dep._verify_https_console('example.org')
+    monkeypatch.setattr(dep,'targets',lambda:{'testhost':{'host':'8.8.8.8'}})
+    ssh=dep.SSH(dep.target('testhost'),driver)
+    with patch.object(ssh,'run') as execute:
+        ssh.open_service_ports(https=True)
+        shell=execute.call_args.args[0]
+        assert 'ufw allow 80/tcp' in shell and 'ufw allow 443/tcp' in shell and 'ufw enable' not in shell
+
+
+def test_local_timestamped_saves_and_download(tmp_path,monkeypatch):
+    from accept_atest import extract_fixture
+    monkeypatch.delenv('CINTER_DEPLOY_PUBLIC_HOST',raising=False)
+    saves=tmp_path/'saves';saves.mkdir()
+    source=extract_fixture(driver.REPO/'tests/fixtures/atest.zip',saves/'Extracted').rename(saves/'atest')
+    monkeypatch.setattr(driver,'java_saves_root',lambda:saves)
+    monkeypatch.setattr(dep,'_assert_no_legacy_played',lambda *a:None)
+    first=dep.save_hosted_world(source,lambda _:None);archive1,_=dep.saved_hosted_world(source)
+    (source/'edited.txt').write_text('new local revision')
+    second=dep.save_hosted_world(source,lambda _:None);archive2,_=dep.saved_hosted_world(source)
+    assert archive1.exists() and archive1!=archive2 and archive1.name==first['archive'] and archive2.name==second['archive']
+    assert archive2.name.startswith('World-') and archive2.name.endswith('.zip')
+    with ZipFile(archive2) as z:assert z.read('Java/edited.txt')==b'new local revision'
+    key='a'*24; m=Mock();m.selected=key
+    row={'id':key,'edition':'java','path':str(source),'export':'atest','name':'atest','current':False}
+    m.rows={key:row};m.inventory.return_value={'selected':key}
+    with Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=m,hosted_catalog={'worlds':[row]}) as view:
+        def request(path,headers=None):
+            conn=http.client.HTTPConnection('127.0.0.1',view.server.server_port,timeout=10)
+            conn.request('GET',path,headers=headers or {});r=conn.getresponse();out=(r.status,r.read(),r.getheader('Content-Disposition'));conn.close();return out
+        status,body,header=request('/api/craftmaster/world/save/'+key)
+        assert status==200 and body==archive2.read_bytes() and 'atest-' in header
+        assert request('/api/craftmaster/world/save/'+key,{'X-Forwarded-For':'192.0.2.3'})[0]==403
+        status,body,_=request('/api/bedrock/report');assert status==200
+        assert json.loads(body)['java_worlds'][0]['last_save']['saved_at']==second['saved_at']
+    # Old committed pointers remain readable after the format upgrade.
+    archive2.rename(archive2.parent/'World.zip');second.pop('archive')
+    pointer=dep._saved_pointer(saves/'CinterForge/Backups',source.name);pointer.write_text(json.dumps(second))
+    assert dep.saved_hosted_world(source)[0].name=='World.zip'
+    second['archive']='../../escape.zip';pointer.write_text(json.dumps(second))
+    with pytest.raises(RuntimeError,match='Invalid saved archive name'):dep.saved_hosted_world(source)

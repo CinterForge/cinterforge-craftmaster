@@ -640,6 +640,28 @@ class WorldArtifactsTest(unittest.TestCase):
             self.assertEqual((installed / 'publication-test.txt').read_text(), 'local play')
 
 
+    def test_complete_world_package_preserves_playable_bedrock(self):
+        from accept_atest import extract_fixture
+        from lifecycle.world_artifacts import package_java_world, install_java_package
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = extract_fixture(driver.REPO / 'tests/fixtures/atest.zip', root / 'source')
+            bedrock = source / 'CinterForge/Bedrock/atest'
+            (bedrock / 'db').mkdir(parents=True)
+            (bedrock / 'db/CURRENT').write_bytes(b'fixture Bedrock database content')
+            marker = bedrock / 'cinter-craftmaster-world.json'
+            marker.write_text(json.dumps({'schema':'cinterforge.terminal.craftmaster-world.v1', 'source':str(source.resolve()), 'world':'atest'}))
+            archive = root / 'complete.zip'
+            details = package_java_world(source, 'atest', archive, complete=True)
+            self.assertTrue(details['complete'])
+            entry = {**details, 'folder':source.name, 'archive':details['sha256']+'.zip'}
+            installed = install_java_package(archive, root / 'saves', 'atest', entry, 'beta')
+            destination = installed / 'CinterForge/Bedrock/atest'
+            self.assertEqual((destination/'db/CURRENT').read_bytes(), (bedrock/'db/CURRENT').read_bytes())
+            self.assertEqual(json.loads((destination/marker.name).read_text())['source'], str(installed.resolve()))
+            self.assertEqual(json.loads(marker.read_text())['source'], str(source.resolve()))
+
+
 
 if __name__ == '__main__':
     unittest.main()

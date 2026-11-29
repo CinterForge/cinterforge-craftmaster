@@ -53,7 +53,7 @@ def test_resource_endpoint_and_panel(tmp_path):
         def hosted_report(self):return hr.add_panel(super().hosted_report())
     with ManagedPreview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=management) as view:
         conn=http.client.HTTPConnection('127.0.0.1',view.server.server_port,timeout=5)
-        conn.request('GET','/');res=conn.getresponse();html=res.read();assert res.status==200
+        conn.request('GET','/admin/');res=conn.getresponse();html=res.read();assert res.status==200
         assert b'id="host-resources"' in html and b'/api/craftmaster/resources' in html and b'setInterval(refresh,5000)' in html
         assert html.index(b'class="resource-strip management-only"') < html.index(b'id="host-resources"') < html.index(b'class="report-layout"')
         assert hr.add_panel(html)==html

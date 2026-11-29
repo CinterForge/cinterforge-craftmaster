@@ -22,6 +22,38 @@
   let logPolling=false;
   const commandSending={java:false,bedrock:false};
   const currentId=()=>inventory?.selected || null;
+  let inspectedWorldId=null;
+  const inspectedWorld=()=>[...(inventory?.java_worlds||[]),...(inventory?.worlds||[])].find(w=>w.id===(inspectedWorldId||currentId()))||selectedWorld();
+  function selectCard(world){inspectedWorldId=world.id;for(const card of $('worlds').querySelectorAll('.world-slot-card')){card.classList.toggle('selected',card.dataset.worldId===world.id);}renderWorldActions();}
+  function downloadSave(world){if(world?.last_save?.url){const link=document.createElement('a');link.href=world.last_save.url;link.download='';document.body.append(link);link.click();link.remove();report('Downloading the last complete save for '+world.command_name+'…');}}
+  function renderWorldActions(){
+    if(!adminWorkspace||!$('world-management'))return;
+    const world=inspectedWorld(),allowed=!!inventory?.authorized,java=world?.edition==='java',local=hostingAllowed();
+    $('selected-world-name').textContent=world?.command_name||'Select a world';
+    $('set-current').disabled=!allowed||busy||!world||world.current||!!inventory.running;
+    $('world-update').disabled=!allowed||busy||!java;
+    $('save-world').disabled=!allowed||busy||!java;
+    $('world-download').disabled=!allowed||!world?.last_save;
+    for(const id of ['world-pull','world-push']){$(id).hidden=!local;$(id).disabled=!local||busy||!java||!!inventory.running||!inventory.sync_targets?.length;}
+    const save=world?.last_save;$('world-save-status').textContent=save?'Last save: '+date(save.saved_at)+' · '+(save.bytes/1048576).toLocaleString(undefined,{maximumFractionDigits:1})+' MB':'No saved ZIP';
+  }
+  function setupWorldActions(){
+    if(!adminWorkspace||!$('world-management'))return;
+    $('set-current').onclick=()=>{const world=inspectedWorld();if(world)void act(['select',world]);};
+    $('world-update').onclick=()=>{const world=inspectedWorld();if(world)void act(['update',world]);};
+    $('world-download').onclick=()=>downloadSave(inspectedWorld());
+    $('save-world').onclick=()=>{const world=inspectedWorld();if(!world||!confirm('Save '+world.command_name+'? Both Minecraft servers will stop. Earlier timestamped saves will be retained.'))return;
+      const publicDownload=!!inventory.hosted_deployment&&!!world.public_atlas_url&&confirm('Also share the complete saved world, including player data, through its published Atlas? Cancel keeps this save private.');
+      void operation('Saving complete world…',async()=>{const result=await management('save-world',{world:world.id,public:publicDownload});return result.message;});};
+    for(const direction of ['pull','push'])$('world-'+direction).onclick=()=>{
+      const world=inspectedWorld(),targets=inventory.sync_targets||[];
+      const target=targets.length===1?targets[0]:prompt('Hosting profile: '+targets.join(', '),targets[0]);
+      if(!world||!targets.includes(target)||!world.folder)return;
+      const description=direction==='pull'?'Pull the last saved ZIP of '+world.folder+' from '+target+' and replace the local world? Save on the remote server first to include its latest changes.':'Push '+world.folder+' to '+target+' and replace the remote world?';
+      if(!confirm(description+' The destination must be stopped. Its previous complete world will be retained in Backups.'))return;
+      void operation((direction==='pull'?'Pulling':'Pushing')+' complete world…',async()=>{const result=await management('hosting-'+(direction==='pull'?'pull-saved':'push'),{target,folder:world.folder,world:world.id,replace:true});return result.message;});
+    };
+  }
   const selectedWorld=()=>[...(inventory?.java_worlds||[]),...(inventory?.worlds||[])].find(w=>w.id===currentId());
   const runningEdition=e=>['running','starting','external'].includes(inventory?.[e+'_status']);
   const hasDraft=e=>!!editors[e] && Object.keys(editors[e].changes).length>0;
@@ -32,7 +64,7 @@
       tab.setAttribute('aria-selected',String(tab.dataset.workspace===name));
       $(tab.dataset.workspace+'-workspace').hidden=tab.dataset.workspace!==name;
     }
-    if(name==='players')void loadPlayers(true);else void pollConsole();
+    if(name==='players')void loadPlayers(true);else if(name==='hosting')void loadHosting();else void pollConsole();
   }
   function switchProperties(edition){
     propertyEdition=edition;shownEditor=null;
@@ -129,6 +161,8 @@
     }
     renderPropertyPanel();
     renderPlayers();
+    renderHosting();
+    renderWorldActions();
     const e=propertyEdition;
     if(!busy&&inventory.authorized&&currentId()&&(e!=='java'||world?.edition==='java')&&!editorLoading[e]&&!editorErrors[e]&&!hasDraft(e)&&(!editors[e]||editorStatus[e]!==inventory[e+'_status']))void loadProperties(e);
   }
@@ -240,10 +274,91 @@
     // Resolve one skin per tick rather than blocking management with an entire inventory.
     setInterval(()=>{if(workspace==='players'&&!profileLoading&&!playerLoading&&!playerMutation&&!busy){const next=playerState?.players.find(p=>p.id&&!playerProfiles.has(p.key));if(next)void loadProfile(next.key);}},1000);
   }
+  let hostingProfiles=[],hostingLoaded=false,hostingLoading=false,hostingConnected='',hostingDirty=false;
+  const hostingFields={'name':'hosting-name','host':'hosting-host','sshUser':'hosting-user','sshPort':'hosting-port','installRoot':'hosting-install','dataRoot':'hosting-data','publicHost':'hosting-public','sshKey':'hosting-key'};
+  const hostingAllowed=()=>!!inventory?.authorized&&!!inventory?.owner_access&&!inventory?.hosted_deployment;
+  const hostingProfile=()=>hostingProfiles.find(p=>p.name===$('hosting-profile').value);
+  function renderHosting(){
+    if(!adminWorkspace||!$('hosting-profile'))return;
+    const allowed=hostingAllowed(), profile=hostingProfile(), remote=$('hosting-remote').value;
+    const tab=document.querySelector('[data-workspace="hosting"]');tab.hidden=!allowed;
+    if(!allowed&&workspace==='hosting'){switchWorkspace('worlds');return;}
+    $('hosting-profile').disabled=!allowed||busy||hostingLoading;
+    for(const id of Object.values(hostingFields))$(id).disabled=!allowed||busy||hostingLoading||!!profile?.developer;
+    $('hosting-save').disabled=!allowed||busy||hostingLoading||!!profile?.developer;
+    $('hosting-list').disabled=!allowed||busy||hostingLoading||!profile||hostingDirty;
+    const connected=allowed&&!!profile&&!hostingDirty&&hostingConnected===profile.name;
+    const local=selectedWorld();
+    const pw=$('hosting-admin-password'), confirmPw=$('hosting-admin-confirm');
+    pw.disabled=confirmPw.disabled=!allowed||busy||!profile||hostingDirty;
+    $('hosting-deploy').disabled=pw.disabled||!!inventory?.running||!pw.value||pw.value!==confirmPw.value;
+    $('hosting-local').textContent='Local world: '+(local?.edition==='java'?(local.command_name||local.name):'none selected');
+    $('hosting-remote').disabled=!connected||busy;
+    $('hosting-push').disabled=!connected||busy||!!inventory?.running||local?.edition!=='java';
+    $('hosting-pull').disabled=$('hosting-pull-saved').disabled=!connected||busy||!!inventory?.running||!remote;
+  }
+  function hostingSelect(name){
+    hostingConnected='';hostingDirty=false;
+    $('hosting-remote').replaceChildren(new Option('Connect to list worlds',''));
+    $('hosting-profile').value=name||'';
+    $('hosting-admin-password').value=$('hosting-admin-confirm').value='';
+    const profile=hostingProfile();
+    const defaults={name:'',host:'',sshUser:'root',sshPort:22,installRoot:'/opt/cinterforge',dataRoot:'/srv/cinterforge',publicHost:'',sshKey:''};
+    for(const [key,id] of Object.entries(hostingFields))$(id).value=profile?.[key]??defaults[key];
+    $('hosting-auth').textContent=profile?.developer?'Using existing developer configuration (read-only). '+(profile.password_configured?'Configured SSH password is not exposed.':'SSH key or agent.'):'Use a trusted SSH key or SSH agent. The host key must already be trusted by OpenSSH.';
+    renderHosting();
+  }
+  function showHostingProfiles(profiles,preferred){
+    hostingProfiles=profiles;const selector=$('hosting-profile');
+    selector.replaceChildren(new Option('New profile',''),...profiles.map(p=>new Option(p.name,p.name)));
+    hostingSelect(profiles.some(p=>p.name===preferred)?preferred:profiles[0]?.name||'');
+  }
+  async function loadHosting(){
+    if(!hostingAllowed()||hostingLoading||hostingLoaded)return;
+    hostingLoading=true;renderHosting();
+    try{const result=await management('hosting-profiles');showHostingProfiles(result.profiles);hostingLoaded=true;}
+    catch(error){$('hosting-note').textContent=error.message;}
+    finally{hostingLoading=false;renderHosting();}
+  }
+  function setupHosting(){
+    if(!$('hosting-profile'))return;
+    $('hosting-profile').onchange=()=>hostingSelect($('hosting-profile').value);
+    for(const id of Object.values(hostingFields))$(id).oninput=()=>{hostingDirty=true;hostingConnected='';renderHosting();};
+    $('hosting-remote').onchange=renderHosting;
+    $('hosting-admin-password').oninput=$('hosting-admin-confirm').oninput=renderHosting;
+    $('hosting-deploy').onclick=()=>{
+      const target=hostingProfile()?.name,password=$('hosting-admin-password').value,confirmation=$('hosting-admin-confirm').value;
+      if(!target||!password||password!==confirmation||!confirm('Deploy the local Linux Stage to '+target+' and reset administrator sessions?'))return;
+      $('hosting-admin-password').value=$('hosting-admin-confirm').value='';
+      void operation('Publishing CraftMaster…',async()=>{const r=await management('hosting-deploy',{target,password,confirmation});$('hosting-note').textContent=r.message;return r.message;});
+    };
+    $('hosting-save').onclick=()=>{
+      const settings={};for(const [key,id] of Object.entries(hostingFields))if(key!=='name')settings[key]=key==='sshPort'?Number($(id).value):$(id).value.trim();
+      const target=$('hosting-name').value.trim();
+      void operation('Saving hosting settings…',async()=>{const result=await management('hosting-save',{target,settings});showHostingProfiles(result.profiles,target);$('hosting-note').textContent='Settings saved. Connect to verify the server.';return 'Hosting settings saved.';});
+    };
+    $('hosting-list').onclick=()=>{
+      const target=hostingProfile()?.name;if(!target)return;
+      hostingConnected='';renderHosting();
+      void operation('Connecting to '+target+'…',async()=>{const result=await management('hosting-list',{target});$('hosting-remote').replaceChildren(new Option('Select remote world',''),...result.worlds.map(w=>new Option(w,w)));hostingConnected=target;$('hosting-note').textContent='Connected · '+result.worlds.length+' remote Java worlds.';return 'SSH connection verified.';});
+    };
+    for(const action of ['push','pull','pull-saved'])$('hosting-'+action).onclick=()=>{
+      const target=hostingProfile()?.name,folder=$('hosting-remote').value,world=currentId();
+      const label=action==='push'?(selectedWorld()?.name||'local world')+' → '+target:target+' / '+folder+' → local saves';
+      if(!confirm(label+'\nTransfer the complete Java + Bedrock world and replace the destination? Its previous world will be backed up. '+(action==='pull'?'Remote Minecraft servers must be stopped.':'')))return;
+      void operation((action==='push'?'Publishing':'Pulling')+' complete world…',async()=>{
+        const result=await management('hosting-'+action,{target,folder,world,replace:true});
+        if(action==='push'){hostingConnected='';$('hosting-remote').replaceChildren(new Option('Reconnect to refresh worlds',''));}
+        $('hosting-note').textContent=result.message;return result.message;
+      });
+    };
+  }
   function setupWorkspace(change){
     if(!adminWorkspace)return;
     workspaceChange=change;
     setupPlayers();
+    setupHosting();
+    setupWorldActions();
     for(const tab of document.querySelectorAll('[data-workspace]'))tab.onclick=()=>switchWorkspace(tab.dataset.workspace);
     for(const tab of document.querySelectorAll('[data-properties]'))tab.onclick=()=>switchProperties(tab.dataset.properties);
     $('property-toggle').onclick=()=>void workspaceChange(propertyEdition,runningEdition(propertyEdition));
@@ -417,7 +532,30 @@
       }
     });
   }
+  function managedWorldCard(world){
+    const card=document.createElement('article');card.className='cf-card cf-card--world world-slot-card';card.dataset.worldId=world.id;
+    if(world.current)card.classList.add('current-world');
+    if(inspectedWorld()?.id===world.id)card.classList.add('selected');
+    card.tabIndex=0;card.setAttribute('aria-label','Select '+world.command_name);
+    card.addEventListener('click',()=>selectCard(world));card.addEventListener('keydown',event=>{if(event.target===card&&(event.key==='Enter'||event.key===' ')){event.preventDefault();selectCard(world);}});
+    const slot=(tag,name,action=false)=>{const node=document.createElement(tag);node.className='slot slot-'+name+(action?' slot-action':'');card.append(node);if(tag==='button')node.type='button';if(action)node.addEventListener('click',e=>e.stopPropagation());return node;};
+    const current=slot('div','current');if(world.current){current.textContent='✓ Current';current.title='Current world';}
+    const top=slot('button','top',true),bedrock=connection('bedrock');
+    const online=e=>inventory[e+'_status']==='running'&&inventory[e+'_world_id']===world.id;
+    const play=mobileClient&&online('bedrock')&&bedrock;
+    top.textContent=play?'Play':'Download';top.disabled=!play&&!world.last_save;top.title=play?'Play Minecraft Bedrock':'Download last complete saved world';
+    top.onclick=()=>{if(play)location.assign('minecraft://connect?serverUrl='+encodeURIComponent(bedrock.host)+'&serverPort='+bedrock.port);else downloadSave(world);};
+    const map=slot('button','map',true);map.disabled=!world.atlas_ready;map.setAttribute('aria-label','Open Atlas of '+world.command_name);
+    if(world.thumbnail){const img=document.createElement('img');img.src='/api/bedrock/world/icon?id='+encodeURIComponent(world.id);img.alt='';map.append(img);}
+    const label=document.createElement('span');label.textContent='Map';map.append(label);map.onclick=()=>{if(world.atlas_url)location.assign(world.atlas_url);};
+    const details=slot('div','details'),title=document.createElement('strong'),state=document.createElement('small');title.textContent=world.command_name;
+    state.textContent=(world.edition==='java'?'Java':'Bedrock')+' · '+(world.atlas_ready?'Atlas available':'No Atlas')+(world.public_atlas_url?' · Shared Atlas':'');details.append(title,state);details.title=state.textContent;
+    for(const edition of ['java','bedrock']){const node=slot('button',edition,true),conn=connection(edition),status=document.createElement('small'),name=edition==='java'?'Java':'Bedrock';node.textContent=name;status.className='slot-edition-state';status.textContent=(online(edition)?'Online':'Offline')+' · Copy';node.classList.toggle('online',online(edition));node.append(status);node.disabled=!conn||!world.current||(edition==='java'&&world.edition!=='java');node.title=node.disabled?'Set this world current to connect':'Copy '+name+' server address';node.onclick=()=>{if(!conn)return;if(copyServerAddress(conn.address,name))report(edition==='java'?'Copied '+conn.address+'. Open Minecraft Java → Multiplayer → Add Server and paste the address.':'Copied '+conn.address+'. Open Minecraft Bedrock → Play → Servers → Add Server; enter '+conn.host+' and port '+conn.port+'.');};}
+    slot('div','brand').textContent='CRAFTMASTER · CINTERFORGE';
+    return card;
+  }
   function worldCard(world) {
+    if(managed&&adminWorkspace)return managedWorldCard(world);
     const card=document.createElement('article');card.className='cf-card cf-card--world';if(world.current)card.classList.add('current-world');
     const thumb = world.thumbnail ? document.createElement('img') : document.createElement('div');
     if(world.thumbnail){thumb.src='/api/bedrock/world/icon?id='+encodeURIComponent(world.id);thumb.alt=world.atlas_ready?'Latest Atlas map thumbnail':'Minecraft world thumbnail';thumb.className='thumb cf-card__media';}
@@ -456,6 +594,13 @@
         if(world.edition==='java')actions.append(button('Update for Bedrock',['update',world],busy));
       }
       actions.append(map);
+      if(world.last_save){
+        const link=document.createElement('a');link.className='last-save-action';link.href=world.last_save.url;actions.classList.add('has-last-save');
+        link.textContent='Last Save ZIP';link.setAttribute('aria-label','Download Last Save');link.download=world.command_name+'.zip';
+        const when=world.last_save.saved_at?new Date(world.last_save.saved_at*1000).toLocaleString():'Previous save';
+        link.title=when+' · '+(world.last_save.bytes/1048576).toLocaleString(undefined,{maximumFractionDigits:1})+' MB · Java + Bedrock';
+        actions.append(link);
+      }
       if (managed && world.current) for (const edition of ['java','bedrock']) {
         const address=inventory.server_addresses?.[edition]; if(address)actions.append(serverCopyButton(edition,address));
       }
@@ -543,6 +688,10 @@
       $('comms-status').textContent=status+(inventory.native_commands_ready?' · Native commands registered':'')+(last?' · '+last.sender+': '+last.message:'');
       $('testgrounds-status').textContent=inventory.testgrounds_ready?'Java Test Grounds ready':inventory.testgrounds_enabled?'Java Test Grounds enabled · resets on every Java start':inventory.testgrounds_available?'Java Test Grounds not enabled':'Only disposable Test Grounds saves can reset';
       $('refresh').disabled=!allowed||busy;
+      const javaSelected=inventory.java_worlds.some(w=>w.current);
+      if(!adminWorkspace){$('save-world').hidden=!inventory.hosted_deployment;$('save-world').disabled=!allowed||busy||!javaSelected;}
+      $('pull-publish').hidden=!!inventory.hosted_deployment||!inventory.sync_targets?.length||!inventory.publication_channels?.length||!inventory.owner_access;
+      $('pull-publish').disabled=!allowed||busy||inventory.running||!javaSelected;
       for(const edition of ['java','bedrock']){const status=inventory[edition+'_status'], node=$(edition+'-server');const active=['running','starting','external'].includes(status);node.textContent=(active?'Stop ':'Start ')+(edition==='java'?'Java':'Bedrock');node.disabled=!allowed||busy||(!active&&!inventory.current_world)||(edition==='java'&&!active&&!inventory.java_worlds.some(w=>w.current))||status==='external';}
     }else if(!hosted){
       const server=$('server');server.textContent=inventory.running?'Stop Bedrock':'Start Bedrock';
@@ -571,7 +720,7 @@
     // CraftMaster uses the two independent controls exclusively.
     $('server')?.remove();
     operatorControls.hidden=false;
-    for(const [id,label] of [['java-server','Start Java'],['bedrock-server','Start Bedrock']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;serverControls.append(b);}
+    for(const [id,label] of [['java-server','Start Java'],['bedrock-server','Start Bedrock'],...(!adminWorkspace?[['save-world','Save World']]:[]),['pull-publish','Pull and Publish']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;serverControls.append(b);}
     for(const [id,label] of [['test-comms','Test Communications'],['op-player','Op Bedrock Player'],['op-java-player','Op Java Player']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;operatorControls.append(b);}
     const testLabel=document.createElement('label');const testgrounds=document.createElement('input');testgrounds.id='java-testgrounds';testgrounds.type='checkbox';testgrounds.disabled=true;testLabel.append(testgrounds,document.createTextNode(' Java Test Grounds'));operatorControls.append(testLabel);
     testgrounds.onchange=()=>{
@@ -587,9 +736,33 @@
     $('op-player').onclick=()=>{const player=window.prompt('Bedrock gamertag (join the server first):');if(player?.trim())void operation('Granting Bedrock operator permission…',async()=>{const result=await management('op',{player:player.trim()});return result.message;});};
     $('op-java-player').onclick=()=>{const player=window.prompt('Java player name (join the server first):');if(player?.trim())void operation('Granting Java operator permission…',async()=>{const result=await management('java-op',{player:player.trim()});return result.message;});};
     for(const id of ['packs','refresh'])$(id).disabled=true;
+    if(!adminWorkspace)$('save-world').onclick=()=>{
+      if(!confirm('Save the selected Java world? Both Minecraft servers will stop and the complete world snapshot will be prepared for local retrieval.'))return;
+      const world=currentId();const publicDownload=confirm('Also allow anyone with the published Atlas link to download this complete save, including world and player data? Cancel keeps the save private.');void operation('Saving complete world…',async()=>{const r=await management('save-world',{world,public:publicDownload});return r.message;});
+    };
+    $('pull-publish').onclick=()=>{
+      const targets=inventory.sync_targets||[], channels=inventory.publication_channels||[];
+      const target=targets.length===1?targets[0]:prompt('Deployment: '+targets.join(', '),targets[0]);
+      if(!targets.includes(target))return;
+      const channel=channels.length===1?channels[0]:prompt('Cloudflare channel: '+channels.join(', '),channels.includes('beta')?'beta':channels[0]);
+      if(!channels.includes(channel))return;
+      if(!confirm('Retrieve the saved world from '+target+' and publish its contents to Cloudflare '+channel+'? Both local servers must be stopped. Approved published worlds may be publicly downloadable.'))return;
+      const world=currentId();void operation('Pulling and publishing complete world…',async()=>{const r=await management('pull-publish',{world,target,channel});return r.message;});
+    };
     const change=(edition,stop)=>{
       if(!stop&&adminWorkspace&&hasDraft(edition)&&!confirm('Start using saved '+edition+' properties? Unsaved edits will not be applied.'))return;
-      return operation('Changing '+edition+' server state…',async()=>{await management(stop?'stop':'start',{edition});return 'Server request completed.';});
+      return operation('Changing '+edition+' server state…',async()=>{
+        const world=currentId();let r=await management(stop?'stop':'start',{edition,world});
+        for(let attempt=0;r.publication&&attempt<3;attempt++){
+          const p=r.publication;let choice;
+          if(p.status==='update'&&!inventory.running&&confirm('A different Cloudflare '+p.channel+' revision is available. Update and Start? The previous local world will be backed up. Cancel to choose whether to use local.'))choice='update';
+          else if(confirm((p.message||'Cloudflare revision differs from local.')+'\nStart using the existing local world without downloading?'))choice='local';
+          else return 'Start cancelled.';
+          r=await management('start',{edition,world,publication_choice:choice,revision:p.revision});
+        }
+        if(r.publication)throw new Error('Cloudflare revision changed during confirmation; retry Start.');
+        return 'Server request completed.';
+      });
     };
     setupWorkspace(change);
     for(const edition of ['java','bedrock'])$(edition+'-server').onclick=()=>void change(edition,['running','starting','external'].includes(inventory[edition+'_status']));

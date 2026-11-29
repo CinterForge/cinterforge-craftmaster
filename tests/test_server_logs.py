@@ -38,7 +38,7 @@ def test_management_log_routes_during_operation(tmp_path):
         finally: conn.close()
     with Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=control) as view:
         with control.lock:
-            status, cache, html = get(view,'/')
+            status, cache, html = get(view,'/admin/')
             assert status == 200 and b'id="server-log-link"' in html and b'target="_blank"' in html
             assert html.index(b'class="admin-panel"') < html.index(b'id="server-log-link"') < html.index(b'</aside>')
             status, cache, html = get(view,'/server-log/')

@@ -2,13 +2,14 @@
 
 The configured SSH account is an administrator of an already provisioned host.
 All application files are root-owned; Minecraft and the management listener run
-as an unprivileged service account. Management is directly reachable on HTTP.
+as an unprivileged service account. Remote management uses verified HTTPS.
 The transport never sends cfdev/config.json or a private key.
 """
 from __future__ import annotations
 
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -28,12 +29,38 @@ from zipfile import ZipFile, ZIP_DEFLATED
 SERVICE = 'cinterforge-craftmaster.service'
 SYSTEMD_UNIT = Path('/etc/systemd/system') / SERVICE
 ACCOUNT = 'cinterforge'
+HTTPS_SERVICE = 'cinterforge-craftmaster-https.service'
+HTTPS_UNIT = Path('/etc/systemd/system') / HTTPS_SERVICE
+CADDY_VERSION = '2.11.9'
+# Official GitHub release asset, Linux x86-64 (2026-11-05).
+CADDY_SHA256 = '5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb'
+CADDY_ASSET = f'caddy_{CADDY_VERSION}_linux_amd64.tar.gz'
+CADDY_URL = f'https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/{CADDY_ASSET}'
 RESERVED = {'internal', 'beta', 'release', 'dryrun', 'all', 'mac', 'linux', 'win',
             'world', 'worlds', 'atlas', 'data', 'status', 'craftmaster', 'cinterforge-craftmaster'}
 NAME = re.compile(r'[a-z][a-z0-9_-]{0,47}')
 PATH = re.compile(r'/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*')
 PORTS = {'craftmaster': 20330, 'java': 25565, 'bedrock': 19132, 'javaResourcePack': 20331}
 
+
+
+# A new salt on every deployment also guarantees a distinct verifier.
+ADMIN_ROUNDS = 600_000
+
+def admin_verifier(password):
+    if not isinstance(password,str) or not password or len(password.encode('utf-8')) > 1024 or any(ord(c)<32 for c in password):
+        raise ValueError('Administrator password must be nonempty, at most 1024 UTF-8 bytes, and contain no control characters')
+    salt=os.urandom(32)
+    return {'salt':salt.hex(),'digest':hashlib.pbkdf2_hmac('sha256',password.encode('utf-8'),salt,ADMIN_ROUNDS).hex()}
+
+def valid_admin_verifier(record):
+    return isinstance(record,dict) and set(record)=={'salt','digest'} and all(isinstance(record[k],str) and re.fullmatch(r'[a-f0-9]{64}',record[k]) for k in record)
+
+def verify_admin_password(record,password):
+    import hmac
+    if not valid_admin_verifier(record) or not isinstance(password,str) or len(password.encode('utf-8'))>1024: return False
+    actual=hashlib.pbkdf2_hmac('sha256',password.encode('utf-8'),bytes.fromhex(record['salt']),ADMIN_ROUNDS).hex()
+    return hmac.compare_digest(record['digest'],actual)
 
 def configure_bedrock_network(run_root):
     """Use Mojang's default native VPS transport; do not impose UDP mappings."""
@@ -53,7 +80,7 @@ def config_path():
                 str(Path.home() / 'cfdev/config.json')).expanduser()
 
 
-def targets():
+def developer_targets():
     path = config_path()
     if not path.is_file():
         return {}
@@ -62,6 +89,55 @@ def targets():
     if not isinstance(entries, dict):
         raise ValueError('config.json deployments must be an object')
     return entries
+
+
+def hosting_path():
+    from lifecycle import driver
+    return driver.ROOT / 'Hosting.json'
+
+
+def remembered_targets():
+    path = hosting_path()
+    if path.is_symlink(): raise RuntimeError('Linked hosting preferences')
+    if not path.is_file(): return {}
+    entries = json.loads(path.read_text('utf-8'))
+    if not isinstance(entries, dict): raise ValueError('Invalid hosting preferences')
+    return entries
+
+
+def targets():
+    return {**remembered_targets(), **developer_targets()}
+
+
+def hosting_profiles():
+    developer = developer_targets()
+    result = []
+    for name in sorted(targets()):
+        if not NAME.fullmatch(name) or name in RESERVED: continue
+        cfg = target(name)
+        result.append({'name':name, 'developer':name in developer,
+                       'password_configured':'sshPassword' in cfg,
+                       **{key:cfg[key] for key in ('host','sshUser','sshPort','installRoot','dataRoot','publicHost')},
+                       'sshKey':cfg.get('sshKey','')})
+    return result
+
+
+def remember_hosting(name, settings):
+    if not isinstance(name,str): raise ValueError('Deployment name required')
+    if name in developer_targets(): raise ValueError('Developer deployment settings are read-only in Hosting')
+    allowed = {'host','sshUser','sshPort','installRoot','dataRoot','publicHost','sshKey'}
+    if not isinstance(settings,dict) or set(settings)-allowed: raise ValueError('Invalid hosting settings')
+    settings = {k:v for k,v in settings.items() if k not in ('publicHost','sshKey') or v}
+    cfg = _validate_target(name, settings)
+    entries = remembered_targets(); entries[name] = settings
+    path = hosting_path(); path.parent.mkdir(parents=True,exist_ok=True)
+    if path.is_symlink() or any(p.is_symlink() for p in path.parents): raise RuntimeError('Linked hosting preferences')
+    fd,tmp = tempfile.mkstemp(prefix='Hosting-',dir=path.parent)
+    try:
+        with os.fdopen(fd,'w',encoding='utf-8') as out: json.dump(entries,out,sort_keys=True)
+        os.replace(tmp,path)
+    finally: Path(tmp).unlink(missing_ok=True)
+    return cfg
 
 
 def _root(value):
@@ -78,17 +154,22 @@ def target(name):
     entries = targets()
     if not NAME.fullmatch(name) or name in RESERVED or name not in entries:
         raise ValueError('Unknown or reserved deployment target: ' + name)
-    raw = entries[name]
+    return _validate_target(name, entries[name])
+
+
+def _validate_target(name, raw):
+    if not isinstance(name,str) or not NAME.fullmatch(name) or name in RESERVED:
+        raise ValueError('Invalid or reserved deployment name')
     if not isinstance(raw, dict):
         raise ValueError('Deployment target must be an object: ' + name)
     allowed = {'provider','transport','host','sshUser','sshPort','sshKey','sshPassword','platform','architecture',
-               'installRoot','dataRoot','sourceChannel','buildSource','ports','worlds','acceptJavaEula','acceptBedrockEula','javaMemoryMiB','publicHost'}
+               'installRoot','dataRoot','sourceChannel','buildSource','ports','worlds','acceptJavaEula','acceptBedrockEula','javaMemoryMiB','publicHost','adminHttpsProxy'}
     if set(raw) - allowed:
         raise ValueError('Unknown deployment configuration fields: ' + ', '.join(sorted(set(raw)-allowed)))
     cfg = {'provider':'ssh','transport':'ssh','sshUser':'root','sshPort':22,'platform':'linux',
            'architecture':'x86_64','installRoot':'/opt/cinterforge','dataRoot':'/srv/cinterforge',
            'sourceChannel':'beta','buildSource':'stage','ports':PORTS.copy(),'worlds':[], 'acceptJavaEula':False,
-           'acceptBedrockEula':False,'javaMemoryMiB':2048, **raw}
+           'acceptBedrockEula':False,'javaMemoryMiB':2048,'adminHttpsProxy':False, **raw}
     host = cfg.get('host')
     if not isinstance(host,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}', host):
         raise ValueError('Deployment host must be an IP address or DNS name')
@@ -116,8 +197,8 @@ def target(name):
         raise ValueError('worlds must list exact published world names')
     if len(set(cfg['worlds'])) != len(cfg['worlds']):
         raise ValueError('Duplicate configured world names')
-    if any(type(cfg[k]) is not bool for k in ('acceptJavaEula','acceptBedrockEula')):
-        raise ValueError('Minecraft EULA choices must be boolean')
+    if any(type(cfg[k]) is not bool for k in ('acceptJavaEula','acceptBedrockEula','adminHttpsProxy')):
+        raise ValueError('Minecraft EULA and HTTPS proxy choices must be boolean')
     if type(cfg['javaMemoryMiB']) is not int or not 1024 <= cfg['javaMemoryMiB'] <= 65536:
         raise ValueError('javaMemoryMiB must be an integer between 1024 and 65536')
     if 'sshPassword' in cfg:
@@ -450,11 +531,19 @@ done
         self.run('python3 -c '+q(BOOTSTRAP)+' '+shlex.join([remote,sha,destination])+'; rm -- '+q(remote),'Install controller')
         return destination
     def operation(self,controller,action,*args):
-        settings={k:self.cfg[k] for k in ('installRoot','dataRoot','sourceChannel','worlds','acceptJavaEula','acceptBedrockEula','javaMemoryMiB','publicHost','host')}
+        settings={k:self.cfg[k] for k in ('installRoot','dataRoot','sourceChannel','worlds','acceptJavaEula','acceptBedrockEula','javaMemoryMiB','publicHost','host','adminHttpsProxy')}
         script='cd '+shlex.quote(controller)+'; exec python3 -B -m lifecycle.deployment '+shlex.join([action,json.dumps(settings,separators=(',',':')),*args])
         self.run(script,'Remote '+action)
+    def report_fetch(self, _host, path, limit):
+        # Registry publication reads private inventory only via authenticated SSH.
+        if not path.startswith('/') or path.startswith('//') or '\\' in path: raise ValueError('Invalid report path')
+        script="import sys,urllib.request; r=urllib.request.urlopen('http://127.0.0.1:20330'+sys.argv[1],timeout=30); sys.stdout.buffer.write(r.read(int(sys.argv[2])+1))"
+        data=subprocess.check_output(self.command('python3 -c '+shlex.quote(script)+' '+shlex.join([path,str(limit)])),timeout=60,**self.process_options())
+        if len(data)>limit: raise RuntimeError('Oversized hosted report or thumbnail')
+        return data
+
     def report_url(self, *, launch=False, hostname=None):
-        url='http://'+(hostname or self.cfg['publicHost'])+':20330/'
+        url=('https://'+self.cfg['publicHost']+'/' if self.cfg.get('adminHttpsProxy') else 'http://'+(hostname or self.cfg['publicHost'])+':20330/')
         self.d.say('CraftMaster management: '+url)
         if launch:
             import webbrowser
@@ -463,44 +552,58 @@ done
             except (OSError, webbrowser.Error):
                 self.d.say('Open the management URL in your browser')
 
-    def open_service_ports(self):
+    def open_service_ports(self, *, https=False):
         # Preserve the existing firewall policy. UFW rules do not enable UFW.
-        self.run("if command -v ufw >/dev/null 2>&1; then set -e; ufw allow 20300:20399/tcp; ufw allow 25565/tcp; ufw allow 19132/tcp; ufw allow 19132/udp; else echo 'UFW not installed; check provider/host firewall for TCP 20300-20399, TCP 25565, TCP/UDP 19132'; fi", 'Allow CinterForge service ports')
+        extra = 'ufw allow 80/tcp; ufw allow 443/tcp; ' if https else ''
+        self.run("if command -v ufw >/dev/null 2>&1; then set -e; ufw allow 20300:20399/tcp; ufw allow 25565/tcp; ufw allow 19132/tcp; ufw allow 19132/udp; "+extra+"else echo 'UFW not installed; check provider/host firewall for TCP 20300-20399, TCP 25565, TCP/UDP 19132 and HTTPS TCP 80/443'; fi", 'Allow CinterForge service ports')
 
 
-def local(driver, action, name, world=None):
+def local(driver, action, name, world=None, *, saved=False, host_locked=False, admin_password=None):
+    verifier=admin_verifier(admin_password) if action=='publish' else None
     if os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS')=='1': raise RuntimeError('Deployment disabled on this machine')
     cfg=target(name)
     from lifecycle import deployment_registry as registry
-    registration=registry.settings(config_path(),driver) if action in ('publish','world','atlas','domain','unpublish') else None
+    registration=registry.settings(config_path(),driver) if config_path().is_file() and action in ('domain','unpublish') else None
     if action in ('domain','unpublish'):
         if registration is None: raise RuntimeError('Configure deploymentDns before managing domain mappings')
         if action=='unpublish': return registry.unpublish(driver,cfg,name,world,registration)
-        return registry.publish(driver,cfg,name,[world],registration)
     ssh=SSH(cfg,driver,name=name)
     work=driver.ROOT/'Intermediates/Deployment'; work.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=name+'-',dir=work) as tmp, ssh.authentication(Path(tmp)):
         scratch=Path(tmp)
+        if action=='domain':
+            return registry.publish(driver,cfg,name,[world],registration,fetcher=ssh.report_fetch)
         if action=='setup':
             if not cfg['acceptJavaEula'] or not cfg['acceptBedrockEula']:
                 raise RuntimeError('Review Minecraft EULA and Privacy Policy, then explicitly set acceptJavaEula and acceptBedrockEula true for this deployment')
             ssh.provision()
-        controller=ssh.controller(scratch)
+        controller=None if action=='retrieve' and saved else ssh.controller(scratch)
         if action=='setup': ssh.operation(controller,'setup')
         elif action=='publish':
-            ssh.open_service_ports()
-            if cfg['buildSource']=='cloudflare':
-                ssh.operation(controller,'publish-cloudflare')
-            else:
-                with heartbeat('package verified Linux Stage',driver.say):
-                    artifact=driver.package('linux', deployment=True)
-                remote,sha=ssh.upload(driver.ROOT/'Distribution'/artifact['filename'])
-                ssh.operation(controller,'publish',remote,sha)
+            _https_hostname(cfg['publicHost'])
+            ssh.open_service_ports(https=True)
+            # Send the verifier as a private checked file, not a logged SSH command argument.
+            auth=scratch/'Administrator.json'
+            fd=os.open(auth,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+            with os.fdopen(fd,'w') as stream: json.dump(verifier,stream)
+            with heartbeat('package verified Linux Stage',driver.say):
+                artifact=driver.package('linux', deployment=True)
+            remote,sha=ssh.upload(driver.ROOT/'Distribution'/artifact['filename'])
+            auth_remote,auth_sha=ssh.upload(auth)
+            ssh.operation(controller,'publish',remote,sha,auth_remote,auth_sha)
+            # Check from the publishing machine as well as the server. A local
+            # certificate alone does not prove a reachable provider firewall.
+            with heartbeat('Verify public HTTPS administration',driver.say):
+                try: _verify_https_console(cfg['publicHost'])
+                except RuntimeError as exc:
+                    raise RuntimeError('Application deployed and on-host TLS verified, but public HTTPS verification failed; '+str(exc)) from exc
+            cfg['adminHttpsProxy']=True
+            driver.say('Public HTTPS administration verified: https://'+cfg['publicHost']+'/')
         elif action=='retrieve':
             inventory=driver.published_world_inventory()
             matches=[e for e in inventory.values() if world.casefold() in (e['name'].casefold(),e['folder'].casefold())]
             folder=matches[0]['folder'] if len(matches)==1 else world
-            _local_pull(ssh,driver,controller,folder,scratch)
+            _local_pull(ssh,driver,controller,folder,scratch, saved=saved, host_locked=host_locked)
         elif action in ('world','atlas'):
             from lifecycle.world_artifacts import require_closed_java_save
             inventory=driver.published_world_inventory()
@@ -515,7 +618,6 @@ def local(driver, action, name, world=None):
             require_closed_java_save(source)
             if action=='world':
                 _local_push(ssh,driver,controller,source,scratch)
-                if registration: registry.publish(driver,cfg,name,[export],registration)
                 ssh.report_url();return
             # World artifact scratch follows the existing save-local publication contract.
             owned=source/'CinterForge'
@@ -530,8 +632,46 @@ def local(driver, action, name, world=None):
             remote,sha=ssh.upload(fixture)
             ssh.operation(controller,'test',remote,sha)
         else: raise ValueError('Invalid deployment operation')
-    aliases=registry.publish(driver,cfg,name,cfg['worlds'],registration) if action=='publish' and registration else None
-    ssh.report_url(launch=action=='publish',hostname=aliases[0] if aliases else None)
+    ssh.report_url(launch=action=='publish')
+
+
+def hosting_worlds(driver, name, action='list', *, folder=None, source=None, host_locked=False, replace_existing=False):
+    """Owner-only direct SSH world transfer, independent of publication catalogs."""
+    if os.environ.get('CINTER_DEPLOY_PUBLIC_HOST'): raise RuntimeError('Use local CraftMaster for Hosting')
+    if os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS')=='1': raise RuntimeError('Deployment disabled on this machine')
+    cfg=target(name); ssh=SSH(cfg,driver,name=name)
+    work=driver.ROOT/'Intermediates/Deployment'; work.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=name+'-',dir=work) as tmp, ssh.authentication(Path(tmp)):
+        scratch=Path(tmp)
+        if action=='list':
+            # Read only, do not install or update a controller during discovery.
+            root=Path(cfg['dataRoot'])/'Worlds'; stamp=Path(cfg['installRoot'])/'Deployment.json'
+            script = """import json,pathlib,sys
+r=pathlib.Path(sys.argv[1]); p=pathlib.Path(sys.argv[2])
+if not (r.is_dir() and r.resolve()==r and p.is_file() and p.resolve()==p and p.stat().st_uid==0 and not p.stat().st_mode&0o022 and json.loads(p.read_text())==json.loads(sys.argv[3])):
+    sys.exit('Invalid remote deployment identity')
+print(json.dumps(sorted(x.name for x in r.iterdir() if x.is_dir() and not x.is_symlink() and (x/'level.dat').is_file() and not (x/'level.dat').is_symlink())))"""
+            args=[str(root),str(stamp),json.dumps({'installRoot':cfg['installRoot'],'dataRoot':cfg['dataRoot']})]
+            with heartbeat('Read remote world inventory',driver.say):
+                raw=subprocess.check_output(ssh.command('python3 -c '+shlex.quote(script)+' '+shlex.join(args)),timeout=60,**ssh.process_options())
+            names=json.loads(raw)
+            if not isinstance(names,list) or len(names)>10000: raise RuntimeError('Invalid remote world inventory')
+            worlds=[]
+            for n in names:
+                try: worlds.append(_sync_name(n))
+                except (ValueError,TypeError): continue
+            return worlds
+        if action=='pull-saved':
+            return _local_pull(ssh,driver,None,_sync_name(folder),scratch,saved=True,host_locked=host_locked,replace_existing=replace_existing)
+        if action not in ('push','pull'): raise ValueError('Unknown Hosting operation')
+        controller=ssh.controller(scratch)
+        if action=='pull':
+            return _local_pull(ssh,driver,controller,_sync_name(folder),scratch,host_locked=host_locked,replace_existing=replace_existing)
+        if source is None: raise ValueError('Select a local Java world')
+        source=Path(source)
+        from lifecycle.world_artifacts import require_closed_java_save
+        require_closed_java_save(source)
+        return _local_push(ssh,driver,controller,source,scratch,host_locked=host_locked,replace_existing=replace_existing)
 
 
 def _publish_local_world(ssh,driver,controller,action,source,export,local_export,scratch):
@@ -836,10 +976,100 @@ def _remote_push(cfg,archive,folder,expected):
             if current_content==incoming_content:
                 _say('World already at requested gameplay revision; preserving destination administration');return
             matches=(current_content==expected[8:] if expected and expected.startswith('content:') else current==expected)
-            if not matches: raise RuntimeError('Remote world has changed or is untracked; retrieve it before publishing. No files replaced.')
+            if not matches and expected!='replace': raise RuntimeError('Remote world has changed or is untracked; retrieve it before publishing. No files replaced.')
             _rebase_conversion(pending/'Java',destination,manifest)
             _sync_swap(pending/'Java',destination,backups,current,_say,preserve_admin=True)
     _say('Complete world deployed; convert on VPS before replacing playable Bedrock from Java.')
+
+
+def _saved_pointer(backups, folder):
+    return backups / ('SavedWorld-'+hashlib.sha256(_sync_name(folder).encode()).hexdigest()+'.json')
+
+
+def _save_archive_name(record):
+    name=record.get('archive','World.zip')
+    if not isinstance(name,str) or not re.fullmatch(r'World(?:-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{32})?\.zip',name):
+        raise RuntimeError('Invalid saved archive name')
+    return name
+
+
+def _save_backups(source, *, create=False):
+    if os.environ.get('CINTER_DEPLOY_PUBLIC_HOST'):
+        return source.parent.parent/'Backups'
+    if create:
+        return _sync_workspace(source.parent)[1]
+    return source.parent/'CinterForge'/'Backups'
+
+
+def save_hosted_world(source, report, *, public=False):
+    """Management already holds both host lifetime locks and the transfer guard."""
+    from lifecycle import driver
+    source=Path(source)
+    if source.parent != driver.java_saves_root(): raise RuntimeError('Expected a managed Java world')
+    _assert_no_legacy_played(source,driver)
+    if type(public) is not bool: raise ValueError('Invalid public download choice')
+    if public:
+        from data.preview import TestPreview
+        if not TestPreview.safe_file(source/'CinterForge/HostedAtlas/AtlasManifest.json'):
+            raise RuntimeError('Publish the read-only Atlas before enabling its world download')
+    backups=_save_backups(source,create=True)
+    if any(p.is_symlink() for p in (backups,*backups.parents)) or not backups.is_dir():
+        raise RuntimeError('Unsafe or missing deployment backup directory')
+    token=uuid.uuid4().hex
+    transfer=backups/('Transfer-'+token)
+    transfer.mkdir(mode=0o700)
+    try:
+        saved_at=int(time.time())
+        archive=transfer/('World-'+time.strftime('%Y%m%dT%H%M%SZ',time.gmtime(saved_at))+'-'+token+'.zip')
+        manifest=_snapshot(source,archive,transfer,report)
+        pointer=_saved_pointer(backups,source.name)
+        if pointer.is_symlink(): raise RuntimeError('Unsafe saved snapshot pointer')
+        record={'folder':source.name,'token':token,'revision':manifest['revision'],
+                'sha256':digest(archive),'bytes':archive.stat().st_size,
+                'saved_at':saved_at,'archive':archive.name,'public':public}
+        _write_atomic(pointer,json.dumps(record,sort_keys=True))
+    except BaseException:
+        shutil.rmtree(transfer);raise
+    report('Saved complete world snapshot '+source.name+'; ready for download')
+    return record
+
+
+def saved_hosted_world(source, *, public=False):
+    """Resolve only the last atomically committed, immutable snapshot."""
+    source=Path(source); folder=_sync_name(source.name)
+    backups=_save_backups(source); pointer=_saved_pointer(backups,folder)
+    from data.preview import TestPreview
+    if not TestPreview.safe_file(pointer) or pointer.stat().st_size>16384:
+        return None
+    record=json.loads(pointer.read_text('utf-8'))
+    if (not isinstance(record,dict) or record.get('folder')!=folder
+            or not re.fullmatch(r'[a-f0-9]{32}',str(record.get('token','')))
+            or not re.fullmatch(r'[a-f0-9]{64}',str(record.get('sha256','')))
+            or type(record.get('bytes')) is not int or not 0<record['bytes']<=65*1024**3):
+        raise RuntimeError('Invalid saved world pointer')
+    if public and (record.get('public') is not True or not TestPreview.safe_file(source/'CinterForge/HostedAtlas/AtlasManifest.json')):
+        return None
+    archive=backups/('Transfer-'+record['token'])/_save_archive_name(record)
+    if not TestPreview.safe_file(archive) or archive.stat().st_size!=record['bytes']:
+        raise RuntimeError('Saved world ZIP unavailable or changed')
+    return archive,record
+
+
+def _download_saved(ssh, folder, archive):
+    """Read the committed pointer over authenticated SSH, never via public HTTP."""
+    pointer=str(_saved_pointer(Path(ssh.data)/'Backups',folder));q=shlex.quote(pointer)
+    raw=subprocess.check_output(ssh.command(f'test -f {q}; test ! -L {q}; cat -- {q}'),**ssh.process_options())
+    if len(raw)>16384: raise RuntimeError('Invalid saved snapshot pointer')
+    record=json.loads(raw)
+    if (record.get('folder')!=folder or not re.fullmatch(r'[a-f0-9]{32}',record.get('token',''))
+            or not re.fullmatch(r'[a-f0-9]{64}',record.get('sha256',''))
+            or not re.fullmatch(r'[a-f0-9]{64}',record.get('revision',''))
+            or type(record.get('bytes')) is not int or not 0<record['bytes']<=65*1024**3):
+        raise RuntimeError('Invalid saved snapshot pointer')
+    ssh.download(ssh.data+'/Backups/Transfer-'+record['token']+'/'+_save_archive_name(record),archive)
+    if archive.stat().st_size!=record['bytes'] or digest(archive)!=record['sha256']:
+        raise RuntimeError('Saved snapshot changed or failed checksum verification')
+    return record
 
 
 def _remote_retrieve(cfg,folder,token):
@@ -856,9 +1086,11 @@ def _remote_retrieve(cfg,folder,token):
     _say('Stopped world snapshot ready: '+folder)
 
 
-def _local_push(ssh,driver,controller,source,scratch):
+def _local_push(ssh,driver,controller,source,scratch, *, host_locked=False, replace_existing=False):
     _sync_name(source.name)
-    with driver.bedrock_host_lock(), driver.bedrock_host_lock('Java'):
+    with contextlib.ExitStack() as locks:
+        if not host_locked:
+            locks.enter_context(driver.bedrock_host_lock()); locks.enter_context(driver.bedrock_host_lock('Java'))
         _assert_no_legacy_played(source,driver)
         receipt=_sync_receipt(source).get(_sync_identity(ssh.cfg),{})
         ssh.operation(controller,'sync-push-check',source.name)
@@ -871,27 +1103,35 @@ def _local_push(ssh,driver,controller,source,scratch):
         # full baseline; otherwise the old full revision remains fail-closed.
         if not prior and receipt.get('remote')==receipt.get('local')==manifest['revision']: prior=content
         expected='content:'+prior if prior else receipt.get('remote') or '-'
-        ssh.operation(controller,'sync-push',remote,sha,source.name,expected)
+        ssh.operation(controller,'sync-push',remote,sha,source.name,'replace' if replace_existing else expected)
         _sync_stamp(source,ssh.cfg,manifest['revision'],content)
 
 
-def _local_pull(ssh,driver,controller,folder,scratch):
+def _local_pull(ssh,driver,controller,folder,scratch, *, saved=False, host_locked=False, replace_existing=False):
     folder=_sync_name(folder); saves=driver.java_saves_root(); destination=saves/folder
-    with driver.bedrock_host_lock(), driver.bedrock_host_lock('Java'):
+    with contextlib.ExitStack() as locks:
+        if not host_locked:
+            locks.enter_context(driver.bedrock_host_lock()); locks.enter_context(driver.bedrock_host_lock('Java'))
         _assert_no_legacy_played(destination,driver)
         workspace,backups=_sync_workspace(saves)
         expected=_world_revision(destination)
         receipt=_sync_receipt(destination).get(_sync_identity(ssh.cfg),{}) if destination.exists() else {}
-        token=uuid.uuid4().hex
-        ssh.operation(controller,'sync-pull',folder,token)
+        archive=scratch/'World.zip'
+        record=None
+        if saved:
+            record=_download_saved(ssh,folder,archive); token=record['token']
+        else:
+            token=uuid.uuid4().hex
+            ssh.operation(controller,'sync-pull',folder,token)
         transfer=ssh.data+'/Backups/Transfer-'+token
-        archive=scratch/'World.zip'; ssh.download(transfer+'/World.zip',archive)
+        if not saved: ssh.download(transfer+'/World.zip',archive)
         with tempfile.TemporaryDirectory(prefix='WorldSync-',dir=workspace) as tmp:
             pending=Path(tmp); manifest=_unpack_snapshot(archive,pending,driver.say)
             if manifest['folder']!=folder: raise RuntimeError('Unexpected remote world folder')
             revision=manifest['revision']
+            if record and revision!=record['revision']: raise RuntimeError('Unexpected saved revision')
             if expected!=revision:
-                if expected is not None and expected!=receipt.get('local'):
+                if expected is not None and expected!=receipt.get('local') and not replace_existing:
                     # No silent last-writer-wins. The snapshot remains on VPS.
                     raise RuntimeError('Local world has untracked or changed data; preserve it outside saves and retry retrieval. Remote snapshot retained at '+transfer)
                 _rebase_conversion(pending/'Java',destination,manifest)
@@ -900,8 +1140,9 @@ def _local_pull(ssh,driver,controller,folder,scratch):
                 raise RuntimeError('Local world changed during retrieval')
             _sync_stamp(destination,ssh.cfg,revision,_sync_revision(manifest['java'],content_only=True))
         # Delete only the named successful temporary transfer, not any world/backup.
-        ssh.operation(controller,'sync-clean',token)
+        if not saved: ssh.operation(controller,'sync-clean',token)
         driver.say('Complete world retrieved: '+str(destination))
+    return destination
 
 
 def _say(message):
@@ -915,7 +1156,7 @@ def _env(cfg):
                       CINTER_CRAFTMASTER_SAVES_ROOT=str(data/'Worlds'),
                       CINTER_CRAFTMASTER_BEDROCK_SAVES_ROOT=str(data/'BedrockSaves'),
                       CINTER_DEPLOY_JAVA_MEMORY_MIB=str(cfg['javaMemoryMiB']),
-                      CINTER_DEPLOY_PUBLIC_HOST=cfg['publicHost'], CINTER_DEPLOY_JAVA_PACK_PORT='20331',
+                      CINTER_DEPLOY_PUBLIC_HOST=cfg['publicHost'], CINTER_DEPLOY_ADMIN_HTTPS_PROXY='1' if cfg.get('adminHttpsProxy') is True else '0', CINTER_DEPLOY_JAVA_PACK_PORT='20331',
                       CINTER_DEPLOY_SHARE_HOST=cfg.get('host',cfg['publicHost']),
                       CINTER_DEPLOY_DIRECT_BEDROCK='1',
                       TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp), PYTHONDONTWRITEBYTECODE='1')
@@ -970,9 +1211,17 @@ def _ready():
     raise RuntimeError('Management service did not become ready; inspect journalctl -u '+SERVICE)
 
 
-def _write_atomic(path,data):
+def _write_atomic(path,data, *, service_private=False):
     pending=path.with_name(path.name+'-'+uuid.uuid4().hex+'.part')
-    pending.write_text(data,encoding='utf-8'); os.replace(pending,path)
+    if service_private:
+        fd=os.open(pending,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        try:
+            with os.fdopen(fd,'w',encoding='utf-8') as stream: stream.write(data)
+            shutil.chown(pending,user='root',group=ACCOUNT); pending.chmod(0o640)
+            os.replace(pending,path)
+        finally: pending.unlink(missing_ok=True)
+    else:
+        pending.write_text(data,encoding='utf-8'); os.replace(pending,path)
 
 
 def _identity(cfg, *, create=False):
@@ -1067,7 +1316,187 @@ def _published_build(cfg):
     return archive,entry['sha256']
 
 
-def _publish(cfg, archive, expected):
+def _https_hostname(host):
+    import ipaddress
+    if not isinstance(host,str): raise ValueError('HTTPS requires a public IPv4 address or DNS name')
+    host=host.lower()
+    try: ip=ipaddress.ip_address(host)
+    except ValueError:
+        labels=host.split('.')
+        if len(host)>253 or len(labels)<2 or labels[-1].isdigit() or not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',part) for part in labels) or labels[-1] in ('local','localhost','internal','test','invalid','example'):
+            raise ValueError('HTTPS requires a public IPv4 address or DNS name')
+        return host,False
+    if ip.version!=4 or not ip.is_global or ip.is_multicast:
+        raise ValueError('HTTPS requires a publicly routable IPv4 address')
+    return host,True
+
+
+def _caddyfile(host):
+    host,ip=_https_hostname(host)
+    profile='            profile shortlived\n' if ip else ''
+    # Fixed upstream Host and forwarding headers: internet clients must never
+    # look like a password-free owner loopback connection. No Caddy admin API.
+    return f'''{{
+    admin off
+    skip_install_trust
+    default_sni {host}
+    servers {{
+        protocols h1 h2
+    }}
+}}
+https://{host} {{
+    tls {{
+        issuer acme {{
+            dir https://acme-v02.api.letsencrypt.org/directory
+{profile}        }}
+    }}
+    header Strict-Transport-Security "max-age=86400"
+    reverse_proxy 127.0.0.1:20330 {{
+        header_up Host {host}
+        header_up X-Forwarded-Host {host}
+        header_up X-Forwarded-Proto https
+        header_up -Forwarded
+        header_up -X-Real-IP
+        header_up -X-Forwarded-For
+    }}
+}}
+'''
+
+
+def _https_request(host,path, *, loopback=False, headers=None):
+    import socket
+    import ssl
+    host,_=_https_hostname(host)
+    conn=http.client.HTTPSConnection(host,timeout=8,context=ssl.create_default_context())
+    if loopback:
+        # Preserve the verified TLS name/IP while connecting to this server's proxy.
+        conn._create_connection=lambda address,timeout,source_address=None: socket.create_connection(('127.0.0.1',443),timeout,source_address)
+    try:
+        conn.request('GET',path,headers=headers or {})
+        response=conn.getresponse()
+        return response.status,response.read(65536)
+    finally: conn.close()
+
+
+def _verify_https_console(host, *, loopback=False):
+    # No credentials sent. Prove the actual TLS endpoint presents the password
+    # form and anonymous requests cannot read the private API, even spoofing headers.
+    try:
+        status,body=_https_request(host,'/admin/',loopback=loopback)
+        denied,_=_https_request(host,'/api/bedrock/report',loopback=loopback,
+                               headers={'Forwarded':'for=127.0.0.1;proto=http','X-Forwarded-For':'127.0.0.1','X-Forwarded-Host':'localhost:20330','X-Forwarded-Proto':'http'})
+    except (OSError,ValueError,http.client.HTTPException) as exc:
+        raise RuntimeError('HTTPS verification failed for '+host+'; check public DNS and provider TCP 80/443') from exc
+    if status!=200 or b'type="password"' not in body or denied!=403:
+        raise RuntimeError('HTTPS endpoint did not enforce the CraftMaster password boundary')
+
+
+def _owned_https_path(path, *, directory=False):
+    if path.is_symlink() or (path.exists() and (path.stat().st_uid!=0 or path.stat().st_mode&0o022 or (not path.is_dir() if directory else not path.is_file()))):
+        raise RuntimeError('Unsafe HTTPS provisioning path: '+str(path))
+
+
+def _caddy_binary(root):
+    import tarfile
+    archive=root/CADDY_ASSET; binary=root/('caddy-'+CADDY_VERSION)
+    for path in (archive,binary): _owned_https_path(path)
+    if not archive.is_file() or digest(archive)!=CADDY_SHA256:
+        with tempfile.TemporaryDirectory(prefix='Download-',dir=root) as tmp:
+            pending=Path(tmp)/CADDY_ASSET
+            _say('Acquiring pinned Caddy '+CADDY_VERSION)
+            with heartbeat('Download Caddy',_say):
+                _run('curl','--fail','--location','--proto','=https','--proto-redir','=https','--connect-timeout','15','--max-time','180','--max-filesize',str(64*1024**2),'--output',pending,CADDY_URL)
+            if digest(pending)!=CADDY_SHA256: raise RuntimeError('Caddy release checksum mismatch')
+            pending.chmod(0o644);os.replace(pending,archive)
+    # Only extract the known regular executable; keep the verified upstream
+    # archive (including license) for reuse, never unpack arbitrary tar paths.
+    with tarfile.open(archive,'r:gz') as package:
+        matches=[m for m in package.getmembers() if m.name=='caddy']
+        if len(matches)!=1 or not matches[0].isfile() or not 0<matches[0].size<=128*1024**2:
+            raise RuntimeError('Invalid pinned Caddy archive')
+        with tempfile.TemporaryDirectory(prefix='Extract-',dir=root) as tmp:
+            pending=Path(tmp)/'caddy'
+            with package.extractfile(matches[0]) as src,pending.open('xb') as dest: shutil.copyfileobj(src,dest)
+            if not binary.is_file() or digest(binary)!=digest(pending) or binary.stat().st_mode&0o777!=0o755:
+                pending.chmod(0o755);os.replace(pending,binary)
+    return binary
+
+
+@contextlib.contextmanager
+def _provision_https(cfg):
+    host,_=_https_hostname(cfg['publicHost'])
+    root=Path(cfg['installRoot'])/'HTTPS'; _owned_https_path(root,directory=True)
+    root.mkdir(mode=0o755,exist_ok=True)
+    config=root/'Caddyfile'; unit=HTTPS_UNIT
+    for path in (config,unit): _owned_https_path(path)
+    old_config=config.read_text('utf-8') if config.exists() else None
+    old_unit=unit.read_text('utf-8') if unit.exists() else None
+    marker='# CraftMaster HTTPS owner: '+str(root)+'\n'
+    if old_unit is not None and not old_unit.startswith(marker):
+        raise RuntimeError('Existing HTTPS service belongs to another installation')
+    binary=_caddy_binary(root)
+    body=marker+f'''[Unit]
+Description=CinterForge CraftMaster HTTPS
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=notify
+DynamicUser=yes
+StateDirectory=cinterforge-craftmaster-https
+Environment=XDG_DATA_HOME=/var/lib/cinterforge-craftmaster-https/data
+Environment=XDG_CONFIG_HOME=/var/lib/cinterforge-craftmaster-https/config
+ExecStart={binary} run --config {config} --adapter caddyfile
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+'''
+    running=subprocess.run(['systemctl','is-active','--quiet',HTTPS_SERVICE]).returncode==0
+    enabled=subprocess.run(['systemctl','is-enabled','--quiet',HTTPS_SERVICE]).returncode==0
+    if old_unit is None and (running or enabled): raise RuntimeError('Unowned HTTPS service already exists')
+    try:
+        candidate=_caddyfile(host)
+        # Validate without provisioning a second ACME account as root.
+        if old_config!=candidate: _write_atomic(config,candidate)
+        _run(binary,'adapt','--config',config,'--adapter','caddyfile')
+        if old_unit!=body: _write_atomic(unit,body);_run('systemctl','daemon-reload')
+        _run('systemctl','enable',HTTPS_SERVICE)
+        if not running: _run('systemctl','start',HTTPS_SERVICE)
+        elif old_config!=candidate or old_unit!=body: _run('systemctl','restart',HTTPS_SERVICE)
+        _say('Waiting for trusted HTTPS certificate for '+host)
+        deadline=time.monotonic()+150
+        with heartbeat('ACME certificate issuance',_say):
+            while True:
+                try:
+                    _https_request(host,'/',loopback=True)
+                    break
+                except (OSError,http.client.HTTPException) as exc:
+                    if time.monotonic()>=deadline:
+                        raise RuntimeError('Trusted HTTPS unavailable; inspect journalctl -u '+HTTPS_SERVICE+' and provider TCP 80/443 or public DNS') from exc
+                    time.sleep(3)
+        _say('Trusted HTTPS certificate verified; automatic renewal enabled')
+        yield
+    except BaseException:
+        # Do not take over another web server or leave a new failed service enabled.
+        subprocess.run(['systemctl','stop',HTTPS_SERVICE],check=False)
+        if not enabled: subprocess.run(['systemctl','disable',HTTPS_SERVICE],check=False)
+        for path,old in ((config,old_config),(unit,old_unit)):
+            if old is None: path.unlink(missing_ok=True)
+            else: _write_atomic(path,old)
+        _run('systemctl','daemon-reload')
+        if running: _run('systemctl','start',HTTPS_SERVICE)
+        raise
+
+
+def _publish(cfg, archive, expected, verifier):
+    if not valid_admin_verifier(verifier): raise ValueError('Administrator password verifier required')
     install=Path(cfg['installRoot']); controller=Path(__file__).resolve().parents[1]
     release=install/'Releases/linux'
     service_controller=install/'Controllers/CinterForgeCraftMaster'
@@ -1106,7 +1535,7 @@ def _publish(cfg, archive, expected):
                 source.rename(dest);installed.append(dest)
             binary,data=_stage(release)
             _run('runuser','-u',ACCOUNT,'--',binary,'export-name','--world-folder','CinterForge TestGrounds')
-            _write_atomic(service_config,json.dumps({**cfg,'release':str(release)},sort_keys=True))
+            _write_atomic(service_config,json.dumps({**cfg,'release':str(release),'adminVerifier':verifier},sort_keys=True),service_private=True)
             body=f'''[Unit]
 Description=CinterForge CraftMaster management
 After=network-online.target
@@ -1128,14 +1557,14 @@ UMask=0027
 WantedBy=multi-user.target
 '''
             _write_atomic(unit,body); _run('systemctl','daemon-reload'); _run('systemctl','enable','--now',SERVICE)
-            _ready(); _write_atomic(active,json.dumps({'release':str(release),'controller':str(service_controller),
+            _ready(); _verify_https_console(cfg['publicHost'],loopback=True); _write_atomic(active,json.dumps({'release':str(release),'controller':str(service_controller),
                                                       'sha256':expected},sort_keys=True))
         except BaseException:
             subprocess.run(['systemctl','stop',SERVICE],check=False)
             for dest in reversed(installed): shutil.rmtree(dest)
             for dest,previous in reversed(moved): previous.rename(dest)
             for path,old in ((unit,old_unit),(active,old_active),(service_config,old_config)):
-                if old is not None: _write_atomic(path,old)
+                if old is not None: _write_atomic(path,old,service_private=path==service_config)
                 else: path.unlink(missing_ok=True)
             if old_unit is None: subprocess.run(['systemctl','disable',SERVICE],check=False)
             _run('systemctl','daemon-reload')
@@ -1286,6 +1715,8 @@ def remote(action,cfg,args):
         if action=='_test': return _test(cfg,Path(args[0]))
         if action=='_serve':
             from lifecycle import driver
+            # Read the root-owned service configuration at launch; never pass it to child games.
+            driver.ADMIN_VERIFIER=cfg.get('adminVerifier')
             binary,data=_stage(Path(cfg['release']))
             return driver.start_craftmaster(installed=(binary,data),bind_address='0.0.0.0')
         raise ValueError('Unknown internal deployment operation')
@@ -1302,15 +1733,25 @@ def remote(action,cfg,args):
             finally:
                 if running: _run('systemctl','start',SERVICE)
             _say('Remote Setup PASS');return
-        if action=='publish': return _publish(cfg,_incoming(cfg,*args),args[1])
+        if action=='publish':
+            if len(args)!=4: raise ValueError('Administrator password verifier required')
+            auth=_incoming(cfg,*args[2:])
+            try:
+                archive=_incoming(cfg,*args[:2])
+                if auth.stat().st_size>1024: raise ValueError('Invalid administrator verifier')
+                verifier=json.loads(auth.read_text('utf-8'))
+                if not valid_admin_verifier(verifier): raise ValueError('Invalid administrator verifier')
+                _require_idle()
+                with _provision_https(cfg):
+                    return _publish({**cfg,'adminHttpsProxy':True},archive,args[1],verifier)
+            finally: auth.unlink(missing_ok=True)
         if action=='publish-cloudflare':
-            _require_idle()
-            return _publish(cfg,*_published_build(cfg))
+            raise ValueError('Application deployment requires direct Linux Stage and administrator password')
         if action=='sync-push-check':
             _release(cfg); _as_service(cfg,'_sync-push-check',*args);return
         if action=='sync-push':
             _release(cfg); expected=args[3]
-            if expected!='-' and not re.fullmatch(r'(?:content:)?[a-f0-9]{64}',expected): raise ValueError('Invalid prior revision')
+            if expected not in ('-','replace') and not re.fullmatch(r'(?:content:)?[a-f0-9]{64}',expected): raise ValueError('Invalid prior revision')
             archive=_incoming(cfg,*args[:2])
             _as_service(cfg,'_sync-push',str(archive),args[2],expected)
             archive.unlink(); _refresh_world_inventory();return

@@ -140,12 +140,13 @@ def fetch(host,path,limit):
     return data
 
 
-def publish(driver,cfg,target,worlds,config):
+def publish(driver,cfg,target,worlds,config,*,fetcher=None):
     if not worlds: return
     ip=str(ipaddress.IPv4Address(cfg['host']))
-    report=json.loads(fetch(ip,'/api/bedrock/report',4*1024**2))
+    read=fetcher or fetch
+    report=json.loads(read(ip,'/api/bedrock/report',4*1024**2))
     available=report['java_worlds']
-    first=report_share.preview_world(report)
+    first=None
     # Capture the current (or first available) card once, regardless of how many aliases share
     # this report. Do not convert a world or put Cloudflare credentials on VPS.
     preview=None; capture_attempted=False
@@ -154,6 +155,7 @@ def publish(driver,cfg,target,worlds,config):
         matches=[x for x in available if world.casefold() in (x['name'].casefold(),x['command_name'].casefold())]
         if len(matches)!=1: raise RuntimeError('World not uniquely available in deployed report: '+world)
         row=matches[0]; name=row['name']; key=identity(target,name)
+        first=row; preview=None; capture_attempted=False
         doc,etag=load(config); previous=next((x for x in doc['worlds'] if x['id']==key),None)
         if previous and previous.get('ip')!=ip: raise RuntimeError('Existing deployment uses a different IP; unpublish it first')
         preferred=cfg['publicHost'] if (cfg['publicHost'].endswith('.'+config[0]) and (cfg['publicHost']==slug(name)+'.'+config[0] or (len(cfg['worlds'])==1 and cfg['worlds'][0].casefold()==world.casefold()))) else None
@@ -163,8 +165,8 @@ def publish(driver,cfg,target,worlds,config):
         if first and not capture_attempted:
             capture_attempted=True
             try:
-                icon=fetch(ip,'/api/bedrock/world/icon?id='+urllib.parse.quote(first['id'],safe=''),8*1024**2) if first.get('thumbnail') else b''
-                preview=report_share.capture(driver,report,icon)
+                icon=read(ip,'/api/bedrock/world/icon?id='+urllib.parse.quote(first['id'],safe=''),8*1024**2) if first.get('thumbnail') else b''
+                preview=report_share.capture(driver,{'java_worlds':[row],'worlds':[],'selected':row['id']},icon)
                 versioned='report-cards/'+hashlib.sha256(preview).hexdigest()+'.png'
                 driver.say('Uploading server preview card: '+str(len(preview))+' bytes')
                 put(config,PREFIX+'/'+versioned,preview,'image/png')
@@ -172,18 +174,18 @@ def publish(driver,cfg,target,worlds,config):
             except (OSError, RuntimeError, ValueError) as exc:
                 driver.say('Report card preview not refreshed: '+str(exc))
                 preview=None
-        atlas=row.get('atlas_url')
-        if not isinstance(atlas,str) or not atlas.startswith('/atlas/') or atlas.startswith('//') or '\\' in atlas: atlas=None
+        atlas=row.get('public_atlas_url')
+        if not isinstance(atlas,str) or not atlas.startswith('/published/') or atlas.startswith('//') or '\\' in atlas: atlas=None
         thumb=None
         if row.get('thumbnail'):
             data=None
             # Prefer the actual generated Atlas preview to the small save icon.
-            if atlas and re.fullmatch(r'[a-f0-9]{24}',row['id']):
+            if row.get('atlas_url') and re.fullmatch(r'[a-f0-9]{24}',row['id']):
                 part=urllib.parse.quote(name,safe='')
-                try: data=fetch(ip,'/atlas/'+row['id']+'/Worlds/'+part+'/'+part+'.png',8*1024**2)
+                try: data=read(ip,'/atlas/'+row['id']+'/Worlds/'+part+'/'+part+'.png',8*1024**2)
                 except urllib.error.HTTPError as exc:
                     if exc.code!=404: raise
-            if data is None: data=fetch(ip,'/api/bedrock/world/icon?id='+urllib.parse.quote(row['id'],safe=''),8*1024**2)
+            if data is None: data=read(ip,'/api/bedrock/world/icon?id='+urllib.parse.quote(row['id'],safe=''),8*1024**2)
             ext,ctype=('.png','image/png') if data.startswith(b'\x89PNG\r\n\x1a\n') else ('.jpg','image/jpeg') if data.startswith(b'\xff\xd8\xff') else (None,None)
             if not ext: raise RuntimeError('Invalid hosted thumbnail format')
             thumb='thumbs/'+key+'-'+hashlib.sha256(data).hexdigest()[:16]+ext

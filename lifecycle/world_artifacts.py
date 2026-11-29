@@ -361,7 +361,7 @@ def upload_web_output(cfg: dict, prefix: str, output: Path, *, atlas_only: bool 
         raise RuntimeError('Atlas publication missing or incomplete web assets')
 
 
-def package_java_world(source: Path, export: str, archive: Path, *, conversion_name: str | None = None) -> dict:
+def package_java_world(source: Path, export: str, archive: Path, *, conversion_name: str | None = None, complete: bool = False) -> dict:
     """Snapshot the selected Java save, including all portable CraftMaster outputs.
 
     The internal manifest preserves exact file times and content hashes across OSes.
@@ -386,13 +386,14 @@ def package_java_world(source: Path, export: str, archive: Path, *, conversion_n
                 if (folder / name).is_symlink():
                     raise RuntimeError('Linked world member: ' + str(folder / name))
             if folder == local:
-                dirs[:] = [n for n in dirs if not n.startswith('Publication-') and n not in ('Bedrock', 'Diagnostics', 'Packs', 'Output', 'HostedAtlas') and not n.startswith('HostedAtlas-')]
+                excluded = ('Diagnostics',) if complete else ('Bedrock', 'Diagnostics', 'Packs', 'Output', 'HostedAtlas')
+                dirs[:] = [n for n in dirs if not n.startswith(('Publication-', 'HostedAtlas-')) and n not in excluded]
             for name in names:
                 path = folder / name
                 rel = path.relative_to(source).as_posix()
                 if (rel in ('session.lock', manifest_name, 'CinterForge/JavaSourceFiles.json',
                             'CinterForge/InstalledPublication.json', 'CinterForge/Worlds.json',
-                            'CinterForge/Players.json') or name == '.DS_Store' or
+                            'CinterForge/Players.json', 'CinterForge/DeploymentSync.json') or name == '.DS_Store' or
                         name.startswith('._') or (rel.startswith('CinterForge/') and
                         name.endswith(' Map State.txt'))):
                     continue
@@ -416,7 +417,16 @@ def package_java_world(source: Path, export: str, archive: Path, *, conversion_n
             safe_member(rel)
             # Hash the exact bytes written to the archive, not a second read.
             digest = hashlib.sha256()
-            with path.open('rb') as inp, bundle.open(rel, 'w', force_zip64=True) as out:
+            import io
+            if complete and rel.startswith('CinterForge/Bedrock/') and rel.endswith('/cinter-craftmaster-world.json'):
+                doc=json.loads(path.read_text('utf-8'))
+                if doc.get('schema')!='cinterforge.terminal.craftmaster-world.v1' or doc.get('source')!=str(source):
+                    raise RuntimeError('Unowned playable Bedrock save: '+rel)
+                doc['source']='.'
+                payload=json.dumps(doc,sort_keys=True).encode('utf-8'); size=len(payload)
+                stream=io.BytesIO(payload)
+            else: stream=path.open('rb')
+            with stream as inp, bundle.open(rel, 'w', force_zip64=True) as out:
                 for chunk in iter(lambda: inp.read(1024 * 1024), b''):
                     digest.update(chunk)
                     out.write(chunk)
@@ -433,6 +443,7 @@ def package_java_world(source: Path, export: str, archive: Path, *, conversion_n
         manifest_info.compress_type = ZIP_DEFLATED
         manifest = {'schema': 'cinterforge.craftmaster.java-package.v1',
                     'folder': source.name, 'world': export, 'files': records}
+        if complete: manifest['complete']=True
         # Transport the real conversion snapshot, not the current Java inventory.
         # Omit the publisher's absolute path and never manufacture freshness.
         receipt = local / 'JavaSourceFiles.json'
@@ -452,7 +463,7 @@ def package_java_world(source: Path, export: str, archive: Path, *, conversion_n
     print(f'[CraftMaster] Packaging complete: {done_bytes:,}/{total_bytes:,} source bytes; ZIP {archive.stat().st_size:,} bytes', flush=True)
     if archive.stat().st_size > 32 * 1024**3:
         raise RuntimeError('Java world exceeds 32 GiB compressed package limit')
-    return {'sha256': sha256(archive), 'bytes': archive.stat().st_size}
+    return {'sha256': sha256(archive), 'bytes': archive.stat().st_size, **({'complete':True} if complete else {})}
 
 
 PACKAGE_MANIFEST = 'CinterForge/PublishedPackage.json'
@@ -544,15 +555,33 @@ def public_world_prefix(channel: str) -> str:
     return 'CinterForgeCraftMaster/Worlds' + ('/beta' if channel == 'beta' else '')
 
 
-def fetch_public_catalog(channel: str) -> dict:
+def fetch_public_catalog(channel: str, *, timeout=90) -> dict:
     """The same public catalog is used by Setup and installed Terminal."""
     key = public_world_prefix(channel) + '/catalog.json'
     request = public_request(PUBLIC_WORLD_ORIGIN + key)
-    with urllib.request.urlopen(request, timeout=90) as stream:
+    with urllib.request.urlopen(request, timeout=timeout) as stream:
         raw = stream.read(4*1024**2+1)
     if len(raw) > 4*1024**2:
         raise RuntimeError('Oversized Java world catalog')
     return catalog_entries(json.loads(raw))
+
+
+def publication_status(source: Path, approved: dict, *, default_channel='beta') -> dict:
+    """Compare the current public catalog with the installed revision, not file dates."""
+    receipt=source/INSTALL_RECEIPT
+    if receipt.is_symlink() or receipt.parent.is_symlink(): raise RuntimeError('Unsafe publication receipt')
+    prior=json.loads(receipt.read_text('utf-8')) if receipt.is_file() else {}
+    channel=prior.get('channel') if prior.get('channel') in ('beta','release') else default_channel
+    if channel not in approved['channels']: channel=next((c for c in ('beta','release') if c in approved['channels']),None)
+    if not channel: return {'status':'unavailable','message':'No public channel for this world.'}
+    entries=fetch_public_catalog(channel,timeout=15)
+    entry=entries.get(approved['name'])
+    if not entry or entry['folder']!=source.name: return {'status':'unavailable','message':'No matching published world in '+channel+'.'}
+    if prior.get('sha256')==entry['sha256']: return {'status':'current'}
+    # Existing installer refuses untracked saves or changed Java content; do not offer destructive replacement.
+    try: installed_world_current(source,entry)
+    except RuntimeError as error: return {'status':'conflict','message':str(error),'channel':channel,'revision':entry['sha256']}
+    return {'status':'update','channel':channel,'revision':entry['sha256'],'entry':entry,'name':approved['name']}
 
 
 def install_public_worlds(saves: Path, channel: str, *, name: str | None = None,
@@ -707,6 +736,7 @@ def install_java_package(archive: Path, saves: Path, name: str, entry: dict, cha
     if name == 'CinterForge TestGrounds' and entry['folder'] != name:
         raise ValueError('Published TestGrounds catalog points to a noncanonical save; republish CinterForge TestGrounds')
     destination = saves / entry['folder']
+    complete = entry.get('complete') is True
     if saves.is_dir() and any(p.name.casefold() == destination.name.casefold() and p.name != destination.name for p in saves.iterdir()):
         raise RuntimeError('Preserving case-conflicting Java save: ' + str(destination))
     adopt_testgrounds = name == 'CinterForge TestGrounds' and channel == 'beta'
@@ -728,7 +758,7 @@ def install_java_package(archive: Path, saves: Path, name: str, entry: dict, cha
             for info in infos:
                 rel = info.filename
                 safe_member(rel)
-                if rel.startswith(('CinterForge/Packs/', 'CinterForge/Diagnostics/', 'CinterForge/Bedrock/', 'CinterForge/Publication-')):
+                if rel.startswith(('CinterForge/Diagnostics/', 'CinterForge/Publication-')) or (not complete and rel.startswith(('CinterForge/Packs/', 'CinterForge/Bedrock/'))):
                     raise RuntimeError('Nonportable local CinterForge member: ' + rel)
                 kind = stat.S_IFMT(info.external_attr >> 16)
                 if info.is_dir() or kind not in (0, stat.S_IFREG) or rel.casefold() in folded:
@@ -745,6 +775,7 @@ def install_java_package(archive: Path, saves: Path, name: str, entry: dict, cha
             records = manifest.get('files')
             if (manifest.get('schema') != 'cinterforge.craftmaster.java-package.v1' or
                     manifest.get('folder') != destination.name or manifest.get('world') != name or
+                    (manifest.get('complete') is True) != complete or
                     not isinstance(records, dict) or set(records) != set(members) - {PACKAGE_MANIFEST} or
                     'level.dat' not in records or 'session.lock' in records or INSTALL_RECEIPT in records):
                 raise RuntimeError('Java package manifest mismatch')
@@ -807,6 +838,12 @@ def install_java_package(archive: Path, saves: Path, name: str, entry: dict, cha
                 'schema':'cinterforge.craftmaster.java-source-files.v1',
                 'source':str(destination.resolve()), 'archive':archive_name, 'files':files
             }, sort_keys=True), encoding='utf-8')
+        if complete:
+            for marker in (pending/'CinterForge/Bedrock').glob('*/cinter-craftmaster-world.json'):
+                doc=json.loads(marker.read_text('utf-8'))
+                if doc.get('schema')!='cinterforge.terminal.craftmaster-world.v1' or doc.get('source')!='.':
+                    raise RuntimeError('Invalid portable Bedrock ownership receipt')
+                doc['source']=str(destination.resolve()); marker.write_text(json.dumps(doc,sort_keys=True),'utf-8')
         (pending / PACKAGE_MANIFEST).write_text(json.dumps(manifest, sort_keys=True), encoding='utf-8')
         (pending / INSTALL_RECEIPT).write_text(json.dumps({'schema':'cinterforge.craftmaster.java-install.v1',
             'folder':destination.name, 'world':name, 'channel':channel, 'sha256':entry['sha256'],
@@ -849,7 +886,7 @@ def install_java_package(archive: Path, saves: Path, name: str, entry: dict, cha
             return destination
         # Terminal's local pack selection/downloads, diagnostics and serving cache
         # are not publisher-owned data. Preserve them during an offline update.
-        for name in ('Packs', 'Diagnostics', 'Bedrock'):
+        for name in (('Diagnostics',) if complete else ('Packs', 'Diagnostics', 'Bedrock')):
             existing = destination / 'CinterForge' / name
             if existing.is_symlink():
                 raise RuntimeError('Linked local CinterForge data: ' + str(existing))
@@ -857,7 +894,7 @@ def install_java_package(archive: Path, saves: Path, name: str, entry: dict, cha
                 if any(p.is_symlink() for p in existing.rglob('*')):
                     raise RuntimeError('Linked local CinterForge member: ' + str(existing))
                 shutil.copytree(existing, pending / 'CinterForge' / name)
-        if destination.exists():
+        if destination.exists() and not complete:
             rel = 'CinterForge/Maps/' + destination.name + '/MapAnnotations.json'
             annotations = destination / rel
             if any(p.is_symlink() for p in (annotations, annotations.parent, annotations.parent.parent)):
@@ -888,7 +925,9 @@ def install_java_package(archive: Path, saves: Path, name: str, entry: dict, cha
                 backup_root.rmdir()
             raise
         if backup.exists():
-            shutil.rmtree(backup_root)
+            if complete:
+                (report or print)('Previous complete world retained at '+str(backup))
+            else: shutil.rmtree(backup_root)
     return destination
 
 

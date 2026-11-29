@@ -84,8 +84,10 @@
         }
         const download = header.querySelector('a[data-java-world],a[download]');
         if (download) {
-            const publishedWorld = standalone && download.dataset.javaWorld;
-            const label = publishedWorld ? 'Download complete Java save (including CraftMaster data)' : 'Download Minecraft world';
+            const hostedSnapshot = standalone && /^\/published\/[^/]+\/Output\//.test(location.pathname);
+            if (hostedSnapshot) download.href = 'last-save.zip';
+            const publishedWorld = standalone && !hostedSnapshot && download.dataset.javaWorld;
+            const label = (publishedWorld || hostedSnapshot) ? 'Download complete Java save (including CraftMaster data)' : 'Download Minecraft world';
             download.setAttribute('aria-label', label);
             download.title = label;
             if (publishedWorld) {
@@ -362,6 +364,37 @@ button:hover,a:hover{background:#e2ca96!important}button:disabled{opacity:.55;cu
 nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a30!important}#status{color:#614a30!important}aside p{color:#786142;font-style:italic}aside button{padding:6px 8px}aside input[type=color]{border:1px solid #aa9066;background:#e6d2a6;border-radius:4px}#map{background:#e8d6a9}
 .place-row{margin:2px 0!important;gap:4px!important}.place-row button{padding:2px 5px!important;line-height:1.15}.place-row input[type=color]{width:23px!important;height:19px!important}.atlas-nav{position:absolute;left:16px;top:16px;width:176px;max-width:32%;background:#efdfb7;border:1px solid #8e7045;padding:7px;box-shadow:0 3px 12px #46311f55;z-index:2;border-radius:3px;box-sizing:border-box}.atlas-nav canvas{display:block;width:100%;height:104px;min-height:0;cursor:crosshair;touch-action:none}.atlas-nav figcaption{font:italic 12px Georgia,serif;text-align:center;margin-top:4px;color:#62492d}
 `;
+    atlasStyle.textContent += `
+.mobile-atlas-tools{display:none}
+@media(max-width:760px){
+html,body{height:100%;height:100dvh}main{height:100%;height:100dvh}
+.atlas-header{gap:5px;padding:6px 8px;max-height:28dvh;overflow:auto;box-shadow:none}
+.atlas-header>div:first-child{gap:6px!important;min-width:0;flex:1 1 100%}
+.atlas-header h1{font-size:22px!important;overflow-wrap:anywhere}
+.atlas-header>div:first-child img{width:24px;height:32px}
+.atlas-header nav{gap:4px;flex-wrap:nowrap;overflow-x:auto;max-width:100%}
+.atlas-header nav .map-dimension{display:flex;align-items:center;gap:3px;flex:none;min-height:34px;padding:4px 6px!important}
+.atlas-header nav .map-dimension img{width:30px;height:22px}
+.atlas-header button,.atlas-header>a{min-height:36px;padding:5px 8px!important;font-size:12px}
+.atlas-body{position:relative;display:block;flex:1 1 0;overflow:hidden}
+.atlas-map-pane{position:absolute;inset:0;padding:0;width:100%;height:100%}
+.atlas-divider{display:none}
+.atlas-body>.atlas-sidebar,.atlas-body>.atlas-right{display:none;position:absolute;inset:0 0 0 auto;width:min(100%,360px)!important;max-width:100%!important;height:100%;z-index:5;overflow:auto;box-shadow:-4px 0 14px #4b331955}
+.atlas-body[data-mobile-panel=places]>.atlas-sidebar,.atlas-body[data-mobile-panel=search]>.atlas-right{display:flex;flex-direction:column}
+.atlas-body[data-mobile-panel=places]>.atlas-sidebar{display:block}
+.atlas-right .atlas-results{min-height:96px;flex:1 1 96px}
+.atlas-nav{left:8px;top:8px;width:92px;max-width:28%;padding:3px}.atlas-nav canvas{height:60px}.atlas-nav figcaption{font-size:10px;margin-top:2px}
+.atlas-overlay-bar{padding:5px 6px;gap:4px;display:flex;flex-direction:column;align-items:stretch}
+.atlas-map-controller{flex:0 0 auto;flex-wrap:nowrap;margin:0;padding:0;border:0;justify-content:center;gap:4px}
+.atlas-map-controller button{flex:1;min-width:0;min-height:36px;padding:3px}
+.mobile-atlas-tools{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}
+.mobile-atlas-tools button{min-height:36px;font-weight:600}
+.atlas-layer-controls{display:none;flex:none;max-height:18dvh;overflow:auto}
+.atlas-overlay-bar[data-mobile-layers=open] .atlas-layer-controls{display:flex}
+main>footer{font-size:11px;padding:0 6px!important;min-height:26px;gap:5px;overflow:hidden}
+#status{padding:4px 0!important;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}main>footer>span{white-space:nowrap;margin-left:0!important}
+}
+`;
     document.head.append(atlasStyle);
     const palette = ['#f97316', '#38bdf8', '#a3e635', '#f472b6', '#a78bfa', '#facc15', '#2dd4bf', '#fb7185'];
     let worldOrigin = null, places = [], people = [], annotations = {}, metadataBusy = false, metadataKey = '', mapRoot = '';
@@ -389,7 +422,8 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
         }catch(e){manageStatus.textContent=e.message;}
     }
     if(managedAtlas){document.querySelector('header')?.append(manageButton,managePanel);managePanel.style.display='none';}
-    manageButton.onclick=()=>location.assign('/');
+    manageButton.onclick=()=>location.assign('/admin/');
+    let enterEdit = managedAtlas && new URLSearchParams(location.search).get('edit') === '1';
     const editButton = document.createElement('button');
     editButton.textContent = 'Edit'; editButton.hidden = true;
     if (!standalone) document.querySelector('header')?.append(editButton);
@@ -404,6 +438,7 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     let annotationQueue = Promise.resolve();
     const sidebar = document.createElement('aside'), body = document.createElement('div'), coords = document.createElement('span');
     body.className = 'atlas-body';
+    sidebar.className='atlas-sidebar';sidebar.id='atlas-places';
     sidebar.style.cssText = 'width:280px;max-width:38%;flex-shrink:0;overflow:auto;background:linear-gradient(115deg,#e9d7ac,#f4e7c6 48%,#e6d1a0);padding:12px;box-sizing:border-box;border-right:1px solid #b69b6a';
     cv.parentNode.insertBefore(body, cv);
     const mapPane = document.createElement('div');
@@ -1114,6 +1149,12 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
             refreshLists();
             refreshSearch();
             draw();
+            if (enterEdit && editable) {
+                enterEdit = false;
+                if (!editing) editButton.click();
+                const url = new URL(location.href); url.searchParams.delete("edit");
+                history.replaceState(history.state, "", url);
+            }
         }
         finally {
             metadataBusy = false;
@@ -1136,7 +1177,16 @@ nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}nav span{color:#614a3
     const controller=document.createElement('div'), layerControls=document.createElement('div');
     controller.className='atlas-map-controller';controller.setAttribute('role','group');controller.setAttribute('aria-label','Map navigation');
     layerControls.className='atlas-layer-controls';layerControls.setAttribute('role','group');layerControls.setAttribute('aria-label','Map content overlays');
-    overlayRow.append(controller,layerControls);
+    const mobileTools=document.createElement('div');mobileTools.className='mobile-atlas-tools';
+    const mobileToggles=[];
+    function mobilePanel(name){const opened=body.dataset.mobilePanel===name;body.dataset.mobilePanel=opened?'':name;for(const [key,node] of mobileToggles)if(key!=='layers')node.setAttribute('aria-expanded',String(body.dataset.mobilePanel===key));}
+    for(const [name,label,controls] of [['places','People / Places','atlas-places'],['search','Search','atlas-right'],['layers','Layers','atlas-layers']]){
+        const button=document.createElement('button');button.type='button';button.textContent=label;button.setAttribute('aria-controls',controls);button.setAttribute('aria-expanded','false');
+        button.onclick=()=>{if(name==='layers'){const open=overlayRow.dataset.mobileLayers!=='open';overlayRow.dataset.mobileLayers=open?'open':'';button.setAttribute('aria-expanded',String(open));}else mobilePanel(name);};
+        mobileToggles.push([name,button]);mobileTools.append(button);
+    }
+    layerControls.id='atlas-layers';
+    overlayRow.append(controller,mobileTools,layerControls);
     body.after(overlayRow);
     const resultPane = document.createElement('div'), pageRow = row(document.createElement('div'));
     pageRow.className='atlas-pages';

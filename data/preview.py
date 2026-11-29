@@ -6,6 +6,9 @@ its owned HTTP service; it does not leave an orphaned background listener.
 from __future__ import annotations
 
 import argparse
+import secrets
+import hashlib
+from http.cookies import SimpleCookie, CookieError
 from contextlib import contextmanager
 import subprocess
 import shutil
@@ -39,6 +42,17 @@ h1{font-size:1.15rem;margin:0;flex:1 1 220px}select,button{font:inherit;color:in
 <script>(()=>{'use strict';const source=document.getElementById('source'),out=document.getElementById('output'),status=document.getElementById('status'),follow=document.getElementById('follow');let busy=false,sequence=0,pending=false;
 async function refresh(){if(busy){pending=true;return;}busy=true;const current=source.value,request=++sequence;try{const r=await fetch('/api/craftmaster/logs?source='+encodeURIComponent(current),{cache:'no-store',signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error('HTTP '+r.status);const j=await r.json();if(request!==sequence||source.value!==current)return;const bottom=out.scrollHeight-out.scrollTop-out.clientHeight<48;const text=j.available?(j.text||'(Log is empty)'):'No log available for this source yet.';if(out.textContent!==text){out.textContent=text;if(bottom&&follow.checked)out.scrollTop=out.scrollHeight;}status.textContent=(j.truncated?'Showing latest 128 KiB. ':'')+'Updated '+new Date().toLocaleTimeString();}catch(e){if(source.value===current)status.textContent='Log unavailable: '+e.message;}finally{busy=false;if(pending){pending=false;void refresh();}}}
 source.onchange=()=>{out.textContent='Loading...';void refresh();};document.getElementById('refresh').onclick=()=>void refresh();follow.onchange=()=>{if(follow.checked){out.scrollTop=out.scrollHeight;void refresh();}};void refresh();setInterval(()=>{if(follow.checked&&!busy)void refresh();},2000);})();</script></body></html>"""
+
+
+_WORLD_CARD_PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>CraftMaster | Current World</title>
+<style>
+:root{color-scheme:dark;background:#111c29;color:#eef5ff;font-family:system-ui,sans-serif}*{box-sizing:border-box}body{margin:0;height:100vh;height:100dvh;display:grid;grid-template-rows:minmax(0,1fr) auto;overflow:hidden}main{display:grid;place-items:center;min-height:0;container-type:size;padding:4px}.world-card{position:relative;width:min(100%,calc(100cqh * 219 / 340));aspect-ratio:219/340;container-type:inline-size;background:url('/cards/WorldCard.png') center/100% 100% no-repeat;isolation:isolate}.slot{position:absolute;display:flex;align-items:center;justify-content:center;text-align:center;min-width:0;overflow:hidden;line-height:1.1}.current{left:3%;top:3.2%;width:24%;height:11.2%;font-size:4.4cqw;font-weight:750;color:#d1f6dc;flex-direction:column}.action{color:#fff;text-decoration:none;cursor:pointer;border:1px solid #b8d3ff99;border-radius:7%;background:#18233ccb;font:700 5.5cqw/1.1 system-ui,sans-serif;box-shadow:inset 0 0 0 1px #ebf5ff33;transition:filter .15s}.action:not([aria-disabled=true]):not(:disabled){animation:invitation 4.8s ease-in-out infinite}.action:focus-visible{outline:2px solid white;outline-offset:-3px}.action:hover:not([aria-disabled=true]):not(:disabled){filter:brightness(1.18)}.action[aria-disabled=true],.action:disabled{opacity:.65;cursor:default;animation:none}.top-action{left:75%;top:4.1%;width:20%;height:9.5%;font-size:3.8cqw;clip-path:polygon(20% 0,80% 0,100% 25%,100% 75%,80% 100%,20% 100%,0 75%,0 25%);animation-delay:1s!important}.map{left:11%;top:14.8%;width:78%;height:51.4%;padding:0;background:#161d35c4;animation-delay:.5s!important}.map img{width:100%;height:100%;object-fit:contain;display:block}.map img[hidden]{display:none}.map-label{position:absolute;bottom:3%;left:50%;transform:translateX(-50%);border:1px solid #c3d7f6aa;border-radius:999px;padding:2% 8%;background:#122034e8;color:white;font-size:5.4cqw;white-space:nowrap}.details{left:9%;top:68.1%;width:82%;height:11%;flex-direction:column;color:#172139;gap:2%;padding:0 2%}.details strong{font-size:6.1cqw;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.details small{font-size:3.5cqw;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.java,.bedrock{top:81%;height:11.7%;width:43%;flex-direction:column;gap:5%;background:#24304ed9;font-size:6.1cqw}.java{left:6.4%;animation-delay:1.5s!important}.bedrock{right:6.4%;animation-delay:2s!important}.edition-state{font-size:3.4cqw;font-weight:600;color:#d4e0ef}.online .edition-state{color:#b4f8c5}.brand{left:12%;top:94%;width:76%;height:3.2%;font-size:2.7cqw;letter-spacing:.09em;background:#353753;color:#e2e9ff;font-weight:650}.status{min-height:3rem;max-height:28dvh;overflow:auto;padding:9px 16px max(9px,env(safe-area-inset-bottom));border-top:1px solid #40506c;background:#172433;color:#d9e5f5;text-align:center;font-size:clamp(12px,1.4vw,15px);line-height:1.35;overflow-wrap:anywhere}.status a{color:#d7ebff}@keyframes invitation{0%,72%,100%{box-shadow:inset 0 0 0 1px #edf4ff30}84%{box-shadow:inset 0 0 0 2px #d8e8ffb0,0 0 8px #9cbaff70}}@media(prefers-reduced-motion:reduce){.action{animation:none!important;transition:none}}@media(max-width:600px){main{padding:0}.status{font-size:12px;padding-inline:8px}}
+</style></head><body><main><article class="world-card" id="world-card" data-world="__WORLD_DATA__" aria-label="Current Minecraft world"><div class="slot current" aria-label="Current world">✓<span>Current</span></div><a class="slot action top-action" id="top-action" aria-disabled="true">Download</a><a class="slot action map" id="map" aria-label="Open world Atlas"><img id="thumbnail" alt="" hidden><span class="map-label">Map ↗</span></a><div class="slot details"><strong id="world-name"></strong><small id="world-state"></small></div><button class="slot action java" id="java" type="button">Java<span class="edition-state"></span></button><button class="slot action bedrock" id="bedrock" type="button">Bedrock<span class="edition-state"></span></button><div class="slot brand">CRAFTMASTER · CINTERFORGE</div></article></main><footer class="status" id="status" role="status" aria-live="polite">Select Java or Bedrock to copy the server address, or select the image to explore the map.</footer>
+<script>(()=>{'use strict';const $=id=>document.getElementById(id),world=JSON.parse($('world-card').dataset.world),status=$('status');const mobile=/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);$('world-name').textContent=world.name;$('world-state').textContent=(world.java.online||world.bedrock.online?'Server online':'Servers offline')+' · '+(world.download?'Save available':'Map available');$('map').href=world.map;$('map').onclick=()=>{status.textContent='Opening world Atlas…';};if(world.thumbnail){const img=$('thumbnail');img.hidden=false;img.src=world.thumbnail;img.onerror=()=>{img.hidden=true;};}const top=$('top-action');if(mobile&&world.bedrock.online&&world.bedrock.host){top.textContent='Play';top.href='minecraft://connect?serverUrl='+encodeURIComponent(world.bedrock.host)+'&serverPort='+world.bedrock.port;top.setAttribute('aria-disabled','false');top.onclick=()=>{status.textContent='Opening Minecraft Bedrock. If it does not open, add the server using the Bedrock button.';};}else if(world.download){top.textContent='Download';top.href=world.download;top.download='';top.setAttribute('aria-disabled','false');top.onclick=()=>{status.textContent='Downloading the last saved complete Java + Bedrock world ZIP…';};}else{top.textContent=mobile?'Play':'Download';top.title=mobile?'Bedrock is offline; no downloadable save is available':'No permitted last save is available';}
+async function copy(text){if(navigator.clipboard?.writeText){try{await navigator.clipboard.writeText(text);return true;}catch(_){}}const field=document.createElement('textarea');field.value=text;field.style.cssText='position:fixed;left:-9999px;top:0';document.body.append(field);field.select();try{return document.execCommand('copy');}catch(_){return false;}finally{field.remove();}}
+for(const edition of ['java','bedrock']){const node=$(edition),connection=world[edition];node.classList.toggle('online',connection.online);node.querySelector('.edition-state').textContent=(connection.online?'Online':'Offline')+' · Copy';node.disabled=!connection.host;node.setAttribute('aria-label','Copy '+edition+' server address');node.onclick=async()=>{const address=connection.host+':'+connection.port,ok=await copy(address);const instructions=edition==='java'?'Open Minecraft Java → Multiplayer → Add Server. Paste '+address+'.':'Open Minecraft Bedrock → Play → Servers → Add Server. Address: '+connection.host+' · Port: '+connection.port+'.';status.textContent=(ok?'Copied '+address+'. ':'Copy manually: '+address+'. ')+instructions+(connection.online?'':' The server is currently offline.');};}
+if(!world.java.online&&!world.bedrock.online)status.textContent='Servers are offline. You can still explore the map'+(world.download?' or download the last save':'')+'. Select Java or Bedrock to copy a server address.';})();</script></body></html>"""
 
 
 class RangeHandler(SimpleHTTPRequestHandler):
@@ -402,6 +416,10 @@ class TestPreview:
     """
     def __init__(self, root: Path, world: str, export: str, *, browser: bool = True, hosted=False, port=0, hosted_name=None, hosted_edition='bedrock', hosted_catalog=None, management=None):
         self.management = management
+        self.admin_verifier = None
+        self.admin_sessions = {}
+        self.admin_lock = threading.Lock()
+        self.admin_attempts = []
         self.root = root.resolve()
         self.world = world
         self.export = export
@@ -571,22 +589,201 @@ class TestPreview:
         return len(hosts) == 1 and hosts[0].lower() in (
             f'127.0.0.1:{self.server.server_port}', f'localhost:{self.server.server_port}')
 
-    def management_authorized(self, handler, *, write=False):
-        # Management is available on LAN and through the deployment proxy.
-        # Deployment access control is external; this is not authentication.
-        if not self.management or not self.private_host_allowed(handler):
-            return False
-        if not write:
-            return True
-        # Preserve same-origin browser writes, including TLS termination at
-        # a proxy which preserves the public Host header.
-        hosts = handler.headers.get_all('Host', [])
-        origins = handler.headers.get_all('Origin', [])
-        return (len(hosts) == 1 and len(origins) == 1 and
-                origins[0].lower() in ('http://' + hosts[0].lower(),
-                                       'https://' + hosts[0].lower()))
+    def owner_loopback(self, handler):
+        # Local credentials/owner operations are not authorized by Origin alone.
+        hosts=handler.headers.get_all('Host',[])
+        return (handler.client_address[0] in ('127.0.0.1','::1') and len(hosts)==1
+                and hosts[0].lower() in (f'127.0.0.1:{self.server.server_port}',f'localhost:{self.server.server_port}')
+                and not any(handler.headers.get(k) for k in ('Forwarded','X-Forwarded-For','X-Forwarded-Host','X-Real-IP','X-Forwarded-Proto')))
 
-    def hosted_inventory(self) -> dict:
+    def admin_https(self, handler):
+        # Only a same-machine TLS terminator may assert HTTPS. Its public Host
+        # must be the configured deployment host; direct HTTP clients cannot spoof it.
+        host=os.environ.get('CINTER_DEPLOY_PUBLIC_HOST','').lower()
+        return bool(os.environ.get('CINTER_DEPLOY_ADMIN_HTTPS_PROXY')=='1' and host and handler.client_address[0] in ('127.0.0.1','::1')
+                    and handler.headers.get_all('Host',[]) in ([host],[host+':443'])
+                    and handler.headers.get_all('X-Forwarded-Proto',[])==['https'])
+
+    def same_origin(self, handler, *, https=False):
+        hosts=handler.headers.get_all('Host',[]); origins=handler.headers.get_all('Origin',[])
+        return len(hosts)==len(origins)==1 and origins[0].lower()==('https://' if https else 'http://')+hosts[0].lower()
+
+    def session_key(self, handler):
+        try:
+            cookies=SimpleCookie(); cookies.load(handler.headers.get('Cookie',''))
+            token=cookies['craftmaster_admin'].value
+            if not re.fullmatch(r'[A-Za-z0-9_-]{43}',token): return None
+            return hashlib.sha256(token.encode('ascii')).hexdigest()
+        except (CookieError,KeyError,ValueError): return None
+
+    def management_authorized(self, handler, *, write=False):
+        if not self.management or not self.private_host_allowed(handler): return False
+        if self.owner_loopback(handler): return not write or self.same_origin(handler)
+        if not self.admin_https(handler): return False
+        if write and not self.same_origin(handler,https=True): return False
+        key=self.session_key(handler)
+        with self.admin_lock:
+            return self.admin_sessions.get(key,0)>time.monotonic()
+
+    def login(self, handler, password):
+        from lifecycle.deployment import verify_admin_password
+        if not self.admin_https(handler) or not self.same_origin(handler,https=True): return 403,None
+        with self.admin_lock:
+            now=time.monotonic()
+            self.admin_attempts=[t for t in self.admin_attempts if now-t<60]
+            if len(self.admin_attempts)>=10: return 429,None
+            self.admin_attempts.append(now)
+            if not verify_admin_password(self.admin_verifier,password): return 403,None
+            self.admin_sessions={k:v for k,v in self.admin_sessions.items() if v>now}
+            if len(self.admin_sessions)>=128: return 429,None
+            token=secrets.token_urlsafe(32)
+            self.admin_sessions[hashlib.sha256(token.encode('ascii')).hexdigest()]=now+12*3600
+            return 303,token
+
+    @staticmethod
+    def admin_destination(value):
+        # A login can resume only the Admin workspace or a world-scoped Edit route.
+        return isinstance(value, str) and (value == "/admin/" or re.fullmatch(r"/admin/edit/[0-9a-f]{24}", value))
+
+    def login_page(self, handler, destination="/admin/"):
+        if self.admin_https(handler) and self.admin_verifier:
+            action='<form method="post" action="/admin/login"><input type="hidden" name="next" value="'+escape(destination, quote=True)+'"><label>Administrator password <input type="password" name="password" required autocomplete="current-password" maxlength="1024"></label><button>Sign in</button></form>'
+        else:
+            action='<p>Remote administration requires a configured password and HTTPS. Use the trusted local console or SSH tunnel.</p>'
+        return ('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CraftMaster | Administration</title></head><body style="background:#111c29;color:#edf4fb;font:16px system-ui;padding:2rem"><main style="max-width:32rem;margin:auto"><h1>CraftMaster</h1><h2>Server administration</h2>'+action+'</main></body></html>').encode('utf-8')
+
+    def editable_atlas_url(self, key):
+        row = self.management.rows.get(key, {})
+        atlas = self.catalog.get(key, {}).get("atlas")
+        if row.get("edition") == "java" and atlas and atlas.completed_atlas() and atlas.phase == "complete":
+            return "/atlas/" + key + atlas.state()["url"]
+        return None
+
+    def current_atlas_url(self, handler):
+        """Select the current world, never an arbitrary or private public map."""
+        key = self.management.selected
+        if not isinstance(key, str) or not re.fullmatch(r'[0-9a-f]{24}', key):
+            return None
+        row = self.management.rows.get(key, {})
+        if row.get('edition') != 'java':
+            return None
+        # Selection is independent of either game server's lifetime. The
+        # current completed Atlas is the public landing page as well as the
+        # owner view; it does not require a separately exported HostedAtlas.
+        url = self.editable_atlas_url(key)
+        if url:
+            return url
+        if not (os.environ.get('CINTER_DEPLOY_PUBLIC_HOST') or self.bind_address == '127.0.0.1'):
+            return None
+        folder = Path(row['path'])
+        export = row.get('export')
+        if not self.safe_component(folder.name) or not self.safe_component(export):
+            return None
+        snapshot = folder / 'CinterForge/HostedAtlas'
+        page = export + '.htm'
+        manifest = snapshot / 'AtlasManifest.json'
+        try:
+            if (self.safe_file(manifest) and self.safe_file(snapshot / page) and
+                    page in json.loads(manifest.read_text('utf-8'))['files']):
+                return '/published/' + quote(folder.name, safe='') + '/Output/' + quote(page, safe='')
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
+    def current_world_card(self, handler):
+        """Expose only the current world's connection and map metadata."""
+        url = self.current_atlas_url(handler)
+        if not url:
+            return None
+        key = self.management.selected
+        row = self.management.rows[key]
+        entry = self.catalog.get(key, {})
+        atlas = entry.get('atlas')
+        inventory = self.management.inventory()
+        try:
+            host = os.environ.get('CINTER_DEPLOY_PUBLIC_HOST') or urlsplit('http://' + handler.headers.get('Host', '')).hostname or ''
+        except ValueError:
+            host = ''
+        download = None
+        if os.environ.get('CINTER_DEPLOY_PUBLIC_HOST') or self.management_authorized(handler):
+            from lifecycle.deployment import saved_hosted_world
+            try:
+                folder = Path(row['path'])
+                if os.environ.get('CINTER_DEPLOY_PUBLIC_HOST') and saved_hosted_world(folder, public=True):
+                    download = '/published/' + quote(folder.name, safe='') + '/Output/last-save.zip'
+                elif self.management_authorized(handler) and saved_hosted_world(folder):
+                    download = '/api/craftmaster/world/save/' + key
+            except (OSError, ValueError, RuntimeError, TypeError):
+                pass
+        card = {'name': row['name'], 'map': url, 'download': download,
+                'thumbnail': '/api/bedrock/world/icon?id=' + key if entry.get('icon') or (atlas and atlas.hosted_thumbnail()) else None}
+        for edition, default in (('java', 25565), ('bedrock', 19132)):
+            port = inventory.get('server_ports', {}).get(edition, default)
+            if type(port) is not int or not 1 <= port <= 65535:
+                port = default
+            card[edition] = {'host': host, 'port': port,
+                             'online': inventory.get(edition + '_status') == 'running' and inventory.get(edition + '_world_id') == key}
+        return _WORLD_CARD_PAGE.replace('__WORLD_DATA__', escape(json.dumps(card), quote=True)).encode('utf-8')
+
+    def public_current_asset(self, path):
+        """Anonymous GET/HEAD is limited to the selected completed Atlas.
+
+        Use its existing scoped route and final viewer assets, not the entire
+        world folder, a live conversion, or any game-world archive.
+        """
+        match = re.fullmatch(r'/atlas/([0-9a-f]{24})(/(?:Worlds|Maps|Sounds)/.+)', path)
+        if not match or match.group(1) != self.management.selected:
+            return False
+        key, relative = match.groups()
+        if not self.editable_atlas_url(key):
+            return False
+        atlas = self.catalog[key]['atlas']
+        raw = unquote(relative)
+        if raw.startswith('/Worlds/'):
+            # The native .mcworld is never an anonymous download.
+            return not raw.lower().endswith('.mcworld') and atlas.allowed(relative)
+        if raw.startswith('/Sounds/'):
+            return raw == '/Sounds/Tracks.json' or atlas.allowed(relative)
+        base = '/Maps/' + atlas.world + '/'
+        if not raw.startswith(base):
+            return False
+        tail = raw[len(base):]
+        if tail in ('MapPlayers.json', 'MapAnnotations.json', 'MapCapabilities.json'):
+            return True
+        if re.fullmatch(r'Profiles/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.(?:json|png)', tail):
+            return True  # Existing read-only profile handler validates files.
+        parts = tail.split('/')
+        if parts[0] not in ('Overworld', 'Nether', 'End'):
+            return False
+        if len(parts) == 2 and parts[1] in ('LiveMap POIs.json', atlas.world + ' POIs.json'):
+            return atlas.allowed(relative)
+        return (len(parts) == 5 and parts[1:4] == [atlas.world + ' Zoomify', 'Layers', 'DepthY']
+                and atlas.allowed(relative))
+
+    def https_admin_url(self, handler, path):
+        # Redirect old :20330 links only for explicit administration actions.
+        # Use the configured certificate name, never a caller-provided Host.
+        if self.owner_loopback(handler) or self.admin_https(handler) or not self.admin_verifier:
+            return None
+        if os.environ.get('CINTER_DEPLOY_ADMIN_HTTPS_PROXY') != '1':
+            return None
+        from lifecycle.deployment import _https_hostname
+        try:
+            host, _ = _https_hostname(os.environ.get('CINTER_DEPLOY_PUBLIC_HOST', ''))
+        except ValueError:
+            return None
+        return 'https://' + host + path
+
+    @staticmethod
+    def atlas_admin_link(html, edit_key=None):
+        # Only management-served HTML is decorated; static exports remain portable.
+        if 'id="atlas-admin"' not in html:
+            html = html.replace('</header>', '<a id="atlas-admin" href="/admin/">Admin</a></header>', 1)
+        if isinstance(edit_key, str) and re.fullmatch(r'[0-9a-f]{24}', edit_key) and 'id="atlas-public-edit"' not in html:
+            html = html.replace('</header>', '<a id="atlas-public-edit" href="/admin/edit/' + edit_key + '">Edit</a></header>', 1)
+        return html
+
+    def hosted_inventory(self, *, owner_access=False, admin_access=False) -> dict:
         row = {'id': 'hosted', 'command_name': self.hosted_name, 'name': self.hosted_name,
                'edition': self.hosted_edition, 'current': True,
                'thumbnail': self.hosted_thumbnail() is not None or self.current_icon is not None,
@@ -601,6 +798,29 @@ class TestPreview:
                          'thumbnail': entry['icon'] is not None or bool(atlas and atlas.hosted_thumbnail()),
                          'atlas_ready': atlas is not None,
                          'atlas_url': '/atlas/' + key + atlas.state()['url'] if atlas else None})
+        if self.management and (owner_access or admin_access):
+            # Only explicit HostedAtlas snapshots can be linked publicly, never live admin Atlas URLs.
+            for item in rows:
+                entry=self.management.rows.get(item['id'],{})
+                if entry.get('edition')!='java': continue
+                folder=Path(entry['path']); item['folder']=folder.name; export=entry.get('export',item['name'])
+                if not self.safe_component(folder.name) or not self.safe_component(export): continue
+                manifest=folder/'CinterForge/HostedAtlas/AtlasManifest.json'
+                try:
+                    if self.safe_file(manifest) and self.safe_file(manifest.parent/(export+'.htm')) and export+'.htm' in json.loads(manifest.read_text('utf-8'))['files']:
+                        item['public_atlas_url']='/published/'+quote(folder.name,safe='')+'/Output/'+quote(export+'.htm',safe='')
+                except (OSError,ValueError,KeyError,TypeError): pass
+
+            from lifecycle.deployment import saved_hosted_world
+            for item in rows:
+                entry=self.management.rows.get(item['id'],{})
+                if entry.get('edition')!='java': continue
+                try: saved=saved_hosted_world(Path(entry['path']))
+                except (OSError,ValueError,RuntimeError,TypeError): saved=None
+                if saved:
+                    _,record=saved
+                    item['last_save']={'bytes':record['bytes'],'saved_at':record.get('saved_at'),
+                        'url':'/api/craftmaster/world/save/'+item['id'],'public':record.get('public') is True}
         rows.sort(key=lambda row: (row['command_name'].casefold(), row['id']))
         return {'worlds': [r for r in rows if r['edition'] == 'bedrock'],
                 'java_worlds': [r for r in rows if r['edition'] == 'java'],
@@ -628,6 +848,27 @@ class TestPreview:
                 if owner.hosted:
                     if not owner.management:
                         self.send_error(405, 'Hosted Atlas is read-only'); return
+                    if self.path in ('/admin/login','/admin/logout'):
+                        if not owner.admin_https(self) or not owner.same_origin(self,https=True):
+                            self.send_error(403); return
+                        destination = '/admin/'
+                        if self.path=='/admin/logout':
+                            with owner.admin_lock: owner.admin_sessions.pop(owner.session_key(self),None)
+                            token=''; status=303
+                        else:
+                            try:
+                                n=int(self.headers.get('Content-Length','0'))
+                                if not 1<=n<=8192 or self.headers.get_content_type()!='application/x-www-form-urlencoded': raise ValueError()
+                                fields=parse_qs(self.rfile.read(n).decode('utf-8'),strict_parsing=True,max_num_fields=2)
+                                if set(fields) not in ({'password'}, {'password','next'}) or any(len(v)!=1 for v in fields.values()): raise ValueError()
+                                destination=fields.get('next',['/admin/'])[0]
+                                if not owner.admin_destination(destination): raise ValueError()
+                                status,token=owner.login(self,fields['password'][0])
+                            except (ValueError,UnicodeError): self.send_error(400); return
+                        if status!=303: self.send_error(status,'Login failed; retry later' if status==429 else 'Invalid credentials'); return
+                        self.send_response(303); self.send_header('Location','/' if self.path=='/admin/logout' else destination)
+                        self.send_header('Set-Cookie','craftmaster_admin='+token+'; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age='+('43200' if token else '0'))
+                        self.send_header('Content-Length','0'); self.end_headers(); return
                     if not owner.management_authorized(self, write=True):
                         self.send_error(403, 'Cross-origin management request'); return
                     try:
@@ -638,6 +879,8 @@ class TestPreview:
                         match = re.fullmatch(r'/api/craftmaster/manage/([a-z]+(?:-[a-z]+)*)', self.path)
                         atlas = re.fullmatch(r'/atlas/([0-9a-f]{24})/Maps/([^/]+)/(MapAnnotations.json|MapPlayers.json)', self.path)
                         if match:
+                            if (match.group(1) in ('pull-publish',) or match.group(1).startswith('hosting-')) and not owner.owner_loopback(self):
+                                self.send_error(403,'Use the trusted local owner console (SSH tunnel for hosted worlds)');return
                             result = owner.management.action(match.group(1), payload)
                         elif atlas:
                             entry = owner.catalog.get(atlas.group(1), {})
@@ -672,6 +915,44 @@ class TestPreview:
                 path = urlsplit(self.path).path
                 if not owner.private_host_allowed(self):
                     self.send_error(403, 'Private deployment management requires a loopback Host'); return None
+                if owner.management and path == '/':
+                    body = owner.current_world_card(self)
+                    if body is None:
+                        self.send_response(302); self.send_header('Location', '/admin/')
+                        self.send_header('Content-Length', '0'); self.end_headers(); return None
+                    self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Length', str(len(body)))
+                    self.end_headers(); return io.BytesIO(body)
+                if owner.management and (path in ('/admin/', '/bedrock-report/index.html', '/admin/login') or
+                                         re.fullmatch(r'/admin/edit/[0-9a-f]{24}', path)):
+                    secure = owner.https_admin_url(self, path if owner.admin_destination(path) else '/admin/')
+                    if secure:
+                        self.send_response(302); self.send_header('Location', secure)
+                        self.send_header('Content-Length', '0'); self.end_headers(); return None
+                if owner.management and re.fullmatch(r'/admin/edit/[0-9a-f]{24}', path):
+                    if owner.management_authorized(self):
+                        url=owner.editable_atlas_url(path.rsplit('/',1)[-1])
+                        if not url:
+                            self.send_error(404, 'Editable Atlas unavailable'); return None
+                        self.send_response(302); self.send_header('Location',url+'?edit=1')
+                        self.send_header('Cache-Control','no-store'); self.send_header('Content-Length','0'); self.end_headers(); return None
+                    body=owner.login_page(self,path)
+                    self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8')
+                    self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(body))); self.end_headers(); return io.BytesIO(body)
+                # Default deny except the current read-only Atlas and explicit
+                # published snapshots. All writes still require authorization.
+                anonymous = bool(owner.management and not owner.management_authorized(self))
+                current_public = anonymous and owner.public_current_asset(path)
+                # Public landing art and current thumbnail only; no inventory or other world icons.
+                landing_asset = path == '/cards/WorldCard.png' or (
+                    path == '/api/bedrock/world/icon' and owner.management and
+                    owner.current_atlas_url(self) and parse_qs(urlsplit(self.path).query) == {'id': [owner.management.selected]})
+                if anonymous and not current_public and not landing_asset and not path.startswith('/published/'):
+                    if path in ('/admin/', '/bedrock-report/index.html', '/admin/login'):
+                        body=owner.login_page(self)
+                        self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8')
+                        self.send_header('Content-Length',str(len(body)));self.end_headers();return io.BytesIO(body)
+                    self.send_error(403);return None
                 if path in ('/server-log/', '/api/craftmaster/logs'):
                     if not owner.management_authorized(self):
                         self.send_error(404); return None
@@ -694,6 +975,28 @@ class TestPreview:
                     body = json.dumps(owner.management.resources.snapshot()).encode('utf-8')
                     self.send_response(200); self.send_header('Content-Type', 'application/json')
                     self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
+                if owner.management:
+                    private=re.fullmatch(r'/api/craftmaster/world/save/([0-9a-f]{24})',path)
+                    public=re.fullmatch(r'/published/([^/]+)/Output/last-save\.zip',unquote(path)) if os.environ.get('CINTER_DEPLOY_PUBLIC_HOST') else None
+                    if private or public:
+                        if private and not owner.management_authorized(self):
+                            self.send_error(403);return None
+                        rows=[r for r in owner.management.rows.values() if r['edition']=='java' and
+                            (r['id']==private.group(1) if private else Path(r['path']).name==public.group(1))]
+                        if len(rows)!=1: self.send_error(404);return None
+                        try:
+                            from lifecycle.deployment import saved_hosted_world
+                            saved=saved_hosted_world(Path(rows[0]['path']),public=bool(public))
+                            if not saved: raise FileNotFoundError('No saved world')
+                            archive,record=saved
+                            stream=archive.open('rb')
+                        except (OSError,ValueError,RuntimeError,TypeError):
+                            self.send_error(404,'Saved world unavailable');return None
+                        self.send_response(200);self.send_header('Content-Type','application/zip')
+                        self.send_header('Content-Disposition',"attachment; filename=World.zip; filename*=UTF-8''"+quote(record['folder']+'-'+time.strftime('%Y%m%dT%H%M%SZ',time.gmtime(record.get('saved_at',0)))+'.zip',safe=''))
+                        self.send_header('Content-Length',str(record['bytes']));self.send_header('X-Content-Type-Options','nosniff')
+                        self.send_header('Cache-Control','no-store')
+                        self.end_headers();return stream
                 live_scope = None
                 scoped_key = None
                 if owner.management and path.startswith('/published/') and (os.environ.get('CINTER_DEPLOY_PUBLIC_HOST') or owner.bind_address == '127.0.0.1'):
@@ -713,9 +1016,30 @@ class TestPreview:
                         if relative not in json.loads(manifest.read_text('utf-8'))['files']: raise ValueError('Unlisted Atlas asset')
                     except (OSError, ValueError, KeyError, TypeError):
                         self.send_error(404); return None
+                    # Older hosted Atlas exports intentionally removed the download
+                    # anchor. Restore the existing viewer's icon only when the owner
+                    # has explicitly shared a committed snapshot; no map regeneration.
+                    if '/' not in relative and relative.endswith('.htm'):
+                        try:
+                            html = file.read_text('utf-8')
+                        except (OSError, UnicodeError):
+                            self.send_error(404); return None
+                        try:
+                            from lifecycle.deployment import saved_hosted_world
+                            if (saved_hosted_world(Path(rows[0]['path']), public=True) and
+                                    'data-read-only="true"' in html and 'last-save.zip' not in html):
+                                html = html.replace('</header>', '<a href="last-save.zip" download>Download Minecraft world</a></header>', 1)
+                        except (OSError, ValueError, RuntimeError, TypeError):
+                            pass
+                        body = owner.atlas_admin_link(html, rows[0].get('id')).encode('utf-8')
+                        self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8')
+                        self.send_header('Cache-Control', 'no-store')
+                        self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
                     self.directory = str(snapshot)
                     self.path = '/' + quote(relative, safe='/')
                     return super().send_head()
+                if owner.management and path.startswith('/published/'):
+                    self.send_error(404);return None
                 if owner.hosted:
                     # Preserve the existing host check for direct read-only shares.
                     # Management also accepts deployer/public hostnames.
@@ -730,16 +1054,20 @@ class TestPreview:
                         '/cards/WorldCard.png': ('cards/WorldCard.png', 'image/png'),
                         '/client/minecraft/CinterForgeBedrockReport.js': ('client/minecraft/CinterForgeBedrockReport.js', 'text/javascript; charset=utf-8'),
                     }
-                    if path in ('/', '/bedrock-report/index.html', '/api/bedrock/report') or path in report_assets:
+                    if path in ('/', '/admin/', '/admin/login', '/bedrock-report/index.html', '/api/bedrock/report') or path in report_assets:
                         try:
                             if path == '/api/bedrock/report':
-                                report = owner.hosted_inventory()
-                                if owner.management: report['authorized'] = owner.management_authorized(self)
+                                report = owner.hosted_inventory(owner_access=owner.owner_loopback(self),admin_access=owner.management_authorized(self))
+                                if owner.management:
+                                    report['authorized'] = owner.management_authorized(self)
+                                    report['owner_access'] = owner.owner_loopback(self)
                                 body = json.dumps(report).encode('utf-8'); ctype = 'application/json'
                             elif path in report_assets:
                                 asset, ctype = report_assets[path]; body = owner.hosted_report_asset(asset)
                             else:
                                 body = owner.hosted_report(); ctype = 'text/html; charset=utf-8'
+                                if owner.management and not owner.owner_loopback(self):
+                                    body=body.replace(b'<!-- management-logout -->',b'<form class="logout-form" method="post" action="/admin/logout"><button>Logout</button></form>',1)
                         except OSError:
                             self.send_error(404, 'Bedrock report resource unavailable'); return None
                         self.send_response(200); self.send_header('Content-Type', ctype)
@@ -821,6 +1149,26 @@ class TestPreview:
                         self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
                     if live_scope is None and owner.phase != 'complete':
                         self.send_error(404, 'Atlas not available'); return None
+                if (listener.management and scoped_key and live_scope is None and
+                        path == owner.state().get('url') and owner.allowed(path)):
+                    file = owner.root / 'Worlds' / owner.export / (owner.export + '.htm')
+                    try:
+                        if not owner.safe_file(file): raise OSError('Missing Atlas')
+                        html = file.read_text('utf-8')
+                        if current_public or listener.management_authorized(self):
+                            # The existing Atlas download icon always targets the
+                            # last complete save; it never triggers a fresh archive.
+                            # Public permission is checked on every download request.
+                            download = ('/published/' + quote(owner.world, safe='') + '/Output/last-save.zip'
+                                        if current_public else '/api/craftmaster/world/save/' + scoped_key)
+                            html = re.sub(r'href="[^"<>]*\.mcworld"(?=\s+download)',
+                                          lambda _: 'href="' + download + '"', html, count=1)
+                        body = listener.atlas_admin_link(html, scoped_key if current_public else None).encode('utf-8')
+                    except (OSError, UnicodeError):
+                        self.send_error(404); return None
+                    self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
                 # Use the current authored UI/renderer pair with existing maps,
                 # without requiring a conversion just to update their interface.
                 viewer_asset = path.rsplit('/', 1)[-1]

@@ -2935,7 +2935,18 @@ class CraftMasterManagement:
                 native=self.manager.status().get('server_configuration',{})
                 ports['bedrock']=int(native.get('server-port',19132))
             except (OSError,ValueError,TypeError,AttributeError): pass
+        deployed=bool(os.environ.get('CINTER_DEPLOY_PUBLIC_HOST'))
+        sync_targets=[]; publication_channels=[]
+        if row and row['edition']=='java' and not deployed:
+            try:
+                from lifecycle.deployment import targets
+                approved=next((e for e in published_world_inventory().values() if e['folder']==Path(row['path']).name),None)
+                sync_targets=sorted(targets())
+                if approved and approved['name']!=JAVA_SMOKE_NAME:
+                    publication_channels=approved['channels']
+            except (OSError,ValueError,TypeError): pass
         return {'selected': self.selected, 'current_world': row['name'] if row else None,
+                'hosted_deployment':deployed,'sync_targets':sync_targets,'publication_channels':publication_channels,
                 'current_pack': pack, 'pack_error': pack_error, 'java_status': java, 'bedrock_status': bedrock,
                 'direct_bedrock': direct_bedrock_host(),
                 'world_push_guard': True, 'java_world_id': self.java_key, 'bedrock_world_id': self.bedrock_key,
@@ -3202,6 +3213,38 @@ class CraftMasterManagement:
             if self.closing: raise RuntimeError('Management service is shutting down')
             if not isinstance(payload, dict): raise ValueError('Invalid management request')
             result = {}
+            if action.startswith('hosting-'):
+                if os.environ.get('CINTER_DEPLOY_PUBLIC_HOST'): raise RuntimeError('Hosting is local-only')
+                from lifecycle import deployment
+                if action=='hosting-profiles': return {'profiles':deployment.hosting_profiles()}
+                if action=='hosting-save':
+                    deployment.remember_hosting(payload.get('target'),payload.get('settings'))
+                    return {'profiles':deployment.hosting_profiles()}
+                target=payload.get('target')
+                if not isinstance(target,str) or target not in deployment.targets(): raise ValueError('Select a configured deployment')
+                if action=='hosting-list':
+                    return {'worlds':deployment.hosting_worlds(sys.modules[__name__],target)}
+                if action=='hosting-deploy':
+                    password=payload.get('password')
+                    if not isinstance(password,str) or not password or password!=payload.get('confirmation'):
+                        raise ValueError('Enter and confirm the new administrator password')
+                    self.require_stopped()
+                    deployment.local(sys.modules[__name__],'publish',target,admin_password=password)
+                    return {'message':'CraftMaster deployed directly to '+target+'. Administrator sessions reset.'}
+                if action not in ('hosting-push','hosting-pull','hosting-pull-saved'): raise ValueError('Unknown Hosting operation')
+                self.require_stopped()
+                if action=='hosting-push':
+                    row=self.world(payload.get('world',''))
+                    if row['edition']!='java' or payload.get('world')!=row['id']: raise RuntimeError('Select the Java world to publish to the server')
+                    deployment.hosting_worlds(sys.modules[__name__],target,'push',source=Path(row['path']),host_locked=True,replace_existing=payload.get('replace') is True)
+                    result['message']='Complete world published directly to '+target+'.'
+                else:
+                    folder=payload.get('folder')
+                    if not isinstance(folder,str): raise ValueError('Select the remote Java world')
+                    deployment.hosting_worlds(sys.modules[__name__],target,'pull-saved' if action=='hosting-pull-saved' else 'pull',folder=folder,host_locked=True,replace_existing=payload.get('replace') is True)
+                    self.refresh()
+                    result['message']='Complete world retrieved directly from '+target+'.'
+                return result
             if action.startswith('players-'):
                 if payload.get('world')!=self.selected: raise RuntimeError('Selected world changed; refresh Players')
                 if action=='players-list': return self.players.snapshot()
@@ -3234,10 +3277,55 @@ class CraftMasterManagement:
                 if not isinstance(payload.get('id'), str): raise ValueError('World ID required')
                 self.require_stopped(); row = self.world(payload['id']); self.selected = row['id']
                 self.manager._save_world_settings({**self.manager._world_settings(), 'management_selected': self.selected})
+            elif action == 'save-world':
+                row=self.world(payload.get('world',''))
+                if payload.get('world')!=row['id'] or row['edition']!='java': raise RuntimeError('Select the Java world to save')
+                try: self.stop_java()
+                finally: self.stop_bedrock()
+                self.require_stopped()
+                from lifecycle.deployment import save_hosted_world
+                record=save_hosted_world(Path(row['path']),say,public=payload.get('public',False))
+                result['message']='World saved: '+format(record['bytes'],',')+' bytes. Ready for Download.'
+            elif action == 'pull-publish':
+                if os.environ.get('CINTER_DEPLOY_PUBLIC_HOST'): raise RuntimeError('Publish from local CraftMaster only')
+                self.require_stopped(); row=self.world()
+                if payload.get('world')!=row['id'] or row['edition']!='java': raise RuntimeError('Select the Java world to retrieve')
+                approved=next((e for e in published_world_inventory().values() if e['folder']==Path(row['path']).name),None)
+                channel=payload.get('channel'); target=payload.get('target')
+                if not approved or approved['name']==JAVA_SMOKE_NAME or channel not in approved['channels']:
+                    raise RuntimeError('World or publication channel not approved for Pull and Publish')
+                from lifecycle import deployment
+                if not isinstance(target,str) or target not in deployment.targets(): raise RuntimeError('Select a configured deployment')
+                # Check local credential availability before modifying the local world.
+                cfg=cloudflare_config(CHANNELS[channel][0])
+                from lifecycle import r2_transport
+                r2_transport._cache_purge_settings(cfg)
+                deployment.local(sys.modules[__name__],'retrieve',target,approved['name'],saved=True,host_locked=True)
+                # If publication fails, the local verified save remains installed and the remote saved snapshot remains available.
+                self.refresh()
+                publish_world(approved['name'],channel,complete=True)
+                result['message']='Saved world retrieved and published to Cloudflare '+channel+'.'
             elif action == 'start':
                 row = self.world(); edition = payload.get('edition')
                 if edition not in ('java','bedrock','both'): raise ValueError('Invalid server edition')
                 if edition == 'both' and row['edition'] != 'java': edition = 'bedrock'
+                if row['edition']=='java' and not os.environ.get('CINTER_DEPLOY_PUBLIC_HOST'):
+                    approved=next((e for e in published_world_inventory().values() if e['folder']==Path(row['path']).name),None)
+                    if approved:
+                        from lifecycle.world_artifacts import publication_status, install_catalog_world
+                        try: publication=publication_status(Path(row['path']),approved)
+                        except (OSError,ValueError,RuntimeError) as error: publication={'status':'unavailable','message':str(error)}
+                        if publication['status']!='current':
+                            choice=payload.get('publication_choice')
+                            if choice not in ('local','update') or payload.get('world')!=row['id'] or payload.get('revision')!=publication.get('revision'):
+                                return {'publication':{k:v for k,v in publication.items() if k!='entry'}}
+                            if choice=='update':
+                                if publication['status']!='update': raise RuntimeError('World cannot be updated safely; preserve local edits first')
+                                self.require_stopped()
+                                from lifecycle.deployment import _assert_no_legacy_played
+                                _assert_no_legacy_played(Path(row['path']),sys.modules[__name__])
+                                install_catalog_world(java_saves_root(),publication['name'],publication['entry'],publication['channel'],report=say)
+                                self.refresh();row=self.world()
                 if edition in ('bedrock','both'): self.start_bedrock(row)
                 if edition in ('java','both'): self.start_java(row)
             elif action == 'stop':
@@ -3343,6 +3431,7 @@ def _start_craftmaster(*, installed=None, bind_address=None, service_log=None):
             preview = preview_class(Path(temp), 'NoAtlas', 'NoAtlas', browser=False,
                 hosted=True, port=20330, management=control)
             if bind_address is not None: preview.bind_address = bind_address
+            preview.admin_verifier=globals().get('ADMIN_VERIFIER')
             control.preview = preview; control.refresh()
             stop = threading.Event()
             def terminate(signum, frame): stop.set()
@@ -3521,7 +3610,7 @@ def verified_java_smoke_world() -> tuple[Path, dict]:
     return source, receipt
 
 
-def publish_world(name: str | None, channel: str | None, *, atlas_only: bool = False) -> None:
+def publish_world(name: str | None, channel: str | None, *, atlas_only: bool = False, complete: bool = False) -> None:
     """Publish an approved save, or only its current Atlas/media, without conversion."""
     inventory = published_world_inventory()
     if name is None:
@@ -3574,7 +3663,7 @@ def publish_world(name: str | None, channel: str | None, *, atlas_only: bool = F
     with tempfile.TemporaryDirectory(prefix='Publication-', dir=local if local.is_dir() else saves) as scratch:
         scratch = Path(scratch)
         archive = scratch / (export_name + '.zip')
-        details = None if atlas_only else package_java_world(source, export_name, archive, conversion_name=local_export)
+        details = None if atlas_only else package_java_world(source, export_name, archive, conversion_name=local_export, **({'complete':True} if complete else {}))
         output = prepare_web_output(source, local_export, scratch, public_name=export_name, atlas_only=atlas_only)
         if output is None:
             if smoke_receipt is not None or atlas_only:
@@ -3703,6 +3792,13 @@ def publish_world(name: str | None, channel: str | None, *, atlas_only: bool = F
                 if hashlib.sha256(public_catalog).hexdigest() != sha(receipt):
                     raise RuntimeError('Public Java catalog not yet verifiable')
                 say('World catalog: https://cinterforge.ucreg.io/' + catalog_key)
+            if complete:
+                from lifecycle.world_artifacts import PACKAGE_MANIFEST, INSTALL_RECEIPT
+                with ZipFile(archive) as bundle: manifest=json.loads(bundle.read(PACKAGE_MANIFEST))
+                write_json(source/PACKAGE_MANIFEST,manifest)
+                write_json(source/INSTALL_RECEIPT,{'schema':'cinterforge.craftmaster.java-install.v1',
+                    'folder':source.name,'world':export_name,'channel':selected,'sha256':details['sha256'],
+                    'java_files':{n:r['sha256'] for n,r in manifest['files'].items() if not n.startswith('CinterForge/')}})
             say('World publish PASS ' + source.name + ' -> ' + bucket + '/' + key)
             if smoke_receipt is not None:
                 write_json(acceptance_root('mac') / 'PublishedSmoke.json',
@@ -4145,12 +4241,13 @@ def dispatch(args: list[str]) -> None:
               '       ./Cinter start bedrock "<worldname>" (local standalone Endstone display candidate)\n'
               '       ./Cinter diagnostics list | diagnostics get <case-id>\n'
               '       ./Cinter publish [craftmaster] [dryrun|internal|beta|release]\n'
-              '       ./Cinter setup|publish|test <configured deployment>\n'
+              '       ./Cinter setup|test <configured deployment>\n'
+              '       ./Cinter publish <configured deployment> <admin_pass>\n'
               '       ./Cinter setup worlds <configured deployment> "<worldname>"\n'
               '       ./Cinter publish world|atlas \"<worldname>\" <configured deployment>\n'
               '       ./Cinter publish domain "<worldname>" <configured deployment>\n'
               '       ./Cinter unpublish [world "<worldname>"] <configured deployment>\n'
-              '       ./Cinter all linux publish <configured deployment>')
+              '       ./Cinter all linux publish <configured deployment> <admin_pass>')
         return
     action = args[0]
     # A compiler guest is an offline software producer, not a Minecraft
@@ -4165,26 +4262,30 @@ def dispatch(args: list[str]) -> None:
     if not os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
         from lifecycle import deployment
         candidate = None
+        admin_password = None
         operation = action
         world = None
         if action in ('setup', 'test') and len(args) == 2:
             candidate = args[1]
         elif action == 'setup' and len(args) == 4 and args[1] == 'worlds':
             candidate, operation, world = args[2], 'retrieve', args[3]
-        elif action == 'publish' and len(args) == 2:
+        elif action == 'publish' and len(args) in (2,3):
             candidate = args[1]
+            if len(args)==3: admin_password=args[2]
         elif action == 'publish' and len(args) == 4 and args[1] in ('world', 'atlas', 'domain'):
             candidate, operation, world = args[3], args[1], args[2]
         elif action == 'unpublish' and len(args) == 2:
             candidate, operation = args[1], 'unpublish'
         elif action == 'unpublish' and len(args) == 4 and args[1] == 'world':
             candidate, operation, world = args[3], 'unpublish', args[2]
-        elif action == 'all' and len(args) == 4 and args[1:3] == ['linux', 'publish']:
+        elif action == 'all' and len(args) in (4,5) and args[1:3] == ['linux', 'publish']:
             candidate, operation = args[3], 'all'
+            if len(args)==5: admin_password=args[4]
         if candidate and candidate not in deployment.RESERVED and candidate in deployment.targets():
-            if operation == 'all':
-                deployment.local(sys.modules[__name__], 'setup', candidate)
-                return deployment.local(sys.modules[__name__], 'publish', candidate)
+            if operation in ('all','publish'):
+                if not admin_password or len(admin_password.encode('utf-8'))>1024 or any(ord(c)<32 for c in admin_password): raise ValueError('Supply a valid administrator password on every deployment')
+                if operation=='all': deployment.local(sys.modules[__name__], 'setup', candidate)
+                return deployment.local(sys.modules[__name__], 'publish', candidate, admin_password=admin_password)
             return deployment.local(sys.modules[__name__], operation, candidate, world)
     if args == ['setup', 'data']:
         return setup_minecraft_data(native_target(), offline=os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1')
@@ -4281,7 +4382,13 @@ def main(argv: list[str]) -> int:
                       PYTHONDONTWRITEBYTECODE='1')
     tempfile.tempdir = str(temporary)
     stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S-%f')
-    label = re.sub(r'[^A-Za-z0-9_.-]+', '_', '-'.join(argv or ['help']))[:100].strip('.') or 'command'
+    logged_argv=list(argv)
+    # Redact before creating filenames, receipts, or emitting logs; also redact invalid attempts.
+    if len(argv)==3 and argv[0]=='publish' and argv[1] not in ('world','atlas','domain','craftmaster'):
+        logged_argv[2]='[REDACTED]'
+    if len(argv)==5 and argv[:3]==['all','linux','publish']:
+        logged_argv[4]='[REDACTED]'
+    label = re.sub(r'[^A-Za-z0-9_.-]+', '_', '-'.join(logged_argv or ['help']))[:100].strip('.') or 'command'
     basename = f'{stamp}-{os.getpid()}-' + label
     log = LOGS / (basename + '.log')
     result = LOGS / (basename + '.json')
@@ -4300,7 +4407,7 @@ def main(argv: list[str]) -> int:
         original_out, original_err = sys.stdout, sys.stderr
         sys.stdout, sys.stderr = Tee(original_out), Tee(original_err)
         try:
-            say('START ' + ' '.join(argv))
+            say('START ' + ' '.join(logged_argv))
             dispatch(argv)
             code = 0
         except KeyboardInterrupt:
@@ -4311,12 +4418,15 @@ def main(argv: list[str]) -> int:
         except (OSError, ValueError, RuntimeError, SyntaxError, ImportError,
                 subprocess.CalledProcessError, __import__('zipfile').BadZipFile) as exc:
             code = 1
-            say('FAIL: ' + str(exc))
+            message=str(exc)
+            for raw,logged in zip(argv,logged_argv):
+                if logged=='[REDACTED]' and raw: message=message.replace(raw,'[REDACTED]')
+            say('FAIL: ' + message)
         finally:
-            say(('PASS' if code == 0 else 'FAIL') + ' ' + ' '.join(argv) +
+            say(('PASS' if code == 0 else 'FAIL') + ' ' + ' '.join(logged_argv) +
                 f' ({time.monotonic() - started:.1f}s)')
             sys.stdout, sys.stderr = original_out, original_err
-    write_json(result, {'command': argv, 'exit_code': code, 'log': str(log),
+    write_json(result, {'command': logged_argv, 'exit_code': code, 'log': str(log),
                         'seconds': round(time.monotonic() - started, 3)})
     print('[CRAFTMASTER] Log: ' + str(log), flush=True)
     return code

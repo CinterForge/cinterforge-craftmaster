@@ -106,7 +106,9 @@ def test_admin_http_console_and_property_routes(tmp_path,monkeypatch):
         def post(action,payload,origin=None):
             conn.request('POST','/api/craftmaster/manage/'+action,json.dumps(payload),{'Content-Type':'application/json','Origin':origin or f'http://127.0.0.1:{port}'})
             res=conn.getresponse();raw=res.read();return res.status,raw
-        conn.request('GET','/');response=conn.getresponse();html=response.read()
+        conn.request('GET','/');response=conn.getresponse();response.read()
+        assert response.status==302 and response.getheader('Location')=='/admin/'
+        conn.request('GET','/admin/');response=conn.getresponse();html=response.read()
         assert response.status==200 and b'id="current-world-thumb"' in html
         assert all(f'data-workspace="{name}"'.encode() in html for name in ['worlds','java','bedrock'])
         assert b'id="property-update"' in html and b'id="property-load"' in html and b'id="property-toggle"' in html
@@ -336,3 +338,28 @@ def test_world_education_settings_are_per_world_and_apply_before_launch(tmp_path
     loaded=c.action('properties-load',{'edition':'bedrock'})
     c.action('properties-update',{**payload,'revision':loaded['revision'],'changes':{'educationFeaturesEnabled':'inherit'}})
     assert world_policy(row)=={'keepinventory':'true'}
+
+
+def test_hosting_routes_are_local_only(tmp_path,monkeypatch):
+    from lifecycle import deployment
+    c,m,world=owner(tmp_path,monkeypatch)
+    monkeypatch.setattr(deployment,'targets',lambda:{'interserver':{'host':'example.org'}})
+    monkeypatch.setattr(deployment,'hosting_profiles',lambda:[{'name':'interserver'}])
+    transfer=Mock(return_value=['Remote only']);monkeypatch.setattr(deployment,'hosting_worlds',transfer)
+    monkeypatch.setattr(c,'refresh',lambda:None)
+    with Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=c) as view:
+        port=view.server.server_port;conn=http.client.HTTPConnection('127.0.0.1',port,timeout=3)
+        def post(action,payload,headers=None):
+            conn.request('POST','/api/craftmaster/manage/'+action,json.dumps(payload),{'Content-Type':'application/json','Origin':f'http://127.0.0.1:{port}',**(headers or {})})
+            res=conn.getresponse();return res.status,res.read()
+        assert post('hosting-profiles',{})[0]==200
+        assert post('hosting-profiles',{}, {'X-Forwarded-For':'192.0.2.9'})[0]==403
+        assert post('hosting-list',{'target':'interserver'})[0]==200
+        assert post('hosting-pull',{'target':'interserver','folder':'Remote only'})[0]==200
+        assert transfer.call_args.args[2]=='pull' and transfer.call_args.kwargs['folder']=='Remote only'
+        assert post('hosting-push',{'target':'interserver','world':'wrong'})[0]==409
+        assert post('hosting-push',{'target':'interserver','world':c.selected})[0]==200
+        assert transfer.call_args.args[2]=='push' and transfer.call_args.kwargs['source']==world
+        monkeypatch.setenv('CINTER_DEPLOY_PUBLIC_HOST','example.org')
+        assert post('hosting-profiles',{})[0]==409
+        conn.close()
