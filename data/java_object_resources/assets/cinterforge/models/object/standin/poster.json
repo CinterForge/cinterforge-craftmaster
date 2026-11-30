@@ -1,0 +1,8 @@
+{
+  "parent": "cinterforge:object/standin/family/poster",
+  "textures": {
+    "face": "cinterforge:object/standin/poster",
+    "trim": "cinterforge:object/wood_dark",
+    "particle": "cinterforge:object/standin/poster"
+  }
+}

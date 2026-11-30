@@ -1,0 +1,11 @@
+{
+  "parent": "minecraft:block/lectern",
+  "textures": {
+    "particle": "cinterforge:object/workstation/michael-faraday",
+    "bottom": "cinterforge:object/workstation/michael-faraday",
+    "base": "cinterforge:object/workstation/michael-faraday",
+    "front": "cinterforge:object/workstation/michael-faraday",
+    "sides": "cinterforge:object/workstation/michael-faraday",
+    "top": "cinterforge:object/workstation/michael-faraday"
+  }
+}

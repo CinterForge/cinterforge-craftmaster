@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_105",minecraft:custom_name={"text":"Dubnium (Db, 105)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_105"}}] 1

@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_16",minecraft:custom_name={"text":"Sulfur (S, 16)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_16"}}] 1

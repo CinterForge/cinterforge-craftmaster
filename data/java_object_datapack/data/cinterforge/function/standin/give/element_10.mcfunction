@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_10",minecraft:custom_name={"text":"Neon (Ne, 10)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_10"}}] 1

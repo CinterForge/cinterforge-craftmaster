@@ -1,0 +1,14 @@
+{
+  "babylon_version": "9.26.1",
+  "files": [
+    {
+      "bytes": 8342583,
+      "file": "babylon.js",
+      "sha256": "2aa5ca3f8c6710f0a9e6db0eabf0772a1c950a431241a1197c5e7f68f33bc6d6",
+      "url": "https://cdn.jsdelivr.net/npm/babylonjs@9.26.1/babylon.js"
+    }
+  ],
+  "schema": "cinterforge.ifplayer-browser-libs.v1",
+  "license": "Apache-2.0",
+  "owner": "CinterForgeServer IFPlayer browser runtime (identical vendored bundle)"
+}

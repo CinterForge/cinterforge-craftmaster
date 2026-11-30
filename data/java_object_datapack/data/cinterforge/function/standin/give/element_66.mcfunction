@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_66",minecraft:custom_name={"text":"Dysprosium (Dy, 66)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_66"}}] 1

@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_117",minecraft:custom_name={"text":"Tennessine (Ts, 117)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_117"}}] 1

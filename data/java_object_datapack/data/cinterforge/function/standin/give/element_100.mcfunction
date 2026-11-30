@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_100",minecraft:custom_name={"text":"Fermium (Fm, 100)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_100"}}] 1

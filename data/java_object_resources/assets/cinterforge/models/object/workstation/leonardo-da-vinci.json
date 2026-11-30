@@ -1,0 +1,11 @@
+{
+  "parent": "minecraft:block/lectern",
+  "textures": {
+    "particle": "cinterforge:object/workstation/leonardo-da-vinci",
+    "bottom": "cinterforge:object/workstation/leonardo-da-vinci",
+    "base": "cinterforge:object/workstation/leonardo-da-vinci",
+    "front": "cinterforge:object/workstation/leonardo-da-vinci",
+    "sides": "cinterforge:object/workstation/leonardo-da-vinci",
+    "top": "cinterforge:object/workstation/leonardo-da-vinci"
+  }
+}

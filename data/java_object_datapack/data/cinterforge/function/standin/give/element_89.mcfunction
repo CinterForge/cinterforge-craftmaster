@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_89",minecraft:custom_name={"text":"Actinium (Ac, 89)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_89"}}] 1

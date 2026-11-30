@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/invisible_bedrock",minecraft:custom_name={"text":"Invisible Bedrock","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"invisible_bedrock"}}] 1

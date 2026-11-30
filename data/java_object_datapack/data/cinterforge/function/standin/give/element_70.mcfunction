@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_70",minecraft:custom_name={"text":"Ytterbium (Yb, 70)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_70"}}] 1

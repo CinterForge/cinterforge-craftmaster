@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/deny_block",minecraft:custom_name={"text":"Deny Block","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"deny_block"}}] 1

@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/education_camera",minecraft:custom_name={"text":"Education Camera","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"education_camera"}}] 1

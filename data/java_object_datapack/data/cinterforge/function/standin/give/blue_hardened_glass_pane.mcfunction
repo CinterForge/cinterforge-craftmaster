@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/blue_hardened_glass_pane",minecraft:custom_name={"text":"Blue Hardened Glass Pane","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"blue_hardened_glass_pane"}}] 1

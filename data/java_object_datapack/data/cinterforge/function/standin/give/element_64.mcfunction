@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_64",minecraft:custom_name={"text":"Gadolinium (Gd, 64)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_64"}}] 1

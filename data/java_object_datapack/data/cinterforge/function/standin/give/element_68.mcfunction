@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_68",minecraft:custom_name={"text":"Erbium (Er, 68)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_68"}}] 1

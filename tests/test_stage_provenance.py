@@ -1160,47 +1160,23 @@ class CraftMasterManagementTest(unittest.TestCase):
                 self.assertFalse(list(playable.parent.glob('world-backup-*')))
                 self.assertEqual((unrelated/'level.dat').read_text(),'unrelated')
 
-    def test_java_only_testgrounds_and_essentials_independence(self):
-        import json
+    def test_no_testgrounds_management_mode(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp).resolve()
-            rows = []
-            for name, edition, key in [('CinterForge TestGrounds','java','a'*24), ('Native Bedrock World','bedrock','b'*24)]:
-                path = root/name; path.mkdir(); (path/'level.dat').touch()
-                rows.append({'id':key,'edition':edition,'name':name,'path':str(path)})
-            manager = Mock(); manager._world_settings.return_value = {}; manager.status.return_value = {'running':False}
-            control = driver.CraftMasterManagement('linux', root/'binary', root, manager)
-            control.rows = {r['id']:r for r in rows}; control.selected = rows[0]['id']
-            self.assertTrue(control.action('testgrounds', {'enabled':True})['testgrounds_enabled'])
-            self.assertIsNone(driver.testgrounds_selection(rows[1]))
-            control.action('select', {'id':rows[1]['id']})
-            self.assertFalse(control.inventory()['testgrounds_enabled'])
-            with self.assertRaisesRegex(ValueError, 'Java only'):
-                control.action('testgrounds', {'enabled':True})
-            server = root/'server'; managed = server/'worlds'/'managed'; managed.mkdir(parents=True)
-            deploy = driver.REPO/'data'
-            essentials = json.loads((deploy/'bedrock_status_bridge/manifest.json').read_text())['header']
-            testgrounds = json.loads((deploy/'bedrock_testgrounds/manifest.json').read_text())['header']
-            original = [{'pack_id':essentials['uuid'],'version':essentials['version']}, {'pack_id':'unrelated','version':[1,0,0]}]
-            registry = managed/'world_behavior_packs.json'; registry.write_text(json.dumps(original+[{'pack_id':testgrounds['uuid'],'version':testgrounds['version']}]))
-            driver.configure_testgrounds(server, managed, deploy, rows[1])
-            self.assertEqual(json.loads(registry.read_text()), original)
-            self.assertFalse((server/'behavior_packs/cinterforge-testgrounds/scripts/main.js').exists())
-            (managed/'db').mkdir(); (managed/'db/CURRENT').write_text('gameplay')
-            manager.status.return_value = {'running':True,'externally_managed':True}
-            with self.assertRaisesRegex(RuntimeError,'Stop both'):
-                control.action('testgrounds', {'enabled':False})
-            with patch.object(driver,'available_packs',return_value=[]):
-                self.assertEqual(control.action('packs',{})['packs'],[])
-            manager.status.return_value = {'running':False}
-            control.action('select', {'id':rows[0]['id']})
-            self.assertTrue(control.inventory()['testgrounds_enabled'])
-            self.assertFalse(control.action('testgrounds', {'enabled':False})['testgrounds_enabled'])
-            driver.configure_testgrounds(server, managed, deploy, rows[0])
-            self.assertEqual(json.loads(registry.read_text()), original)
-            self.assertEqual((managed/'db/CURRENT').read_text(),'gameplay')
-            self.assertFalse(driver.testgrounds_selection(rows[0]))
+            root=Path(temp).resolve(); manager=Mock(); manager._world_settings.return_value={}; manager.status.return_value={'running':False}
+            control=driver.CraftMasterManagement('linux',root/'binary',root,manager)
+            for name in ('CinterForge TestGrounds','Ordinary World'):
+                world=root/name; world.mkdir(); (world/'level.dat').touch()
+                flag=world/'CinterForge/Packs/testgrounds.json'; flag.parent.mkdir(parents=True); flag.write_text('{"enabled":true,"edition":"java"}')
+                key='a'*24; control.rows={key:{'id':key,'edition':'java','name':name,'path':str(world)}}; control.selected=key
+                self.assertFalse(any(k.startswith('testgrounds_') for k in control.inventory()))
+                with self.assertRaisesRegex(ValueError,'Unknown management action'):
+                    control.action('testgrounds',{'enabled':True})
+                self.assertTrue(flag.exists())
+            page=(driver.REPO/'data/BedrockReport/views/BedrockReport.html').read_text()
+            script=(driver.REPO/'data/BedrockReport/client/minecraft/CinterForgeBedrockReport.js').read_text()
+            self.assertNotIn('testgrounds-status',page)
+            self.assertNotIn('java-testgrounds',script)
 
     def test_essentials_existing_console_transport_without_bedrock_fixture(self):
         import json
@@ -1212,7 +1188,6 @@ class CraftMasterManagementTest(unittest.TestCase):
             log.write_text('Server started.\nCINTERFORGE_DISPLAY_PROVIDER_READY\nCINTERFORGE_TERMINAL_MOUNT_READY\nCINTERFORGE_RUNTIME_STANDALONE_READY\nCINTERFORGE_MC_STATUS_BRIDGE_READY\nCINTERFORGE_NATIVE_COMMANDS_REGISTERED\nCINTERFORGE_TEST_GROUNDS_READY\n')
             key='a'*24; row={'id':key,'edition':'java','name':'Any World','path':str(world)}
             control=driver.CraftMasterManagement('linux',root/'binary',root,manager); control.rows={key:row};control.selected=key;control.bedrock_key=key
-            driver.set_testgrounds_selection(row,True)
             self.assertTrue(control.inventory()['comms_ready']);self.assertIsNone(control.inventory()['comms_last'])
             def console(command):
                 self.assertTrue(command.startswith('scriptevent cinter:status '))

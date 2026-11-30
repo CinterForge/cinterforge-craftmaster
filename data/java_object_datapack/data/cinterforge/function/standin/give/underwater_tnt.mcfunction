@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/underwater_tnt",minecraft:custom_name={"text":"Underwater TNT","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"underwater_tnt"}}] 1

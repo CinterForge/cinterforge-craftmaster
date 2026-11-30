@@ -27,9 +27,10 @@ PFF_HEADER = 1064
 TILE_SIZE = 512
 
 
-def viewer_html(name: str, dimensions=("Overworld",), folder=None) -> str:
+def viewer_html(name: str, dimensions=("Overworld",), folder=None, *, template_path: Path | None = None) -> str:
     # Native converter uses this exact packaged template to generate its HTML.
-    template = (Path(__file__).resolve().parents[1] / 'data/world-template.htm').read_text(encoding='utf-8')
+    template = (template_path if template_path is not None else
+                Path(__file__).resolve().parents[1] / 'data/world-template.htm').read_text(encoding='utf-8')
     url = escape(quote(name, safe=''), quote=True)
     base = '../../Maps/' + escape(quote(folder or name, safe=''), quote=True)
     nav = ''.join(f'<a href="?dimension={dim.lower()}" data-dimension="{dim.lower()}" '
@@ -82,7 +83,8 @@ def inspect_pff(path: Path) -> dict:
     return {'width': width, 'height': height, 'tiles': count}
 
 
-def validated_worlds(worlds_root: Path, *, only: str | None = None) -> dict[str, dict]:
+def validated_worlds(worlds_root: Path, *, only: str | None = None,
+                     template_path: Path | None = None) -> dict[str, dict]:
     if not worlds_root.is_dir():
         raise RuntimeError(f'Worlds output folder missing: {worlds_root}')
     worlds: dict[str, dict] = {}
@@ -137,7 +139,8 @@ def validated_worlds(worlds_root: Path, *, only: str | None = None) -> dict[str,
             if bad:
                 raise RuntimeError(f'Corrupt Bedrock archive entry {bad} in {folder}')
         html = (folder / (name + '.htm')).read_text(encoding='utf-8')
-        if html != viewer_html(name, dimensions, worlds_root.parent.parent.name if worlds_root.parent.name == "CinterForge" else name):
+        if html != viewer_html(name, dimensions, worlds_root.parent.parent.name if worlds_root.parent.name == "CinterForge" else name,
+                               template_path=template_path):
             raise RuntimeError(f'World HTML is stale or has incorrect download/map links: {folder}')
         files = {p.name: {'bytes': p.stat().st_size, 'sha256': sha256(p)} for p in contents}
         worlds[name] = {'files': files, 'map': pff, 'viewer': name + '.htm'}
@@ -663,11 +666,9 @@ def install_catalog_world(saves: Path, name: str, entry: dict, channel: str, *, 
     catalog_entries({'schema':'cinterforge.craftmaster.java-catalog.v1', 'worlds':{name:entry}})
     if saves.is_symlink() or any(p.name.casefold() == 'builds' for p in (saves.resolve(), *saves.resolve().parents)):
         raise RuntimeError('Unsafe Java saves root: ' + str(saves))
-    if name == 'CinterForge TestGrounds' and entry['folder'] != name:
-        raise ValueError('Published TestGrounds catalog points to a noncanonical save; republish CinterForge TestGrounds')
     destination = saves / entry['folder']
-    adopt_testgrounds = name == 'CinterForge TestGrounds' and channel == 'beta'
-    if installed_world_current(destination, entry, allow_exact_local=adopt_testgrounds):
+    adopt_exact_local = channel == 'beta'
+    if installed_world_current(destination, entry, allow_exact_local=adopt_exact_local):
         report('Reusing installed ' + channel + ' Java world: ' + name)
         return destination
     if destination.exists():
@@ -733,14 +734,12 @@ def installed_world_current(destination: Path, entry: dict, *, allow_exact_local
 def install_java_package(archive: Path, saves: Path, name: str, entry: dict, channel: str, *, report=None) -> Path:
     """Verify an exact package, then atomically install without losing authored saves."""
     catalog_entries({'schema':'cinterforge.craftmaster.java-catalog.v1', 'worlds':{name:entry}})
-    if name == 'CinterForge TestGrounds' and entry['folder'] != name:
-        raise ValueError('Published TestGrounds catalog points to a noncanonical save; republish CinterForge TestGrounds')
     destination = saves / entry['folder']
     complete = entry.get('complete') is True
     if saves.is_dir() and any(p.name.casefold() == destination.name.casefold() and p.name != destination.name for p in saves.iterdir()):
         raise RuntimeError('Preserving case-conflicting Java save: ' + str(destination))
-    adopt_testgrounds = name == 'CinterForge TestGrounds' and channel == 'beta'
-    if installed_world_current(destination, entry, allow_exact_local=adopt_testgrounds):
+    adopt_exact_local = channel == 'beta'
+    if installed_world_current(destination, entry, allow_exact_local=adopt_exact_local):
         return destination
     if archive.stat().st_size != entry['bytes'] or sha256(archive) != entry['sha256']:
         raise RuntimeError('Java package checksum or length mismatch: ' + name)
@@ -849,16 +848,16 @@ def install_java_package(archive: Path, saves: Path, name: str, entry: dict, cha
             'folder':destination.name, 'world':name, 'channel':channel, 'sha256':entry['sha256'],
             'java_files':{p:r['sha256'] for p,r in records.items() if not p.startswith('CinterForge/')}}, sort_keys=True), encoding='utf-8')
         # Recheck immediately before swapping: a save may have changed during download/extraction.
-        if installed_world_current(destination, entry, allow_exact_local=adopt_testgrounds):
+        if installed_world_current(destination, entry, allow_exact_local=adopt_exact_local):
             return destination
-        if adopt_testgrounds and destination.exists() and not (destination / INSTALL_RECEIPT).exists():
+        if adopt_exact_local and destination.exists() and not (destination / INSTALL_RECEIPT).exists():
             # On the publisher's machine this may be the exact numbered save
             # that supplied the beta package. Adopt only identical published
             # bytes. Preserve all local data, including existing Bedrock play.
             require_closed_java_save(destination)
             published_java = {p:r['sha256'] for p,r in records.items() if not p.startswith('CinterForge/')}
             if java_content_hashes(destination) != published_java:
-                raise RuntimeError('Preserving local TestGrounds: Java save differs from beta publication: ' + str(destination))
+                raise RuntimeError('Preserving local Java save: Java save differs from beta publication: ' + str(destination))
             for rel, record in records.items():
                 if not rel.startswith('CinterForge/'):
                     continue
@@ -866,22 +865,22 @@ def install_java_package(archive: Path, saves: Path, name: str, entry: dict, cha
                 if (any(p.is_symlink() for p in (existing, *existing.parents)) or
                         not existing.is_file() or existing.stat().st_size != record['bytes'] or
                         sha256(existing) != record['sha256']):
-                    raise RuntimeError('Preserving local TestGrounds: published artifact differs or is missing: ' + str(existing))
+                    raise RuntimeError('Preserving local Java save: published artifact differs or is missing: ' + str(existing))
             # Manifest first, install receipt last. Both are copied from the
             # canonical verifier above, not synthesized from a partial cache.
             require_closed_java_save(destination)
             local_manifest = destination / PACKAGE_MANIFEST
             if local_manifest.is_symlink() or (local_manifest.exists() and
                     (not local_manifest.is_file() or json.loads(local_manifest.read_text('utf-8')) != manifest)):
-                raise RuntimeError('Preserving existing local TestGrounds package manifest: ' + str(local_manifest))
+                raise RuntimeError('Preserving existing local Java package manifest: ' + str(local_manifest))
             local_receipt = destination / INSTALL_RECEIPT
             if local_receipt.exists() or local_receipt.is_symlink():
                 if installed_world_current(destination, entry):
                     return destination
-                raise RuntimeError('TestGrounds install receipt changed during verification')
+                raise RuntimeError('Java install receipt changed during verification')
             os.replace(pending / PACKAGE_MANIFEST, local_manifest)
             os.replace(pending / INSTALL_RECEIPT, local_receipt)
-            message = 'Verified existing local beta TestGrounds; retained save in place: ' + str(destination)
+            message = 'Verified existing local beta Java world; retained save in place: ' + str(destination)
             (report or print)(message)
             return destination
         # Terminal's local pack selection/downloads, diagnostics and serving cache

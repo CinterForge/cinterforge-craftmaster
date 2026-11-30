@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/compound_creator",minecraft:custom_name={"text":"Compound Creator","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"compound_creator"}}] 1

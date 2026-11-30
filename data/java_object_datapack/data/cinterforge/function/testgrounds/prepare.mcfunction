@@ -1,4 +1,4 @@
-# Rebuild after the Java controller has cleared and reconstructed the disposable test disk.
+# Explicit Essentials fixture construction after the operator-selected disk is prepared.
 scoreboard players set #cf_fixture_fail cf_place 0
 setblock ~-19 ~ ~-15 minecraft:oak_planks
 setblock ~-19 ~ ~15 minecraft:oak_planks

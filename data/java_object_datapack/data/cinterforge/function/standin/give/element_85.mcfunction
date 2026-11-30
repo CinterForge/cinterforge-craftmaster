@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_85",minecraft:custom_name={"text":"Astatine (At, 85)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_85"}}] 1

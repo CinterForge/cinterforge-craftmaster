@@ -1,0 +1,11 @@
+{
+  "parent": "minecraft:block/lectern",
+  "textures": {
+    "particle": "cinterforge:object/workstation/george-eastman",
+    "bottom": "cinterforge:object/workstation/george-eastman",
+    "base": "cinterforge:object/workstation/george-eastman",
+    "front": "cinterforge:object/workstation/george-eastman",
+    "sides": "cinterforge:object/workstation/george-eastman",
+    "top": "cinterforge:object/workstation/george-eastman"
+  }
+}

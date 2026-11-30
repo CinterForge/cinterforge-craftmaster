@@ -1,0 +1,11 @@
+{
+  "parent": "minecraft:block/lectern",
+  "textures": {
+    "particle": "cinterforge:object/workstation/edward-jenner",
+    "bottom": "cinterforge:object/workstation/edward-jenner",
+    "base": "cinterforge:object/workstation/edward-jenner",
+    "front": "cinterforge:object/workstation/edward-jenner",
+    "sides": "cinterforge:object/workstation/edward-jenner",
+    "top": "cinterforge:object/workstation/edward-jenner"
+  }
+}

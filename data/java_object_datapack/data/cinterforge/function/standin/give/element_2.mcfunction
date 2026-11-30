@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_2",minecraft:custom_name={"text":"Helium (He, 2)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_2"}}] 1

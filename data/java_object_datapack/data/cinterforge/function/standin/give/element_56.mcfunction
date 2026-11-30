@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_56",minecraft:custom_name={"text":"Barium (Ba, 56)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_56"}}] 1

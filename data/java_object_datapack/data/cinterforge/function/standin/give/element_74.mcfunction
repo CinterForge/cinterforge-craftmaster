@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_74",minecraft:custom_name={"text":"Tungsten (W, 74)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_74"}}] 1

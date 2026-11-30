@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_41",minecraft:custom_name={"text":"Niobium (Nb, 41)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_41"}}] 1

@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/board",minecraft:custom_name={"text":"Board","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"board"}}] 1

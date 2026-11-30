@@ -1,0 +1,8 @@
+{
+  "parent": "cinterforge:object/standin/family/balloon",
+  "textures": {
+    "face": "cinterforge:object/standin/cyan_balloon",
+    "trim": "cinterforge:object/wood_dark",
+    "particle": "cinterforge:object/standin/cyan_balloon"
+  }
+}

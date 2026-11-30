@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/border_block",minecraft:custom_name={"text":"Border Block","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"border_block"}}] 1

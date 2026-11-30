@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_95",minecraft:custom_name={"text":"Americium (Am, 95)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_95"}}] 1

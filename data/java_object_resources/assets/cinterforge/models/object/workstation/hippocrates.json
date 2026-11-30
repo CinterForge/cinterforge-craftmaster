@@ -1,0 +1,11 @@
+{
+  "parent": "minecraft:block/lectern",
+  "textures": {
+    "particle": "cinterforge:object/workstation/hippocrates",
+    "bottom": "cinterforge:object/workstation/hippocrates",
+    "base": "cinterforge:object/workstation/hippocrates",
+    "front": "cinterforge:object/workstation/hippocrates",
+    "sides": "cinterforge:object/workstation/hippocrates",
+    "top": "cinterforge:object/workstation/hippocrates"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "parent": "minecraft:block/lectern",
+  "textures": {
+    "particle": "cinterforge:object/workstation/frida-kahlo",
+    "bottom": "cinterforge:object/workstation/frida-kahlo",
+    "base": "cinterforge:object/workstation/frida-kahlo",
+    "front": "cinterforge:object/workstation/frida-kahlo",
+    "sides": "cinterforge:object/workstation/frida-kahlo",
+    "top": "cinterforge:object/workstation/frida-kahlo"
+  }
+}

@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/heat_block",minecraft:custom_name={"text":"Heat Block","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"heat_block"}}] 1

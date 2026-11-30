@@ -1,0 +1,11 @@
+{
+  "parent": "minecraft:block/lectern",
+  "textures": {
+    "particle": "cinterforge:object/workstation/john-wanamaker",
+    "bottom": "cinterforge:object/workstation/john-wanamaker",
+    "base": "cinterforge:object/workstation/john-wanamaker",
+    "front": "cinterforge:object/workstation/john-wanamaker",
+    "sides": "cinterforge:object/workstation/john-wanamaker",
+    "top": "cinterforge:object/workstation/john-wanamaker"
+  }
+}

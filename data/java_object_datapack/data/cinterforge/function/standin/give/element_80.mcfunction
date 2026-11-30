@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_80",minecraft:custom_name={"text":"Mercury (Hg, 80)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_80"}}] 1

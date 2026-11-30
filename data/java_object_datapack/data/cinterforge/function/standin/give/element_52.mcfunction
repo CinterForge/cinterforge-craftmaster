@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_52",minecraft:custom_name={"text":"Tellurium (Te, 52)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_52"}}] 1

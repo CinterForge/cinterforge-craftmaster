@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_40",minecraft:custom_name={"text":"Zirconium (Zr, 40)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_40"}}] 1

@@ -287,6 +287,35 @@ class WorldArtifactsTest(unittest.TestCase):
             self.assertEqual(output['Candlewood']['map'], {'width': 1, 'height': 1, 'tiles': 1})
             self.assertEqual(inspect_pff(world / 'Candlewood.pff')['tiles'], 1)
 
+    def test_conversion_validation_uses_explicit_staged_template(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            local = root / 'Candlewood' / 'CinterForge'
+            worlds = local / 'Worlds'
+            world = make_world(worlds)
+            maps = local / 'Maps'
+            dim = maps / 'Candlewood' / 'Overworld'
+            tiles = dim / 'Candlewood Zoomify'
+            (tiles / 'TileGroup0').mkdir(parents=True)
+            (tiles / 'ImageProperties.xml').write_text('<IMAGE_PROPERTIES/>')
+            (tiles / 'TileGroup0/0-0-0.png').write_bytes(PNG)
+            (dim / 'Candlewood Zoomify.pff').write_bytes((world / 'Candlewood.pff').read_bytes())
+            staged = root / 'Stage' / 'data'
+            staged.mkdir(parents=True)
+            template = staged / 'world-template.htm'
+            template.write_text((driver.REPO / 'data/world-template.htm').read_text(encoding='utf-8') + '\n<!-- staged template -->\n', encoding='utf-8')
+            html = world / 'Candlewood.htm'
+            html.write_text(viewer_html('Candlewood', template_path=template), encoding='utf-8')
+            result = driver.verify_converted_world(maps, worlds, 'Candlewood', 'Candlewood', ['overworld'], data=staged)
+            self.assertEqual(result['map'], {'width': 1, 'height': 1, 'tiles': 1})
+            # Default validation must still reject a different template.
+            with self.assertRaisesRegex(RuntimeError, 'HTML is stale'):
+                validated_worlds(worlds)
+            # Explicit staged validation must still reject stale HTML.
+            html.write_text(viewer_html('Candlewood'), encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError, 'HTML is stale'):
+                driver.verify_converted_world(maps, worlds, 'Candlewood', 'Candlewood', ['overworld'], data=staged)
+
     def test_town_vocabulary_is_validated_and_required(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -948,7 +977,7 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
             self.assertEqual(persisted['player:'+first]['number'],1)
             self.assertEqual(persisted[key]['order'], order[::-1])
 
-    def test_canonical_smoke_publication_installs_exact_conversion(self):
+    def test_named_world_publication_installs_exact_conversion(self):
         import io
         from urllib.parse import unquote
         from lifecycle import world_artifacts as wa
@@ -984,7 +1013,6 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
                 return io.BytesIO(remote[key])
             with (patch.object(driver,'java_saves_root',return_value=saves),
                   patch.object(driver,'acceptance_root',return_value=root),
-                  patch.object(driver,'verified_java_smoke_world',return_value=(source,smoke)),
                   patch.object(driver,'published_world_inventory',return_value=inventory),
                   patch.object(driver,'cloudflare_config',return_value={}),
                   patch('lifecycle.r2_transport._list_remote',side_effect=listing),
@@ -1015,7 +1043,7 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
                 self.assertEqual(wa.java_content_hashes(installed),smoke['java_files'])
                 self.assertEqual(wa.sha256(installed/'CinterForge/Worlds'/source.name/(source.name+'.mcworld')),smoke['mcworld_sha256'])
                 self.assertEqual(json.loads((installed/'CinterForge/JavaSourceFiles.json').read_text())['archive'],source.name+'.mcworld')
-                self.assertEqual(json.loads((root/'PublishedSmoke.json').read_text())['atlas_key'],web+name+'.htm')
+                self.assertFalse((root/'PublishedSmoke.json').exists())
 
     def test_public_403_retry_reuses_package_and_preserves_catalog_gate(self):
         import io

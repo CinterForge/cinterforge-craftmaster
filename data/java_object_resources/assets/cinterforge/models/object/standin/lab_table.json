@@ -1,0 +1,8 @@
+{
+  "parent": "cinterforge:object/standin/family/lab_table",
+  "textures": {
+    "face": "cinterforge:object/standin/lab_table",
+    "trim": "cinterforge:object/dark_metal",
+    "particle": "cinterforge:object/standin/lab_table"
+  }
+}

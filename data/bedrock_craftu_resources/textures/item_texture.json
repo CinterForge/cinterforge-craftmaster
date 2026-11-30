@@ -1,0 +1,888 @@
+{
+  "resource_pack_name": "cinterforge_craftu",
+  "texture_name": "atlas.items",
+  "texture_data": {
+    "craftu_agent_spawn_egg": {
+      "textures": "textures/items/agent_spawn_egg"
+    },
+    "craftu_allow_block": {
+      "textures": "textures/items/allow_block"
+    },
+    "craftu_aluminum_oxide_compound": {
+      "textures": "textures/items/aluminum_oxide_compound"
+    },
+    "craftu_ammonia_compound": {
+      "textures": "textures/items/ammonia_compound"
+    },
+    "craftu_antidote": {
+      "textures": "textures/items/antidote"
+    },
+    "craftu_arcade": {
+      "textures": "textures/items/arcade"
+    },
+    "craftu_arrow_of_decay": {
+      "textures": "textures/items/arrow_of_decay"
+    },
+    "craftu_barium_sulfate_compound": {
+      "textures": "textures/items/barium_sulfate_compound"
+    },
+    "craftu_benzene_compound": {
+      "textures": "textures/items/benzene_compound"
+    },
+    "craftu_binder": {
+      "textures": "textures/items/binder"
+    },
+    "craftu_black_balloon": {
+      "textures": "textures/items/black_balloon"
+    },
+    "craftu_black_hardened_glass": {
+      "textures": "textures/items/black_hardened_glass"
+    },
+    "craftu_black_hardened_glass_pane": {
+      "textures": "textures/items/black_hardened_glass_pane"
+    },
+    "craftu_bleach": {
+      "textures": "textures/items/bleach"
+    },
+    "craftu_blue_balloon": {
+      "textures": "textures/items/blue_balloon"
+    },
+    "craftu_blue_glow_stick": {
+      "textures": "textures/items/blue_glow_stick"
+    },
+    "craftu_blue_hardened_glass": {
+      "textures": "textures/items/blue_hardened_glass"
+    },
+    "craftu_blue_hardened_glass_pane": {
+      "textures": "textures/items/blue_hardened_glass_pane"
+    },
+    "craftu_blue_sparkler": {
+      "textures": "textures/items/blue_sparkler"
+    },
+    "craftu_blue_torch": {
+      "textures": "textures/items/blue_torch"
+    },
+    "craftu_board": {
+      "textures": "textures/items/board"
+    },
+    "craftu_border_block": {
+      "textures": "textures/items/border_block"
+    },
+    "craftu_boron_trioxide_compound": {
+      "textures": "textures/items/boron_trioxide_compound"
+    },
+    "craftu_brown_balloon": {
+      "textures": "textures/items/brown_balloon"
+    },
+    "craftu_brown_glow_stick": {
+      "textures": "textures/items/brown_glow_stick"
+    },
+    "craftu_brown_hardened_glass": {
+      "textures": "textures/items/brown_hardened_glass"
+    },
+    "craftu_brown_hardened_glass_pane": {
+      "textures": "textures/items/brown_hardened_glass_pane"
+    },
+    "craftu_calcium_bromide_compound": {
+      "textures": "textures/items/calcium_bromide_compound"
+    },
+    "craftu_calcium_chloride_compound": {
+      "textures": "textures/items/calcium_chloride_compound"
+    },
+    "craftu_camera": {
+      "textures": "textures/items/camera"
+    },
+    "craftu_card": {
+      "textures": "textures/items/card"
+    },
+    "craftu_cerium_chloride_compound": {
+      "textures": "textures/items/cerium_chloride_compound"
+    },
+    "craftu_collection": {
+      "textures": "textures/items/collection"
+    },
+    "craftu_compound_creator": {
+      "textures": "textures/items/compound_creator"
+    },
+    "craftu_crude_oil_compound": {
+      "textures": "textures/items/crude_oil_compound"
+    },
+    "craftu_cyan_balloon": {
+      "textures": "textures/items/cyan_balloon"
+    },
+    "craftu_cyan_glow_stick": {
+      "textures": "textures/items/cyan_glow_stick"
+    },
+    "craftu_cyan_hardened_glass": {
+      "textures": "textures/items/cyan_hardened_glass"
+    },
+    "craftu_cyan_hardened_glass_pane": {
+      "textures": "textures/items/cyan_hardened_glass_pane"
+    },
+    "craftu_deny_block": {
+      "textures": "textures/items/deny_block"
+    },
+    "craftu_dyed_water_cauldron": {
+      "textures": "textures/items/dyed_water_cauldron"
+    },
+    "craftu_education_agent": {
+      "textures": "textures/items/education_agent"
+    },
+    "craftu_education_camera": {
+      "textures": "textures/items/education_camera"
+    },
+    "craftu_education_npc": {
+      "textures": "textures/items/education_npc"
+    },
+    "craftu_element_0": {
+      "textures": "textures/items/element_0"
+    },
+    "craftu_element_1": {
+      "textures": "textures/items/element_1"
+    },
+    "craftu_element_10": {
+      "textures": "textures/items/element_10"
+    },
+    "craftu_element_100": {
+      "textures": "textures/items/element_100"
+    },
+    "craftu_element_101": {
+      "textures": "textures/items/element_101"
+    },
+    "craftu_element_102": {
+      "textures": "textures/items/element_102"
+    },
+    "craftu_element_103": {
+      "textures": "textures/items/element_103"
+    },
+    "craftu_element_104": {
+      "textures": "textures/items/element_104"
+    },
+    "craftu_element_105": {
+      "textures": "textures/items/element_105"
+    },
+    "craftu_element_106": {
+      "textures": "textures/items/element_106"
+    },
+    "craftu_element_107": {
+      "textures": "textures/items/element_107"
+    },
+    "craftu_element_108": {
+      "textures": "textures/items/element_108"
+    },
+    "craftu_element_109": {
+      "textures": "textures/items/element_109"
+    },
+    "craftu_element_11": {
+      "textures": "textures/items/element_11"
+    },
+    "craftu_element_110": {
+      "textures": "textures/items/element_110"
+    },
+    "craftu_element_111": {
+      "textures": "textures/items/element_111"
+    },
+    "craftu_element_112": {
+      "textures": "textures/items/element_112"
+    },
+    "craftu_element_113": {
+      "textures": "textures/items/element_113"
+    },
+    "craftu_element_114": {
+      "textures": "textures/items/element_114"
+    },
+    "craftu_element_115": {
+      "textures": "textures/items/element_115"
+    },
+    "craftu_element_116": {
+      "textures": "textures/items/element_116"
+    },
+    "craftu_element_117": {
+      "textures": "textures/items/element_117"
+    },
+    "craftu_element_118": {
+      "textures": "textures/items/element_118"
+    },
+    "craftu_element_12": {
+      "textures": "textures/items/element_12"
+    },
+    "craftu_element_13": {
+      "textures": "textures/items/element_13"
+    },
+    "craftu_element_14": {
+      "textures": "textures/items/element_14"
+    },
+    "craftu_element_15": {
+      "textures": "textures/items/element_15"
+    },
+    "craftu_element_16": {
+      "textures": "textures/items/element_16"
+    },
+    "craftu_element_17": {
+      "textures": "textures/items/element_17"
+    },
+    "craftu_element_18": {
+      "textures": "textures/items/element_18"
+    },
+    "craftu_element_19": {
+      "textures": "textures/items/element_19"
+    },
+    "craftu_element_2": {
+      "textures": "textures/items/element_2"
+    },
+    "craftu_element_20": {
+      "textures": "textures/items/element_20"
+    },
+    "craftu_element_21": {
+      "textures": "textures/items/element_21"
+    },
+    "craftu_element_22": {
+      "textures": "textures/items/element_22"
+    },
+    "craftu_element_23": {
+      "textures": "textures/items/element_23"
+    },
+    "craftu_element_24": {
+      "textures": "textures/items/element_24"
+    },
+    "craftu_element_25": {
+      "textures": "textures/items/element_25"
+    },
+    "craftu_element_26": {
+      "textures": "textures/items/element_26"
+    },
+    "craftu_element_27": {
+      "textures": "textures/items/element_27"
+    },
+    "craftu_element_28": {
+      "textures": "textures/items/element_28"
+    },
+    "craftu_element_29": {
+      "textures": "textures/items/element_29"
+    },
+    "craftu_element_3": {
+      "textures": "textures/items/element_3"
+    },
+    "craftu_element_30": {
+      "textures": "textures/items/element_30"
+    },
+    "craftu_element_31": {
+      "textures": "textures/items/element_31"
+    },
+    "craftu_element_32": {
+      "textures": "textures/items/element_32"
+    },
+    "craftu_element_33": {
+      "textures": "textures/items/element_33"
+    },
+    "craftu_element_34": {
+      "textures": "textures/items/element_34"
+    },
+    "craftu_element_35": {
+      "textures": "textures/items/element_35"
+    },
+    "craftu_element_36": {
+      "textures": "textures/items/element_36"
+    },
+    "craftu_element_37": {
+      "textures": "textures/items/element_37"
+    },
+    "craftu_element_38": {
+      "textures": "textures/items/element_38"
+    },
+    "craftu_element_39": {
+      "textures": "textures/items/element_39"
+    },
+    "craftu_element_4": {
+      "textures": "textures/items/element_4"
+    },
+    "craftu_element_40": {
+      "textures": "textures/items/element_40"
+    },
+    "craftu_element_41": {
+      "textures": "textures/items/element_41"
+    },
+    "craftu_element_42": {
+      "textures": "textures/items/element_42"
+    },
+    "craftu_element_43": {
+      "textures": "textures/items/element_43"
+    },
+    "craftu_element_44": {
+      "textures": "textures/items/element_44"
+    },
+    "craftu_element_45": {
+      "textures": "textures/items/element_45"
+    },
+    "craftu_element_46": {
+      "textures": "textures/items/element_46"
+    },
+    "craftu_element_47": {
+      "textures": "textures/items/element_47"
+    },
+    "craftu_element_48": {
+      "textures": "textures/items/element_48"
+    },
+    "craftu_element_49": {
+      "textures": "textures/items/element_49"
+    },
+    "craftu_element_5": {
+      "textures": "textures/items/element_5"
+    },
+    "craftu_element_50": {
+      "textures": "textures/items/element_50"
+    },
+    "craftu_element_51": {
+      "textures": "textures/items/element_51"
+    },
+    "craftu_element_52": {
+      "textures": "textures/items/element_52"
+    },
+    "craftu_element_53": {
+      "textures": "textures/items/element_53"
+    },
+    "craftu_element_54": {
+      "textures": "textures/items/element_54"
+    },
+    "craftu_element_55": {
+      "textures": "textures/items/element_55"
+    },
+    "craftu_element_56": {
+      "textures": "textures/items/element_56"
+    },
+    "craftu_element_57": {
+      "textures": "textures/items/element_57"
+    },
+    "craftu_element_58": {
+      "textures": "textures/items/element_58"
+    },
+    "craftu_element_59": {
+      "textures": "textures/items/element_59"
+    },
+    "craftu_element_6": {
+      "textures": "textures/items/element_6"
+    },
+    "craftu_element_60": {
+      "textures": "textures/items/element_60"
+    },
+    "craftu_element_61": {
+      "textures": "textures/items/element_61"
+    },
+    "craftu_element_62": {
+      "textures": "textures/items/element_62"
+    },
+    "craftu_element_63": {
+      "textures": "textures/items/element_63"
+    },
+    "craftu_element_64": {
+      "textures": "textures/items/element_64"
+    },
+    "craftu_element_65": {
+      "textures": "textures/items/element_65"
+    },
+    "craftu_element_66": {
+      "textures": "textures/items/element_66"
+    },
+    "craftu_element_67": {
+      "textures": "textures/items/element_67"
+    },
+    "craftu_element_68": {
+      "textures": "textures/items/element_68"
+    },
+    "craftu_element_69": {
+      "textures": "textures/items/element_69"
+    },
+    "craftu_element_7": {
+      "textures": "textures/items/element_7"
+    },
+    "craftu_element_70": {
+      "textures": "textures/items/element_70"
+    },
+    "craftu_element_71": {
+      "textures": "textures/items/element_71"
+    },
+    "craftu_element_72": {
+      "textures": "textures/items/element_72"
+    },
+    "craftu_element_73": {
+      "textures": "textures/items/element_73"
+    },
+    "craftu_element_74": {
+      "textures": "textures/items/element_74"
+    },
+    "craftu_element_75": {
+      "textures": "textures/items/element_75"
+    },
+    "craftu_element_76": {
+      "textures": "textures/items/element_76"
+    },
+    "craftu_element_77": {
+      "textures": "textures/items/element_77"
+    },
+    "craftu_element_78": {
+      "textures": "textures/items/element_78"
+    },
+    "craftu_element_79": {
+      "textures": "textures/items/element_79"
+    },
+    "craftu_element_8": {
+      "textures": "textures/items/element_8"
+    },
+    "craftu_element_80": {
+      "textures": "textures/items/element_80"
+    },
+    "craftu_element_81": {
+      "textures": "textures/items/element_81"
+    },
+    "craftu_element_82": {
+      "textures": "textures/items/element_82"
+    },
+    "craftu_element_83": {
+      "textures": "textures/items/element_83"
+    },
+    "craftu_element_84": {
+      "textures": "textures/items/element_84"
+    },
+    "craftu_element_85": {
+      "textures": "textures/items/element_85"
+    },
+    "craftu_element_86": {
+      "textures": "textures/items/element_86"
+    },
+    "craftu_element_87": {
+      "textures": "textures/items/element_87"
+    },
+    "craftu_element_88": {
+      "textures": "textures/items/element_88"
+    },
+    "craftu_element_89": {
+      "textures": "textures/items/element_89"
+    },
+    "craftu_element_9": {
+      "textures": "textures/items/element_9"
+    },
+    "craftu_element_90": {
+      "textures": "textures/items/element_90"
+    },
+    "craftu_element_91": {
+      "textures": "textures/items/element_91"
+    },
+    "craftu_element_92": {
+      "textures": "textures/items/element_92"
+    },
+    "craftu_element_93": {
+      "textures": "textures/items/element_93"
+    },
+    "craftu_element_94": {
+      "textures": "textures/items/element_94"
+    },
+    "craftu_element_95": {
+      "textures": "textures/items/element_95"
+    },
+    "craftu_element_96": {
+      "textures": "textures/items/element_96"
+    },
+    "craftu_element_97": {
+      "textures": "textures/items/element_97"
+    },
+    "craftu_element_98": {
+      "textures": "textures/items/element_98"
+    },
+    "craftu_element_99": {
+      "textures": "textures/items/element_99"
+    },
+    "craftu_element_constructor": {
+      "textures": "textures/items/element_constructor"
+    },
+    "craftu_elixir": {
+      "textures": "textures/items/elixir"
+    },
+    "craftu_eye_drops": {
+      "textures": "textures/items/eye_drops"
+    },
+    "craftu_garbage": {
+      "textures": "textures/items/garbage"
+    },
+    "craftu_glue_compound": {
+      "textures": "textures/items/glue_compound"
+    },
+    "craftu_graphic_novel": {
+      "textures": "textures/items/graphic_novel"
+    },
+    "craftu_gray_balloon": {
+      "textures": "textures/items/gray_balloon"
+    },
+    "craftu_gray_glow_stick": {
+      "textures": "textures/items/gray_glow_stick"
+    },
+    "craftu_gray_hardened_glass": {
+      "textures": "textures/items/gray_hardened_glass"
+    },
+    "craftu_gray_hardened_glass_pane": {
+      "textures": "textures/items/gray_hardened_glass_pane"
+    },
+    "craftu_green_balloon": {
+      "textures": "textures/items/green_balloon"
+    },
+    "craftu_green_glow_stick": {
+      "textures": "textures/items/green_glow_stick"
+    },
+    "craftu_green_hardened_glass": {
+      "textures": "textures/items/green_hardened_glass"
+    },
+    "craftu_green_hardened_glass_pane": {
+      "textures": "textures/items/green_hardened_glass_pane"
+    },
+    "craftu_green_sparkler": {
+      "textures": "textures/items/green_sparkler"
+    },
+    "craftu_green_torch": {
+      "textures": "textures/items/green_torch"
+    },
+    "craftu_hardened_glass": {
+      "textures": "textures/items/hardened_glass"
+    },
+    "craftu_hardened_glass_pane": {
+      "textures": "textures/items/hardened_glass_pane"
+    },
+    "craftu_heat_block": {
+      "textures": "textures/items/heat_block"
+    },
+    "craftu_hydrogen_peroxide_compound": {
+      "textures": "textures/items/hydrogen_peroxide_compound"
+    },
+    "craftu_ice_bomb": {
+      "textures": "textures/items/ice_bomb"
+    },
+    "craftu_invisible_bedrock": {
+      "textures": "textures/items/invisible_bedrock"
+    },
+    "craftu_iron_sulfide_compound": {
+      "textures": "textures/items/iron_sulfide_compound"
+    },
+    "craftu_lab_table": {
+      "textures": "textures/items/lab_table"
+    },
+    "craftu_latex_compound": {
+      "textures": "textures/items/latex_compound"
+    },
+    "craftu_light_blue_balloon": {
+      "textures": "textures/items/light_blue_balloon"
+    },
+    "craftu_light_blue_glow_stick": {
+      "textures": "textures/items/light_blue_glow_stick"
+    },
+    "craftu_light_blue_hardened_glass": {
+      "textures": "textures/items/light_blue_hardened_glass"
+    },
+    "craftu_light_blue_hardened_glass_pane": {
+      "textures": "textures/items/light_blue_hardened_glass_pane"
+    },
+    "craftu_light_gray_balloon": {
+      "textures": "textures/items/light_gray_balloon"
+    },
+    "craftu_light_gray_hardened_glass": {
+      "textures": "textures/items/light_gray_hardened_glass"
+    },
+    "craftu_light_gray_hardened_glass_pane": {
+      "textures": "textures/items/light_gray_hardened_glass_pane"
+    },
+    "craftu_lime_balloon": {
+      "textures": "textures/items/lime_balloon"
+    },
+    "craftu_lime_glow_stick": {
+      "textures": "textures/items/lime_glow_stick"
+    },
+    "craftu_lime_hardened_glass": {
+      "textures": "textures/items/lime_hardened_glass"
+    },
+    "craftu_lime_hardened_glass_pane": {
+      "textures": "textures/items/lime_hardened_glass_pane"
+    },
+    "craftu_lingering_potion_of_decay": {
+      "textures": "textures/items/lingering_potion_of_decay"
+    },
+    "craftu_lithium_hydride_compound": {
+      "textures": "textures/items/lithium_hydride_compound"
+    },
+    "craftu_long_mundane_lingering_potion": {
+      "textures": "textures/items/long_mundane_lingering_potion"
+    },
+    "craftu_long_mundane_potion": {
+      "textures": "textures/items/long_mundane_potion"
+    },
+    "craftu_long_mundane_splash_potion": {
+      "textures": "textures/items/long_mundane_splash_potion"
+    },
+    "craftu_luminol_compound": {
+      "textures": "textures/items/luminol_compound"
+    },
+    "craftu_magazine_rack": {
+      "textures": "textures/items/magazine_rack"
+    },
+    "craftu_magenta_balloon": {
+      "textures": "textures/items/magenta_balloon"
+    },
+    "craftu_magenta_glow_stick": {
+      "textures": "textures/items/magenta_glow_stick"
+    },
+    "craftu_magenta_hardened_glass": {
+      "textures": "textures/items/magenta_hardened_glass"
+    },
+    "craftu_magenta_hardened_glass_pane": {
+      "textures": "textures/items/magenta_hardened_glass_pane"
+    },
+    "craftu_magnesium_nitrate_compound": {
+      "textures": "textures/items/magnesium_nitrate_compound"
+    },
+    "craftu_magnesium_oxide_compound": {
+      "textures": "textures/items/magnesium_oxide_compound"
+    },
+    "craftu_map_1x1": {
+      "textures": "textures/items/map_1x1"
+    },
+    "craftu_map_2x1": {
+      "textures": "textures/items/map_2x1"
+    },
+    "craftu_map_2x2": {
+      "textures": "textures/items/map_2x2"
+    },
+    "craftu_map_3x2": {
+      "textures": "textures/items/map_3x2"
+    },
+    "craftu_map_3x3": {
+      "textures": "textures/items/map_3x3"
+    },
+    "craftu_map_4x3": {
+      "textures": "textures/items/map_4x3"
+    },
+    "craftu_map_4x4": {
+      "textures": "textures/items/map_4x4"
+    },
+    "craftu_map_5x4": {
+      "textures": "textures/items/map_5x4"
+    },
+    "craftu_material_reducer": {
+      "textures": "textures/items/material_reducer"
+    },
+    "craftu_mercuric_chloride_compound": {
+      "textures": "textures/items/mercuric_chloride_compound"
+    },
+    "craftu_non_locator_map": {
+      "textures": "textures/items/non_locator_map"
+    },
+    "craftu_npc_spawn_egg": {
+      "textures": "textures/items/npc_spawn_egg"
+    },
+    "craftu_orange_balloon": {
+      "textures": "textures/items/orange_balloon"
+    },
+    "craftu_orange_glow_stick": {
+      "textures": "textures/items/orange_glow_stick"
+    },
+    "craftu_orange_hardened_glass": {
+      "textures": "textures/items/orange_hardened_glass"
+    },
+    "craftu_orange_hardened_glass_pane": {
+      "textures": "textures/items/orange_hardened_glass_pane"
+    },
+    "craftu_orange_sparkler": {
+      "textures": "textures/items/orange_sparkler"
+    },
+    "craftu_photograph": {
+      "textures": "textures/items/photograph"
+    },
+    "craftu_pink_balloon": {
+      "textures": "textures/items/pink_balloon"
+    },
+    "craftu_pink_glow_stick": {
+      "textures": "textures/items/pink_glow_stick"
+    },
+    "craftu_pink_hardened_glass": {
+      "textures": "textures/items/pink_hardened_glass"
+    },
+    "craftu_pink_hardened_glass_pane": {
+      "textures": "textures/items/pink_hardened_glass_pane"
+    },
+    "craftu_polyethylene_compound": {
+      "textures": "textures/items/polyethylene_compound"
+    },
+    "craftu_portfolio": {
+      "textures": "textures/items/portfolio"
+    },
+    "craftu_poster": {
+      "textures": "textures/items/poster"
+    },
+    "craftu_potassium_chloride_compound": {
+      "textures": "textures/items/potassium_chloride_compound"
+    },
+    "craftu_potassium_iodide_compound": {
+      "textures": "textures/items/potassium_iodide_compound"
+    },
+    "craftu_potion_cauldron": {
+      "textures": "textures/items/potion_cauldron"
+    },
+    "craftu_potion_of_decay": {
+      "textures": "textures/items/potion_of_decay"
+    },
+    "craftu_purple_balloon": {
+      "textures": "textures/items/purple_balloon"
+    },
+    "craftu_purple_glow_stick": {
+      "textures": "textures/items/purple_glow_stick"
+    },
+    "craftu_purple_hardened_glass": {
+      "textures": "textures/items/purple_hardened_glass"
+    },
+    "craftu_purple_hardened_glass_pane": {
+      "textures": "textures/items/purple_hardened_glass_pane"
+    },
+    "craftu_purple_sparkler": {
+      "textures": "textures/items/purple_sparkler"
+    },
+    "craftu_purple_torch": {
+      "textures": "textures/items/purple_torch"
+    },
+    "craftu_red_balloon": {
+      "textures": "textures/items/red_balloon"
+    },
+    "craftu_red_glow_stick": {
+      "textures": "textures/items/red_glow_stick"
+    },
+    "craftu_red_hardened_glass": {
+      "textures": "textures/items/red_hardened_glass"
+    },
+    "craftu_red_hardened_glass_pane": {
+      "textures": "textures/items/red_hardened_glass_pane"
+    },
+    "craftu_red_sparkler": {
+      "textures": "textures/items/red_sparkler"
+    },
+    "craftu_red_torch": {
+      "textures": "textures/items/red_torch"
+    },
+    "craftu_slate": {
+      "textures": "textures/items/slate"
+    },
+    "craftu_soap_compound": {
+      "textures": "textures/items/soap_compound"
+    },
+    "craftu_sodium_acetate_compound": {
+      "textures": "textures/items/sodium_acetate_compound"
+    },
+    "craftu_sodium_chloride_compound": {
+      "textures": "textures/items/sodium_chloride_compound"
+    },
+    "craftu_sodium_fluoride_compound": {
+      "textures": "textures/items/sodium_fluoride_compound"
+    },
+    "craftu_sodium_hydride_compound": {
+      "textures": "textures/items/sodium_hydride_compound"
+    },
+    "craftu_sodium_hydroxide_compound": {
+      "textures": "textures/items/sodium_hydroxide_compound"
+    },
+    "craftu_sodium_hypochlorite_compound": {
+      "textures": "textures/items/sodium_hypochlorite_compound"
+    },
+    "craftu_sodium_oxide_compound": {
+      "textures": "textures/items/sodium_oxide_compound"
+    },
+    "craftu_splash_potion_of_decay": {
+      "textures": "textures/items/splash_potion_of_decay"
+    },
+    "craftu_sulfate_compound": {
+      "textures": "textures/items/sulfate_compound"
+    },
+    "craftu_super_fertilizer": {
+      "textures": "textures/items/super_fertilizer"
+    },
+    "craftu_terminal_1x1": {
+      "textures": "textures/items/terminal_1x1"
+    },
+    "craftu_terminal_2x1": {
+      "textures": "textures/items/terminal_2x1"
+    },
+    "craftu_terminal_2x2": {
+      "textures": "textures/items/terminal_2x2"
+    },
+    "craftu_terminal_3x2": {
+      "textures": "textures/items/terminal_3x2"
+    },
+    "craftu_terminal_3x3": {
+      "textures": "textures/items/terminal_3x3"
+    },
+    "craftu_terminal_4x3": {
+      "textures": "textures/items/terminal_4x3"
+    },
+    "craftu_terminal_4x4": {
+      "textures": "textures/items/terminal_4x4"
+    },
+    "craftu_terminal_5x4": {
+      "textures": "textures/items/terminal_5x4"
+    },
+    "craftu_tonic": {
+      "textures": "textures/items/tonic"
+    },
+    "craftu_tungsten_chloride_compound": {
+      "textures": "textures/items/tungsten_chloride_compound"
+    },
+    "craftu_underwater_tnt": {
+      "textures": "textures/items/underwater_tnt"
+    },
+    "craftu_underwater_torch": {
+      "textures": "textures/items/underwater_torch"
+    },
+    "craftu_water_compound": {
+      "textures": "textures/items/water_compound"
+    },
+    "craftu_white_balloon": {
+      "textures": "textures/items/white_balloon"
+    },
+    "craftu_white_glow_stick": {
+      "textures": "textures/items/white_glow_stick"
+    },
+    "craftu_white_hardened_glass": {
+      "textures": "textures/items/white_hardened_glass"
+    },
+    "craftu_white_hardened_glass_pane": {
+      "textures": "textures/items/white_hardened_glass_pane"
+    },
+    "craftu_whiteboard_1x1": {
+      "textures": "textures/items/whiteboard_1x1"
+    },
+    "craftu_whiteboard_2x1": {
+      "textures": "textures/items/whiteboard_2x1"
+    },
+    "craftu_whiteboard_2x2": {
+      "textures": "textures/items/whiteboard_2x2"
+    },
+    "craftu_whiteboard_3x2": {
+      "textures": "textures/items/whiteboard_3x2"
+    },
+    "craftu_whiteboard_3x3": {
+      "textures": "textures/items/whiteboard_3x3"
+    },
+    "craftu_whiteboard_4x3": {
+      "textures": "textures/items/whiteboard_4x3"
+    },
+    "craftu_whiteboard_4x4": {
+      "textures": "textures/items/whiteboard_4x4"
+    },
+    "craftu_whiteboard_5x4": {
+      "textures": "textures/items/whiteboard_5x4"
+    },
+    "craftu_yellow_balloon": {
+      "textures": "textures/items/yellow_balloon"
+    },
+    "craftu_yellow_glow_stick": {
+      "textures": "textures/items/yellow_glow_stick"
+    },
+    "craftu_yellow_hardened_glass": {
+      "textures": "textures/items/yellow_hardened_glass"
+    },
+    "craftu_yellow_hardened_glass_pane": {
+      "textures": "textures/items/yellow_hardened_glass_pane"
+    }
+  }
+}

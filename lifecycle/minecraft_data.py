@@ -751,11 +751,48 @@ def build_draft_mappings(builds: Path, repo: Path, log, run):
     log('Draft mapping output: ' + str(root) + ' (not installed in the native converter)')
 
 
+def craftu_offline_assets(data: Path) -> str:
+    """Portable static-site export of canonical model JSON and PNGs for file://.
+
+    The game pack remains authoritative. The site export is checked for exact
+    equivalence and is not used as input to Minecraft pack construction.
+    """
+    import base64
+    pack = data / 'java_object_resources'
+    payload = {'catalog': json_read(data / 'craftu/item-artwork.json'), 'models': {}, 'textures': {}}
+    for asset in sorted((pack / 'assets').rglob('*')):
+        if not asset.is_file():
+            continue
+        name = asset.relative_to(pack).as_posix()
+        parts = name.split('/')
+        if asset.suffix == '.json' and parts[2] in ('models', 'items'):
+            payload['models'][name] = json_read(asset)
+        elif asset.suffix == '.png' and parts[2] == 'textures':
+            payload['textures'][name] = 'data:image/png;base64,' + base64.b64encode(asset.read_bytes()).decode('ascii')
+    return '/* Portable CraftU site data; source: java_object_resources and item-artwork.json. */\n' + 'globalThis.CraftUOffline=' + json.dumps(payload, ensure_ascii=True, separators=(',', ':'), sort_keys=True) + ';\n'
+
+
 def authored_runtime_sources(authored: Path, names):
     """One canonical publication implementation, copied into the runtime data closure."""
-    return {**{name: authored / name for name in names},
-            'world_artifacts.py': authored.parent / 'lifecycle/world_artifacts.py',
-            'minecraft_data.py': authored.parent / 'lifecycle/minecraft_data.py'}
+    sources = {**{name: authored / name for name in names},
+               'world_artifacts.py': authored.parent / 'lifecycle/world_artifacts.py',
+               'minecraft_data.py': authored.parent / 'lifecycle/minecraft_data.py'}
+    # CraftU uses one authored icon per type. Build stages byte-identical copies
+    # into the independent Bedrock atlas without touching the Server-owned Essentials.
+    atlas_name = 'bedrock_craftu_resources/textures/item_texture.json'
+    if atlas_name in sources:
+        atlas = json.loads(sources[atlas_name].read_text(encoding='utf-8'))['texture_data']
+        for key, entry in atlas.items():
+            if not key.startswith('craftu_') or not re.fullmatch(r'[a-z0-9_]+', key):
+                raise RuntimeError('Invalid CraftU icon key: ' + key)
+            item = key[len('craftu_'):]
+            if entry != {'textures': 'textures/items/' + item}:
+                raise RuntimeError('Invalid CraftU atlas entry: ' + key)
+            origin = 'java_object_resources/assets/cinterforge/textures/item/craftu/' + item + '.png'
+            if origin not in sources:
+                raise RuntimeError('Missing canonical CraftU artwork: ' + origin)
+            sources['bedrock_craftu_resources/textures/items/' + item + '.png'] = sources[origin]
+    return sources
 
 
 def stage_build_resources(builds: Path, authored: Path, destination: Path, names):

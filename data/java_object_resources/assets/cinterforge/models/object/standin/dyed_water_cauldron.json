@@ -1,0 +1,8 @@
+{
+  "parent": "cinterforge:object/standin/family/cauldron",
+  "textures": {
+    "face": "cinterforge:object/standin/dyed_water_cauldron",
+    "trim": "cinterforge:object/dark_metal",
+    "particle": "cinterforge:object/standin/dyed_water_cauldron"
+  }
+}

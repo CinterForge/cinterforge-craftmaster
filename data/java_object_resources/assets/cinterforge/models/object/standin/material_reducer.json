@@ -1,0 +1,8 @@
+{
+  "parent": "cinterforge:object/standin/family/material_reducer",
+  "textures": {
+    "face": "cinterforge:object/standin/material_reducer",
+    "trim": "cinterforge:object/dark_metal",
+    "particle": "cinterforge:object/standin/material_reducer"
+  }
+}

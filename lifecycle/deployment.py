@@ -627,7 +627,6 @@ def local(driver, action, name, world=None, *, saved=False, host_locked=False, a
             else:
                 binary,_=driver.validate_staged(driver.native_target(),allow_publisher_update=True)
                 source,_,export=driver.select_java_world(binary,world);local_export=export
-            if (driver.java_smoke_name(source.name) or driver.java_smoke_name(export)) and (source.name!=driver.JAVA_SMOKE_NAME or export!=driver.JAVA_SMOKE_NAME): raise RuntimeError('Canonical TestGrounds only')
             if source.is_symlink() or not source.is_dir(): raise RuntimeError('Unsafe or unavailable world')
             require_closed_java_save(source)
             if action=='world':
@@ -719,9 +718,8 @@ SYNC_OMIT = {SYNC_RECEIPT, 'session.lock', 'CinterForge/PublishedPackage.json',
 
 def _sync_name(name):
     from lifecycle.world_artifacts import safe_member
-    from lifecycle.driver import java_smoke_name, JAVA_SMOKE_NAME
-    if len(safe_member(name).parts) != 1 or (java_smoke_name(name) and name != JAVA_SMOKE_NAME):
-        raise ValueError('Use the exact world folder; canonical TestGrounds only')
+    if len(safe_member(name).parts) != 1:
+        raise ValueError('Use the exact world folder')
     return name
 
 

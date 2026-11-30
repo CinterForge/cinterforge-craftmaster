@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_7",minecraft:custom_name={"text":"Nitrogen (N, 7)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_7"}}] 1

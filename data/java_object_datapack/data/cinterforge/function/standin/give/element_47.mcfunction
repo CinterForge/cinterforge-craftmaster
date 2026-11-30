@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_47",minecraft:custom_name={"text":"Silver (Ag, 47)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_47"}}] 1

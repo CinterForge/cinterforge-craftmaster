@@ -1,0 +1,11 @@
+{
+  "parent": "minecraft:block/lectern",
+  "textures": {
+    "particle": "cinterforge:object/workstation/william-shakespeare",
+    "bottom": "cinterforge:object/workstation/william-shakespeare",
+    "base": "cinterforge:object/workstation/william-shakespeare",
+    "front": "cinterforge:object/workstation/william-shakespeare",
+    "sides": "cinterforge:object/workstation/william-shakespeare",
+    "top": "cinterforge:object/workstation/william-shakespeare"
+  }
+}

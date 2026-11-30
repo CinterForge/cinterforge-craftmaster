@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_98",minecraft:custom_name={"text":"Californium (Cf, 98)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_98"}}] 1

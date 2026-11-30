@@ -1,0 +1,11 @@
+{
+  "parent": "minecraft:block/lectern",
+  "textures": {
+    "particle": "cinterforge:object/workstation/jane-austen",
+    "bottom": "cinterforge:object/workstation/jane-austen",
+    "base": "cinterforge:object/workstation/jane-austen",
+    "front": "cinterforge:object/workstation/jane-austen",
+    "sides": "cinterforge:object/workstation/jane-austen",
+    "top": "cinterforge:object/workstation/jane-austen"
+  }
+}

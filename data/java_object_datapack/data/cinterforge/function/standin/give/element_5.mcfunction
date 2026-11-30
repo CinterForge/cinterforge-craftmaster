@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_5",minecraft:custom_name={"text":"Boron (B, 5)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_5"}}] 1

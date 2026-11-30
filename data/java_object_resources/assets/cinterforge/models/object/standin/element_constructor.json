@@ -1,0 +1,8 @@
+{
+  "parent": "cinterforge:object/standin/family/element_constructor",
+  "textures": {
+    "face": "cinterforge:object/standin/element_constructor",
+    "trim": "cinterforge:object/dark_metal",
+    "particle": "cinterforge:object/standin/element_constructor"
+  }
+}

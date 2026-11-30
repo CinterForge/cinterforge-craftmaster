@@ -1,0 +1,11 @@
+{
+  "parent": "minecraft:block/lectern",
+  "textures": {
+    "particle": "cinterforge:object/workstation/benjamin-franklin",
+    "bottom": "cinterforge:object/workstation/benjamin-franklin",
+    "base": "cinterforge:object/workstation/benjamin-franklin",
+    "front": "cinterforge:object/workstation/benjamin-franklin",
+    "sides": "cinterforge:object/workstation/benjamin-franklin",
+    "top": "cinterforge:object/workstation/benjamin-franklin"
+  }
+}

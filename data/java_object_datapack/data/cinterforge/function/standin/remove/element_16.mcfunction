@@ -1,0 +1,4 @@
+execute align xyz positioned ~0.5 ~0.5 ~0.5 unless entity @e[type=minecraft:item_display,tag=craftu.standin.element_16,distance=..0.2,sort=nearest,limit=1] run return run tellraw @s {text:"No matching stand-in at this block.",color:"red"}
+execute store success score @s cf_place run give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_16",minecraft:custom_name={"text":"Sulfur (S, 16)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_16"}}] 1
+execute if score @s cf_place matches 1 align xyz positioned ~0.5 ~0.5 ~0.5 at @e[type=minecraft:item_display,tag=craftu.standin.element_16,distance=..0.2,sort=nearest,limit=1] if block ~ ~ ~ minecraft:barrier run setblock ~ ~ ~ minecraft:air
+execute if score @s cf_place matches 1 align xyz positioned ~0.5 ~0.5 ~0.5 run kill @e[type=minecraft:item_display,tag=craftu.standin.element_16,distance=..0.2,sort=nearest,limit=1]

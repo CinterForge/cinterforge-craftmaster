@@ -1,0 +1,11 @@
+{
+  "parent": "minecraft:block/lectern",
+  "textures": {
+    "particle": "cinterforge:object/workstation/gustave-eiffel",
+    "bottom": "cinterforge:object/workstation/gustave-eiffel",
+    "base": "cinterforge:object/workstation/gustave-eiffel",
+    "front": "cinterforge:object/workstation/gustave-eiffel",
+    "sides": "cinterforge:object/workstation/gustave-eiffel",
+    "top": "cinterforge:object/workstation/gustave-eiffel"
+  }
+}

@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_97",minecraft:custom_name={"text":"Berkelium (Bk, 97)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_97"}}] 1

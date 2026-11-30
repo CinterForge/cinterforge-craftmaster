@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_72",minecraft:custom_name={"text":"Hafnium (Hf, 72)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_72"}}] 1

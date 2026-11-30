@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_28",minecraft:custom_name={"text":"Nickel (Ni, 28)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_28"}}] 1

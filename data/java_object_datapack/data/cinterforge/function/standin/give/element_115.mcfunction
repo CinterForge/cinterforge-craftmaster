@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_115",minecraft:custom_name={"text":"Moscovium (Mc, 115)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_115"}}] 1

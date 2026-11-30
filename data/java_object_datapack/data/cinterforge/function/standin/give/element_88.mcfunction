@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_88",minecraft:custom_name={"text":"Radium (Ra, 88)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_88"}}] 1

@@ -260,6 +260,28 @@ def prepare(args, *, generating):
     return world, root, command
 
 
+# Only the real console's storage query response is accepted, never player chat.
+CONSTRUCTION_STORAGE = 'cinterforge:construction'
+CONSTRUCTION_RESPONSE = re.compile(
+    r'^\[\d{2}:\d{2}:\d{2}\] \[Server thread/INFO\]: (?:System chat: )?(?:Storage )?'
+    + re.escape(CONSTRUCTION_STORAGE) + r' has the following contents: (.*)$')
+CONSTRUCTION_ENTRY = re.compile(r'\[I;\s*(-?\d+),\s*(-?\d+),\s*(-?\d+),\s*(-?\d+)\s*\]')
+
+
+def construction_requests(line):
+    """Decode a vanilla data-get response containing the FIFO of integer arrays."""
+    match = CONSTRUCTION_RESPONSE.fullmatch(line)
+    if match is None:
+        return None
+    value = match.group(1).strip()
+    if value == '[]':
+        return []
+    if not re.fullmatch(r'\[\s*' + CONSTRUCTION_ENTRY.pattern +
+                        r'(?:\s*,\s*' + CONSTRUCTION_ENTRY.pattern + r')*\s*\]', value):
+        raise RuntimeError('Invalid Java construction request storage')
+    return [tuple(map(int, entry)) for entry in CONSTRUCTION_ENTRY.findall(value)]
+
+
 class Console:
     """Drive the real server's stdin, and require positive command barriers."""
     def __init__(self, command, root):
@@ -267,10 +289,16 @@ class Console:
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True, encoding='utf-8', errors='replace', bufsize=1)
         self.lines = queue.Queue()
+        self.request_handler = None
+        self.request_pending = False
+        self.request_polled_at = 0.0
         def read():
             try:
                 for line in self.proc.stdout:
-                    print(line, end='', flush=True)
+                    # Empty mailbox polls are internal housekeeping, not gameplay logs.
+                    match = CONSTRUCTION_RESPONSE.fullmatch(line.rstrip())
+                    if not (match and match.group(1).strip() == '[]'):
+                        print(line, end='', flush=True)
                     self.lines.put(line.rstrip())
             except Exception as error:
                 # Report a failed reader to the waiting caller immediately.
@@ -286,11 +314,40 @@ class Console:
         self.proc.stdin.write(command + '\n')
         self.proc.stdin.flush()
 
+    def poll_construction(self):
+        if (getattr(self, 'request_handler', None) is not None and not self.request_pending
+                and time.monotonic() - self.request_polled_at >= .5):
+            self.request_pending = True
+            self.request_polled_at = time.monotonic()
+            self.send(f'data get storage {CONSTRUCTION_STORAGE} requests')
+
+    def consume_construction(self, line):
+        if getattr(self, 'request_handler', None) is None or not self.request_pending:
+            return False
+        requests = construction_requests(line)
+        if requests is None:
+            return False
+        self.request_pending = False
+        # The functions only append. Removing exactly the entries in this snapshot
+        # preserves requests submitted after the query, even during a live build.
+        for _ in requests:
+            self.send(f'data remove storage {CONSTRUCTION_STORAGE} requests[0]')
+        for action, x, y, z in requests:
+            if action == 3:
+                self.request_handler('cinter:cancel')
+            elif action in (1, 2):
+                command = 'cinter:construct_craftu' if action == 1 else 'cinter:construct_testgrounds'
+                self.request_handler(f'{command} {x} {y} {z}')
+            else:
+                log('Rejected unknown Java construction request')
+        return True
+
     def wait(self, predicate, timeout, *, reject_errors=True):
         end = time.monotonic() + timeout
         result = []
         heartbeat = time.monotonic() + 15
         while time.monotonic() < end:
+            self.poll_construction()
             try:
                 line = self.lines.get(timeout=min(1, max(.01, end - time.monotonic())))
             except queue.Empty:
@@ -302,6 +359,8 @@ class Console:
                 raise RuntimeError(f'Java server output reader failed: {line}') from line
             if line is None:
                 raise RuntimeError('Java server exited before completing the requested operation')
+            if self.consume_construction(line):
+                continue
             result.append(line)
             if reject_errors and any(s in line for s in ('Unknown or incomplete command', 'Incorrect argument for command', 'Incomplete (expected', '<--[HERE]', 'That position is not loaded', 'Too many blocks', 'No chunk was marked')):
                 raise RuntimeError('Java command failed: ' + line)
@@ -487,7 +546,7 @@ def verify_saved_spawn(args, world, y):
 def verify_default_spawn(server, y):
     """Check actual blocks, including torches, not just command completion."""
     lines = server.batch(['gamerule respawn_radius'])
-    if not any(re.search(r'\brespawn_radius\b(?:\s+is currently set to\s+|\s*:\s*)0\s*$', line) for line in lines):
+    if not any(re.search(r'\brespawn_radius\b(?:\s+is currently set to:?\s+|\s*:\s*)0\s*$', line) for line in lines):
         raise RuntimeError('Spawn radius is not verified as zero')
     columns = list(default_spawn_columns())
     for offset in range(0, len(columns), 32):
@@ -495,7 +554,7 @@ def verify_default_spawn(server, y):
         checks = ' '.join(
             f'if block {x} {y-1} {z} minecraft:{"dirt" if lower == "cobblestone" else "grass_block"} '
             f'if block {x} {y} {z} minecraft:{lower} if block {x} {y+1} {z} minecraft:{upper} '
-            f'if block {x} {y+2} {z} minecraft:air if block {x} 319 {z} minecraft:air'
+            f'if block {x} {y+2} {z} minecraft:air if block {x} {y+10} {z} minecraft:air'
             for x,z,lower,upper in columns[offset:offset+32])
         result = server.batch(['execute in minecraft:overworld '+checks+' run say '+token])
         if not any(server.said(line, token) for line in result):
@@ -599,97 +658,24 @@ def announce_lan(name, address, port, stopped):
         log(f'LAN announcement unavailable: {error}; use Direct Connection on TCP port {port}')
 
 
-def is_testgrounds_save(name):
-    return re.fullmatch(r'CinterForge TestGrounds(?: (?:[2-9]|[1-9][0-9]+))?', name) is not None
-
-
-def testgrounds_enabled(world):
-    # A stale flag on a valuable world can never authorize a destructive reset.
-    if not is_testgrounds_save(world.name):
-        return False
-    # The old Bedrock selection is intentionally not migrated to Java.
-    path = world / 'CinterForge/Packs/testgrounds.json'
-    if not path.exists() and not path.is_symlink(): return False
-    if any(p.is_symlink() for p in (path, *path.parents)):
-        raise RuntimeError('Unsafe Java Test Grounds selection')
-    value = json.loads(path.read_text('utf-8'))
-    if not isinstance(value, dict) or type(value.get('enabled')) is not bool:
-        raise RuntimeError('Invalid Java Test Grounds selection')
-    return value.get('edition') == 'java' and value['enabled']
-
-
-@contextmanager
-def java_testgrounds_mode(root, enabled):
-    # Override only the selected fixture's hosting properties for this session.
-    # Existing player data must not keep a returning tester in Survival.
-    if not enabled:
-        yield
-        return
-    path = root / 'server.properties'
-    values = {'gamemode': 'creative', 'force-gamemode': 'true', 'spawn-protection': '0'}
-    def key(line):
-        match = re.match(r'^[ \t]*([\w-]+)[ \t]*[:=]', line)
-        return match[1] if match else None
-    def replace(lines, selected):
-        updated = '\n'.join([line for line in lines if key(line) not in values] + selected) + '\n'
-        with tempfile.TemporaryDirectory(prefix='TestGroundsProperties-', dir=root) as temp:
-            pending = Path(temp) / path.name
-            pending.write_text(updated, encoding='utf-8')
-            os.replace(pending, path)
-    original = path.read_text(encoding='utf-8').splitlines()
-    saved = [line for line in original if key(line) in values]
-    replace(original, [f'{k}={v}' for k,v in values.items()])
-    try:
-        log('Java Test Grounds enabled: Creative mode, force game mode, no spawn protection')
-        yield
-    finally:
-        # Preserve unrelated settings written by Mojang during startup/shutdown.
-        replace(path.read_text(encoding='utf-8').splitlines(), saved)
-
-
-def testgrounds_reset_height(server, root):
-    # Use the original generation receipt or the saved reset anchor. Never
-    # move the test disk up as a result of a previous fixture or player build.
-    receipt = root.parent / 'Generation' / 'spawn-height.txt'
-    if receipt.is_file() and not receipt.is_symlink():
-        y = int(receipt.read_text(encoding='ascii').strip())
-    else:
-        lines = server.batch(['data get storage cinterforge:testgrounds reset_y'])
-        values = [int(m.group(1)) for line in lines if (m := re.search(
-            r'has the following (?:entity )?(?:data|contents): (-?\d+)\s*$', line))]
-        if len(values) == 1:
-            y = values[0]
-        else:
-            # Adopt an older published test save only at its verified original ring.
-            y = spawn_height(server)
-            token = 'CINTER_RESET_ANCHOR_' + uuid.uuid4().hex
-            lines = server.batch([f'execute in minecraft:overworld positioned 0 {y} 0 '
-                'if block ~ ~-1 ~ minecraft:grass_block if block ~31 ~ ~ minecraft:cobblestone '
-                'if block ~-31 ~ ~ minecraft:cobblestone if block ~ ~ ~31 minecraft:cobblestone '
-                'if block ~ ~ ~-31 minecraft:cobblestone run say '+token])
-            if not any(server.said(line, token) for line in lines):
-                raise RuntimeError('No verified Test Grounds elevation; refusing to clear unknown terrain')
-    if not -60 <= y <= 314:
-        raise RuntimeError('Test Grounds elevation leaves insufficient room for fixture walls')
-    server.batch([f'data modify storage cinterforge:testgrounds reset_y set value {y}'])
-    return y
-
-
 def reset_testgrounds_commands(y, data_dir):
+    if not -60 <= y <= 309:
+        raise ValueError("Fixture feet Y must be between -60 and 309")
     # The exact original radius-32 disk, including the ground/support layer.
     # Clear before rebuilding; do not touch terrain outside the disk or below
     # its original four-block support. Each row is within the fill limit.
     columns = list(default_spawn_columns())
     spans = [(z, min(x for x,zz,_,_ in columns if zz == z),
                  max(x for x,zz,_,_ in columns if zz == z)) for z in range(-32,33)]
-    clear = [f'fill {lo} {y-4} {z} {hi} 319 {z} minecraft:air' for z,lo,hi in spans]
+    clear = [f'fill {lo} {y-4} {z} {hi} {y+10} {z} minecraft:air' for z,lo,hi in spans]
     # Remove entities in the same bounded rows, including old displays, mobs,
     # loose items and any drops from clearing containers. Never kill players.
-    clear += [f'kill @e[type=!minecraft:player,x={lo},y={y-4},z={z},dx={hi-lo},dy={319-(y-4)},dz=0]' for z,lo,hi in spans]
+    clear += [f'kill @e[type=!minecraft:player,x={lo},y={y-4},z={z},dx={hi-lo},dy=14,dz=0]' for z,lo,hi in spans]
     template = (data_dir / 'JavaGenerate.mcfunction').read_text(encoding='utf-8').splitlines()
     rebuild = expand_spawn_commands([line.strip() for line in template if line.strip() and
                                      not line.lstrip().startswith('#') and
-                                     not line.startswith('defaultgamemode ')], y)
+                                     not line.startswith(('defaultgamemode ', 'setworldspawn ', 'gamerule '))], y)
+    rebuild = [re.sub(r'(?<= )319(?= -?\d+ minecraft:air$)', str(y+10), line) for line in rebuild]
     return clear, rebuild
 
 
@@ -705,113 +691,367 @@ def verify_testgrounds_fixtures(lines, said):
         raise RuntimeError('Java Test Grounds fixture construction failed without completion marker; see command log')
 
 
-def prepare_testgrounds(server, root, data_dir, name):
-    if not is_testgrounds_save(name):
-        raise RuntimeError('Refusing destructive Test Grounds reset on a non-test save')
-    chunks = [(x,z) for z in range(-2,3) for x in range(-2,3)]
-    acquired = []
+def prepare_testgrounds(server, root, data_dir, origin, cancelled):
+    x,y,z = origin
+    clear,rebuild = reset_testgrounds_commands(y,data_dir)
+    if abs(x)+32 >= 29999984 or abs(z)+32 >= 29999984:
+        raise ValueError('Fixture exceeds world border')
+    # Every absolute X/Z coordinate in the original authored disk is offset.
+    def translated(command):
+        fields=command.split()
+        if fields[0] in ('fill','setblock'):
+            for i in ([1,4] if fields[0]=='fill' else [1]):
+                fields[i]=str(x+int(fields[i])); fields[i+2]=str(z+int(fields[i+2]))
+            return ' '.join(fields)
+        return re.sub(r'(?<=\b)x=(-?\d+)',lambda m:'x='+str(x+int(m[1])),re.sub(r'(?<=\b)z=(-?\d+)',lambda m:'z='+str(z+int(m[1])),command))
+    chunks=[(cx,cz) for cz in range((z-32)//16,(z+32)//16+1) for cx in range((x-32)//16,(x+32)//16+1)]
+    acquired=[]
     try:
-        for x,z in chunks:
-            token = 'CINTER_TICKET_' + uuid.uuid4().hex
-            lines = server.batch([f'execute in minecraft:overworld store success score #cf_ticket cf_place run forceload query {x*16} {z*16}',
-                                  f'execute if score #cf_ticket cf_place matches 1 run say {token}'])
-            if not any(server.said(line, token) for line in lines):
-                server.batch([f'execute in minecraft:overworld run forceload add {x*16} {z*16}'])
-                acquired.append((x,z))
+        for cx,cz in chunks:
+            if cancelled.is_set(): raise RuntimeError('Fixture construction cancelled')
+            token='CINTER_TICKET_'+uuid.uuid4().hex
+            lines=server.batch([f'execute in minecraft:overworld store success score #cf_ticket cf_place run forceload query {cx*16} {cz*16}',f'execute if score #cf_ticket cf_place matches 1 run say {token}'])
+            if not any(server.said(line,token) for line in lines):
+                server.batch([f'execute in minecraft:overworld run forceload add {cx*16} {cz*16}']); acquired.append((cx,cz))
         server.loaded(chunks)
-        y = testgrounds_reset_height(server, root)
-        clear, rebuild = reset_testgrounds_commands(y, data_dir)
-        log(f'Resetting disposable Java Test Grounds disk at Y={y}; ordinary saves are excluded')
-        server.batch(['data remove storage cinterforge:testgrounds prepared'])
-        for commands in (clear, rebuild):
-            for offset in range(0, len(commands), 32):
-                server.batch(['execute in minecraft:overworld run '+c for c in commands[offset:offset+32]], 180)
-        verify_default_spawn(server, y)
-        lines = server.batch([f'execute in minecraft:overworld positioned 0 {y} 0 run function cinterforge:testgrounds/prepare'], timeout=180)
-        verify_testgrounds_fixtures(lines, server.said)
+        log(f'Explicit fixture construction at {origin}; clears the selected disk only')
+        for commands in (clear,rebuild):
+            for offset in range(0,len(commands),32):
+                if cancelled.is_set(): raise RuntimeError('Fixture construction cancelled')
+                server.batch(['execute in minecraft:overworld run '+translated(cmd) for cmd in commands[offset:offset+32]],180)
+        lines=server.batch([f'execute in minecraft:overworld positioned {x} {y} {z} run function cinterforge:testgrounds/prepare'],180)
+        verify_testgrounds_fixtures(lines,server.said)
     finally:
-        if acquired:
-            server.batch([f'execute in minecraft:overworld run forceload remove {x*16} {z*16}' for x,z in acquired])
-        server.batch(['save-all flush'], 300)
+        if server.proc.poll() is None:
+            if acquired: server.batch([f'execute in minecraft:overworld run forceload remove {cx*16} {cz*16}' for cx,cz in acquired])
+            server.batch(['save-all flush'],300)
 
 
-def host_foreground(command, root, name, *, managed_console=False, testgrounds=False, data_dir=None):
-    # Keep the real foreground stdin (including Terminal's PTY), and observe
-    # stdout only to detect readiness and the actual configured listen port.
-    stopped = threading.Event()
-    announcer = None
-    endpoint = None
-    server = None
-    startup = []
-    if testgrounds:
-        server = Console(command, root)
+def craftu_batch(server, commands, timeout=180):
+    """A command barrier visible in the console, not spammed to player chat."""
+    token='CINTER_CRAFTU_'+uuid.uuid4().hex
+    for command in commands:
+        server.send(command)
+    server.send(f'data modify storage cinterforge:craftu barrier set value "{token}"')
+    server.send('data get storage cinterforge:craftu barrier')
+    return server.wait(lambda line: token in line and 'has the following' in line, timeout)
+
+
+def craftu_fill_limit(server):
+    lines=craftu_batch(server,['gamerule max_block_modifications'])
+    for line in reversed(lines):
+        match=re.search(r'\bmax_block_modifications\b(?:\s+is currently set to:?\s+|\s*:\s*)(\d+)\s*$',line)
+        if match: return int(match[1])
+    raise RuntimeError('Could not read Java max_block_modifications; no construction started')
+
+
+def craftu_groups(commands):
+    group=[]; volume=0
+    for command in commands:
+        parts=command.split()
+        work=1
+        if parts[0]=='fill':
+            coords=list(map(int,parts[1:7]))
+            work=(abs(coords[3]-coords[0])+1)*(abs(coords[4]-coords[1])+1)*(abs(coords[5]-coords[2])+1)
+        if group and (len(group)>=64 or volume+work>32768):
+            yield group; group=[]; volume=0
+        group.append(command); volume+=work
+        if work>=32768:
+            yield group; group=[]; volume=0
+    if group: yield group
+
+
+MOSAICARY_PACK = 'MosaicaryStructures.zip'
+
+
+def mosaicary_cache(root):
+    try:
+        from craftu_construct import mosaicary_roots, load_structure_index
+    except ModuleNotFoundError:
+        from data.craftu_construct import mosaicary_roots, load_structure_index
+    for models in mosaicary_roots(root):
+        directory=models/'Structures'
+        if (models/'Models').is_dir() or (directory/'Index.json').is_file():
+            index=load_structure_index(directory)
+            pack=directory.parent/MOSAICARY_PACK
+            if not pack.is_file() or minecraft_data.digest(pack,'sha256')!=index['pack_sha256']:
+                raise RuntimeError('Mosaicary datapack missing or changed; rerun CraftMaster Setup')
+            return pack,index
+    raise RuntimeError('No Mosaicary structure cache; run CraftMaster Setup with Builds/Assets/Mosaicary/Models')
+
+
+def install_mosaicary_pack(world, root):
+    """Install a Setup-produced pack before starting Java, without building terrain."""
+    try:
+        pack,index=mosaicary_cache(root)
+    except (RuntimeError,ValueError,OSError) as e:
+        log('Optional Mosaicary pack not installed: '+str(e)); return
+    directory=world/'datapacks'; target=directory/MOSAICARY_PACK
+    if directory.is_symlink() or target.is_symlink():
+        raise RuntimeError('Linked Mosaicary datapack installation path')
+    directory.mkdir(exist_ok=True)
+    if target.exists():
+        if minecraft_data.digest(target,'sha256')==index['pack_sha256']: return
         try:
-            startup = server.wait(lambda line: 'Done (' in line and 'For help' in line, 600)
-            if any('Failed to load function cinterforge:' in line or 'Failed to parse function cinterforge:' in line for line in startup):
-                raise RuntimeError('CinterForge Essentials function loading failed')
-            prepare_testgrounds(server, root, data_dir, name)
-            log('Java Test Grounds startup complete')
-        except BaseException:
-            server.stop()
-            raise
-        proc = server.proc
-    else:
-        proc = subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE,
-                                stdin=subprocess.PIPE if managed_console else None,
-                                stderr=subprocess.STDOUT, text=True, encoding='utf-8',
-                                errors='replace', bufsize=1)
-    if managed_console or testgrounds:
+            with zipfile.ZipFile(target) as z:
+                if json.loads(z.read('pack.mcmeta'))['pack']['description']!='CinterForge Mosaicary structures':
+                    raise ValueError('Unrelated pack')
+        except (OSError,ValueError,KeyError,zipfile.BadZipFile) as e:
+            raise RuntimeError('Refusing to overwrite unrelated datapack: '+str(target)) from e
+    with tempfile.NamedTemporaryFile(dir=root,delete=False) as f:
+        pending=Path(f.name); f.write(pack.read_bytes())
+    try: os.replace(pending,target)
+    finally: pending.unlink(missing_ok=True)
+    log('Installed prepared Mosaicary structure pack: '+str(target))
+
+
+def construct_craftu(server, root, world, origin, cancelled):
+    try:
+        from craftu_construct import create, inputs, LIMIT
+    except ModuleNotFoundError:
+        from data.craftu_construct import create, inputs, LIMIT
+    project, models = inputs(root)
+    pack,index=mosaicary_cache(root)
+    installed=world/'datapacks'/MOSAICARY_PACK
+    if not installed.is_file() or minecraft_data.digest(installed,'sha256')!=index['pack_sha256']:
+        raise RuntimeError('Current Setup structure pack is not installed; restart Java')
+    lines=craftu_batch(server,['datapack list enabled'])
+    if not any('file/'+MOSAICARY_PACK in line for line in lines):
+        raise RuntimeError('Mosaicary structure datapack is not enabled')
+    plan=world/'CinterForge'/'CraftU.mcfunction'
+    if plan.parent.is_symlink() or plan.is_symlink(): raise RuntimeError('Linked CraftU plan path')
+    plan.parent.mkdir(exist_ok=True)
+    total=create(project, models, origin, plan, log, structures=pack.parent/'Structures')
+    phases={0:'Clear existing campus entities',1:'Foundation',4:'Ground and moat walls',5:'Fill moat',6:'Buildings',7:'Outdoor lanterns and departmental furnishings',8:'Workstations',9:'Faculty and merchandise',10:'Clear hostile mobs and dropped items'}
+    ox,gy,oz=origin
+    audience=f'@a[x={ox-260},y=-64,z={oz-260},dx=520,dy=383,dz=520]'
+    def experience(message, sound=None):
+        commands=[f'execute in minecraft:overworld run title {audience} actionbar '+json.dumps({'text':message,'color':'gold'})]
+        if sound:
+            commands.append(f'execute in minecraft:overworld as {audience} at @s run playsound minecraft:block.{sound} block @s ~ ~ ~ 0.45 0.85')
+        return commands
+    def check():
+        if cancelled.is_set(): raise RuntimeError('CraftU construction cancelled; partial campus remains in the selected world')
+    ticket_snapshots={}
+    def load_window(bounds):
+        if bounds in ticket_snapshots: return ticket_snapshots[bounds]
+        x,z,x1,z1=bounds
+        chunks=[(xx,zz) for zz in range(z,z1+1,16) for xx in range(x,x1+1,16)]
+        # Snapshot individual existing tickets before adding any, then release
+        # only tickets we own. Never clear unrelated force-loaded chunks.
+        requests=['data modify storage cinterforge:craftu tickets set value {}']
+        requests += [f'execute in minecraft:overworld store success storage cinterforge:craftu tickets.t{i} byte 1 run forceload query {xx} {zz}' for i,(xx,zz) in enumerate(chunks)]
+        requests+=['data get storage cinterforge:craftu tickets']
+        lines=craftu_batch(server,requests)
+        snapshots=[line for line in lines if 'has the following' in line and re.search(r't0:\s*[01]b',line)]
+        if not snapshots: raise RuntimeError('Could not verify existing Java chunk tickets')
+        snapshot={int(i):int(v) for i,v in re.findall(r't(\d+):\s*([01])b',snapshots[-1])}
+        if len(snapshot)!=len(chunks): raise RuntimeError('Incomplete Java chunk ticket snapshot')
+        owned=[chunk for i,chunk in enumerate(chunks) if not snapshot[i]]
+        ticket_snapshots[bounds]=(chunks,owned)
+        return chunks,owned
+    def window(bounds, commands, phase):
+        nonlocal done,last_sound
+        check()
+        chunks,owned=load_window(bounds)
+        x,z,x1,z1=bounds
+        try:
+            if owned:
+                craftu_batch(server,[f'execute in minecraft:overworld run forceload add {x} {z} {x1} {z1}'])
+            deadline=time.monotonic()+600
+            while True:
+                check()
+                token='CINTER_LOADED_'+uuid.uuid4().hex
+                checks=' '.join(f'if loaded {xx} 64 {zz}' for xx,zz in chunks)
+                lines=craftu_batch(server,[f'execute in minecraft:overworld {checks} run data modify storage cinterforge:craftu loaded set value "{token}"','data get storage cinterforge:craftu loaded'])
+                if any(token in line and 'has the following' in line for line in lines): break
+                if time.monotonic()>deadline: raise RuntimeError('CraftU chunk window did not load')
+                time.sleep(.25)
+            # Bound the work queued at once, not just the command count.
+            # Large fills get their own barrier; small strips/templates can batch.
+            for group in craftu_groups(commands):
+                check()
+                # Native template commands have explicit success evidence, not
+                # merely a later barrier. Stop before counting a failed section.
+                checks={i:c for i,c in enumerate(group) if c.startswith('place template ') or (' if data entity ' in c and ' Offers.Recipes[' in c and ' unless data entity ' in c)}
+                batch=['data modify storage cinterforge:craftu placed set value {}'] if checks else []
+                batch += [('execute in minecraft:overworld store success storage cinterforge:craftu placed.t'+str(i)+' byte 1 run ' if i in checks else 'execute in minecraft:overworld run ')+c for i,c in enumerate(group)]
+                if checks: batch.append('data get storage cinterforge:craftu placed')
+                now=time.monotonic()
+                if now-last_sound>=1.25:
+                    sound='water.ambient' if phase==5 else 'piston.extend' if phase in (1,4) else 'stone.place' if phase in (6,7) else 'wood.place'
+                    batch+=experience(f'CraftU: {phases[phase]} — {done:,}/{total:,}',sound)
+                    last_sound=now
+                result=craftu_batch(server,batch)
+                if checks:
+                    snapshots=[line for line in result if 'has the following' in line and re.search(r't\d+:\s*[01]b',line)]
+                    successes={int(i):int(v) for i,v in re.findall(r't(\d+):\s*([01])b',snapshots[-1])} if snapshots else {}
+                    failed=[c for i,c in checks.items() if successes.get(i)!=1]
+                    if failed: raise RuntimeError('CraftU template placement or faculty trade-count verification failed: '+failed[0])
+                done+=len(group)
+        finally:
+            if owned and server.proc.poll() is None:
+                removal=([f'forceload remove {x} {z} {x1} {z1}'] if len(owned)==len(chunks) else [f'forceload remove {xx} {zz}' for xx,zz in owned])
+                craftu_batch(server,['execute in minecraft:overworld run '+c for c in removal])
+    done=0; last_sound=0; previous=None; bounds=None; commands=[]; phase=None
+    log(f'CraftU construction started at {origin}; {total:,} commands')
+    original_limit = None
+    try:
+        # Only change the actual Java 26.x rule after reading its current value.
+        original_limit = craftu_fill_limit(server)
+        if original_limit < LIMIT:
+            craftu_batch(server,[f'gamerule max_block_modifications {LIMIT}'])
+            if craftu_fill_limit(server) != LIMIT:
+                raise RuntimeError('Could not verify the temporary CraftU fill limit')
+        # Initialize before the first conditional data get.
+        craftu_batch(server,['data modify storage cinterforge:craftu loaded set value "pending"'])
+        with plan.open(encoding='utf-8') as source:
+            for line in source:
+                if line.startswith('# window '):
+                    if bounds is not None: window(bounds,commands,phase)
+                    phase,order,x,z,x1,z1=map(int,line.split()[2:])
+                    bounds=(x,z,x1,z1); commands=[]
+                    if phase!=previous:
+                        log(f'CraftU: {phases[phase]} ({done:,}/{total:,})')
+                        craftu_batch(server,experience('CraftU: '+phases[phase]))
+                        previous=phase
+                elif line.strip() and not line.startswith('#'):
+                    commands.append(line.strip())
+            if bounds is not None: window(bounds,commands,phase)
+        craftu_batch(server,['save-all flush']+experience('CraftU construction commands complete','anvil.use'),300)
+        log(f'CraftU command stream completed: {done:,}/{total:,}; native gameplay and merchandise acceptance still required')
+    except BaseException:
+        if server.proc.poll() is None:
+            try: craftu_batch(server,['save-all flush'],300)
+            except Exception as error: log('Could not flush partial construction: '+str(error))
+        raise
+    finally:
+        if original_limit is not None and original_limit < LIMIT and server.proc.poll() is None:
+            craftu_batch(server,[f'gamerule max_block_modifications {original_limit}'])
+            if craftu_fill_limit(server) != original_limit:
+                raise RuntimeError('Could not restore the original Java fill limit')
+            craftu_batch(server,['save-all flush'],300)
+
+
+# Public host commands are not vanilla Brigadier commands: they are consumed
+# by the managed server controller before forwarding ordinary Minecraft input.
+PUBLIC_CONSOLE_COMMANDS = {
+    'cinter:help': 'List the public Java Essentials commands',
+    'cinter:give item [variant]': 'Give an item to the nearest player',
+    'cinter:construct_craftu x y z': 'Construct the University',
+    'cinter:construct_testgrounds x y z': 'Construct the fixture area',
+    'cinter:cancel': 'Cancel active construction',
+}
+
+
+def essentials_help():
+    log('Public Java Essentials commands (CraftMaster Java server console):')
+    for usage, description in PUBLIC_CONSOLE_COMMANDS.items():
+        log(f'  {usage} — {description}')
+    log('Terminal sizes: 1, 2, 3, 4, sm, med, lg, xl. Example: cinter:give terminal sm')
+    log('In Minecraft chat (operator): /function cinter:give {item:"terminal sm"}; /function cinter:help')
+    log('In Minecraft chat (operator): /function cinter:construct_craftu {x:0,y:64,z:0}; '
+        '/function cinter:construct_testgrounds {x:0,y:64,z:0}; /function cinter:cancel')
+    log('cinterforge: functions are internal implementation; vanilla autocomplete still lists them.')
+
+
+def public_give_command(text, data):
+    name = ' '.join(text.split()[1:]).removeprefix('cinter:').lower()
+    registry = json.loads((data/'craftu/item-artwork.json').read_text(encoding='utf-8'))['public_give']
+    if name not in registry:
+        raise ValueError('Unknown item: '+name+'; use the short name in the CraftU directory.')
+    return 'execute as @p run function cinter:give '+json.dumps({'item': name},separators=(',', ':'))
+
+
+def host_foreground(command,root,name,*,managed_console=False,data_dir=None,world=None):
+    """One consumer of Console responses; the player can watch a live build."""
+    install_mosaicary_pack(world,root)
+    server=Console(command,root)
+    stopped=threading.Event(); cancelled=threading.Event(); closing=threading.Event()
+    jobs=queue.Queue(); announcer=None
+    constructing=threading.Event(); submission_lock=threading.Lock()
+    try:
+        startup=server.wait(lambda line: 'Done (' in line and 'For help' in line,600)
+        if any(any(f'Failed to {action} function {namespace}:' in line for action in ('load','parse') for namespace in ('cinterforge','cinter')) for line in startup):
+            raise RuntimeError('CinterForge Essentials function loading failed')
+        for line in startup:
+            match=re.search(r'Starting Minecraft server on (.+):(\d+)\s*$',line)
+            if match and 1<=int(match.group(2))<=65535:
+                announcer=threading.Thread(target=announce_lan,args=(name,match.group(1),int(match.group(2)),stopped),daemon=True)
+                announcer.start(); break
+        # Discard requests saved by an earlier host session. No construction is
+        # replayed on startup. Only operator functions can append new requests.
+        bridge_ready = craftu_batch(server,[f'data modify storage {CONSTRUCTION_STORAGE} requests set value []',
+                                           f'data get storage {CONSTRUCTION_STORAGE} requests'])
+        if not any(construction_requests(line) == [] for line in bridge_ready):
+            raise RuntimeError('Java in-game construction request storage could not be verified')
+        def submit(text):
+            with submission_lock:
+                if text == 'cinter:cancel':
+                    cancelled.set()
+                    return
+                if not text or closing.is_set(): return
+                if constructing.is_set():
+                    log('Construction active; use cinter:cancel or Stop before submitting another console command.')
+                    return
+                command_name=text.split()[0]
+                if command_name in ('cinter:construct_craftu','cinter:construct_testgrounds'):
+                    fields=text.split()[1:]
+                    if len(fields)!=3 or any(not re.fullmatch(r'-?\d+',v) for v in fields):
+                        log('Usage: '+command_name+' x y z (absolute integer coordinates)'); return
+                    cancelled.clear()
+                    constructing.set()
+                jobs.put(text)
+        server.request_handler=submit
+        essentials_help()
         def relay():
             try:
                 for line in sys.stdin:
-                    proc.stdin.write(line); proc.stdin.flush()
-                    if line.strip().lower() == 'stop': return
-            except (OSError, ValueError): return
+                    text=line.strip().removeprefix('/')
+                    if text.lower()=='stop': break
+                    submit(text)
             finally:
-                if proc.poll() is None:
-                    try: proc.stdin.write('stop\n'); proc.stdin.flush()
-                    except (OSError, ValueError): pass
-        threading.Thread(target=relay, daemon=True).start()
-    def output():
-        if server is None:
-            yield from proc.stdout
-        else:
-            yield from startup
-            while True:
-                line = server.lines.get()
-                if line is None: break
-                if isinstance(line, Exception): raise RuntimeError(str(line))
-                yield line
-    try:
-        for line in output():
-            if server is None: print(line, end='', flush=True)
-            match = re.search(r'Starting Minecraft server on (.+):(\d+)\s*$', line)
-            if match and 1 <= int(match.group(2)) <= 65535:
-                endpoint = (match.group(1), int(match.group(2)))
-            if 'Done (' in line and 'For help' in line and announcer is None:
-                if endpoint is None:
-                    log('LAN announcement skipped: actual server listen port not reported')
-                else:
-                    announcer = threading.Thread(target=announce_lan,
-                        args=(name, *endpoint, stopped), daemon=True)
-                    announcer.start()
-            if 'Stopping server' in line or 'Stopping the server' in line:
-                stopped.set()
-        return proc.wait()
+                closing.set(); cancelled.set()
+        threading.Thread(target=relay,daemon=True).start()
+        while server.proc.poll() is None and not closing.is_set():
+            server.poll_construction()
+            # Drain ordinary gameplay logs only while no construction owns the queue.
+            try:
+                while True:
+                    line=server.lines.get_nowait()
+                    if line is None: break
+                    if isinstance(line,Exception): raise RuntimeError(str(line))
+                    server.consume_construction(line)
+            except queue.Empty: pass
+            try: text=jobs.get(timeout=.15)
+            except queue.Empty: continue
+            if text == 'cinter:help':
+                essentials_help()
+                continue
+            if text.split()[0] in ('cinter:construct_craftu','cinter:construct_testgrounds'):
+                fields=text.split()[1:]
+                if closing.is_set(): cancelled.set()
+                try:
+                    if cancelled.is_set(): raise RuntimeError('Construction cancelled before starting')
+                    origin=tuple(map(int,fields))
+                    if text.split()[0]=='cinter:construct_craftu': construct_craftu(server,root,world,origin,cancelled)
+                    else: prepare_testgrounds(server,root,data_dir,origin,cancelled)
+                except Exception as error: log('Construction stopped: '+str(error))
+                finally:
+                    with submission_lock: constructing.clear()
+            elif text.split()[0] == 'cinter:give':
+                try: server.send(public_give_command(text, data_dir))
+                except ValueError as error: log(str(error))
+            elif text.startswith('cinter:'):
+                log('Unknown public Java Essentials command. Enter cinter:help for the list.')
+            else:
+                server.send(text)
+        return server.proc.poll() or 0
     finally:
         stopped.set()
-        if announcer is not None:
-            announcer.join(timeout=3)
-        if proc.poll() is None:
-            # JVM termination runs the normal shutdown hook. The parent
-            # lifecycle gives this controller time to wait for saves.
-            proc.terminate()
-            try:
-                proc.wait(timeout=150)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-        proc.stdout.close()
+        if announcer is not None: announcer.join(timeout=3)
+        server.stop()
+
 
 def main(argv=None):
     # The host reads redirected server output as UTF-8. Windows Python pipes
@@ -861,8 +1101,7 @@ def main(argv=None):
             generate(args)
         else:
             world,root,command=prepare(args,generating=False)
-            fixture = not args.check and testgrounds_enabled(world)
-            with java_testgrounds_mode(root, fixture), java_resource_pack(root, args.data_dir, isolated=args.check):
+            with java_resource_pack(root, args.data_dir, isolated=args.check):
                 if args.verify_generated_spawn:
                     y = int((root.parent/'Generation'/'spawn-height.txt').read_text(encoding='ascii'))
                     if not -60 <= y <= 317:
@@ -871,7 +1110,7 @@ def main(argv=None):
                     server = Console(command, root)
                     try:
                         startup = server.wait(lambda line: 'Done (' in line and 'For help' in line, 600)
-                        if any('Failed to load function cinterforge:' in line or 'Failed to parse function cinterforge:' in line for line in startup):
+                        if any(any(f'Failed to {action} function {namespace}:' in line for action in ('load','parse') for namespace in ('cinterforge','cinter')) for line in startup):
                             raise RuntimeError('CinterForge Essentials function loading failed')
                         lines = server.batch(['list', 'datapack list enabled', 'scoreboard objectives list'])
                         if not any('file/' + PACK_NAME in line for line in lines):
@@ -895,7 +1134,7 @@ def main(argv=None):
                     # Use the actual foreground console, including commands and
                     # live server output, rather than a second control service.
                     return host_foreground(command, root, world.name, managed_console=args.managed_console,
-                                           testgrounds=fixture, data_dir=args.data_dir)
+                                           data_dir=args.data_dir, world=world)
     except KeyboardInterrupt:
         log('Cancelled')
         return 130

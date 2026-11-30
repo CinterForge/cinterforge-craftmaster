@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_94",minecraft:custom_name={"text":"Plutonium (Pu, 94)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_94"}}] 1

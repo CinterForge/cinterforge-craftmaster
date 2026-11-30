@@ -708,15 +708,12 @@
       $('manage-status').textContent='Java: '+inventory.java_status+' · Bedrock: '+inventory.bedrock_status+(allowed?'':' · Read-only');
       $('packs').disabled=!allowed||busy||!inventory.current_world;
       // Do not revert a user selection during the operation's initial redraw.
-      if(!busy)$('java-testgrounds').checked=!!inventory.testgrounds_enabled;
-      $('java-testgrounds').disabled=!allowed||busy||inventory.running||!inventory.testgrounds_available;
       $('test-comms').disabled=!allowed||busy||inventory.bedrock_status!=='running';
       $('op-player').disabled=!allowed||busy||inventory.bedrock_status!=='running';
       $('op-java-player').disabled=!allowed||busy||inventory.java_status!=='running';
       const status=inventory.comms_ready?'Essentials communications: loaded':'Essentials communications: '+(inventory.bedrock_status==='running'?'not verified':'offline');
       const last=inventory.comms_last;
       $('comms-status').textContent=status+(inventory.native_commands_ready?' · Native commands registered':'')+(last?' · '+last.sender+': '+last.message:'');
-      $('testgrounds-status').textContent=inventory.testgrounds_ready?'Java Test Grounds ready':inventory.testgrounds_enabled?'Java Test Grounds enabled · resets on every Java start':inventory.testgrounds_available?'Java Test Grounds not enabled':'Only disposable Test Grounds saves can reset';
       $('refresh').disabled=!allowed||busy;
       const javaSelected=inventory.java_worlds.some(w=>w.current);
       if(!adminWorkspace){$('save-world').hidden=!inventory.hosted_deployment;$('save-world').disabled=!allowed||busy||!javaSelected;}
@@ -752,16 +749,6 @@
     operatorControls.hidden=false;
     for(const [id,label] of [['java-server','Start Java'],['bedrock-server','Start Bedrock'],...(!adminWorkspace?[['save-world','Save World']]:[]),['pull-publish','Pull and Publish']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;serverControls.append(b);}
     for(const [id,label] of [['test-comms','Test Communications'],['op-player','Op Bedrock Player'],['op-java-player','Op Java Player']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;operatorControls.append(b);}
-    const testLabel=document.createElement('label');const testgrounds=document.createElement('input');testgrounds.id='java-testgrounds';testgrounds.type='checkbox';testgrounds.disabled=true;testLabel.append(testgrounds,document.createTextNode(' Java Test Grounds'));operatorControls.append(testLabel);
-    testgrounds.onchange=()=>{
-      // Capture the click before operation() renders or refreshes inventory.
-      const enabled=testgrounds.checked;
-      void operation('Changing Java Test Grounds…',async()=>{
-        const result=await management('testgrounds',{enabled});
-        if(result.testgrounds_enabled!==enabled)throw new Error('Java Test Grounds selection was not saved');
-        return 'Java Test Grounds selection saved.';
-      });
-    };
     $('test-comms').onclick=()=>void operation('Testing Essentials communications…',async()=>{const result=await management('comms');return result.message;});
     $('op-player').onclick=()=>{const player=window.prompt('Bedrock gamertag (join the server first):');if(player?.trim())void operation('Granting Bedrock operator permission…',async()=>{const result=await management('op',{player:player.trim()});return result.message;});};
     $('op-java-player').onclick=()=>{const player=window.prompt('Java player name (join the server first):');if(player?.trim())void operation('Granting Java operator permission…',async()=>{const result=await management('java-op',{player:player.trim()});return result.message;});};

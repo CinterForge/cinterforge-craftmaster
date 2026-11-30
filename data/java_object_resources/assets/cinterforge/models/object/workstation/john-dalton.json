@@ -1,0 +1,11 @@
+{
+  "parent": "minecraft:block/lectern",
+  "textures": {
+    "particle": "cinterforge:object/workstation/john-dalton",
+    "bottom": "cinterforge:object/workstation/john-dalton",
+    "base": "cinterforge:object/workstation/john-dalton",
+    "front": "cinterforge:object/workstation/john-dalton",
+    "sides": "cinterforge:object/workstation/john-dalton",
+    "top": "cinterforge:object/workstation/john-dalton"
+  }
+}

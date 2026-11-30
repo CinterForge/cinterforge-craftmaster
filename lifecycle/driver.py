@@ -41,10 +41,10 @@ DATA = ('Resources.json', 'Contours.json', 'MCTemplate.mcworld',
         'world-template.htm', 'zoomify-viewer.min.js', 'CinterForgeAtlas.js', 'TownNames.json', 'preview.py',
         'BedrockReport/views/BedrockReport.html', 'BedrockReport/client/minecraft/CinterForgeBedrockReport.js',
         'BedrockReport/css/card-frames.css', 'BedrockReport/cards/WorldCard.png',
-        'java_server.py', 'JavaGenerate.mcfunction', 'CinterForgeJava.py',
+        'java_server.py', 'craftu_construct.py', 'JavaGenerate.mcfunction', 'CinterForgeJava.py',
         'CinterForgeBedrockAccess.py', 'CinterForgeBedrockProperties.py', 'CinterForgeLifecycleBedrock.py',
         *(path.relative_to(REPO / 'data').as_posix()
-          for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds', 'java_object_resources', 'java_object_datapack')
+          for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds', 'java_object_resources', 'java_object_datapack', 'craftu', 'bedrock_craftu_resources')
           for path in sorted((REPO / 'data' / pack).rglob('*')) if path.is_file()
           and not any(part.startswith('.') for part in path.relative_to(REPO / 'data').parts)))
 # Acceptance world is deliberately fixed: never substitute the newest save.
@@ -156,6 +156,7 @@ def asset_check(root: Path) -> None:
         'java_object_datapack': (
             'pack.mcmeta', 'data/minecraft/tags/function/load.json',
             'data/cinterforge/function/load.mcfunction',
+            *(f'data/cinter/function/{name}.mcfunction' for name in ('help','give')),
             'data/cinterforge/function/give/all.mcfunction',
             'data/cinterforge/function/testgrounds/prepare.mcfunction',
             'data/cinterforge/function/tick.mcfunction', 'data/minecraft/tags/function/tick.json',
@@ -197,10 +198,15 @@ def asset_check(root: Path) -> None:
         path = root / name
         if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
             raise RuntimeError('Missing required CraftMaster resource: ' + str(path))
+    # Exact existing CinterForge browser runtime, vendored only for the portable
+    # CraftU site. No CDN access or independent engine pin during Build/Stage.
+    viewer_vendor = root / 'craftu/vendor/babylon/9.26.1/babylon.js'
+    if not viewer_vendor.is_file() or sha(viewer_vendor) != '2aa5ca3f8c6710f0a9e6db0eabf0772a1c950a431241a1197c5e7f68f33bc6d6':
+        raise RuntimeError('CraftU Babylon.js 9.26.1 bundle integrity mismatch')
     preview = root / 'preview.py'
     # Validate with the actual lifecycle interpreter, including Python 3.11.
     compile(preview.read_bytes(), str(preview), 'exec')
-    for name in ('java_server.py', 'CinterForgeJava.py', 'CinterForgeBedrockAccess.py', 'CinterForgeBedrockProperties.py', 'CinterForgeLifecycleBedrock.py'):
+    for name in ('java_server.py', 'craftu_construct.py', 'CinterForgeJava.py', 'CinterForgeBedrockAccess.py', 'CinterForgeBedrockProperties.py', 'CinterForgeLifecycleBedrock.py'):
         source = root / name
         compile(source.read_bytes(), str(source), 'exec')
     for name in DATA[:2]:
@@ -869,10 +875,30 @@ def _standalone_sources(target):
                       {name.removeprefix('guest/'): value for name,value in files.items() if name.startswith('guest/')})
     return cache / 'deployment.zip', cache / 'deployment.zip', cache / 'provider', cache / 'launch.py', 'published-beta'
 
+def setup_mosaicary_structures():
+    # Optional local authored Mosaicary inputs: no download, and no requirement
+    # for unrelated deployments to carry the authoring repositories.
+    from data.craftu_construct import craftu_project, prepare_structures
+    models = Path(os.environ.get('CINTER_CRAFTU_MODELS') or BUILDS/'Assets'/'Mosaicary').resolve()
+    if (models/'Models').is_dir():
+        project = craftu_project(REPO, BUILDS)
+        if project is None:
+            say('CraftU Campus.json absent at '+str(BUILDS/'InteractiveFiction/Projects/STORY-CraftMaster-University/Data/Campus.json')+'; preparing base models only, CraftU construction requires its current authored project')
+        else:
+            say('Mosaicary CraftU placement plan: '+str(project/'Data/Campus.json'))
+        return prepare_structures(models, project, BUILDS, say)
+    elif os.environ.get('CINTER_CRAFTU_MODELS'):
+        raise RuntimeError('Configured Mosaicary Models directory missing: '+str(models))
+    else:
+        say('Mosaicary Models absent at '+str(models/'Models')+'; skipping optional structure authoring cache')
+    return None
+
+
 def setup(target: str) -> None:
     # An unsuccessful Setup must not leave a previously successful receipt.
     (ROOT / 'Setup' / (target + '.json')).unlink(missing_ok=True)
     asset_check(REPO / 'data')
+    structures = setup_mosaicary_structures()
     offline = os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1'
     mac_jdk, reference_data = setup_minecraft_data(target, offline=offline)
     leveldb = leveldb_source(acquire=not offline)
@@ -919,6 +945,8 @@ def setup(target: str) -> None:
              'leveldb_source': str(leveldb), 'libarchive': libarchive,
              'assets': {name: sha(path) for name, path in minecraft_data.authored_runtime_sources(REPO / 'data', DATA).items()},
              'reference_data': reference_data, 'mac_java_runtime': mac_jdk}
+    if structures is not None:
+        stamp['mosaicary_structures'] = structures
     if bedrock is not None:
         stamp['bedrock_archive'] = bedrock
     if runtime_env is not None:
@@ -2431,7 +2459,7 @@ def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=No
         record, addon = selected_world_pack(pack_world or source)
         kwargs = {'direct_source':source_path} if direct else {}
         install_selected_world_pack(manager.run_root, alias, record, addon, report=say, **kwargs)
-        configure_testgrounds(manager.run_root, active, deploy, pack_world or source)
+        retire_legacy_fixture_registration(active, deploy)
         install_cinter_utility_pack(manager.run_root, alias, report=say, **kwargs)
         verify_installed_essentials(manager.run_root, active, deploy)
     return source
@@ -2598,28 +2626,7 @@ def pack_directory(world):
     return root
 
 
-def testgrounds_selection(world):
-    if not java_smoke_name(Path(world['path']).name): return None
-    path = pack_directory(world) / 'testgrounds.json'
-    if not path.exists() and not path.is_symlink(): return None
-    if not _runtime_env_regular(path): raise RuntimeError('Unsafe Test Grounds selection')
-    record = json.loads(path.read_text('utf-8'))
-    if not isinstance(record, dict) or type(record.get('enabled')) is not bool:
-        raise RuntimeError('Invalid Test Grounds selection')
-    return record['enabled'] if record.get('edition') == 'java' else None
-
-
-def set_testgrounds_selection(world, enabled):
-    from data.CinterForgeBedrockAccess import _atomic_json
-    if world.get('edition') != 'java': raise ValueError('Test Grounds is Java only')
-    if type(enabled) is not bool: raise ValueError('Test Grounds enabled must be boolean')
-    if enabled and not java_smoke_name(Path(world['path']).name):
-        raise ValueError('Only disposable CinterForge TestGrounds saves may be reset')
-    path = pack_directory(world) / 'testgrounds.json'
-    _atomic_json(path, {'enabled': enabled, 'edition': 'java'})
-
-
-def configure_testgrounds(server, world, deployment, source):
+def retire_legacy_fixture_registration(world, deployment):
     # Retire only the old Bedrock fixture registration. Existing blocks and
     # gameplay remain intact, and unrelated behavior packs are untouched.
     from data.CinterForgeBedrockAccess import _atomic_json
@@ -2859,10 +2866,7 @@ class CraftMasterManagement:
         try:
             with self.java_log.open('rb') as f:
                 f.seek(max(0, f.seek(0, 2) - 512 * 1024)); tail = f.read()
-            row = self.rows.get(self.java_key)
-            fixture = row and testgrounds_selection(row) is True
-            if (b'Done (' in tail and b'For help' in tail and
-                    (not fixture or b'Java Test Grounds startup complete' in tail)): self.java_ready = True
+            if b'Done (' in tail and b'For help' in tail: self.java_ready = True
         except OSError: pass
         return 'running' if self.java_ready else 'starting'
 
@@ -2920,10 +2924,6 @@ class CraftMasterManagement:
             try: pack = (selected_world_pack(row)[0] or {}).get('name')
             except (OSError, ValueError, RuntimeError): pack_error = 'Current pack record or download invalid'
         java = self.java_status(); bedrock = self.bedrock_status()
-        testgrounds = False
-        if row and row['edition'] == 'java':
-            try: testgrounds = testgrounds_selection(row) is True
-            except (OSError, ValueError, RuntimeError): pack_error = 'Test Grounds selection invalid'
         active = bedrock == 'running' and self.bedrock_key == self.selected
         ports={'java':25565,'bedrock':19132}
         if not os.environ.get('CINTER_DEPLOY_PUBLIC_HOST'):
@@ -2942,7 +2942,7 @@ class CraftMasterManagement:
                 from lifecycle.deployment import targets
                 approved=next((e for e in published_world_inventory().values() if e['folder']==Path(row['path']).name),None)
                 sync_targets=sorted(targets())
-                if approved and approved['name']!=JAVA_SMOKE_NAME:
+                if approved:
                     publication_channels=approved['channels']
             except (OSError,ValueError,TypeError): pass
         return {'selected': self.selected, 'current_world': row['name'] if row else None,
@@ -2954,8 +2954,6 @@ class CraftMasterManagement:
                 'server_addresses': {'java': os.environ['CINTER_DEPLOY_PUBLIC_HOST']+':25565',
                                      'bedrock': os.environ['CINTER_DEPLOY_PUBLIC_HOST']+':19132'}
                                      if os.environ.get('CINTER_DEPLOY_PUBLIC_HOST') else {},
-                'testgrounds_available': bool(row and row['edition'] == 'java' and java_smoke_name(Path(row['path']).name)),
-                'testgrounds_enabled': testgrounds, 'testgrounds_ready': testgrounds and java == 'running' and self.java_key == self.selected,
                 'comms_ready': active and 'CINTERFORGE_MC_STATUS_BRIDGE_READY' in self.bedrock_markers,
                 'native_commands_ready': active and 'CINTERFORGE_NATIVE_COMMANDS_REGISTERED' in self.bedrock_markers,
                 'comms_last': self.comms_last if active else None,
@@ -3300,7 +3298,7 @@ class CraftMasterManagement:
                 if payload.get('world')!=row['id'] or row['edition']!='java': raise RuntimeError('Select the Java world to retrieve')
                 approved=next((e for e in published_world_inventory().values() if e['folder']==Path(row['path']).name),None)
                 channel=payload.get('channel'); target=payload.get('target')
-                if not approved or approved['name']==JAVA_SMOKE_NAME or channel not in approved['channels']:
+                if not approved or channel not in approved['channels']:
                     raise RuntimeError('World or publication channel not approved for Pull and Publish')
                 from lifecycle import deployment
                 if not isinstance(target,str) or target not in deployment.targets(): raise RuntimeError('Select a configured deployment')
@@ -3348,9 +3346,6 @@ class CraftMasterManagement:
                 if not isinstance(payload.get('id'), str): raise ValueError('World ID required')
                 row = self.world(payload['id'])
                 result['message'] = self.convert_and_resume(row, replace_gameplay=payload.get('replace_gameplay') is True)
-            elif action == 'testgrounds':
-                self.require_stopped()
-                set_testgrounds_selection(self.world(), payload.get('enabled'))
             elif action == 'comms':
                 self.test_comms()
                 result['message'] = 'Essentials communications round trip verified.'
@@ -3641,23 +3636,14 @@ def publish_world(name: str | None, channel: str | None, *, atlas_only: bool = F
         raise RuntimeError('Cloudflare uploads explicitly disabled')
     saves = java_saves_root()
     export_name = entry['name']
-    smoke_receipt = None
     local_export = export_name
-    if export_name == JAVA_SMOKE_NAME and not atlas_only:
-        source, smoke_receipt = verified_java_smoke_world()
-        if source != saves / JAVA_SMOKE_NAME:
-            raise RuntimeError('Publication requires canonical TestGrounds, not a numbered copy')
-        local_export = source.name
-    else:
-        source = saves / entry['folder']
+    source = saves / entry['folder']
     if (saves.is_symlink() or source.is_symlink() or not source.is_dir() or
             not (source / 'level.dat').is_file()):
         raise RuntimeError('Approved Java save is unavailable: ' + str(source))
     from lifecycle.world_artifacts import java_content_hashes, require_closed_java_save
     require_closed_java_save(source)
     java_before = None if atlas_only else java_content_hashes(source)
-    if smoke_receipt is not None and java_before != smoke_receipt['java_files']:
-        raise RuntimeError('Java smoke save changed before packaging')
     from lifecycle.world_artifacts import (package_java_world, catalog_entries, prepare_web_output,
                                             upload_web_output, public_request, public_http_error, set_atlas_share_metadata)
     from lifecycle import r2_transport as r2
@@ -3674,15 +3660,11 @@ def publish_world(name: str | None, channel: str | None, *, atlas_only: bool = F
         details = None if atlas_only else package_java_world(source, export_name, archive, conversion_name=local_export, **({'complete':True} if complete else {}))
         output = prepare_web_output(source, local_export, scratch, public_name=export_name, atlas_only=atlas_only)
         if output is None:
-            if smoke_receipt is not None or atlas_only:
+            if atlas_only:
                 raise RuntimeError('Publication requires the completed PFF-backed Atlas')
             say('No completed map to publish; publishing the Java package only.')
         if not atlas_only and java_before != java_content_hashes(source):
             raise RuntimeError('Java save changed during publication; quit Minecraft and retry')
-        if smoke_receipt is not None:
-            for suffix, expected in (('.pff', smoke_receipt['pff_sha256']), ('.mcworld', smoke_receipt['mcworld_sha256'])):
-                if sha(output / (export_name + suffix)) != expected:
-                    raise RuntimeError('Static smoke output differs from the tested artifact: ' + suffix)
         for selected in selected_channels:
             bucket, dist_prefix = CHANNELS[selected]
             world_prefix = dist_prefix.replace('/Distribution', '/Worlds', 1)
@@ -3719,7 +3701,7 @@ def publish_world(name: str | None, channel: str | None, *, atlas_only: bool = F
                 # Verify the crawler-facing HTML and exact social image URL on
                 # every channel, plus the existing acceptance/media checks.
                 verify_files = list(share_urls)
-                if smoke_receipt is not None:
+                if (output / (export_name + '.pff')).is_file() and not atlas_only:
                     verify_files.append(export_name + '.pff')
                 if atlas_only:
                     verify_files.extend(('CinterForgeAtlas.js', 'Sounds/Tracks.json'))
@@ -3808,11 +3790,6 @@ def publish_world(name: str | None, channel: str | None, *, atlas_only: bool = F
                     'folder':source.name,'world':export_name,'channel':selected,'sha256':details['sha256'],
                     'java_files':{n:r['sha256'] for n,r in manifest['files'].items() if not n.startswith('CinterForge/')}})
             say('World publish PASS ' + source.name + ' -> ' + bucket + '/' + key)
-            if smoke_receipt is not None:
-                write_json(acceptance_root('mac') / 'PublishedSmoke.json',
-                    {'status': 'PASS', 'test': smoke_receipt, 'channel': selected,
-                     'bucket': bucket, 'archive_key': key, 'archive_sha256': details['sha256'],
-                     'atlas_key': web_prefix + '/' + export_name + '.htm'})
 
 
 def setup_worlds(channel: str = 'release', *, list_only: bool = False, optional: bool = False,
@@ -4296,6 +4273,7 @@ def dispatch(args: list[str]) -> None:
                 return deployment.local(sys.modules[__name__], 'publish', candidate, admin_password=admin_password)
             return deployment.local(sys.modules[__name__], operation, candidate, world)
     if args == ['setup', 'data']:
+        setup_mosaicary_structures()
         return setup_minecraft_data(native_target(), offline=os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1')
     if args[:2] == ['setup', 'status']:
         # Host-side, read-only dirty gate for Terminal's per-target Setup.

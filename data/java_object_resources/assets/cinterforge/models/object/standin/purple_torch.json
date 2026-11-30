@@ -1,0 +1,8 @@
+{
+  "parent": "cinterforge:object/standin/family/torch",
+  "textures": {
+    "face": "cinterforge:object/standin/purple_torch",
+    "trim": "cinterforge:object/dark_metal",
+    "particle": "cinterforge:object/standin/purple_torch"
+  }
+}

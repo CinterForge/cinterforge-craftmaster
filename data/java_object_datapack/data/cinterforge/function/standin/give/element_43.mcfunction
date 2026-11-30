@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_43",minecraft:custom_name={"text":"Technetium (Tc, 43)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_43"}}] 1

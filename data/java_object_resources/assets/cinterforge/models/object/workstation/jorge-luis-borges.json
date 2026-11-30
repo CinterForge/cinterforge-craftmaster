@@ -1,0 +1,11 @@
+{
+  "parent": "minecraft:block/lectern",
+  "textures": {
+    "particle": "cinterforge:object/workstation/jorge-luis-borges",
+    "bottom": "cinterforge:object/workstation/jorge-luis-borges",
+    "base": "cinterforge:object/workstation/jorge-luis-borges",
+    "front": "cinterforge:object/workstation/jorge-luis-borges",
+    "sides": "cinterforge:object/workstation/jorge-luis-borges",
+    "top": "cinterforge:object/workstation/jorge-luis-borges"
+  }
+}

@@ -1,0 +1,1 @@
+give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_71",minecraft:custom_name={"text":"Lutetium (Lu, 71)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_71"}}] 1
