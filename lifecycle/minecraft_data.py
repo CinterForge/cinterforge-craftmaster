@@ -795,6 +795,79 @@ def authored_runtime_sources(authored: Path, names):
     return sources
 
 
+def craftu_runtime_sources(builds: Path, authored: Path):
+    """Verified construction inputs from Setup; no authoring checkout on the host."""
+    from data.craftu_construct import craftu_project
+    project = craftu_project(authored, builds)
+    models = Path(os.environ.get('CINTER_CRAFTU_MODELS') or builds/'Assets/Mosaicary').resolve()
+    if project is None or not (models/'Models').is_dir():
+        # Unrelated converter-only builds remain supported. A deployment with
+        # current authoring inputs must carry the complete construction closure.
+        return {}
+    return _craftu_construction_sources(project, models, builds/'Assets/Mosaicary/Structures')
+
+
+def _craftu_construction_sources(project: Path, models: Path, structures: Path):
+    from data.craftu_construct import load_structure_index, variant_key
+    index = load_structure_index(structures)
+    pack = structures.parent/'MosaicaryStructures.zip'
+    if not pack.is_file() or digest(pack) != index['pack_sha256']:
+        raise RuntimeError('Missing/current Mosaicary structure pack; run Setup')
+    sources = {}
+    def add(group, root, relative):
+        relative = Path(relative)
+        if relative.is_absolute() or '..' in relative.parts:
+            raise RuntimeError('Unsafe CraftU construction path: '+str(relative))
+        path = root/relative
+        if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+            raise RuntimeError('Missing or unsafe CraftU construction input: '+str(path))
+        sources['craftu_construction/'+group+'/'+relative.as_posix()] = path
+    campus = json_read(project/'Data/Campus.json')
+    world = json_read(project/'Data/World.json')
+    for name in ('Data/Campus.json','Data/World.json',world['source']):
+        add('Project',project,name)
+    if digest(project/world['source']) != world['source_sha256'] or campus['source_sha256'] != world['source_sha256']:
+        raise RuntimeError('CraftU source and campus hashes disagree; refresh authored outputs')
+    for kind, count in (('Locations',66),('Characters',30),('Items',682)):
+        records = sorted((project/'Data'/kind).glob('*/data.json'))
+        if len(records) != count:
+            raise RuntimeError('Incomplete CraftU '+kind+' records')
+        for path in records:
+            add('Project',project,path.relative_to(project))
+    for placement in campus['placements']:
+        relative = Path('Models')/placement['source_name']/'Asset.schem'
+        add('Mosaicary',models,relative)
+        add('Mosaicary',models,relative.parent/'Metadata.json')
+        key = variant_key(relative.relative_to('Models').as_posix(),tuple(placement['scale_xyz']))
+        entry = index['variants'].get(key)
+        if (digest(models/relative) != placement['source_sha256'] or
+                json_read(models/relative.parent/'Metadata.json')['id'] != placement['source_id'] or
+                not entry or entry['source_sha256'] != placement['source_sha256']):
+            raise RuntimeError('Stale CraftU structure variant: '+key+'; run Setup')
+    add('Mosaicary',structures.parent,'Structures/Index.json')
+    add('Mosaicary',structures.parent,'MosaicaryStructures.zip')
+    return sources
+
+
+def verify_craftu_deployment_sources(data: Path, declared: dict):
+    """Named application deployments must carry a closed, self-contained campus."""
+    root = data/'craftu_construction'
+    try:
+        if not root.is_dir() or root.is_symlink():
+            raise RuntimeError('Missing craftu_construction directory')
+        sources = _craftu_construction_sources(root/'Project', root/'Mosaicary', root/'Mosaicary/Structures')
+        expected = {'data/'+name: digest(path) for name, path in sources.items()}
+        observed = {name: value for name,value in declared.items() if name.startswith('data/craftu_construction/')}
+        if expected != observed:
+            raise RuntimeError('Construction manifest mismatch: missing='+repr(sorted(set(expected)-set(observed)))+
+                               '; extra='+repr(sorted(set(observed)-set(expected)))+
+                               '; changed='+repr(sorted(n for n in expected.keys() & observed.keys() if expected[n]!=observed[n])))
+        return expected
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        raise RuntimeError('Incomplete CraftU deployment payload at '+str(root)+': '+str(exc)+
+                           '; run ./Cinter setup linux && ./Cinter build linux && ./Cinter stage linux on the authoring machine') from exc
+
+
 def stage_build_resources(builds: Path, authored: Path, destination: Path, names):
     """Assemble a Build-owned closure. Stage only copies this exact closure."""
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -802,7 +875,8 @@ def stage_build_resources(builds: Path, authored: Path, destination: Path, names
     with tempfile.TemporaryDirectory(prefix='Resources-', dir=destination.parent) as temp:
         pending = Path(temp) / 'data'
         pending.mkdir()
-        for name, source in authored_runtime_sources(authored, names).items():
+        for name, source in {**authored_runtime_sources(authored, names),
+                             **craftu_runtime_sources(builds, authored)}.items():
             output = pending / name
             output.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, output)
@@ -816,7 +890,8 @@ def stage_build_resources(builds: Path, authored: Path, destination: Path, names
 
 
 def runtime_resource_hashes(builds: Path, authored: Path, names):
-    result = {name: digest(path) for name, path in authored_runtime_sources(authored, names).items()}
+    result = {name: digest(path) for name, path in {**authored_runtime_sources(authored, names),
+              **craftu_runtime_sources(builds, authored)}.items()}
     refs = setup_references(builds, lambda _: None, offline=True)
     result.update(refs['files'])
     overlay = reviewed_overlay(builds, authored)

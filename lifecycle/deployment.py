@@ -893,20 +893,51 @@ def _sync_stamp(source,cfg,revision,content_revision=None):
     (source/'CinterForge').mkdir(exist_ok=True);_write_atomic(source/SYNC_RECEIPT,json.dumps(doc,sort_keys=True))
 
 
-def _assert_no_legacy_played(source, driver, *, other_bedrock_running=False):
-    # A separate, independently played Run directory must never be silently
-    # lost. Direct Linux references to the canonical save are fine.
+def _assert_no_legacy_played(source, driver, *, other_bedrock_running=False, push_policy='reject'):
+    # Java is canonical. An explicit Push may retire independent stopped
+    # runtime copies, but never merge them into the canonical conversion or
+    # discard them. Other operations retain their original fail-closed guard.
+    if push_policy not in ('reject', 'check', 'archive'):
+        raise ValueError('Invalid Bedrock transfer policy')
     if not source.exists(): return
+    if any(p.is_symlink() for p in (source, *source.parents)):
+        raise RuntimeError('Linked Java world source')
     manager=driver.standalone_manager(driver.native_target())
-    if not other_bedrock_running and manager.status()['running']: raise RuntimeError('Stop Bedrock before transferring worlds')
+    if not other_bedrock_running and manager.status()['running']:
+        raise RuntimeError('Stop Bedrock before transferring worlds')
+    independent=set()
+    from data.CinterForgeBedrockAccess import direct_world_references, managed_world_target
     for converted in (source/'CinterForge/Bedrock').glob('*'):
         if not converted.is_dir() or not (converted/'level.dat').is_file(): continue
-        from data.CinterForgeBedrockAccess import direct_world_references, managed_world_target
+        if any(p.is_symlink() for p in (converted, *converted.parents)):
+            raise RuntimeError('Linked canonical Bedrock save')
         for path in direct_world_references(manager.run_root, converted):
             if path.is_symlink():
                 managed_world_target(manager.run_root, path, direct_source=converted)
             elif path.exists():
-                raise RuntimeError('Independent Bedrock gameplay copy exists: '+str(path)+'; preserve and reconcile before transfer')
+                if push_policy=='reject':
+                    raise RuntimeError('Independent Bedrock gameplay copy exists: '+str(path)+'; preserve and reconcile before transfer')
+                managed_world_target(manager.run_root, path)
+                independent.add(path)
+    if not independent: return
+    # The caller holds the hosting/transfer guard. Do not move any runtime
+    # directory while a Bedrock session is active, even for another world.
+    if other_bedrock_running or manager.status()['running']:
+        raise RuntimeError('Stop Bedrock before archiving independent gameplay copies for Push')
+    backups=manager.run_root/'WorldBackups'
+    if any(p.is_symlink() for p in (backups,*backups.parents)) or (backups.exists() and not backups.is_dir()):
+        raise RuntimeError('Unsafe Bedrock runtime backup location')
+    if push_policy=='check': return
+    backups.mkdir(mode=0o700,parents=True,exist_ok=True)
+    # Same-filesystem rename preserves the entire directory, including any
+    # gameplay-only data, without copying or touching the canonical save.
+    for path in sorted(independent):
+        managed_world_target(manager.run_root, path)
+        recovery=backups/(path.name+'-'+uuid.uuid4().hex)
+        if recovery.exists() or recovery.is_symlink():
+            raise RuntimeError('Bedrock runtime backup already exists')
+        path.rename(recovery)
+        driver.say('Archived independent Bedrock gameplay copy: '+str(recovery)+' (Java remains canonical)')
 
 
 def _sync_workspace(saves):
@@ -966,7 +997,7 @@ def _remote_push_check(cfg,folder):
     from lifecycle import driver
     destination=_push_destination(cfg,folder)
     with _push_guard(destination,driver) as other_bedrock_running:
-        _assert_no_legacy_played(destination,driver,other_bedrock_running=other_bedrock_running)
+        _assert_no_legacy_played(destination,driver,other_bedrock_running=other_bedrock_running,push_policy='check')
     _say('World upload preflight PASS: '+folder)
 
 
@@ -981,17 +1012,19 @@ def _remote_push(cfg,archive,folder,expected):
         pending=Path(tmp); manifest=_unpack_snapshot(archive,pending,_say)
         if manifest['folder']!=folder: raise RuntimeError('Invalid Java push snapshot')
         with _push_guard(destination,driver) as other_bedrock_running:
-            _assert_no_legacy_played(destination,driver,other_bedrock_running=other_bedrock_running)
+            _assert_no_legacy_played(destination,driver,other_bedrock_running=other_bedrock_running,push_policy='check')
             # Hash the target once for both revisions; these worlds can be many GiB.
             records=_sync_records(_sync_files(destination)) if destination.exists() else None
             current=_sync_revision(records) if records is not None else None
             current_content=_sync_revision(records,content_only=True) if records is not None else None
             incoming_content=_sync_revision(manifest['java'],content_only=True)
             if current_content==incoming_content:
+                _assert_no_legacy_played(destination,driver,other_bedrock_running=other_bedrock_running,push_policy='archive')
                 _say('World already at requested gameplay revision; preserving destination administration');return
             matches=(current_content==expected[8:] if expected and expected.startswith('content:') else current==expected)
             if not matches and expected!='replace': raise RuntimeError('Remote world has changed or is untracked; retrieve it before publishing. No files replaced.')
             _rebase_conversion(pending/'Java',destination,manifest)
+            _assert_no_legacy_played(destination,driver,other_bedrock_running=other_bedrock_running,push_policy='archive')
             _sync_swap(pending/'Java',destination,backups,current,_say,preserve_admin=True)
     _say('Complete world deployed; convert on VPS before replacing playable Bedrock from Java.')
 
@@ -1156,7 +1189,7 @@ def _local_push(ssh,driver,controller,source,scratch, *, host_locked=False, repl
     with contextlib.ExitStack() as locks:
         if not host_locked:
             locks.enter_context(driver.bedrock_host_lock()); locks.enter_context(driver.bedrock_host_lock('Java'))
-        _assert_no_legacy_played(source,driver)
+        _assert_no_legacy_played(source,driver,push_policy='check')
         receipt=_sync_receipt(source).get(_sync_identity(ssh.cfg),{})
         ssh.operation(controller,'sync-push-check',source.name)
         archive=scratch/'World.zip'
@@ -1169,6 +1202,7 @@ def _local_push(ssh,driver,controller,source,scratch, *, host_locked=False, repl
         if not prior and receipt.get('remote')==receipt.get('local')==manifest['revision']: prior=content
         expected='content:'+prior if prior else receipt.get('remote') or '-'
         ssh.operation(controller,'sync-push',remote,sha,source.name,'replace' if replace_existing else expected)
+        _assert_no_legacy_played(source,driver,push_policy='archive')
         _sync_stamp(source,ssh.cfg,manifest['revision'],content)
 
 
@@ -1317,11 +1351,11 @@ def _as_service(cfg,action,*args):
          action,json.dumps(cfg,separators=(',',':')),*args)
 
 
-def _stage(release):
-    return validate_deployment_stage(release/'CinterForgeCraftMaster', executable=True)
+def _stage(release, *, require_craftu=False):
+    return validate_deployment_stage(release/'CinterForgeCraftMaster', executable=True, require_craftu=require_craftu)
 
 
-def validate_deployment_stage(stage, *, executable=False):
+def validate_deployment_stage(stage, *, executable=False, require_craftu=False):
     from lifecycle import driver
     from lifecycle.world_artifacts import safe_member
     manifest=json.loads((stage/'manifest.json').read_text('utf-8'))
@@ -1337,6 +1371,9 @@ def validate_deployment_stage(stage, *, executable=False):
     driver.verify_magic(binary,'linux')
     if digest(binary)!=manifest.get('build_sha256') or (executable and not os.access(binary,os.X_OK)): raise RuntimeError('Invalid deployed executable')
     driver.asset_check(data)
+    if require_craftu:
+        construction = driver.minecraft_data.verify_craftu_deployment_sources(data, files)
+        _say(f'CraftU deployment payload verified: {len(construction)} files in {data / "craftu_construction"}')
     return binary,data
 
 
@@ -1585,7 +1622,7 @@ def _publish(cfg, archive, expected, verifier):
         scratch=Path(tmp)
         pending=scratch/'Release';pending.mkdir()
         extract(archive,pending,_say,limit=2*1024**3)
-        _stage(pending);pending.chmod(0o755)
+        _stage(pending, require_craftu=True);pending.chmod(0o755)
         pending_controller=scratch/'Controller'
         shutil.copytree(controller,pending_controller)
         pending_controller.chmod(0o755)
@@ -1598,7 +1635,7 @@ def _publish(cfg, archive, expected, verifier):
                                          (service_controller,pending_controller,scratch/'PreviousController')):
                 if dest.exists(): dest.rename(previous);moved.append((dest,previous))
                 source.rename(dest);installed.append(dest)
-            binary,data=_stage(release)
+            binary,data=_stage(release, require_craftu=True)
             _run('runuser','-u',ACCOUNT,'--',binary,'export-name','--world-folder','CinterForge TestGrounds')
             _write_atomic(service_config,json.dumps({**cfg,'release':str(release),'adminVerifier':verifier},sort_keys=True),service_private=True)
             body=f'''[Unit]

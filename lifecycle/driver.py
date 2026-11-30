@@ -1216,8 +1216,24 @@ def valid_build(target: str, *, allow_publisher_update: bool = False) -> tuple[P
         expected_resources['world_artifacts.py'] = old_publisher
     if resources != expected_resources:
         raise RuntimeError('Runtime resources changed since Build; rebuild ' + target)
-    if not data.is_dir() or {p.relative_to(data).as_posix() for p in data.rglob('*') if p.is_file() or p.is_symlink()} != set(resources):
-        raise RuntimeError('Build resource inventory changed; rebuild ' + target)
+    # The build-owned resource tree can be browsed in Finder. As with Stage,
+    # only unlisted regular Finder metadata is outside the payload contract.
+    # Declared files must still match exactly; unexpected files and links fail.
+    if data.is_symlink() or not data.is_dir():
+        raise RuntimeError('Missing or linked Build resource directory: ' + str(data) + '; rebuild ' + target)
+    observed = set()
+    for path in data.rglob('*'):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise RuntimeError('Unsafe Build resource entry: ' + str(path) + '; rebuild ' + target)
+        if path.is_file():
+            name = path.relative_to(data).as_posix()
+            if name not in resources and path.name == '.DS_Store':
+                continue
+            observed.add(name)
+    if observed != set(resources):
+        raise RuntimeError('Build resource inventory changed; rebuild ' + target +
+                           ': extra=' + repr(sorted(observed - set(resources))) +
+                           '; missing=' + repr(sorted(set(resources) - observed)))
     for name, expected in resources.items():
         path = data / name
         if not path.is_file() or path.is_symlink() or sha(path) != expected:
@@ -1329,6 +1345,49 @@ def accepted_stage_resources(accepted: dict, expected: dict) -> bool:
             if name in expected or PurePosixPath(name).name != '.DS_Store'} == expected
 
 
+def stage_craftu_site(data: Path, destination: Path) -> None:
+    """Export the verified Stage site and object packs as one portable folder."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
+        raise RuntimeError('Unsafe CraftU site destination: ' + str(destination))
+    with tempfile.TemporaryDirectory(prefix='CraftU-', dir=destination.parent) as temp:
+        pending = Path(temp) / 'craftu'
+        shutil.copytree(data / 'craftu', pending)
+        for pack in ('java_object_resources', 'java_object_datapack', 'bedrock_craftu_resources'):
+            shutil.copytree(data / pack, pending / pack)
+        # The authored site has sibling packs. The exported site contains those
+        # packs instead, so only the external pack path loses one parent step.
+        for page in pending.rglob('*.html'):
+            prefix = '../' * (len(page.relative_to(pending).parts) - 1)
+            source = page.read_text(encoding='utf-8')
+            updated = source.replace(prefix + '../java_object_resources/', prefix + 'java_object_resources/')
+            if updated != source:
+                page.write_text(updated, encoding='utf-8')
+        script = pending / 'site.js'
+        source = script.read_text(encoding='utf-8')
+        for old, new in (("'../java_object_resources/'", "'./java_object_resources/'"),
+                         ("img.src='../'+catalog", "img.src='./'+catalog")):
+            if source.count(old) != 1:
+                raise RuntimeError('CraftU viewer pack path changed: ' + old)
+            source = source.replace(old, new)
+        script.write_text(source, encoding='utf-8')
+        # Verify that the exported pack files retain their exact staged bytes.
+        for pack in ('java_object_resources', 'java_object_datapack', 'bedrock_craftu_resources'):
+            for path in (data / pack).rglob('*'):
+                if path.is_file() and sha(pending / path.relative_to(data)) != sha(path):
+                    raise RuntimeError('CraftU export pack mismatch: ' + str(path))
+        previous = Path(temp) / 'Previous'
+        if destination.exists():
+            os.replace(destination, previous)
+        try:
+            os.replace(pending, destination)
+        except BaseException:
+            if previous.exists():
+                os.replace(previous, destination)
+            raise
+    say('CraftU portable site: ' + str(destination / 'index.html'))
+
+
 def stage(target: str) -> None:
     binary, receipt = valid_build(target)
     # Stage only copies, and never configures/builds/repairs a dependency.
@@ -1357,6 +1416,7 @@ def stage(target: str) -> None:
             shutil.rmtree(staging)
         os.replace(staged, staging)
     validate_staged(target)
+    stage_craftu_site(staging / 'data', BUILDS / 'Assets/craftu')
     # Restaging the exact accepted binary/resources does not invalidate Test.
     accepted_path = acceptance_root(target) / 'acceptance.json'
     if accepted_path.is_file():
@@ -3929,6 +3989,16 @@ def package(target: str, *, allow_wine: bool = False, deployment: bool = False) 
             if manifest['files'].get('data/' + name) != sha(source):
                 raise RuntimeError('Linux Stage asset is stale: ' + name +
                                    '; run ./Cinter setup linux && ./Cinter build linux && ./Cinter stage linux')
+        # Generated construction inputs are not authored DATA members. Seal
+        # the same current Build closure into named deployments, too.
+        construction = minecraft_data.craftu_runtime_sources(BUILDS, REPO/'data')
+        expected = {'data/'+name: sha(path) for name,path in construction.items()}
+        staged_construction = minecraft_data.verify_craftu_deployment_sources(data, manifest['files'])
+        if (expected and expected != staged_construction) or any(
+                manifest['files'].get('data/'+name) != sha(REPO/'data'/name)
+                for name in ('java_server.py','craftu_construct.py')):
+            raise RuntimeError('Linux Stage CraftU construction inputs or controller are stale or missing; run ./Cinter setup linux && ./Cinter build linux && ./Cinter stage linux')
+        say(f'CraftU deployment payload verified: {len(staged_construction)} files in {data / "craftu_construction"}')
     else:
         binary, data = validate_staged(target)
     manifest_bytes = (staging / 'manifest.json').read_bytes()

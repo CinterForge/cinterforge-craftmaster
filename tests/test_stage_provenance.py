@@ -365,11 +365,73 @@ class StageProvenanceTest(unittest.TestCase):
                        'source_sha256': driver.build_source_sha256()}
             receipt['resources'] = fixture_resources('linux')
             driver.write_json(output / 'receipt.json', receipt)
-            with (patch.object(driver, 'ROOT', root), patch.object(driver, 'verify_magic'),
+            with (patch.object(driver, 'ROOT', root), patch.object(driver, 'BUILDS', root),
+                  patch.object(driver, 'verify_magic'),
                   patch.object(driver.minecraft_data, 'runtime_resource_hashes', return_value=receipt['resources'])):
                 driver.stage('linux')
                 staged_binary, _ = driver.validate_staged('linux')
                 self.assertEqual(driver.sha(staged_binary), receipt['sha256'])
+                # Finder may browse the Build resource closure after Stage.
+                # Start uses validate_staged, which must still accept it.
+                build_data = driver.build_runtime_data('linux')
+                for folder in (build_data, build_data / 'craftu'):
+                    (folder / '.DS_Store').write_bytes(b'Finder metadata')
+                self.assertEqual(driver.validate_staged('linux')[0], staged_binary)
+                unexpected = build_data / 'unexpected.json'
+                unexpected.write_text('{}')
+                with self.assertRaisesRegex(RuntimeError, r'Build resource inventory changed.*unexpected\.json'):
+                    driver.validate_staged('linux')
+                unexpected.unlink()
+                finder = build_data / '.DS_Store'
+                finder.unlink()
+                finder.symlink_to(binary)
+                with self.assertRaisesRegex(RuntimeError, 'Unsafe Build resource entry'):
+                    driver.validate_staged('linux')
+                finder.unlink()
+                model = build_data / 'craftu/index.html'
+                original = model.read_bytes()
+                model.unlink()
+                with self.assertRaisesRegex(RuntimeError, r'Build resource inventory changed.*missing=.*craftu/index\.html'):
+                    driver.validate_staged('linux')
+                model.write_bytes(b'changed')
+                with self.assertRaisesRegex(RuntimeError, r'Build resource integrity failure: craftu/index\.html'):
+                    driver.validate_staged('linux')
+                model.write_bytes(original)
+                self.assertEqual(driver.validate_staged('linux')[0], staged_binary)
+                from html.parser import HTMLParser
+                from urllib.parse import urlsplit, unquote
+                import json
+                site = root / 'Assets/craftu'
+                staged_data = root / 'Stage/linux/data'
+                self.assertTrue((site / 'index.html').is_file())
+                self.assertEqual((site / 'offline-assets.js').read_bytes(),
+                                 (staged_data / 'craftu/offline-assets.js').read_bytes())
+                self.assertIn("'./java_object_resources/'", (site / 'site.js').read_text())
+                self.assertIn("img.src='./'+catalog", (site / 'site.js').read_text())
+                for pack in ('java_object_resources', 'java_object_datapack', 'bedrock_craftu_resources'):
+                    files = {p.relative_to(staged_data / pack): driver.sha(p)
+                             for p in (staged_data / pack).rglob('*') if p.is_file()}
+                    self.assertEqual(files, {p.relative_to(site / pack): driver.sha(p)
+                                             for p in (site / pack).rglob('*') if p.is_file()})
+                catalog = json.loads((site / 'item-artwork.json').read_text())['records']
+                for row in catalog.values():
+                    self.assertTrue((site / row['texture']).is_file(), row['texture'])
+                class Links(HTMLParser):
+                    def __init__(self):
+                        super().__init__(); self.paths = []
+                    def handle_starttag(self, tag, attrs):
+                        self.paths.extend(value for key, value in attrs if key in ('src', 'href') and value)
+                for page in (staged_data / 'craftu').rglob('*.html'):
+                    exported = site / page.relative_to(staged_data / 'craftu')
+                    parser = Links(); parser.feed(exported.read_text(encoding='utf-8'))
+                    for link in parser.paths:
+                        url = urlsplit(link)
+                        if url.scheme or url.netloc or not url.path:
+                            continue
+                        target = (exported.parent / unquote(url.path)).resolve()
+                        self.assertTrue(target.is_relative_to(site), link)
+                        self.assertTrue(target.exists(), link)
+                (site / 'stale-export.txt').write_text('old')
                 accepted_path = driver.acceptance_root('linux') / 'acceptance.json'
                 accepted = {'schema':'cinterforge.craftmaster.acceptance.v1', 'target':'linux',
                             'version':driver.VERSION, 'binary_sha256':receipt['sha256'],
@@ -377,6 +439,7 @@ class StageProvenanceTest(unittest.TestCase):
                 driver.write_json(accepted_path, accepted)
                 driver.stage('linux')
                 self.assertEqual(__import__('json').loads(accepted_path.read_text()), accepted)
+                self.assertFalse((site / 'stale-export.txt').exists())
                 binary.write_bytes(b'new native build')
                 receipt.update(sha256=driver.sha(binary), bytes=binary.stat().st_size)
                 driver.write_json(output/'receipt.json', receipt)

@@ -189,6 +189,77 @@ class ReferenceDataTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'merchandise list mismatch'):
             c.faculty_offers(broken,items,art,data)
 
+    def test_craftu_staged_construction_without_authoring_workspace(self):
+        import subprocess, sys
+        from data import craftu_construct as c
+        from lifecycle import deployment as dep
+        authored=driver.REPO/'data'
+        if c.craftu_project(driver.REPO,driver.BUILDS) is None or not (driver.BUILDS/'Assets/Mosaicary/Models').is_dir():
+            self.skipTest('Optional authored CraftU inputs absent')
+        inputs=m.craftu_runtime_sources(driver.BUILDS,authored)
+        self.assertIn('craftu_construction/Project/Data/Campus.json',inputs)
+        self.assertIn('craftu_construction/Mosaicary/MosaicaryStructures.zip',inputs)
+        test_root=driver.BUILDS/'CinterForgeCraftMaster/Tests';test_root.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=test_root) as temp:
+            root=Path(temp); stage=root/'Stage/linux'; staged=stage/'data'; isolated=root/'EmptyBuilds'
+            isolated.mkdir(); world=root/'World';world.mkdir()
+            m.setup_references(driver.BUILDS,lambda _:None)
+            m.compiled_overlay(authored,lambda _:None,write=True)
+            m.stage_build_resources(driver.BUILDS,authored,staged,driver.DATA)
+            self.assertEqual({p.relative_to(staged).as_posix():m.digest(p) for p in staged.rglob('*') if p.is_file()},
+                             m.runtime_resource_hashes(driver.BUILDS,authored,driver.DATA))
+            # Exercise the real named-deployment packager and archive extractor,
+            # not only the Build data copier. ELF-shaped fixture is not a native test.
+            binary=stage/'bin/CinterForgeCraftMaster'; binary.parent.mkdir()
+            binary.write_bytes(b'\x7fELF'+bytes(1024)); binary.chmod(0o755)
+            def seal_stage():
+                records={p.relative_to(stage).as_posix():m.digest(p) for p in stage.rglob('*')
+                         if p.is_file() and p!=stage/'manifest.json'}
+                driver.write_json(stage/'manifest.json',{'schema':'cinterforge.craftmaster.stage.v1',
+                    'version':driver.VERSION,'platform':'linux','files':records,'build_sha256':m.digest(binary)})
+                return records
+            records=seal_stage()
+            expected={'data/'+name:m.digest(path) for name,path in inputs.items()}
+            self.assertEqual(m.verify_craftu_deployment_sources(staged,records),expected)
+            with patch.object(driver,'ROOT',root):
+                # A valid old manifest with an entirely absent closure must fail
+                # even if the publisher cannot find the local authoring inputs.
+                closure=staged/'craftu_construction'; saved=root/'SavedClosure'; closure.rename(saved)
+                seal_stage()
+                with patch.object(m,'craftu_runtime_sources',return_value={}):
+                    with self.assertRaisesRegex(RuntimeError,'Missing craftu_construction directory'):
+                        driver.package('linux',deployment=True)
+                    with self.assertRaisesRegex(RuntimeError,'Missing craftu_construction directory'):
+                        dep.validate_deployment_stage(stage,require_craftu=True)
+                saved.rename(closure);seal_stage()
+                artifact=driver.package('linux',deployment=True)
+            remote=root/'Remote'; remote.mkdir()
+            dep.extract(root/'Distribution'/artifact['filename'],remote,lambda _:None)
+            _, remote_data=dep._stage(remote,require_craftu=True)
+            self.assertEqual(m.verify_craftu_deployment_sources(remote_data,records),expected)
+            # A genuine installed Python process receives the same data-dir as the
+            # VPS controller. No local project/models or source modules are on its path.
+            script="""
+from pathlib import Path
+import sys, java_server as j, craftu_construct as c
+root=Path(sys.argv[1]); world=root/'World'; data=Path.cwd()
+project,models=j.craftu_construction_inputs(root,data)
+assert project.is_relative_to(data) and models.is_relative_to(data)
+pack,index=j.mosaicary_cache(root,data)
+j.install_mosaicary_pack(world,root,data)
+assert c.sha(world/'datapacks'/j.MOSAICARY_PACK)==index['pack_sha256']
+count=c.create(project,models,(0,64,0),root/'Plan.mcfunction',structures=pack.parent/'Structures')
+assert count>1000, count
+print('Pack and plan verified:',count)
+"""
+            env=dict(os.environ,CINTER_BUILDS_ROOT=str(isolated),CINTER_CRAFTU_PROJECT='',CINTER_CRAFTU_MODELS='',PYTHONPATH='')
+            result=subprocess.run([sys.executable,'-B','-c',script,str(root)],cwd=remote_data,env=env,capture_output=True,text=True,timeout=90)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+            self.assertIn('Pack and plan verified:',result.stdout)
+            self.assertFalse(any(isolated.iterdir()))
+            self.assertTrue((root/'Plan.mcfunction').is_file())
+            print(result.stdout)
+
     def test_mosaicary_structure_setup_cache(self):
         from data import craftu_construct as c
         import gzip
@@ -1431,12 +1502,48 @@ class ReferenceDataTest(unittest.TestCase):
         server.batch.return_value=[]
         # Use the existing fixture verifier's positive marker, not real gameplay.
         server.batch.side_effect=lambda commands,*args: ['[Server] CINTERFORGE_JAVA_TESTGROUNDS_READY'] if any('function cinterforge:testgrounds/prepare' in x for x in commands) else []
-        runtime['prepare_testgrounds'](server,None,driver.REPO/'data',(128,64,-128),threading.Event())
+        with tempfile.TemporaryDirectory() as temp:
+            runtime['prepare_testgrounds'](server,Path(temp),driver.REPO/'data',(128,64,-128),threading.Event())
         sent=[cmd for call in server.batch.call_args_list for cmd in call.args[0]]
         self.assertIn('execute in minecraft:overworld run fill 96 60 -128 160 74 -128 minecraft:air',sent)
         self.assertIn('execute in minecraft:overworld positioned 128 64 -128 run function cinterforge:testgrounds/prepare',sent)
         self.assertFalse(any('setworldspawn' in cmd for cmd in sent))
         with self.assertRaises(ValueError): runtime['reset_testgrounds_commands'](320,driver.REPO/'data')
+        self.assertIn('data modify storage cinterforge:testgrounds armed set value 1b',sent)
+        self.assertIn('data remove storage cinterforge:testgrounds armed',sent)
+
+    def test_fixture_cannot_overwrite_existing_craftu(self):
+        import runpy, sys, threading
+        from unittest.mock import Mock
+        from lifecycle import world_artifacts
+        with patch.dict(sys.modules, {'minecraft_data': m, 'world_artifacts': world_artifacts}):
+            runtime = runpy.run_path(str(driver.REPO/'data/java_server.py'))
+        with tempfile.TemporaryDirectory() as temp:
+            world = Path(temp)
+            plan = world/'CinterForge'/'CraftU.mcfunction'
+            plan.parent.mkdir()
+            plan.write_text('# CraftU construction; generated from verified local sources\n'
+                            '# window 4 0 -256 -256 -129 -129\n'
+                            'fill -212 65 -212 -129 319 -129 minecraft:air\n'
+                            '# window 4 0 128 128 255 255\n'
+                            'fill 128 65 128 211 319 211 minecraft:air\n')
+            for origin in ((0,64,0),(243,64,0),(-244,64,0)):
+                server = Mock()
+                with self.assertRaisesRegex(RuntimeError, 'overlaps CraftU'):
+                    runtime['prepare_testgrounds'](server,world,driver.REPO/'data',origin,threading.Event())
+                self.assertEqual(server.mock_calls, [])
+            for origin in ((244,64,0),(-245,64,0),(0,64,244)):
+                runtime['reject_fixture_campus_overlap'](world, origin)
+            plan.write_text('invalid plan')
+            with self.assertRaisesRegex(RuntimeError, 'Cannot verify existing CraftU footprint'):
+                runtime['reject_fixture_campus_overlap'](world,(0,64,0))
+        functions = driver.REPO/'data/java_object_datapack/data/cinterforge/function'
+        fixture = (functions/'testgrounds/prepare.mcfunction').read_text().splitlines()
+        commands = [line for line in fixture if line and not line.startswith('#')]
+        self.assertEqual(commands[:2], ['execute unless data storage cinterforge:testgrounds {armed:1b} run return 0',
+                                       'data remove storage cinterforge:testgrounds armed'])
+        self.assertIn('data remove storage cinterforge:testgrounds armed', (functions/'load.mcfunction').read_text())
+        self.assertNotIn('testgrounds/prepare', (functions/'tick.mcfunction').read_text())
 
     def test_verify_spawn_radius_java_26_3_console(self):
         import runpy, sys

@@ -691,8 +691,43 @@ def verify_testgrounds_fixtures(lines, said):
         raise RuntimeError('Java Test Grounds fixture construction failed without completion marker; see command log')
 
 
-def prepare_testgrounds(server, root, data_dir, origin, cancelled):
+def reject_fixture_campus_overlap(world, origin):
+    """Use the existing persisted construction plan, including older campus plans.
+
+    The surface-clearing pass records the actual campus footprint even if the
+    previous build was cancelled. Never guess an origin from the world name.
+    """
+    plan = world/'CinterForge'/'CraftU.mcfunction'
+    if plan.is_symlink() or plan.parent.is_symlink():
+        raise RuntimeError('Linked CraftU plan; refusing fixture construction')
+    if not plan.exists():
+        return
+    bounds = []
+    clearing = False
+    with plan.open(encoding='utf-8') as source:
+        for line in source:
+            if line.startswith('# window '):
+                clearing = line.split()[2:4] == ['4', '0']
+            elif clearing:
+                match = re.fullmatch(r'fill (-?\d+) -?\d+ (-?\d+) (-?\d+) -?\d+ (-?\d+) minecraft:air', line.strip())
+                if match:
+                    bounds.append(tuple(map(int, match.groups())))
+    if not bounds:
+        raise RuntimeError('Cannot verify existing CraftU footprint; refusing fixture construction')
+    x0,z0,x1,z1 = (min(b[0] for b in bounds), min(b[1] for b in bounds),
+                   max(b[2] for b in bounds), max(b[3] for b in bounds))
+    if (x1-x0+1,z1-z0+1) != (424,424):
+        raise RuntimeError('Unexpected existing CraftU footprint; refusing fixture construction')
+    x,_,z = origin
+    # The fixture disk is contained in this rectangle. Protect the campus at
+    # every elevation, including its foundations, not just the obelisk.
+    if x-32 <= x1 and x+32 >= x0 and z-32 <= z1 and z+32 >= z0:
+        raise RuntimeError('TestGrounds overlaps CraftU; choose coordinates outside the campus')
+
+
+def prepare_testgrounds(server, world, data_dir, origin, cancelled):
     x,y,z = origin
+    reject_fixture_campus_overlap(world, origin)
     clear,rebuild = reset_testgrounds_commands(y,data_dir)
     if abs(x)+32 >= 29999984 or abs(z)+32 >= 29999984:
         raise ValueError('Fixture exceeds world border')
@@ -719,12 +754,13 @@ def prepare_testgrounds(server, root, data_dir, origin, cancelled):
             for offset in range(0,len(commands),32):
                 if cancelled.is_set(): raise RuntimeError('Fixture construction cancelled')
                 server.batch(['execute in minecraft:overworld run '+translated(cmd) for cmd in commands[offset:offset+32]],180)
-        lines=server.batch([f'execute in minecraft:overworld positioned {x} {y} {z} run function cinterforge:testgrounds/prepare'],180)
+        lines=server.batch(['data modify storage cinterforge:testgrounds armed set value 1b',
+                            f'execute in minecraft:overworld positioned {x} {y} {z} run function cinterforge:testgrounds/prepare'],180)
         verify_testgrounds_fixtures(lines,server.said)
     finally:
         if server.proc.poll() is None:
             if acquired: server.batch([f'execute in minecraft:overworld run forceload remove {cx*16} {cz*16}' for cx,cz in acquired])
-            server.batch(['save-all flush'],300)
+            server.batch(['data remove storage cinterforge:testgrounds armed', 'save-all flush'],300)
 
 
 def craftu_batch(server, commands, timeout=180):
@@ -764,12 +800,14 @@ def craftu_groups(commands):
 MOSAICARY_PACK = 'MosaicaryStructures.zip'
 
 
-def mosaicary_cache(root):
+def mosaicary_cache(root, data_dir=None):
     try:
         from craftu_construct import mosaicary_roots, load_structure_index
     except ModuleNotFoundError:
         from data.craftu_construct import mosaicary_roots, load_structure_index
-    for models in mosaicary_roots(root):
+    staged = Path(data_dir)/'craftu_construction'/'Mosaicary' if data_dir is not None else None
+    candidates = (staged,) if staged is not None and staged.parent.exists() else mosaicary_roots(root)
+    for models in candidates:
         directory=models/'Structures'
         if (models/'Models').is_dir() or (directory/'Index.json').is_file():
             index=load_structure_index(directory)
@@ -777,13 +815,13 @@ def mosaicary_cache(root):
             if not pack.is_file() or minecraft_data.digest(pack,'sha256')!=index['pack_sha256']:
                 raise RuntimeError('Mosaicary datapack missing or changed; rerun CraftMaster Setup')
             return pack,index
-    raise RuntimeError('No Mosaicary structure cache; run CraftMaster Setup with Builds/Assets/Mosaicary/Models')
+    raise RuntimeError('No Mosaicary structure cache; staged data='+str(data_dir)+'; run CraftMaster Setup with Builds/Assets/Mosaicary/Models or deploy the complete CraftU payload')
 
 
-def install_mosaicary_pack(world, root):
+def install_mosaicary_pack(world, root, data_dir=None):
     """Install a Setup-produced pack before starting Java, without building terrain."""
     try:
-        pack,index=mosaicary_cache(root)
+        pack,index=mosaicary_cache(root,data_dir)
     except (RuntimeError,ValueError,OSError) as e:
         log('Optional Mosaicary pack not installed: '+str(e)); return
     directory=world/'datapacks'; target=directory/MOSAICARY_PACK
@@ -791,7 +829,8 @@ def install_mosaicary_pack(world, root):
         raise RuntimeError('Linked Mosaicary datapack installation path')
     directory.mkdir(exist_ok=True)
     if target.exists():
-        if minecraft_data.digest(target,'sha256')==index['pack_sha256']: return
+        if minecraft_data.digest(target,'sha256')==index['pack_sha256']:
+            log('Verified existing Mosaicary structure pack: '+str(target)+' (source: '+str(pack)+')'); return
         try:
             with zipfile.ZipFile(target) as z:
                 if json.loads(z.read('pack.mcmeta'))['pack']['description']!='CinterForge Mosaicary structures':
@@ -802,16 +841,27 @@ def install_mosaicary_pack(world, root):
         pending=Path(f.name); f.write(pack.read_bytes())
     try: os.replace(pending,target)
     finally: pending.unlink(missing_ok=True)
-    log('Installed prepared Mosaicary structure pack: '+str(target))
+    log('Installed prepared Mosaicary structure pack: '+str(target)+' (source: '+str(pack)+')')
 
 
-def construct_craftu(server, root, world, origin, cancelled):
+def craftu_construction_inputs(root, data_dir=None):
+    staged = Path(data_dir)/'craftu_construction' if data_dir is not None else None
+    if staged is not None and staged.exists():
+        return staged/'Project', staged/'Mosaicary'
     try:
-        from craftu_construct import create, inputs, LIMIT
+        from craftu_construct import inputs
     except ModuleNotFoundError:
-        from data.craftu_construct import create, inputs, LIMIT
-    project, models = inputs(root)
-    pack,index=mosaicary_cache(root)
+        from data.craftu_construct import inputs
+    return inputs(root)
+
+
+def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
+    try:
+        from craftu_construct import create, LIMIT
+    except ModuleNotFoundError:
+        from data.craftu_construct import create, LIMIT
+    project, models = craftu_construction_inputs(root,data_dir)
+    pack,index=mosaicary_cache(root,data_dir)
     installed=world/'datapacks'/MOSAICARY_PACK
     if not installed.is_file() or minecraft_data.digest(installed,'sha256')!=index['pack_sha256']:
         raise RuntimeError('Current Setup structure pack is not installed; restart Java')
@@ -965,7 +1015,7 @@ def public_give_command(text, data):
 
 def host_foreground(command,root,name,*,managed_console=False,data_dir=None,world=None):
     """One consumer of Console responses; the player can watch a live build."""
-    install_mosaicary_pack(world,root)
+    install_mosaicary_pack(world,root,data_dir)
     server=Console(command,root)
     stopped=threading.Event(); cancelled=threading.Event(); closing=threading.Event()
     jobs=queue.Queue(); announcer=None
@@ -1034,8 +1084,8 @@ def host_foreground(command,root,name,*,managed_console=False,data_dir=None,worl
                 try:
                     if cancelled.is_set(): raise RuntimeError('Construction cancelled before starting')
                     origin=tuple(map(int,fields))
-                    if text.split()[0]=='cinter:construct_craftu': construct_craftu(server,root,world,origin,cancelled)
-                    else: prepare_testgrounds(server,root,data_dir,origin,cancelled)
+                    if text.split()[0]=='cinter:construct_craftu': construct_craftu(server,root,world,origin,cancelled,data_dir)
+                    else: prepare_testgrounds(server,world,data_dir,origin,cancelled)
                 except Exception as error: log('Construction stopped: '+str(error))
                 finally:
                     with submission_lock: constructing.clear()
