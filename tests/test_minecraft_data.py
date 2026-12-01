@@ -24,6 +24,26 @@ class ReferenceDataTest(unittest.TestCase):
     def project_data(self):
         return m.project_content_data(driver.REPO/'data')
 
+    def test_repository_content_commands_do_not_require_stage(self):
+        with tempfile.TemporaryDirectory() as temp:
+            builds = Path(temp) / 'Builds'
+            root = builds / 'CinterForgeCraftMaster'
+            with patch.object(driver, 'BUILDS', builds), patch.object(driver, 'ROOT', root), \
+                    patch.dict(os.environ, {'CINTER_CRAFTMASTER_REFERENCE_ROOT': '',
+                                            'CINTERFORGE_SETUP_DISABLE_UPLOADS': '0'}), \
+                    patch.object(m, 'setup_content') as install, \
+                    patch.object(m, 'installed_content_setup', side_effect=AssertionError('Stage is not required')), \
+                    patch.object(driver, 'build_content') as build:
+                for channel in ('local', 'beta', 'release'):
+                    with self.subTest(channel=channel):
+                        driver.dispatch(['setup', 'content', channel])
+                        install.assert_called_with(builds, driver.REPO/'data', channel, interserver_url=None)
+                build.assert_not_called()
+                driver.dispatch(['publish', 'content', 'local'])
+                build.assert_called_once_with()
+                install.assert_called_with(builds, driver.REPO/'data', 'local')
+                self.assertFalse((root/'Stage').exists())
+
     def test_project_owned_content_sources(self):
         authored = driver.REPO/'data'
         sources = m.authored_runtime_sources(authored, driver.DATA)

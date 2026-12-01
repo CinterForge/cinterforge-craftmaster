@@ -4546,14 +4546,15 @@ def dispatch(args: list[str]) -> None:
         destination=args[2]; url=None
         if destination not in ('local','beta','release'):
             url=os.environ.get('CINTER_CRAFTMASTER_INTERSERVER_URL') or 'https://'+deployment.target(destination)['publicHost']
-        return minecraft_data.installed_content_setup(ROOT/'Stage'/native_target()/'data',BUILDS,destination,interserver_url=url)
+        # A repository checkout can install content without a staged application.
+        return minecraft_data.setup_content(BUILDS,REPO/'data',destination,interserver_url=url)
     if len(args)==3 and args[:2]==['publish','content']:
         if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT') or os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS')=='1':
             raise RuntimeError('Content publication requires the native authoring host')
         from lifecycle import deployment
         if args[2]=='local':
             build_content()
-            return minecraft_data.installed_content_setup(ROOT/'Stage'/native_target()/'data',BUILDS,'local')
+            return minecraft_data.setup_content(BUILDS,REPO/'data','local')
         if args[2] in ('beta','release'): return publish_content_channel(args[2])
         return deployment.local(sys.modules[__name__], 'content', args[2])
     # A compiler guest is an offline software producer, not a Minecraft
