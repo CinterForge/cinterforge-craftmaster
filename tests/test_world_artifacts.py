@@ -319,9 +319,10 @@ class WorldArtifactsTest(unittest.TestCase):
     def test_town_vocabulary_is_validated_and_required(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for asset in driver.DATA:
+            sources = driver.minecraft_data.authored_runtime_sources(driver.REPO/'data', driver.DATA)
+            for asset, source in sources.items():
                 (root / asset).parent.mkdir(parents=True, exist_ok=True)
-                (root / asset).write_bytes((driver.REPO / 'data' / asset).read_bytes())
+                (root / asset).write_bytes(source.read_bytes())
             driver.asset_check(root)
             # Model an incomplete incremental overlay: even if the source
             # inventory was computed after the missing member disappeared,
@@ -331,13 +332,13 @@ class WorldArtifactsTest(unittest.TestCase):
             with patch.object(driver, 'DATA', tuple(n for n in driver.DATA if n != missing)):
                 with self.assertRaisesRegex(RuntimeError, missing):
                     driver.asset_check(root)
-            (root / missing).write_bytes((driver.REPO / 'data' / missing).read_bytes())
+            (root / missing).write_bytes(sources[missing].read_bytes())
             atlas = 'java_object_resources/assets/minecraft/atlases/items.json'
             (root / atlas).unlink()
             with patch.object(driver, 'DATA', tuple(n for n in driver.DATA if n != atlas)):
                 with self.assertRaisesRegex(RuntimeError, atlas):
                     driver.asset_check(root)
-            (root / atlas).write_bytes((driver.REPO / 'data' / atlas).read_bytes())
+            (root / atlas).write_bytes(sources[atlas].read_bytes())
             (root / 'TownNames.json').write_text('{"prefixes":[],"suffixes":["wood"]}')
             with self.assertRaisesRegex(RuntimeError, 'TownNames.json'):
                 driver.asset_check(root)

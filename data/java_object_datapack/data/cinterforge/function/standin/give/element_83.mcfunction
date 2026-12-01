@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_83",minecraft:custom_name={"text":"Bismuth (Bi, 83)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_83"}}] 1

@@ -299,6 +299,33 @@ class StageProvenanceTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'No successful current Build'):
                     driver.validate_staged('linux')
 
+    def test_build_reports_project_resource_mutation_and_invalidates_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt = root/'Build/linux/receipt.json'
+            driver.write_json(receipt, {'schema': 'cinterforge.craftmaster.build.v2'})
+            intermediate = root/'Intermediates/linux'
+            intermediate.mkdir(parents=True)
+            (intermediate/'CinterForgeCraftMaster').write_bytes(b'fixture only')
+            data = root/'Resources'
+            data.mkdir()
+            (data/'removed.txt').write_text('old')
+            (data/'changed.txt').write_text('old')
+            current = {'added.txt': 'new', 'changed.txt': 'new'}
+            with (patch.object(driver, 'ROOT', root),
+                  patch.object(driver, 'validate_setup', return_value={
+                      'cmake': 'fixture', 'leveldb_source': 'fixture', 'cross_toolchain': None}),
+                  patch.object(driver, 'build_runtime_data', return_value=data),
+                  patch.object(driver, 'build_source_inputs', return_value=['CMakeLists.txt']),
+                  patch.object(driver, 'build_source_sha256', return_value='stable'),
+                  patch.object(driver.minecraft_data, 'build_data'),
+                  patch.object(driver.minecraft_data, 'stage_build_resources'),
+                  patch.object(driver.minecraft_data, 'runtime_resource_hashes', return_value=current),
+                  patch.object(driver, 'run_command'), patch.object(driver, 'verify_magic')):
+                with self.assertRaisesRegex(RuntimeError, r"added=.*added.txt.*removed=.*removed.txt.*changed=.*changed.txt"):
+                    driver.build('linux')
+            self.assertFalse(receipt.exists())
+
     def test_build_receipt_rejects_changed_source_and_incomplete_receipts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -371,6 +398,26 @@ class StageProvenanceTest(unittest.TestCase):
                 driver.stage('linux')
                 staged_binary, _ = driver.validate_staged('linux')
                 self.assertEqual(driver.sha(staged_binary), receipt['sha256'])
+                # The independently activated current content revision permits
+                # hosting with the original sealed Stage, but not a new Stage/Test.
+                changed = dict(receipt['resources'])
+                changed['craftu/index.html'] = '1'*64
+                active = root/'Revision/data'; active.mkdir(parents=True)
+                content = {'data/'+n:h for n,h in changed.items()
+                           if n.split('/',1)[0] in (*driver.minecraft_data.PROJECT_PACKS,'craftu_construction')}
+                driver.write_json(active.parent/'Content.json', {'files':content})
+                with patch.object(driver.minecraft_data,'runtime_resource_hashes',return_value=changed):
+                    with self.assertRaisesRegex(RuntimeError,'Runtime resources changed'):
+                        driver.validate_staged('linux')
+                    with patch.object(driver.minecraft_data,'active_content',return_value=active):
+                        self.assertEqual(driver.validate_staged('linux',allow_content_update=True)[0], staged_binary)
+                        changed['java_server.py']='2'*64
+                        with self.assertRaisesRegex(RuntimeError,'Runtime resources changed'):
+                            driver.validate_staged('linux',allow_content_update=True)
+                        changed['java_server.py']=receipt['resources']['java_server.py']
+                        driver.write_json(active.parent/'Content.json', {'files':{}})
+                        with self.assertRaisesRegex(RuntimeError,'publish content local'):
+                            driver.validate_staged('linux',allow_content_update=True)
                 # Finder may browse the Build resource closure after Stage.
                 # Start uses validate_staged, which must still accept it.
                 build_data = driver.build_runtime_data('linux')

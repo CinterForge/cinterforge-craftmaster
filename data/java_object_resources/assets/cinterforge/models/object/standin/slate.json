@@ -1,8 +1,0 @@
-{
-  "parent": "cinterforge:object/standin/family/slate",
-  "textures": {
-    "face": "cinterforge:object/standin/slate",
-    "trim": "cinterforge:object/wood_dark",
-    "particle": "cinterforge:object/standin/slate"
-  }
-}

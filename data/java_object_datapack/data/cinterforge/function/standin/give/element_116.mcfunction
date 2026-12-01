@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_116",minecraft:custom_name={"text":"Livermorium (Lv, 116)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_116"}}] 1

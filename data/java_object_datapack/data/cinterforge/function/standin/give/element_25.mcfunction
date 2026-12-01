@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_25",minecraft:custom_name={"text":"Manganese (Mn, 25)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_25"}}] 1

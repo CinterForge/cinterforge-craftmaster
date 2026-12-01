@@ -61,6 +61,14 @@ def craftu_project(runtime_root, builds=None):
     return None
 
 
+def project_content_data(runtime_root, builds=None):
+    """Canonical authoring root; never fall back to repository pack copies."""
+    project = craftu_project(runtime_root, builds)
+    if project is None:
+        raise RuntimeError('CraftU project required under Builds/InteractiveFiction/Projects/STORY-CraftMaster-University (or CINTER_CRAFTU_PROJECT)')
+    return project / 'Data'
+
+
 def inputs(runtime_root):
     """Find local authoring inputs, never download or silently use an older plan."""
     models = os.environ.get('CINTER_CRAFTU_MODELS')
@@ -94,7 +102,7 @@ class NBT:
     def string(self):
         return self.read(self.number('H')).decode('utf-8')
 
-    def value(self, tag, depth=0):
+    def value(self, tag, depth=0, capture=False):
         if depth > 64:
             raise ValueError('Schematic NBT nesting too deep')
         if 1 <= tag <= 6:
@@ -107,7 +115,14 @@ class NBT:
             kind, count = self.number('B'), self.number('i')
             if not 0 <= count <= self.size or (count and not kind):
                 raise ValueError('Invalid NBT list')
-            return [self.value(kind,depth+1) for _ in range(count)]
+            result=[]
+            for _ in range(count):
+                start=self.stream.tell()
+                item=self.value(kind,depth+1)
+                if capture and kind==10:
+                    self.raw_data[id(item)]=raw_fields(self.stream,start)
+                result.append(item)
+            return result
         if tag == 10:
             result = {}
             while (kind := self.number('B')):
@@ -115,7 +130,7 @@ class NBT:
                 if key in result:
                     raise ValueError('Duplicate NBT key')
                 start = self.stream.tell()
-                result[key] = self.value(kind,depth+1)
+                result[key] = self.value(kind,depth+1,capture=kind==9 and key in ('BlockEntities','Entities'))
                 if key == "Data" and kind == 10:
                     self.raw_data[id(result[key])] = raw_fields(self.stream, start)
             return result
@@ -139,8 +154,21 @@ def schematic(path):
     reader = NBT(path)
     root = reader.root()
     root = root.get('Schematic', root)
-    if root['Version'] != 3:
-        raise ValueError('Expected original Sponge v3 schematic: '+str(path))
+    version=root.get('Version')
+    if version==2:
+        # Sponge v2 stores the palette and entity payloads at the top level.
+        # Preserve typed NBT when adapting to the existing v3 conversion path.
+        def adapt(entry):
+            fields=reader.raw_data[id(entry)]
+            data={k:v for k,v in entry.items() if k not in ('Id','Pos')}
+            reader.raw_data[id(data)]={k:v for k,v in fields.items() if k not in ('Id','Pos')}
+            return {'Id':entry['Id'],'Pos':entry['Pos'],'Data':data}
+        root['Blocks']={'Palette':root['Palette'],'Data':root['BlockData'],
+                        'BlockEntities':[adapt(e) for e in root.get('BlockEntities',[])]}
+        root['Entities']=[adapt(e) for e in root.get('Entities',[])]
+    elif version!=3:
+        raise ValueError('Unsupported schematic format (export as Sponge v2 or v3): '+str(path))
+    root.setdefault('Offset',[0,0,0])
     w,h,d = (root[k] for k in ('Width','Height','Length'))
     if min(w,h,d) <= 0 or w*h*d > 8_000_000:
         raise ValueError('Invalid schematic size')
@@ -242,6 +270,80 @@ def structure_root(models, builds=None):
                 Path(__file__).resolve().parents[2]/'Builds'/'Assets'/'Mosaicary'/'Structures')
 
 
+def resolve_campus(project, models, assets):
+    """Resolve designer inputs without rewriting authored files or requiring hashes.
+
+    Return the runtime manifest, exact source paths and their generated metadata.
+    External model aliases are stable across content edits and independent of host paths.
+    """
+    campus=json.loads((project/'Data/Campus.json').read_text(encoding='utf-8'))
+    assets=Path(assets).resolve(); model_dir=(models/'Models').resolve()
+    paths={}; metadata={}; geometry={}; placements=[]
+    for authored in campus['placements']:
+        p=dict(authored); label=p['id']
+        if p.get('source_path'):
+            relative=Path(p['source_path'])
+            if relative.is_absolute() or '..' in relative.parts or '\\' in str(relative):
+                raise ValueError('Unsafe asset-relative schematic path: '+str(relative))
+            path=(assets/relative).resolve()
+            if not path.is_relative_to(assets) or not path.is_file():
+                raise ValueError('Missing or unsafe schematic asset: '+str(relative))
+            # An exact reference to an existing Mosaicary model shares its variant.
+            if path.is_relative_to(model_dir) and path.name=='Asset.schem' and (path.parent/'Metadata.json').is_file():
+                source=path.parent.relative_to(model_dir).as_posix()
+            else:
+                stem=re.sub(r'[^a-z0-9_-]+','_',path.stem.lower()).strip('_') or 'model'
+                source='_external/'+stem+'-'+hashlib.sha256(relative.as_posix().encode()).hexdigest()[:16]
+        else:
+            source=p['source_name']; relative=Path(source)
+            if relative.is_absolute() or '..' in relative.parts or '\\' in source or source.startswith('_external/'):
+                raise ValueError('Unsafe Mosaicary model name: '+source)
+            path=(model_dir/relative/'Asset.schem').resolve()
+            if not path.is_relative_to(model_dir) or not path.is_file():
+                raise ValueError('Missing or unsafe Mosaicary model: '+source)
+        if source in paths and paths[source]!=path:
+            raise ValueError('Conflicting schematic identity: '+source)
+        if source not in geometry:
+            digest=sha(path)
+            root,(w,h,d),values=schematic(path)
+            if sha(path)!=digest: raise ValueError('Schematic changed while reading: '+str(path))
+            external=source.startswith('_external/')
+            if not external and root['Offset']!=[0,0,0]:
+                raise ValueError('Nonzero Mosaicary schematic offset: '+source)
+            low=[w,h,d]; high=[-1,-1,-1]
+            for i,state in enumerate(values):
+                if state in AIR: continue
+                y,rem=divmod(i,w*d); z,x=divmod(rem,w)
+                low[0]=min(low[0],x); low[1]=min(low[1],y); low[2]=min(low[2],z)
+                high[0]=max(high[0],x); high[1]=max(high[1],y); high[2]=max(high[2],z)
+            if high[1]<0: raise ValueError('Empty schematic: '+str(path))
+            min_y=low[1]; dimensions=[b-a+1 for a,b in zip(low,high)]
+            sidecar=path.parent/'Metadata.json'
+            meta=json.loads(sidecar.read_text(encoding='utf-8')) if not external and sidecar.is_file() else {'id':source}
+            geometry[source]=(digest,(w,h,d),min_y,dimensions)
+            paths[source]=path; metadata[source]=meta
+        digest,(w,h,d),min_y,dimensions=geometry[source]
+        scale=p.get('scale_xyz',[1,1,1])
+        if not isinstance(scale,list) or len(scale)!=3 or any(type(v) is not int or v<=0 for v in scale) or scale[1]!=1 or w*h*d*math.prod(scale)>16_000_000:
+            raise ValueError('Unsupported schematic scale: '+label)
+        center=p.get('center_xz')
+        if center is None and 'bounds_xz' in p:
+            a,b,c,e=p['bounds_xz']; center=[a+(c-a+1)//2,b+(e-b+1)//2]
+        if not isinstance(center,list) or len(center)!=2 or any(type(v) is not int for v in center):
+            raise ValueError('center_xz must be two integer coordinates: '+label)
+        width,length=w*scale[0],d*scale[2]
+        x,z=center[0]-width//2,center[1]-length//2
+        grade=p.get('source_grade_y',min_y)
+        if type(grade) is not int or not 0<=grade<h:
+            raise ValueError('source_grade_y must be within the schematic: '+label)
+        p.update(source_name=source,source_id=metadata[source]['id'],source_sha256=digest,
+                 center_xz=center,anchor_xyz=[center[0],0,center[1]],scale_xyz=scale,
+                 source_grade_y=grade,occupied_xyz=dimensions,bounds_xz=[x,z,x+width-1,z+length-1])
+        placements.append(p)
+    campus['placements']=placements
+    return campus,paths,metadata
+
+
 def variant_key(relative,scale): return relative+'@'+'x'.join(map(str,scale))
 
 
@@ -273,7 +375,7 @@ def placement_command(section,position,relative=False):
 
 def convert_variant(path,relative,scale,directory,identifier):
     root,(w,h,d),values=schematic(path)
-    if root['Offset']!=[0,0,0]: raise ValueError('Nonzero schematic offset: '+relative)
+    if root['Offset']!=[0,0,0] and not relative.startswith('_external/'): raise ValueError('Nonzero schematic offset: '+relative)
     sx,sy,sz=scale
     if any(type(v) is not int or v<=0 for v in scale) or w*h*d*sx*sy*sz>16_000_000:
         raise ValueError('Unsupported schematic scale: '+str(scale))
@@ -480,7 +582,7 @@ def roof_lighting(dimensions, values, scale, grade, *, monument=False):
     return lights
 
 
-def utility_templates(directory, models, placements=()):
+def utility_templates(directory, models, placements=(), *, paths=None):
     """Sparse native templates: no air cells, no replacement of surrounding blocks."""
     result={}
     def add(key,cells,size):
@@ -506,7 +608,7 @@ def utility_templates(directory, models, placements=()):
         result['dorm_floor'].update({'source_sha256':sha(dorm),'floor_y':floors,'beds':4})
     # Sparse overlays for the authored campus only; keep base models unchanged.
     for source,scale,grade in sorted({(p['source_name'],tuple(p['scale_xyz']),p['source_grade_y']) for p in placements}):
-        source_path=models/'Models'/source/'Asset.schem'
+        source_path=(paths or {}).get(source,models/'Models'/source/'Asset.schem')
         root,dimensions,values=schematic(source_path)
         lights,coverage=interior_lighting(dimensions,values,scale,grade)
         stem=re.sub(r'[^a-z0-9_]+','_',source.lower()).strip('_')+'_'+'x'.join(map(str,scale))+'_'+str(grade)
@@ -528,19 +630,27 @@ def utility_templates(directory, models, placements=()):
     return result
 
 
-def prepare_structures(models,project,builds,log=print):
+def prepare_structures(models,project,builds,log=print,*,pack_meta=None):
     directory=structure_root(models,builds); models_dir=models/'Models'
     sources={p.relative_to(models_dir).as_posix():p for p in sorted(models_dir.rglob('*.schem')) if p.is_file()}
     if not sources: raise ValueError('Mosaicary Models has no schematics: '+str(models_dir))
     scales={relative:{(1,1,1)} for relative in sources}
     campus_placements=[]
     if project is not None and (project/'Data/Campus.json').is_file():
-        campus_placements=json.loads((project/'Data/Campus.json').read_text())['placements']
+        campus,paths,_=resolve_campus(project,models,Path(builds)/'Assets')
+        campus_placements=campus['placements']
         for p in campus_placements:
             relative=p['source_name']+'/Asset.schem'
-            if relative not in sources or sha(sources[relative])!=p['source_sha256']:
-                raise ValueError('CraftU source identity/hash mismatch: '+relative)
-            scales[relative].add(tuple(p['scale_xyz']))
+            path=paths[p['source_name']]
+            if p['source_name'].startswith('_external/') and path.is_relative_to(models_dir.resolve()):
+                # A loose schematic explicitly referenced inside the old Models
+                # tree is an outside asset, not a second legacy base model.
+                legacy=path.relative_to(models_dir.resolve()).as_posix()
+                sources.pop(legacy,None); scales.pop(legacy,None)
+            sources[relative]=path
+            scales.setdefault(relative,set()).add(tuple(p['scale_xyz']))
+    else:
+        paths={}
     try:
         old=json.loads((directory/'Index.json').read_text(encoding='utf-8'))
         if old.get('schema')!=1 or not isinstance(old.get('variants'),dict):
@@ -549,11 +659,14 @@ def prepare_structures(models,project,builds,log=print):
     # The preceding delivered converter differs only in source/cache discovery.
     # Keep its verified template bytes eligible for reuse at the canonical location.
     reusable=old.get('converter_sha256') in (sha(Path(__file__)),
+        'a2123d6134a5ba1f18e5652a5e620ec046a7630e6ab460cc44717e787f2f1df0',
+        'd43b0ca9942e3438148baebc8a4695a31cb6c6b385072541636ee830c6192f47',
         '4980656c4efa279ff6e9704b45aba079254dd87d5d0afb00cfdaf6bc397373af',
         'cb20fbe8d76282c2b9b824c48321d6cd492436c49b4cca94db827ce4e4cc4bfa',
         'aa883dcc164cc8a484cf39f07c5d9a08ea558b016671ab88b5f9b861fd34aa24',
         'b4c386ffcfd318fbf61d28d6731e9141b48057fb36a7aa575c1c02af2efef531',
-        '3b10c1b40ffc253d0d00d39217a30f7e32fc780fe610c34e16b8c6b33d71fad0')
+        '3b10c1b40ffc253d0d00d39217a30f7e32fc780fe610c34e16b8c6b33d71fad0',
+        '58c853b16a6e41cfa15fe4a3a2ce752f1c5c8f24d5673e76c637e49b16ce7fd6')
     variants={}; reused=converted=0; ids=set()
     for relative,path in sources.items():
         digest=sha(path)
@@ -572,17 +685,29 @@ def prepare_structures(models,project,builds,log=print):
             if entry['source_sha256']!=digest or sha(path)!=digest:
                 raise ValueError('Mosaicary source changed during Setup: '+relative)
             variants[key]=entry
-    utilities=utility_templates(directory,models,campus_placements)
+    utilities=utility_templates(directory,models,campus_placements,paths=paths)
+    for p in campus_placements:
+        if sha(paths[p['source_name']])!=p['source_sha256']:
+            raise ValueError('CraftU schematic changed during Setup: '+p['id'])
+    # JSON receipts store lists, not tuples. Compare identical canonical data
+    # so unchanged content does not repackage the entire structure ZIP.
+    variants=json.loads(json.dumps(variants)); utilities=json.loads(json.dumps(utilities))
     # Pack contains only currently indexed variants, never stale removed sections.
     pack=directory.parent/'MosaicaryStructures.zip'
-    if converted or old.get('variants')!=variants or old.get('utilities')!=utilities or not pack.is_file() or sha(pack)!=old.get('pack_sha256'):
+    meta_path = Path(pack_meta) if pack_meta is not None else (project/'Data' if project is not None else project_content_data(Path(__file__).parent))/'java_object_datapack/pack.mcmeta'
+    meta=json.loads(meta_path.read_text())
+    meta['pack']['description']='CinterForge Mosaicary structures'
+    meta_bytes=json.dumps(meta).encode()
+    meta_matches=False
+    if pack.is_file() and sha(pack)==old.get('pack_sha256'):
+        with zipfile.ZipFile(pack) as z:
+            meta_matches=z.read('pack.mcmeta')==meta_bytes
+    if converted or old.get('variants')!=variants or old.get('utilities')!=utilities or not meta_matches:
         directory.mkdir(parents=True,exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=directory.parent,delete=False) as f: pending=Path(f.name)
         try:
             with zipfile.ZipFile(pending,'w',compression=zipfile.ZIP_DEFLATED) as z:
-                meta=json.loads((Path(__file__).parent/'java_object_datapack'/'pack.mcmeta').read_text())
-                meta['pack']['description']='CinterForge Mosaicary structures'
-                z.writestr('pack.mcmeta',json.dumps(meta))
+                z.writestr('pack.mcmeta',meta_bytes)
                 for entry in variants.values():
                     for section in entry['sections']:
                         z.write(directory/section['file'],'data/mosaicary/structure/'+section['id'].split(':')[1]+'.nbt')
@@ -820,10 +945,11 @@ def outdoor_lamp_runs(ox, oz, footprints):
         if run: yield x,run[0],len(run)
 
 
-def authored_furnishings(plan,project,physical,locations,items,art,data,origin,occupied,free,floor,log):
+def authored_furnishings(plan,project,physical,locations,items,art,data,origin,occupied,free,floor,log,*,placements=None):
     """Furnish rooms, not a catalog showroom. Keep all building cells intact."""
     ox,gy,oz=origin
-    placements=json.loads((project/'Data/Campus.json').read_text())['placements']
+    if placements is None:
+        placements=json.loads((project/'Data/Campus.json').read_text())['placements']
     bounds={p['id']:p['bounds_xz'] for p in placements}
     fixtures={}; shifted=[]; contents=set(); shelter_cache={}
     funcs=data/'java_object_datapack/data/cinterforge/function'
@@ -969,9 +1095,14 @@ def authored_furnishings(plan,project,physical,locations,items,art,data,origin,o
     log(f'CraftU equipment: {len(expected)} authored records accounted for; {len(fixtures)} fixture placements, {len(contents)} contained records, {len(shifted)} adjusted floor heights')
     return fixtures,contents,shifted
 
-def create(project,models,origin,output,log=print,*,structures=None):
+def create(project,models,origin,output,log=print,*,structures=None,data=None,authoring=False):
     ox,gy,oz=origin
-    campus=json.loads((project/'Data/Campus.json').read_text(encoding='utf-8'))
+    if authoring:
+        assets=Path(os.environ['CINTER_BUILDS_ROOT'])/'Assets' if os.environ.get('CINTER_BUILDS_ROOT') else next((p.parent for p in mosaicary_roots(project) if p.is_dir()),models.parent)
+        campus,paths,metadata=resolve_campus(project,models,assets)
+    else:
+        campus=json.loads((project/'Data/Campus.json').read_text(encoding='utf-8'))
+        paths={}; metadata={}
     world=json.loads((project/'Data/World.json').read_text(encoding='utf-8'))
     if sha(project/world['source'])!=world['source_sha256'] or campus['source_sha256']!=world['source_sha256']:
         raise ValueError('CraftU source and authored campus hashes disagree')
@@ -983,7 +1114,10 @@ def create(project,models,origin,output,log=print,*,structures=None):
     locations=entities(project,'Locations'); people=entities(project,'Characters'); items=entities(project,'Items')
     if (len(locations),len(people),len(items))!=(66,30,682):
         raise ValueError('Unexpected authored entity count; review the current project')
-    data=Path(__file__).resolve().parent
+    if data is None:
+        runtime = Path(__file__).resolve().parent
+        data = runtime if project.resolve() == (runtime/'craftu_construction/Project').resolve() else project/'Data'
+    data=Path(data)
     art=json.loads((data/'craftu/item-artwork.json').read_text(encoding='utf-8'))['records']
     if set(art)!=set(items):raise ValueError('CraftU item artwork and current authored records disagree')
     offers,deferred=faculty_offers(people,items,art,data)
@@ -1016,17 +1150,24 @@ def create(project,models,origin,output,log=print,*,structures=None):
     # Build all source solids by global layer, then the corresponding liquids.
     # Non-air cells are anchored using the exact authored bounds, not the inferred glTF grid.
     cache={}; physical={}; blocks={}; omitted=defaultdict(int)
+    if len({p['id'] for p in campus['placements']})!=len(campus['placements']):
+        raise ValueError('Duplicate authored campus placement ID')
     for placement in campus['placements']:
-        source=placement['source_name']; path=models/'Models'/source/'Asset.schem'
-        meta=json.loads((path.parent/'Metadata.json').read_text(encoding='utf-8'))
+        source=placement['source_name']; path=paths.get(source,models/'Models'/source/'Asset.schem')
+        meta=metadata[source] if source in metadata else json.loads((path.parent/'Metadata.json').read_text(encoding='utf-8'))
         if meta['id']!=placement['source_id'] or sha(path)!=placement['source_sha256']:
             raise ValueError('Mosaicary source identity/hash mismatch: '+source)
         if source not in cache: cache[source]=schematic(path)
         root,(w,h,l),values=cache[source]
-        if root['Offset']!=[0,0,0]: raise ValueError('Nonzero source offset needs explicit review: '+source)
+        if root['Offset']!=[0,0,0] and not source.startswith('_external/'): raise ValueError('Nonzero source offset needs explicit review: '+source)
         sx,sy,sz=placement['scale_xyz']; lo_x,lo_z,hi_x,hi_z=placement['bounds_xz']
         if (hi_x-lo_x+1,hi_z-lo_z+1)!=(w*sx,l*sz) or sy!=1:
             raise ValueError('Source dimensions disagree with authored bounds: '+source)
+        if not (-204<=lo_x<=hi_x<=203 and -204<=lo_z<=hi_z<=203):
+            raise ValueError('Authored structure outside campus land: '+placement['id'])
+        center=[lo_x+(hi_x-lo_x+1)//2,lo_z+(hi_z-lo_z+1)//2]
+        if placement.get('center_xz',center)!=center or placement.get('anchor_xyz',[center[0],0,center[1]])!=[center[0],0,center[1]]:
+            raise ValueError('Campus center/anchor disagrees with bounds_xz: '+placement['id'])
         px,pz=ox+lo_x,oz+lo_z; grade=placement['source_grade_y']
         local={}
         for idx,state in enumerate(values):
@@ -1129,7 +1270,7 @@ def create(project,models,origin,output,log=print,*,structures=None):
         occupied.update(((x,y,z),(nx,y,nz)))
         if (x,y,z)!=(ax,ay,az): log(f'{key}: authored feet {(ax,ay,az)} -> {(x,y,z)} (clear floor pair)')
         placements.append((key,person,x,y,z,nx,nz,facing))
-    authored_furnishings(plan,project,physical,locations,items,art,data,origin,occupied,free,floor,log)
+    authored_furnishings(plan,project,physical,locations,items,art,data,origin,occupied,free,floor,log,placements=campus['placements'])
     # Place sparse lights after buildings and room furnishings.
     light_count=light_templates=roof_count=roof_templates=0
     for placement in campus['placements']:
@@ -1201,7 +1342,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('project',type=Path); parser.add_argument('models',type=Path)
     parser.add_argument('output',type=Path); parser.add_argument('origin',type=int,nargs=3)
-    args=parser.parse_args(); create(args.project,args.models,args.origin,args.output)
+    args=parser.parse_args(); create(args.project,args.models,args.origin,args.output,authoring=True)
 
 
 if __name__=='__main__': main()

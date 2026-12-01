@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_75",minecraft:custom_name={"text":"Rhenium (Re, 75)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_75"}}] 1

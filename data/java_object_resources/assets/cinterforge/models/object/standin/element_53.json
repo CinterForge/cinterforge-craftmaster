@@ -1,8 +1,0 @@
-{
-  "parent": "cinterforge:object/standin/family/cube",
-  "textures": {
-    "face": "cinterforge:object/standin/element_53",
-    "trim": "cinterforge:object/dark_metal",
-    "particle": "cinterforge:object/standin/element_53"
-  }
-}

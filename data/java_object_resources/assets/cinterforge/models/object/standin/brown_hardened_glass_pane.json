@@ -1,8 +1,0 @@
-{
-  "parent": "cinterforge:object/standin/family/pane",
-  "textures": {
-    "face": "cinterforge:object/standin/brown_hardened_glass_pane",
-    "trim": "cinterforge:object/dark_metal",
-    "particle": "cinterforge:object/standin/brown_hardened_glass_pane"
-  }
-}

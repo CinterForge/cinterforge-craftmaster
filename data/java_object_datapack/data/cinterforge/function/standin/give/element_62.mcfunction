@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_62",minecraft:custom_name={"text":"Samarium (Sm, 62)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_62"}}] 1

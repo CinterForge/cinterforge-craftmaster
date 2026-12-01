@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/dyed_water_cauldron",minecraft:custom_name={"text":"Dyed Water Cauldron","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"dyed_water_cauldron"}}] 1

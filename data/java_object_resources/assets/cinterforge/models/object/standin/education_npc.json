@@ -1,8 +1,0 @@
-{
-  "parent": "cinterforge:object/standin/family/npc",
-  "textures": {
-    "face": "cinterforge:object/standin/education_npc",
-    "trim": "cinterforge:object/wood_dark",
-    "particle": "cinterforge:object/standin/education_npc"
-  }
-}

@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/potion_cauldron",minecraft:custom_name={"text":"Potion Cauldron","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"potion_cauldron"}}] 1

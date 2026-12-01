@@ -37,7 +37,7 @@ CADDY_SHA256 = '5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb
 CADDY_ASSET = f'caddy_{CADDY_VERSION}_linux_amd64.tar.gz'
 CADDY_URL = f'https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/{CADDY_ASSET}'
 RESERVED = {'internal', 'beta', 'release', 'dryrun', 'all', 'mac', 'linux', 'win',
-            'world', 'worlds', 'atlas', 'data', 'status', 'craftmaster', 'cinterforge-craftmaster'}
+            'world', 'worlds', 'atlas', 'data', 'content', 'local', 'status', 'craftmaster', 'cinterforge-craftmaster'}
 NAME = re.compile(r'[a-z][a-z0-9_-]{0,47}')
 PATH = re.compile(r'/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*')
 PORTS = {'craftmaster': 20330, 'java': 25565, 'bedrock': 19132, 'javaResourcePack': 20331}
@@ -613,6 +613,10 @@ def local(driver, action, name, world=None, *, saved=False, host_locked=False, a
                     raise RuntimeError('Application deployed and on-host TLS verified, but public HTTPS verification failed; '+str(exc)) from exc
             cfg['adminHttpsProxy']=True
             driver.say('Public HTTPS administration verified: https://'+cfg['publicHost']+'/')
+        elif action=='content':
+            artifact=driver.build_content()
+            remote,sha=ssh.upload(artifact)
+            ssh.operation(controller,'content',remote,sha)
         elif action=='retrieve':
             inventory=driver.published_world_inventory()
             matches=[e for e in inventory.values() if world.casefold() in (e['name'].casefold(),e['folder'].casefold())]
@@ -1804,9 +1808,36 @@ def _test(cfg, fixture):
     _say('Remote Test PASS: actual converter, isolated Java hosting and management HTTP; Bedrock live client acceptance remains separate')
 
 
+def activate_content(builds, engine, archive, revision):
+    """Install content beside the application; never stop games or mutate worlds."""
+    from lifecycle import minecraft_data
+    if not re.fullmatch(r'[a-f0-9]{64}',revision): raise ValueError('Invalid content revision')
+    root = minecraft_data.content_root(builds)
+    root.mkdir(parents=True,exist_ok=True)
+    if root.resolve()!=root: raise RuntimeError('Unsafe content root')
+    if digest(archive)!=revision: raise RuntimeError('Content archive checksum mismatch')
+    with tempfile.TemporaryDirectory(prefix='Content-',dir=root) as temp:
+        pending=Path(temp)/'Revision'; pending.mkdir()
+        extract(archive,pending,_say,limit=256*1024**2)
+        minecraft_data.verify_content(pending,engine)
+        destination=root/revision
+        if destination.is_symlink(): raise RuntimeError('Linked content revision')
+        if destination.exists():
+            minecraft_data.verify_content(destination,engine)
+        else: os.replace(pending,destination)
+        _write_atomic(root/'Active.json',json.dumps({'sha256':revision}))
+    _say('CraftU content activated: '+revision+'; use cinter:construct_craftu or cinter:reload_content in the running Java console')
+
+
+def _install_content(cfg, archive, revision):
+    _, engine = _stage(_release(cfg))
+    return activate_content(Path(cfg['dataRoot'])/'Builds',engine,archive,revision)
+
+
 def remote(action,cfg,args):
     if action.startswith('_'):
         _env(cfg)
+        if action=='_content': return _install_content(cfg,Path(args[0]),args[1])
         if action=='_setup': return _setup_runtime(cfg)
         if action=='_verify-runtime': return _verify_runtime()
         if action=='_world': return _world(cfg,Path(args[0]),args[1],json.loads(args[2]))
@@ -1848,6 +1879,10 @@ def remote(action,cfg,args):
                 with _provision_https(cfg):
                     return _publish({**cfg,'adminHttpsProxy':True},archive,args[1],verifier)
             finally: auth.unlink(missing_ok=True)
+        if action=='content':
+            archive=_incoming(cfg,*args)
+            _as_service(cfg,'_content',str(archive),args[1])
+            archive.unlink(); return
         if action=='publish-cloudflare':
             raise ValueError('Application deployment requires direct Linux Stage and administrator password')
         if action=='sync-push-check':

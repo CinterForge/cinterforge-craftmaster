@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_46",minecraft:custom_name={"text":"Palladium (Pd, 46)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_46"}}] 1

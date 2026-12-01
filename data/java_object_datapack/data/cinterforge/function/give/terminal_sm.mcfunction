@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:terminal_sm",minecraft:custom_name={text:"CinterForge Terminal 2 x 1",italic:false},minecraft:custom_data={cinterforge:{kind:"terminal",size:"sm"}}] 1

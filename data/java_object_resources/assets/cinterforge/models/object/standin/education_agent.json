@@ -1,8 +1,0 @@
-{
-  "parent": "cinterforge:object/standin/family/agent",
-  "textures": {
-    "face": "cinterforge:object/standin/education_agent",
-    "trim": "cinterforge:object/dark_metal",
-    "particle": "cinterforge:object/standin/education_agent"
-  }
-}

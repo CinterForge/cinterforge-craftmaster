@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_76",minecraft:custom_name={"text":"Osmium (Os, 76)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_76"}}] 1

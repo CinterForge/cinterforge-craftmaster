@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_9",minecraft:custom_name={"text":"Fluorine (F, 9)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_9"}}] 1

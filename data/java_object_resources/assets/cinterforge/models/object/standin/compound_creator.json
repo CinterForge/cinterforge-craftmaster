@@ -1,8 +1,0 @@
-{
-  "parent": "cinterforge:object/standin/family/compound_creator",
-  "textures": {
-    "face": "cinterforge:object/standin/compound_creator",
-    "trim": "cinterforge:object/dark_metal",
-    "particle": "cinterforge:object/standin/compound_creator"
-  }
-}

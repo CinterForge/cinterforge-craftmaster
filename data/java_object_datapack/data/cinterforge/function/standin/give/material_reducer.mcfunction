@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/material_reducer",minecraft:custom_name={"text":"Material Reducer","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"material_reducer"}}] 1

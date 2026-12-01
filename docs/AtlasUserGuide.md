@@ -208,7 +208,7 @@ Published Atlas maps are read-only: explore the terrain, villages and players, s
 
 ### CinterForge object layers
 
-Graphic Novels, Collections and Magazine Racks have their own small overlay indicators in addition to ordinary Books, Chests, Signs, Terminals, Binders and Cards. World/Village scope uses the full saved vertical volume within the selected X/Z footprint. Layers for objects without a location index are marked unavailable; no example or invented positions are displayed. The authored Java artwork and empty Bedrock equivalents are documented in [the object resource pack](../data/java_object_resources/README.md).
+Graphic Novels, Collections and Magazine Racks have their own small overlay indicators in addition to ordinary Books, Chests, Signs, Terminals, Binders and Cards. World/Village scope uses the full saved vertical volume within the selected X/Z footprint. Layers for objects without a location index are marked unavailable; no example or invented positions are displayed. The authored Java artwork and empty Bedrock equivalents are documented in [the object resource pack](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/README.md).
 
 ### Find your CinterForge objects
 

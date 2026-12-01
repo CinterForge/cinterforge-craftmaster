@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_39",minecraft:custom_name={"text":"Yttrium (Y, 39)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_39"}}] 1

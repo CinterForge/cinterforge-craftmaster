@@ -1,1 +1,0 @@
-give @s minecraft:shulker_box[minecraft:item_model="cinterforge:collection",minecraft:custom_name={text:"CinterForge Collection",italic:false},minecraft:custom_data={cinterforge:{kind:"collection"}}] 1

@@ -20,6 +20,26 @@ class ReferenceDataTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    @property
+    def project_data(self):
+        return m.project_content_data(driver.REPO/'data')
+
+    def test_project_owned_content_sources(self):
+        authored = driver.REPO/'data'
+        sources = m.authored_runtime_sources(authored, driver.DATA)
+        project = self.project_data
+        for pack in m.PROJECT_PACKS:
+            self.assertFalse((authored/pack).exists(), 'Authored content must not be duplicated in the repo')
+            paths = [path for name,path in sources.items() if name.startswith(pack+'/')]
+            self.assertTrue(paths)
+            self.assertTrue(all(path.is_relative_to(project) for path in paths))
+        driver.asset_check(authored, authored=True)
+        with tempfile.TemporaryDirectory() as temp:
+            missing = Path(temp)/'Data'; missing.mkdir()
+            with patch.object(m,'project_content_data',return_value=missing):
+                with self.assertRaisesRegex(RuntimeError,'Missing or linked CraftU project content'):
+                    driver.asset_check(authored, authored=True)
+
     def test_craftu_item_artwork_closure(self):
         from html.parser import HTMLParser
         from zipfile import ZipFile
@@ -28,8 +48,8 @@ class ReferenceDataTest(unittest.TestCase):
         from lifecycle import world_artifacts
         with patch.dict(sys.modules, {'minecraft_data': m, 'world_artifacts': world_artifacts}):
             addon_archive = runpy.run_path(str(driver.REPO / 'data/java_server.py'))['addon_archive']
-        data = driver.REPO / 'data'
-        sources = m.authored_runtime_sources(data, driver.DATA)
+        data = self.project_data
+        sources = m.authored_runtime_sources(driver.REPO/'data', driver.DATA)
         catalog = json.loads((data / 'craftu/item-artwork.json').read_text())['records']
         self.assertEqual(len(catalog), 682)
         self.assertEqual(sum(r['kind'] in ('sale item', 'sale container') for r in catalog.values()), 519)
@@ -65,7 +85,7 @@ class ReferenceDataTest(unittest.TestCase):
         import hashlib
         from html.parser import HTMLParser
         from urllib.parse import urlsplit, parse_qs
-        data = driver.REPO / 'data'
+        data = self.project_data
         site = data / 'craftu'
         vendor = site / 'vendor/babylon/9.26.1'
         manifest = json.loads((vendor / 'manifest.json').read_text())
@@ -73,7 +93,7 @@ class ReferenceDataTest(unittest.TestCase):
         self.assertEqual(manifest['files'][0]['sha256'], '2aa5ca3f8c6710f0a9e6db0eabf0772a1c950a431241a1197c5e7f68f33bc6d6')
         self.assertEqual(hashlib.sha256((vendor / 'babylon.js').read_bytes()).hexdigest(), manifest['files'][0]['sha256'])
         self.assertEqual((vendor / 'babylon.js').stat().st_size, manifest['files'][0]['bytes'])
-        sources = m.authored_runtime_sources(data, driver.DATA)
+        sources = m.authored_runtime_sources(driver.REPO/'data', driver.DATA)
         for name in ('models.html', 'minecraft-model.js', 'offline-assets.js', 'vendor/babylon/9.26.1/babylon.js', 'vendor/babylon/9.26.1/LICENSE.txt'):
             self.assertIn('craftu/' + name, sources)
         catalog = json.loads((site / 'item-artwork.json').read_text())['records']
@@ -100,8 +120,8 @@ class ReferenceDataTest(unittest.TestCase):
         from lifecycle import world_artifacts
         with patch.dict(sys.modules, {'minecraft_data': m, 'world_artifacts': world_artifacts}):
             archive = runpy.run_path(str(driver.REPO / 'data/java_server.py'))['addon_archive']
-        data = driver.REPO / 'data'
-        sources = m.authored_runtime_sources(data, driver.DATA)
+        data = self.project_data
+        sources = m.authored_runtime_sources(driver.REPO/'data', driver.DATA)
         catalog = json.loads((data / 'craftu/item-artwork.json').read_text())['records']
         variants = {row['minecraft_id']: row for row in catalog.values() if 'java_standin' in row}
         self.assertEqual(len(variants), 192)
@@ -139,7 +159,7 @@ class ReferenceDataTest(unittest.TestCase):
 
     def test_craftu_faculty_lectern_skins(self):
         import hashlib
-        data = driver.REPO / 'data'
+        data = self.project_data
         assets = data / 'java_object_resources/assets/cinterforge'
         records = json.loads((data / 'craftu/item-artwork.json').read_text())['records']
         stations = {key: row for key, row in records.items() if row['kind'] == 'workstation'}
@@ -156,13 +176,13 @@ class ReferenceDataTest(unittest.TestCase):
             self.assertEqual(set(model['textures'].values()), {'cinterforge:object/workstation/' + key})
             self.assertIn('../../' + row['texture'], (data / 'craftu/faculty' / (key + '.html')).read_text())
         self.assertEqual(len(hashes), 30)
-        code = (data / 'craftu_construct.py').read_text()
+        code = (driver.REPO/'data/craftu_construct.py').read_text()
         self.assertNotIn('function cinterforge:visual/attach_cinterforge', code)
         self.assertIn('minecraft:lectern[facing=', code)
 
     def test_craftu_faculty_trade_catalog(self):
         from data import craftu_construct as c
-        data=driver.REPO/'data'
+        data=self.project_data
         project=c.craftu_project(driver.REPO,driver.BUILDS)
         if project is None or not (project/'Data/World.json').is_file():
             self.skipTest('Optional current authored CraftU project not available')
@@ -260,6 +280,57 @@ print('Pack and plan verified:',count)
             self.assertTrue((root/'Plan.mcfunction').is_file())
             print(result.stdout)
 
+    def test_craftu_content_activation_and_reload(self):
+        import runpy, sys
+        from unittest.mock import Mock
+        from lifecycle import deployment as dep, world_artifacts
+        from data import craftu_construct as c
+        from zipfile import ZipFile
+        authored=driver.REPO/'data'
+        if c.craftu_project(driver.REPO,driver.BUILDS) is None or not (driver.BUILDS/'Assets/Mosaicary/Models').is_dir():
+            self.skipTest('Optional authored CraftU inputs absent')
+        archive=driver.build_content()
+        revision=m.digest(archive)
+        test_root=driver.BUILDS/'CinterForgeCraftMaster/Tests'; test_root.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=test_root) as temp:
+            root=Path(temp); builds=root/'Builds'; builds.mkdir()
+            world=root/'World'; world.mkdir(); hosting=root/'Hosting'; hosting.mkdir()
+            self.assertEqual(m.active_content(builds,authored),authored)
+            dep.activate_content(builds,authored,archive,revision)
+            data=m.active_content(builds,authored)
+            self.assertEqual(data.parent.name,revision)
+            self.assertFalse((world/'datapacks').exists())
+            pointer=m.content_root(builds)/'Active.json'; before=pointer.read_bytes()
+            bad=root/'Bad.zip'
+            with ZipFile(archive) as src, ZipFile(bad,'w') as dst:
+                for member in src.namelist():
+                    dst.writestr(member, b'{}' if member.endswith('Campus.json') else src.read(member))
+            with self.assertRaisesRegex(RuntimeError,'checksum mismatch'):
+                dep.activate_content(builds,authored,bad,m.digest(bad))
+            self.assertEqual(pointer.read_bytes(),before)
+            with self.assertRaisesRegex(RuntimeError,'checksum mismatch'):
+                dep.activate_content(builds,authored,archive,'0'*64)
+            self.assertEqual(pointer.read_bytes(),before)
+            with patch.dict(sys.modules,{'minecraft_data':m,'world_artifacts':world_artifacts}):
+                j=runpy.run_path(str(authored/'java_server.py'))
+            j['install_addon_data'](world,self.project_data)
+            j['install_mosaicary_pack'](world,hosting,data)
+            original=(world/'datapacks'/j['PACK_NAME']).read_bytes()
+            server=Mock()
+            reload=j['reload_content']
+            with patch.dict(reload.__globals__,{'craftu_batch':Mock(return_value=['Failed to load function cinter:give'])}):
+                with self.assertRaisesRegex(RuntimeError,'invalid published function'):
+                    reload(server,hosting,world,data,self.project_data)
+            self.assertEqual((world/'datapacks'/j['PACK_NAME']).read_bytes(),original)
+            batch=Mock(side_effect=[['Storage cinterforge:craftu has the following contents: "'+revision+'"'],
+                ['file/'+j['PACK_NAME']+' file/'+j['MOSAICARY_PACK']]])
+            with patch.dict(reload.__globals__,{'craftu_batch':batch}):
+                reload(server,hosting,world,data,self.project_data)
+            with ZipFile(world/'datapacks'/j['PACK_NAME']) as installed:
+                self.assertIn(revision,installed.read('data/cinterforge/function/content_revision.mcfunction').decode())
+            self.assertTrue(any(call.args==('reload',) for call in server.send.call_args_list))
+            self.assertEqual(pointer.read_bytes(),before)
+
     def test_mosaicary_structure_setup_cache(self):
         from data import craftu_construct as c
         import gzip
@@ -269,6 +340,7 @@ print('Pack and plan verified:',count)
         test_root.mkdir(parents=True,exist_ok=True)
         with tempfile.TemporaryDirectory(dir=test_root) as temp:
             root=Path(temp); builds=root/'Builds'; models=builds/'Assets'/'Mosaicary'; folder=models/'Models'/'Example'
+            pack_meta=self.project_data/'java_object_datapack/pack.mcmeta'
             folder.mkdir(parents=True); source=folder/'Asset.schem'
             def write_source(solid):
                 palette=c.compound(c.named(3,'minecraft:air',c.integer(0)),
@@ -304,19 +376,20 @@ print('Pack and plan verified:',count)
             with ZipFile(directory.parent/'MosaicaryStructures.zip') as z:
                 self.assertIsNone(z.testzip())
                 self.assertIn('data/mosaicary/function/example/1x1x1.mcfunction',z.namelist())
-            again=c.prepare_structures(models,None,builds,lambda _:None)
+            again=c.prepare_structures(models,None,builds,lambda _:None,pack_meta=pack_meta)
             self.assertEqual((again['converted'],again['reused']),(0,1))
             self.assertEqual(again['pack_sha256'],first['pack_sha256'])
             write_source('minecraft:bricks')
-            changed=c.prepare_structures(models,None,builds,lambda _:None)
+            changed=c.prepare_structures(models,None,builds,lambda _:None,pack_meta=pack_meta)
             self.assertEqual(changed['converted'],1)
             self.assertNotEqual(first_bytes,(directory/entry['sections'][0]['file']).read_bytes())
             # No sibling project is required: Setup and a staged Java host use
             # the same Server-owned Builds project and its requested scale.
             canonical=builds/'InteractiveFiction/Projects/STORY-CraftMaster-University'
-            (canonical/'Data').mkdir(parents=True)
+            (canonical/'Data/java_object_datapack').mkdir(parents=True)
+            (canonical/'Data/java_object_datapack/pack.mcmeta').write_bytes(pack_meta.read_bytes())
             (canonical/'Data/Campus.json').write_text(json.dumps({'placements':[
-                {'source_name':'Example','source_sha256':c.sha(source),'scale_xyz':[2,1,2],'source_grade_y':0}]}))
+                {'id':'example','source_name':'Example','center_xz':[0,0],'scale_xyz':[2,1,2],'source_grade_y':0}]}))
             with patch.object(driver,'BUILDS',builds), patch.dict(os.environ,{'CINTER_BUILDS_ROOT':str(builds),'CINTER_CRAFTU_PROJECT':'','CINTER_CRAFTU_MODELS':''}):
                 scaled=driver.setup_mosaicary_structures()
                 self.assertEqual((scaled['variants'],scaled['converted']),(2,1))
@@ -344,6 +417,63 @@ print('Pack and plan verified:',count)
             for cmd in plan.groups[1,0,(0,0)]:
                 x,y,z,x1,y1,z1=map(int,cmd.split()[1:7])
                 self.assertLessEqual((x1-x+1)*(y1-y+1)*(z1-z+1),c.LIMIT)
+
+    def test_external_schematic_authoring_and_cache(self):
+        from data import craftu_construct as c
+        import gzip, struct
+        test_root=driver.BUILDS/'CinterForgeCraftMaster/Tests'; test_root.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=test_root) as temp:
+            builds=Path(temp); assets=builds/'Assets'; models=assets/'Mosaicary'
+            base=models/'Models/Existing/Asset.schem'; base.parent.mkdir(parents=True)
+            outside=assets/'Schematics/Outside Building.schem'; outside.parent.mkdir()
+            project=builds/'Project'; (project/'Data').mkdir(parents=True)
+            path=project/'Data/Campus.json'
+            def v2_schematic(block):
+                palette=c.compound(c.named(3,'minecraft:air',c.integer(0)),c.named(3,block,c.integer(1)))
+                entity=c.compound(c.named(8,'Id',c.nstr('minecraft:chest')),
+                                  c.named(11,'Pos',c.integer(3)+c.integer(0)*3),
+                                  c.named(8,'CustomName',c.nstr('Outside')))
+                return gzip.compress(c.named(10,'Schematic',c.compound(
+                    c.named(3,'Version',c.integer(2)),c.named(3,'DataVersion',c.integer(3955)),
+                    *(c.named(2,k,struct.pack('>h',1)) for k in ('Width','Height','Length')),
+                    c.named(11,'Offset',c.integer(3)+c.integer(4)+c.integer(0)*2),
+                    c.named(10,'Palette',palette),c.named(7,'BlockData',c.integer(1)+bytes([1])),
+                    c.named(9,'BlockEntities',c.nlist(10,[entity])))),mtime=0)
+            # One real v3 source is sufficient to exercise the ordinary base cache.
+            source=driver.BUILDS/'Assets/Mosaicary/Models/Large sand pyramid/Asset.schem'
+            if not source.is_file(): self.skipTest('Optional Mosaicary fixture absent')
+            base.write_bytes(source.read_bytes())
+            outside.write_bytes(v2_schematic('minecraft:chest'))
+            authored={'placements':[{'id':'outside','source_path':'Schematics/Outside Building.schem','center_xz':[10,20]}]}
+            path.write_text(json.dumps(authored)); original=path.read_bytes()
+            campus,paths,meta=c.resolve_campus(project,models,assets)
+            p=campus['placements'][0]; name=p['source_name']; key=c.variant_key(name+'/Asset.schem',[1,1,1])
+            self.assertEqual(p['bounds_xz'],[10,20,10,20]); self.assertEqual(p['source_grade_y'],0)
+            self.assertEqual(p['source_sha256'],c.sha(outside)); self.assertEqual(meta[name]['id'],name)
+            self.assertEqual(paths[name],outside); self.assertFalse((outside.parent/'Metadata.json').exists())
+            root,dimensions,values=c.schematic(outside)
+            self.assertEqual((dimensions,values),((1,1,1),['minecraft:chest']))
+            self.assertIn(b'Outside',c.typed_payload(root,root['Blocks']['BlockEntities'][0]))
+            pack_meta=self.project_data/'java_object_datapack/pack.mcmeta'
+            first=c.prepare_structures(models,project,builds,lambda _:None,pack_meta=pack_meta)
+            self.assertEqual((first['converted'],first['reused']),(2,0))
+            index=c.load_structure_index(c.structure_root(models,builds)); self.assertIn(key,index['variants'])
+            entry=index['variants'][key]; section=entry['sections'][0]
+            nbt=c.NBT(c.structure_root(models,builds)/section['file']).root()
+            self.assertEqual(nbt['blocks'][0]['nbt']['CustomName'],'Outside')
+            again=c.prepare_structures(models,project,builds,lambda _:None,pack_meta=pack_meta)
+            self.assertEqual((again['converted'],again['reused']),(0,2))
+            outside.write_bytes(v2_schematic('minecraft:trapped_chest'))
+            changed=c.prepare_structures(models,project,builds,lambda _:None,pack_meta=pack_meta)
+            self.assertEqual((changed['converted'],changed['reused']),(1,1))
+            resolved,_,_=c.resolve_campus(project,models,assets)
+            self.assertNotEqual(resolved['placements'][0]['source_sha256'],p['source_sha256'])
+            self.assertEqual(resolved['placements'][0]['source_name'],name)
+            self.assertEqual(path.read_bytes(),original)
+            for invalid in ('../outside.schem','/outside.schem','Schematics/missing.schem'):
+                path.write_text(json.dumps({'placements':[dict(authored['placements'][0],source_path=invalid)]}))
+                with self.assertRaisesRegex(ValueError,'schematic'):
+                    c.resolve_campus(project,models,assets)
 
     def test_craftu_dorm_floor_template(self):
         from data import craftu_construct as c
@@ -474,7 +604,7 @@ print('Pack and plan verified:',count)
             self.assertEqual(plan.groups[10,0,tile],[f'kill @e[type={kind},{box}]' for kind in
                 ('#cinterforge:craftu_hostile','minecraft:item','minecraft:experience_orb')])
         # The final pass must not target faculty, displays or passive mobs.
-        with ZipFile(BytesIO(runtime['addon_archive'](driver.REPO/'data','java_object_datapack','data'))) as pack:
+        with ZipFile(BytesIO(runtime['addon_archive'](self.project_data,'java_object_datapack','data'))) as pack:
             tag=json.loads(pack.read('data/cinterforge/tags/entity_type/craftu_hostile.json'))
         types={v if isinstance(v,str) else v['id'] for v in tag['values']}
         self.assertTrue({'minecraft:creeper','minecraft:zombie','minecraft:skeleton','minecraft:spider'}<=types)
@@ -567,7 +697,7 @@ print('Pack and plan verified:',count)
         self.assertEqual(cycle['clip_0']['transitions'],[{'clip_1':'query.ground_speed > 0.01'}])
         self.assertEqual(cycle['clip_1']['transitions'],[{'clip_0':'query.ground_speed <= 0.01'}])
         self.assertTrue(all(clip['loop'] is True for clip in animations.values()))
-        java=(root/'java_object_datapack/data/cinterforge/function/cinter/init.mcfunction').read_text().splitlines()[0]
+        java=(self.project_data/'java_object_datapack/data/cinterforge/function/cinter/init.mcfunction').read_text().splitlines()[0]
         import re
         prices=[int(v) for v in re.findall(r'buy:\{id:"minecraft:emerald",count:(\d+)\}',java)]
         self.assertEqual([t['wants'][0]['quantity'] for t in trades],prices)
@@ -581,7 +711,7 @@ print('Pack and plan verified:',count)
             artwork=(rp/(tex+'.png')).read_bytes()
             self.assertEqual(artwork[:8],b'\x89PNG\r\n\x1a\n')
             self.assertEqual(struct.unpack('>IIBB',artwork[16:26]),(32,32,8,6))
-        java_egg=root/'java_object_resources/assets/cinterforge/textures/object/cinter_spawn_egg.png'
+        java_egg=self.project_data/'java_object_resources/assets/cinterforge/textures/object/cinter_spawn_egg.png'
         self.assertEqual(java_egg.read_bytes(),(rp/'textures/items/cinter_spawn_egg.png').read_bytes())
 
     def test_storage_pack_and_installed_closure(self):
@@ -625,7 +755,7 @@ print('Pack and plan verified:',count)
         goal=load(bp/'entities/cinter.json')['minecraft:entity']['components']['minecraft:behavior.move_to_block']
         self.assertEqual(goal['target_blocks'],[upper['description']['identifier']])
         self.assertEqual(load(bp/'items/cinterforge.json')['minecraft:item']['components']['minecraft:block_placer']['block'],'minecraft:lectern')
-        java=root/'java_object_resources/assets/cinterforge'
+        java=self.project_data/'java_object_resources/assets/cinterforge'
         cabinet=load(java/'models/object/cinterforge.json')
         cubes=geometries[client['geometry']['default']]['bones'][0]['cubes']
         self.assertEqual(len(cubes),len(cabinet['elements']))
@@ -638,7 +768,7 @@ print('Pack and plan verified:',count)
         self.assertTrue((rp/(texture+'.png')).is_file())
         self.assertEqual(load(bp/'blocks/magazine_rack.json')['minecraft:block']['description']['identifier'],'cinter:magazine_rack')
         self.assertIn("import './storage.js'",(bp/'scripts/main.js').read_text())
-        driver.asset_check(root)
+        driver.asset_check(root, authored=True)
         install=runpy.run_path(str(root/'CinterForgeBedrockAccess.py'))['install_world_status_bridge']
         # Real installer, actual authored files, disposable offline filesystem.
         # Not a BDS acceptance test or playable world.
@@ -1150,7 +1280,7 @@ print('Pack and plan verified:',count)
             messages = []
             runtime['essentials_help']()
             for usage in public: self.assertTrue(any(usage in line for line in messages))
-        data = driver.REPO/'data'
+        data = self.project_data
         catalog=json.loads((data/'craftu/item-artwork.json').read_text())
         registry=catalog['public_give']
         prefix='data/cinter/function/'
@@ -1173,7 +1303,7 @@ print('Pack and plan verified:',count)
             self.assertNotIn('whiteboard 1',registry)
             self.assertIn('cinter:cancel',pack.read(prefix+'help.mcfunction').decode())
         with self.assertRaises(ValueError): runtime['public_give_command']('cinter:give not_a_real_item',data)
-        sources=m.authored_runtime_sources(data, driver.DATA)
+        sources=m.authored_runtime_sources(driver.REPO/'data', driver.DATA)
         for name in ('give', 'help', 'construct_craftu', 'construct_testgrounds', 'cancel'):
             self.assertIn('java_object_datapack/'+prefix+name+'.mcfunction', sources)
         for name, action in (('construct_craftu',1),('construct_testgrounds',2),('cancel',3)):
@@ -1255,7 +1385,7 @@ print('Pack and plan verified:',count)
             world = root/'world'; world.mkdir()
             (world/'datapacks').mkdir()
             other = world/'datapacks/Unrelated.zip'; other.write_bytes(b'keep')
-            data = driver.REPO/'data'
+            data = self.project_data
             runtime['install_addon_data'](world, data)
             target = world/'datapacks'/runtime['PACK_NAME']
             first = target.read_bytes()
@@ -1477,11 +1607,11 @@ print('Pack and plan verified:',count)
             props.write_text('server-ip=127.0.0.1\nonline-mode=true\n')
             self.assertEqual(runtime['pack_address'](props, False), ('127.0.0.1', '127.0.0.1'))
             props.write_text('server-ip=\nonline-mode=true\n')
-            with runtime['java_resource_pack'](root, driver.REPO/'data', isolated=False) as url:
+            with runtime['java_resource_pack'](root, self.project_data, isolated=False) as url:
                 parsed = urlsplit(url)
                 # Real HTTP request to the wildcard listener without relying on LAN routing.
                 with urlopen(f'http://127.0.0.1:{parsed.port}{parsed.path}', timeout=5) as response:
-                    self.assertEqual(response.read(), runtime['addon_archive'](driver.REPO/'data', 'java_object_resources', 'assets'))
+                    self.assertEqual(response.read(), runtime['addon_archive'](self.project_data, 'java_object_resources', 'assets'))
                 self.assertIn('server-ip=\nonline-mode=true\n', props.read_text())
                 self.assertIn('resource-pack='+url, props.read_text())
 
@@ -1537,7 +1667,7 @@ print('Pack and plan verified:',count)
             plan.write_text('invalid plan')
             with self.assertRaisesRegex(RuntimeError, 'Cannot verify existing CraftU footprint'):
                 runtime['reject_fixture_campus_overlap'](world,(0,64,0))
-        functions = driver.REPO/'data/java_object_datapack/data/cinterforge/function'
+        functions = self.project_data/'java_object_datapack/data/cinterforge/function'
         fixture = (functions/'testgrounds/prepare.mcfunction').read_text().splitlines()
         commands = [line for line in fixture if line and not line.startswith('#')]
         self.assertEqual(commands[:2], ['execute unless data storage cinterforge:testgrounds {armed:1b} run return 0',

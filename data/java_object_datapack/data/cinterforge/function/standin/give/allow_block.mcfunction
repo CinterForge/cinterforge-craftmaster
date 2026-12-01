@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/allow_block",minecraft:custom_name={"text":"Allow Block","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"allow_block"}}] 1

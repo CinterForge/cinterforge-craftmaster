@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_107",minecraft:custom_name={"text":"Bohrium (Bh, 107)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_107"}}] 1

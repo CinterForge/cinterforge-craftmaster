@@ -772,43 +772,73 @@ def craftu_offline_assets(data: Path) -> str:
     return '/* Portable CraftU site data; source: java_object_resources and item-artwork.json. */\n' + 'globalThis.CraftUOffline=' + json.dumps(payload, ensure_ascii=True, separators=(',', ':'), sort_keys=True) + ';\n'
 
 
-def authored_runtime_sources(authored: Path, names):
-    """One canonical publication implementation, copied into the runtime data closure."""
-    sources = {**{name: authored / name for name in names},
-               'world_artifacts.py': authored.parent / 'lifecycle/world_artifacts.py',
-               'minecraft_data.py': authored.parent / 'lifecycle/minecraft_data.py'}
-    # CraftU uses one authored icon per type. Build stages byte-identical copies
-    # into the independent Bedrock atlas without touching the Server-owned Essentials.
+PROJECT_PACKS = ('java_object_datapack', 'java_object_resources', 'bedrock_craftu_resources', 'craftu')
+
+
+def project_content_data(authored: Path):
+    from data.craftu_construct import project_content_data as resolve
+    return resolve(authored.parent, Path(os.environ.get('CINTER_BUILDS_ROOT') or authored.parent.parent/'Builds'))
+
+
+def project_pack_sources(root: Path):
+    """Exact project-owned files, using unchanged runtime-relative names."""
+    sources = {}
+    for pack in PROJECT_PACKS:
+        folder = root / pack
+        if folder.is_symlink() or not folder.is_dir():
+            raise RuntimeError('Missing or linked CraftU project content: '+str(folder))
+        for path in sorted(folder.rglob('*')):
+            relative = path.relative_to(root)
+            if path.is_symlink():
+                raise RuntimeError('Linked CraftU content member: '+str(path))
+            if path.is_file() and not any(part.startswith('.') or part == '__pycache__' for part in relative.parts):
+                sources[relative.as_posix()] = path
+    # Stage the independent Bedrock atlas from the canonical Java artwork.
     atlas_name = 'bedrock_craftu_resources/textures/item_texture.json'
-    if atlas_name in sources:
-        atlas = json.loads(sources[atlas_name].read_text(encoding='utf-8'))['texture_data']
-        for key, entry in atlas.items():
-            if not key.startswith('craftu_') or not re.fullmatch(r'[a-z0-9_]+', key):
-                raise RuntimeError('Invalid CraftU icon key: ' + key)
-            item = key[len('craftu_'):]
-            if entry != {'textures': 'textures/items/' + item}:
-                raise RuntimeError('Invalid CraftU atlas entry: ' + key)
-            origin = 'java_object_resources/assets/cinterforge/textures/item/craftu/' + item + '.png'
-            if origin not in sources:
-                raise RuntimeError('Missing canonical CraftU artwork: ' + origin)
-            sources['bedrock_craftu_resources/textures/items/' + item + '.png'] = sources[origin]
+    if atlas_name not in sources:
+        raise RuntimeError('Missing CraftU Bedrock atlas: '+str(root/atlas_name))
+    atlas = json.loads(sources[atlas_name].read_text(encoding='utf-8'))['texture_data']
+    for key, entry in atlas.items():
+        if not key.startswith('craftu_') or not re.fullmatch(r'[a-z0-9_]+', key):
+            raise RuntimeError('Invalid CraftU icon key: ' + key)
+        item = key[len('craftu_'):]
+        if entry != {'textures': 'textures/items/' + item}:
+            raise RuntimeError('Invalid CraftU atlas entry: ' + key)
+        origin = 'java_object_resources/assets/cinterforge/textures/item/craftu/' + item + '.png'
+        if origin not in sources:
+            raise RuntimeError('Missing canonical CraftU artwork: ' + origin)
+        sources['bedrock_craftu_resources/textures/items/' + item + '.png'] = sources[origin]
+    return sources
+
+
+def authored_runtime_sources(authored: Path, names):
+    """Compose application and project sources; only Build materializes runtime copies."""
+    sources = {name: authored / name for name in names}
+    sources.update({'world_artifacts.py': authored.parent / 'lifecycle/world_artifacts.py',
+                    'minecraft_data.py': authored.parent / 'lifecycle/minecraft_data.py'})
+    sources.update(project_pack_sources(project_content_data(authored)))
     return sources
 
 
 def craftu_runtime_sources(builds: Path, authored: Path):
     """Verified construction inputs from Setup; no authoring checkout on the host."""
-    from data.craftu_construct import craftu_project
+    from data.craftu_construct import craftu_project, resolve_campus
     project = craftu_project(authored, builds)
     models = Path(os.environ.get('CINTER_CRAFTU_MODELS') or builds/'Assets/Mosaicary').resolve()
     if project is None or not (models/'Models').is_dir():
         # Unrelated converter-only builds remain supported. A deployment with
         # current authoring inputs must carry the complete construction closure.
         return {}
-    return _craftu_construction_sources(project, models, builds/'Assets/Mosaicary/Structures')
+    resolved = resolve_campus(project, models, builds/'Assets')
+    return _craftu_construction_sources(project, models, builds/'Assets/Mosaicary/Structures',
+                                       resolved=resolved, generated=builds/'CinterForgeCraftMaster/Intermediates/CraftUResolved')
 
 
-def _craftu_construction_sources(project: Path, models: Path, structures: Path):
-    from data.craftu_construct import load_structure_index, variant_key
+def _craftu_construction_sources(project: Path, models: Path, structures: Path, *, resolved=None, generated=None):
+    try:
+        from data.craftu_construct import load_structure_index, variant_key
+    except ModuleNotFoundError:
+        from craftu_construct import load_structure_index, variant_key
     index = load_structure_index(structures)
     pack = structures.parent/'MosaicaryStructures.zip'
     if not pack.is_file() or digest(pack) != index['pack_sha256']:
@@ -822,10 +852,22 @@ def _craftu_construction_sources(project: Path, models: Path, structures: Path):
         if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
             raise RuntimeError('Missing or unsafe CraftU construction input: '+str(path))
         sources['craftu_construction/'+group+'/'+relative.as_posix()] = path
-    campus = json_read(project/'Data/Campus.json')
+    def generated_json(value):
+        from data.craftu_construct import atomic_bytes
+        payload=(json.dumps(value,indent=2,sort_keys=True)+'\n').encode('utf-8')
+        path=generated/(hashlib.sha256(payload).hexdigest()+'.json')
+        if not path.is_file() or path.read_bytes()!=payload:
+            atomic_bytes(path,payload)
+        return path
+    original = json_read(project/'Data/Campus.json')
+    campus, paths, metadata = resolved if resolved is not None else (original,{}, {})
     world = json_read(project/'Data/World.json')
-    for name in ('Data/Campus.json','Data/World.json',world['source']):
+    for name in ('Data/World.json',world['source']):
         add('Project',project,name)
+    if campus==original:
+        add('Project',project,'Data/Campus.json')
+    else:
+        sources['craftu_construction/Project/Data/Campus.json']=generated_json(campus)
     if digest(project/world['source']) != world['source_sha256'] or campus['source_sha256'] != world['source_sha256']:
         raise RuntimeError('CraftU source and campus hashes disagree; refresh authored outputs')
     for kind, count in (('Locations',66),('Characters',30),('Items',682)):
@@ -836,12 +878,21 @@ def _craftu_construction_sources(project: Path, models: Path, structures: Path):
             add('Project',project,path.relative_to(project))
     for placement in campus['placements']:
         relative = Path('Models')/placement['source_name']/'Asset.schem'
-        add('Mosaicary',models,relative)
-        add('Mosaicary',models,relative.parent/'Metadata.json')
+        if resolved is not None:
+            path=paths[placement['source_name']]
+            meta=metadata[placement['source_name']]
+            sources['craftu_construction/Mosaicary/'+relative.as_posix()]=path
+            sidecar=path.parent/'Metadata.json'
+            meta_path=sidecar if not placement['source_name'].startswith('_external/') and sidecar.is_file() and json_read(sidecar)==meta else generated_json(meta)
+            sources['craftu_construction/Mosaicary/'+(relative.parent/'Metadata.json').as_posix()]=meta_path
+        else:
+            add('Mosaicary',models,relative)
+            add('Mosaicary',models,relative.parent/'Metadata.json')
+            path=models/relative; meta=json_read(models/relative.parent/'Metadata.json')
         key = variant_key(relative.relative_to('Models').as_posix(),tuple(placement['scale_xyz']))
         entry = index['variants'].get(key)
-        if (digest(models/relative) != placement['source_sha256'] or
-                json_read(models/relative.parent/'Metadata.json')['id'] != placement['source_id'] or
+        if (digest(path) != placement['source_sha256'] or
+                meta['id'] != placement['source_id'] or
                 not entry or entry['source_sha256'] != placement['source_sha256']):
             raise RuntimeError('Stale CraftU structure variant: '+key+'; run Setup')
     add('Mosaicary',structures.parent,'Structures/Index.json')
@@ -866,6 +917,64 @@ def verify_craftu_deployment_sources(data: Path, declared: dict):
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         raise RuntimeError('Incomplete CraftU deployment payload at '+str(root)+': '+str(exc)+
                            '; run ./Cinter setup linux && ./Cinter build linux && ./Cinter stage linux on the authoring machine') from exc
+
+
+CONTENT_SCHEMA = 'cinterforge.craftmaster.content.v1'
+
+
+def content_members(data: Path):
+    """All four project packs, including derived Bedrock icons; no application code."""
+    sources = project_pack_sources(data)
+    for pack in ('java_object_datapack','java_object_resources'):
+        if pack+'/pack.mcmeta' not in sources:
+            raise RuntimeError('Missing pack metadata: '+pack)
+    if 'craftu/item-artwork.json' not in sources:
+        raise RuntimeError('Missing CraftU item catalog')
+    return {'data/'+name:path for name,path in sources.items()}
+
+
+def verify_content(directory: Path, engine: Path):
+    """Validate an immutable content revision against the installed engine."""
+    if directory.is_symlink() or (directory/'Content.json').is_symlink():
+        raise RuntimeError('Linked content manifest')
+    manifest = json_read(directory/'Content.json')
+    if manifest.get('schema') != CONTENT_SCHEMA or manifest.get('engine') != {
+            name: digest(engine/name) for name in ('craftu_construct.py','java_server.py')}:
+        raise RuntimeError('Content requires a matching CraftMaster application deployment')
+    data = directory/'data'
+    files = manifest['files']
+    if not isinstance(files, dict): raise RuntimeError('Invalid content manifest')
+    actual = {}
+    for path in directory.rglob('*'):
+        if path.is_symlink(): raise RuntimeError('Linked content member: '+str(path))
+        if path.is_file() and path != directory/'Content.json':
+            actual[path.relative_to(directory).as_posix()] = digest(path)
+    if files != actual: raise RuntimeError('Content inventory or checksum mismatch')
+    closure = verify_craftu_deployment_sources(data, files)
+    expected = set(closure) | set(content_members(data))
+    if expected != set(files): raise RuntimeError('Unexpected content file inventory')
+    for name in ('help','give','construct_craftu','construct_testgrounds','cancel'):
+        path = data/'java_object_datapack/data/cinter/function'/ (name+'.mcfunction')
+        if not path.is_file() or not path.stat().st_size: raise RuntimeError('Missing public function: '+name)
+    return data
+
+
+def content_root(builds: Path):
+    return builds/'CinterForgeCraftMaster/Content'
+
+
+def active_content(builds: Path, fallback: Path):
+    root = content_root(builds)
+    pointer = root/'Active.json'
+    if pointer.is_symlink(): raise RuntimeError('Linked active content pointer')
+    if not pointer.exists(): return fallback
+    revision = json_read(pointer)['sha256']
+    if not isinstance(revision,str) or not re.fullmatch(r'[a-f0-9]{64}',revision):
+        raise RuntimeError('Invalid active CraftU content revision')
+    directory = root/revision
+    if directory.is_symlink() or directory.resolve() != directory:
+        raise RuntimeError('Unsafe content revision path')
+    return verify_content(directory, fallback)
 
 
 def stage_build_resources(builds: Path, authored: Path, destination: Path, names):

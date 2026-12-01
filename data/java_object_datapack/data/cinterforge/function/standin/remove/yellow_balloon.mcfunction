@@ -1,3 +1,0 @@
-execute align xyz positioned ~0.5 ~0.5 ~0.5 unless entity @e[type=minecraft:item_display,tag=craftu.standin.yellow_balloon,distance=..0.2,sort=nearest,limit=1] run return run tellraw @s {text:"No matching stand-in at this block.",color:"red"}
-execute store success score @s cf_place run give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/yellow_balloon",minecraft:custom_name={"text":"Yellow Balloon","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"yellow_balloon"}}] 1
-execute if score @s cf_place matches 1 align xyz positioned ~0.5 ~0.5 ~0.5 run kill @e[type=minecraft:item_display,tag=craftu.standin.yellow_balloon,distance=..0.2,sort=nearest,limit=1]

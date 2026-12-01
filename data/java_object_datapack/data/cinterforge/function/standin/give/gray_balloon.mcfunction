@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/gray_balloon",minecraft:custom_name={"text":"Gray Balloon","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"gray_balloon"}}] 1

@@ -1,6 +1,0 @@
-{
-  "parent": "minecraft:item/generated",
-  "textures": {
-    "layer0": "cinterforge:item/craftu/light_blue_hardened_glass"
-  }
-}

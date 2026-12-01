@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_101",minecraft:custom_name={"text":"Mendelevium (Md, 101)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_101"}}] 1

@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_106",minecraft:custom_name={"text":"Seaborgium (Sg, 106)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_106"}}] 1

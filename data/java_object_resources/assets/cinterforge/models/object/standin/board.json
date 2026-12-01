@@ -1,8 +1,0 @@
-{
-  "parent": "cinterforge:object/standin/family/board",
-  "textures": {
-    "face": "cinterforge:object/standin/board",
-    "trim": "cinterforge:object/wood_dark",
-    "particle": "cinterforge:object/standin/board"
-  }
-}

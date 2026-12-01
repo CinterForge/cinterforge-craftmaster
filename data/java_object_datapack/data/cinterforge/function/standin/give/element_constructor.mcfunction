@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_constructor",minecraft:custom_name={"text":"Element Constructor","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_constructor"}}] 1

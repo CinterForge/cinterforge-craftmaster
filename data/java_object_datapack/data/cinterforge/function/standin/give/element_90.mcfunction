@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_90",minecraft:custom_name={"text":"Thorium (Th, 90)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_90"}}] 1

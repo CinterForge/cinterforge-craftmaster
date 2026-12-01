@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_15",minecraft:custom_name={"text":"Phosphorus (P, 15)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_15"}}] 1

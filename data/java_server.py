@@ -88,7 +88,7 @@ PACK_ID = str(uuid.uuid5(uuid.NAMESPACE_URL, 'https://cinterforge.com/minecraft/
 PACK_ROUTE = '/CinterForgeEssentials/'
 
 
-def addon_archive(data, name, subtree):
+def addon_archive(data, name, subtree, *, revision=None):
     root = data / name
     metadata = root / 'pack.mcmeta'
     assets = root / subtree
@@ -104,11 +104,18 @@ def addon_archive(data, name, subtree):
                 info = zipfile.ZipInfo(path.relative_to(root).as_posix(), (1980, 1, 1, 0, 0, 0))
                 info.compress_type = zipfile.ZIP_DEFLATED
                 archive.writestr(info, path.read_bytes())
+        if revision is not None:
+            if name != 'java_object_datapack' or not re.fullmatch(r'[a-f0-9]{64}',revision):
+                raise ValueError('Invalid content revision marker')
+            marker='data/cinterforge/function/content_revision.mcfunction'
+            if marker in archive.namelist(): raise RuntimeError('Reserved content revision function')
+            info=zipfile.ZipInfo(marker,(1980,1,1,0,0,0)); info.compress_type=zipfile.ZIP_DEFLATED
+            archive.writestr(info,'data modify storage cinterforge:craftu revision set value "'+revision+'"\n')
     return buffer.getvalue()
 
 
-def install_addon_data(world, data):
-    payload = addon_archive(data, 'java_object_datapack', 'data')
+def install_addon_data(world, data, *, revision=None):
+    payload = addon_archive(data, 'java_object_datapack', 'data', revision=revision)
     directory = world / 'datapacks'
     target = directory / PACK_NAME
     if directory.is_symlink() or target.is_symlink():
@@ -254,7 +261,7 @@ def prepare(args, *, generating):
     # it from the explicit installation receipt, never from a smoke flag.
     (root / 'eula.txt').write_text('eula=true\n', encoding='utf-8')
     java_properties(root, args, generating=generating)
-    install_addon_data(world, args.data_dir)
+    install_addon_data(world, getattr(args, "content_data", args.data_dir))
     command = [java, '-Xmx' + str(args.memory_mib) + 'M', '-jar', str(jar),
                '--universe', str(world.parent), '--world', world.name, 'nogui']
     return world, root, command
@@ -855,6 +862,72 @@ def craftu_construction_inputs(root, data_dir=None):
     return inputs(root)
 
 
+def selected_content(root, fallback):
+    builds=os.environ.get('CINTER_BUILDS_ROOT')
+    if not builds:
+        builds=next((p for p in Path(root).resolve().parents if p.name=='Builds'),None)
+    if builds is None: return fallback
+    return minecraft_data.active_content(Path(builds).resolve(),fallback)
+
+
+def reload_content(server, root, world, data, startup_data):
+    """Switch only managed datapacks at a console boundary; verify Java reload.
+
+    Resource pack delivery is fixed for a Java hosting session. Refuse to apply
+    changed visuals until a normal server restart rather than use stale models.
+    """
+    if addon_archive(data,'java_object_resources','assets') != addon_archive(startup_data,'java_object_resources','assets'):
+        raise RuntimeError('Content resource pack changed; restart Java once before applying this revision')
+    revision=data.parent.name
+    if not re.fullmatch(r'[a-f0-9]{64}',revision):
+        return  # bundled fallback, normal startup already installed its packs
+    packs=world/'datapacks'
+    targets=(packs/PACK_NAME,packs/MOSAICARY_PACK)
+    if packs.is_symlink() or any(p.is_symlink() for p in targets): raise RuntimeError('Linked content datapack path')
+    previous={p:p.read_bytes() if p.is_file() else None for p in targets}
+    try:
+        install_addon_data(world,data,revision=revision)
+        install_mosaicary_pack(world,root,data)
+        pack,index=mosaicary_cache(root,data)
+        if not targets[1].is_file() or minecraft_data.digest(targets[1])!=index['pack_sha256']:
+            raise RuntimeError('Published Mosaicary pack was not installed')
+        unchanged=all(p.is_file() and p.read_bytes()==previous[p] for p in targets)
+        if unchanged:
+            lines=craftu_batch(server,['data remove storage cinterforge:craftu revision',
+                'function cinterforge:content_revision','data get storage cinterforge:craftu revision'])
+            if any(revision in line and 'has the following' in line for line in lines):
+                enabled=craftu_batch(server,['datapack list enabled'])
+                if all('file/'+p.name in ' '.join(enabled) for p in targets): return
+        # Minecraft reload is asynchronous. A normal console barrier alone is
+        # insufficient: require execution of the new revision-specific function.
+        server.send('reload')
+        deadline=time.monotonic()+180
+        while time.monotonic()<deadline:
+            lines=craftu_batch(server,['data remove storage cinterforge:craftu revision',
+                'function cinterforge:content_revision','data get storage cinterforge:craftu revision'],timeout=30)
+            if any(any(f'Failed to {action} function {namespace}:' in line for action in ('load','parse') for namespace in ('cinter','cinterforge','mosaicary')) or 'Reload failed' in line for line in lines):
+                raise RuntimeError('Java reported an invalid published function or failed reload')
+            if any(revision in line and 'has the following' in line for line in lines):
+                enabled=craftu_batch(server,['datapack list enabled'])
+                if not all('file/'+p.name in ' '.join(enabled) for p in targets):
+                    raise RuntimeError('Content datapacks not enabled')
+                log('Live CraftU content verified: '+revision)
+                return
+            time.sleep(.5)
+        raise RuntimeError('Java did not acknowledge the new content revision')
+    except BaseException:
+        for path,payload in previous.items():
+            if payload is None: path.unlink(missing_ok=True)
+            else:
+                with tempfile.NamedTemporaryFile(dir=packs,delete=False) as tmp:
+                    pending=Path(tmp.name); tmp.write(payload)
+                try: os.replace(pending,path)
+                finally: pending.unlink(missing_ok=True)
+        server.send('reload')
+        log('Restored previous datapack files; inspect Java reload log before retrying')
+        raise
+
+
 def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
     try:
         from craftu_construct import create, LIMIT
@@ -871,7 +944,8 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
     plan=world/'CinterForge'/'CraftU.mcfunction'
     if plan.parent.is_symlink() or plan.is_symlink(): raise RuntimeError('Linked CraftU plan path')
     plan.parent.mkdir(exist_ok=True)
-    total=create(project, models, origin, plan, log, structures=pack.parent/'Structures')
+    authoring=data_dir is None or not (Path(data_dir)/'craftu_construction').is_dir()
+    total=create(project, models, origin, plan, log, structures=pack.parent/'Structures', data=data_dir, authoring=authoring)
     phases={0:'Clear existing campus entities',1:'Foundation',4:'Ground and moat walls',5:'Fill moat',6:'Buildings',7:'Outdoor lanterns and departmental furnishings',8:'Workstations',9:'Faculty and merchandise',10:'Clear hostile mobs and dropped items'}
     ox,gy,oz=origin
     audience=f'@a[x={ox-260},y=-64,z={oz-260},dx=520,dy=383,dz=520]'
@@ -998,6 +1072,7 @@ def essentials_help():
     log('Public Java Essentials commands (CraftMaster Java server console):')
     for usage, description in PUBLIC_CONSOLE_COMMANDS.items():
         log(f'  {usage} — {description}')
+    log('cinter:reload_content — Reload published Java datapacks (console only)')
     log('Terminal sizes: 1, 2, 3, 4, sm, med, lg, xl. Example: cinter:give terminal sm')
     log('In Minecraft chat (operator): /function cinter:give {item:"terminal sm"}; /function cinter:help')
     log('In Minecraft chat (operator): /function cinter:construct_craftu {x:0,y:64,z:0}; '
@@ -1013,9 +1088,11 @@ def public_give_command(text, data):
     return 'execute as @p run function cinter:give '+json.dumps({'item': name},separators=(',', ':'))
 
 
-def host_foreground(command,root,name,*,managed_console=False,data_dir=None,world=None):
+def host_foreground(command,root,name,*,managed_console=False,data_dir=None,world=None,startup_data=None):
     """One consumer of Console responses; the player can watch a live build."""
-    install_mosaicary_pack(world,root,data_dir)
+    startup_data=startup_data or data_dir
+    applied_data=startup_data
+    install_mosaicary_pack(world,root,startup_data)
     server=Console(command,root)
     stopped=threading.Event(); cancelled=threading.Event(); closing=threading.Event()
     jobs=queue.Queue(); announcer=None
@@ -1078,19 +1155,30 @@ def host_foreground(command,root,name,*,managed_console=False,data_dir=None,worl
             if text == 'cinter:help':
                 essentials_help()
                 continue
+            if text == 'cinter:reload_content':
+                try:
+                    content=selected_content(root,data_dir)
+                    reload_content(server,root,world,content,startup_data)
+                    applied_data=content
+                except Exception as error: log('Content reload stopped: '+str(error))
+                continue
             if text.split()[0] in ('cinter:construct_craftu','cinter:construct_testgrounds'):
                 fields=text.split()[1:]
                 if closing.is_set(): cancelled.set()
                 try:
                     if cancelled.is_set(): raise RuntimeError('Construction cancelled before starting')
                     origin=tuple(map(int,fields))
-                    if text.split()[0]=='cinter:construct_craftu': construct_craftu(server,root,world,origin,cancelled,data_dir)
+                    if text.split()[0]=='cinter:construct_craftu':
+                        content=selected_content(root,data_dir)
+                        reload_content(server,root,world,content,startup_data)
+                        applied_data=content
+                        construct_craftu(server,root,world,origin,cancelled,content)
                     else: prepare_testgrounds(server,world,data_dir,origin,cancelled)
                 except Exception as error: log('Construction stopped: '+str(error))
                 finally:
                     with submission_lock: constructing.clear()
             elif text.split()[0] == 'cinter:give':
-                try: server.send(public_give_command(text, data_dir))
+                try: server.send(public_give_command(text, applied_data))
                 except ValueError as error: log(str(error))
             elif text.startswith('cinter:'):
                 log('Unknown public Java Essentials command. Enter cinter:help for the list.')
@@ -1150,8 +1238,9 @@ def main(argv=None):
         if args.command=='generate':
             generate(args)
         else:
+            args.content_data = args.data_dir if args.check else selected_content(args.server_root,args.data_dir)
             world,root,command=prepare(args,generating=False)
-            with java_resource_pack(root, args.data_dir, isolated=args.check):
+            with java_resource_pack(root, args.content_data, isolated=args.check):
                 if args.verify_generated_spawn:
                     y = int((root.parent/'Generation'/'spawn-height.txt').read_text(encoding='ascii'))
                     if not -60 <= y <= 317:
@@ -1184,7 +1273,7 @@ def main(argv=None):
                     # Use the actual foreground console, including commands and
                     # live server output, rather than a second control service.
                     return host_foreground(command, root, world.name, managed_console=args.managed_console,
-                                           data_dir=args.data_dir, world=world)
+                                           data_dir=args.data_dir, world=world,startup_data=args.content_data)
     except KeyboardInterrupt:
         log('Cancelled')
         return 130

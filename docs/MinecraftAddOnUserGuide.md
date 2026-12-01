@@ -38,19 +38,19 @@ The following are the starting emerald prices for one item, as defined in both t
 
 | Artwork | Merchandise | Emeralds | What you get |
 | --- | --- | ---: | --- |
-| ![Graphic Novel](../data/java_object_resources/Artwork/graphic_novel.png) | **Graphic Novel** | 3 | An illustrated book for your reading room. |
-| ![Card](../data/java_object_resources/Artwork/card.png) | **Card** | 1 | Collect and organize portable content. |
-| ![Binder](../data/java_object_resources/Artwork/binder.png) | **Binder** | 3 | Keep your Cards together in an album. |
-| ![Collection](../data/java_object_resources/Artwork/collection.png) | **Collection** | 8 | A stackable box for your albums. |
-| ![Magazine Rack](../data/java_object_resources/Artwork/magazine_rack.png) | **Magazine Rack** | 6 | A six-slot display for your Graphic Novels. |
-| ![Terminal 1 × 1](../data/java_object_resources/Artwork/terminal_1.png) | **Terminal 1 × 1** | 2 | A compact square screen. |
-| ![Terminal 2 × 2](../data/java_object_resources/Artwork/terminal_2.png) | **Terminal 2 × 2** | 4 | A square wall display. |
-| ![Terminal 3 × 3](../data/java_object_resources/Artwork/terminal_3.png) | **Terminal 3 × 3** | 6 | A large square screen. |
-| ![Terminal 4 × 4](../data/java_object_resources/Artwork/terminal_4.png) | **Terminal 4 × 4** | 8 | An enormous square display. |
-| ![Terminal Small — 2 × 1](../data/java_object_resources/Artwork/terminal_sm.png) | **Terminal Small — 2 × 1** | 3 | A compact widescreen. |
-| ![Terminal Medium — 3 × 2](../data/java_object_resources/Artwork/terminal_med.png) | **Terminal Medium — 3 × 2** | 5 | A versatile wall Terminal. |
-| ![Terminal Large — 4 × 3](../data/java_object_resources/Artwork/terminal_lg.png) | **Terminal Large — 4 × 3** | 7 | A room-sized display. |
-| ![Terminal Extra Large — 5 × 4](../data/java_object_resources/Artwork/terminal_xl.png) | **Terminal Extra Large — 5 × 4** | 10 | The centerpiece of your village. |
+| ![Graphic Novel](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/graphic_novel.png) | **Graphic Novel** | 3 | An illustrated book for your reading room. |
+| ![Card](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/card.png) | **Card** | 1 | Collect and organize portable content. |
+| ![Binder](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/binder.png) | **Binder** | 3 | Keep your Cards together in an album. |
+| ![Collection](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/collection.png) | **Collection** | 8 | A stackable box for your albums. |
+| ![Magazine Rack](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/magazine_rack.png) | **Magazine Rack** | 6 | A six-slot display for your Graphic Novels. |
+| ![Terminal 1 × 1](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_1.png) | **Terminal 1 × 1** | 2 | A compact square screen. |
+| ![Terminal 2 × 2](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_2.png) | **Terminal 2 × 2** | 4 | A square wall display. |
+| ![Terminal 3 × 3](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_3.png) | **Terminal 3 × 3** | 6 | A large square screen. |
+| ![Terminal 4 × 4](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_4.png) | **Terminal 4 × 4** | 8 | An enormous square display. |
+| ![Terminal Small — 2 × 1](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_sm.png) | **Terminal Small — 2 × 1** | 3 | A compact widescreen. |
+| ![Terminal Medium — 3 × 2](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_med.png) | **Terminal Medium — 3 × 2** | 5 | A versatile wall Terminal. |
+| ![Terminal Large — 4 × 3](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_lg.png) | **Terminal Large — 4 × 3** | 7 | A room-sized display. |
+| ![Terminal Extra Large — 5 × 4](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_xl.png) | **Terminal Extra Large — 5 × 4** | 10 | The centerpiece of your village. |
 | ![Arcade](../data/bedrock_terminal_resources/textures/items/cinter_arcade.png) | **Arcade** | 8 | Cinter’s two-block-tall workstation. |
 | ![Egg Card](../data/bedrock_terminal_resources/textures/items/cinter_spawn_egg.png) | **Egg Card** | 12 | Spawn another Cinter. |
 
@@ -80,12 +80,12 @@ Cinter's merchandise connects the world you build in **Minecraft Java Edition** 
 
 | Object | What it is for |
 | --- | --- |
-| ![Terminal](../data/java_object_resources/Artwork/terminal_sm.png) **Terminal** | A computer or wall display for maps, interactive fiction and CinterForge commands. |
-| ![Graphic Novel](../data/java_object_resources/Artwork/graphic_novel.png) **Graphic Novel** | An illustrated document or story that can be carried, read and displayed. |
-| ![Card](../data/java_object_resources/Artwork/card.png) **Card** | A collectible piece of portable content, such as a building, model, world or content pack. |
-| ![Binder](../data/java_object_resources/Artwork/binder.png) **Binder** | A trading-card album for storing and organizing Cards. |
-| ![Collection](../data/java_object_resources/Artwork/collection.png) **Collection** | A stackable box of Binders, for keeping related card albums together. |
-| ![Magazine Rack](../data/java_object_resources/Artwork/magazine_rack.png) **Magazine Rack** | A stackable shelf displaying up to six Graphic Novels. |
+| ![Terminal](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_sm.png) **Terminal** | A computer or wall display for maps, interactive fiction and CinterForge commands. |
+| ![Graphic Novel](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/graphic_novel.png) **Graphic Novel** | An illustrated document or story that can be carried, read and displayed. |
+| ![Card](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/card.png) **Card** | A collectible piece of portable content, such as a building, model, world or content pack. |
+| ![Binder](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/binder.png) **Binder** | A trading-card album for storing and organizing Cards. |
+| ![Collection](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/collection.png) **Collection** | A stackable box of Binders, for keeping related card albums together. |
+| ![Magazine Rack](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/magazine_rack.png) **Magazine Rack** | A stackable shelf displaying up to six Graphic Novels. |
 
 ## Part 1 — Build and play in Java Edition
 
@@ -95,20 +95,20 @@ To join a managed Java world, select it in CraftMaster and click **Start Java**.
 
 ### Terminal — a computer for your world
 
-![CinterForge Terminal](../data/java_object_resources/Artwork/terminal_med.png)
+![CinterForge Terminal](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_med.png)
 
 Place a flat Terminal screen against a wall. Use a small display beside a desk, a larger one in a village meeting room, or a large outdoor screen in a public square. Terminals use the same eight sizes and matching inventory icons in both editions.
 
 | Icon | Size | Width × height (blocks) |
 | --- | --- | --- |
-| ![1](../data/java_object_resources/Artwork/terminal_1.png) | 1 | 1 × 1 |
-| ![2](../data/java_object_resources/Artwork/terminal_2.png) | 2 | 2 × 2 |
-| ![3](../data/java_object_resources/Artwork/terminal_3.png) | 3 | 3 × 3 |
-| ![4](../data/java_object_resources/Artwork/terminal_4.png) | 4 | 4 × 4 |
-| ![Small](../data/java_object_resources/Artwork/terminal_sm.png) | Small (`sm`) | 2 × 1 |
-| ![Medium](../data/java_object_resources/Artwork/terminal_med.png) | Medium (`med`) | 3 × 2 |
-| ![Large](../data/java_object_resources/Artwork/terminal_lg.png) | Large (`lg`) | 4 × 3 |
-| ![Extra large](../data/java_object_resources/Artwork/terminal_xl.png) | Extra large (`xl`) | 5 × 4 |
+| ![1](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_1.png) | 1 | 1 × 1 |
+| ![2](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_2.png) | 2 | 2 × 2 |
+| ![3](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_3.png) | 3 | 3 × 3 |
+| ![4](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_4.png) | 4 | 4 × 4 |
+| ![Small](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_sm.png) | Small (`sm`) | 2 × 1 |
+| ![Medium](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_med.png) | Medium (`med`) | 3 × 2 |
+| ![Large](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_lg.png) | Large (`lg`) | 4 × 3 |
+| ![Extra large](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/terminal_xl.png) | Extra large (`xl`) | 5 × 4 |
 
 In Java, a placed Terminal is a recognizable screen with its own location, dimensions and orientation. It lets you design the room or building around the screen before conversion. The full interactive display is a Bedrock feature; Java is not expected to run the Bedrock Terminal software.
 
@@ -140,7 +140,7 @@ Java's native Bundle capacity and stacking rules apply to this representation. T
 
 ### Collection — a box of Binders
 
-![Collection](../data/java_object_resources/Artwork/collection.png)
+![Collection](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/collection.png)
 
 A Collection is a one-block box with upright Binder spines visible at the front. Its flat sides, top and bottom let you stack several Collections together to build a wall of albums or arrange them throughout a store or reading room.
 
@@ -150,8 +150,8 @@ A Collection groups Binders; a Binder groups Cards. This gives you a physical wa
 
 ### Magazine Rack — display your Graphic Novels
 
-![Empty Magazine Rack](../data/java_object_resources/Artwork/magazine_rack_empty.png)
-![Stocked Magazine Rack](../data/java_object_resources/Artwork/magazine_rack.png)
+![Empty Magazine Rack](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/magazine_rack_empty.png)
+![Stocked Magazine Rack](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/Artwork/magazine_rack.png)
 
 The Magazine Rack is a standard one-block shelf with two rows of three recessed, angled magazine slots. Nothing projects beyond the block, so you can stack racks side by side or one above another.
 
@@ -250,6 +250,6 @@ The Java screenshots above show Cinter, his Arcade, native trading, the stocked 
 | Java-to-Bedrock conversion | Custom object recognition, placement anchors and many native storage records are implemented; conversion is not lossless and trade usage migration is incomplete. |
 | Atlas | Maps, saved Java object searches and village editing; live Bedrock inventory searches are not yet available. |
 
-Use disposable worlds for testing. Java and Bedrock can be started independently from CraftMaster. To refresh a playable Bedrock copy after Java edits, stop the affected servers, select the Java world, click **Update for Bedrock**, and confirm replacement only when you intend to discard changes made in the separate playable Bedrock copy. Start Bedrock and join when it is available. Pack-only updates do not require reconverting the world. See the [Atlas User Guide](AtlasUserGuide.md) for map navigation and the [Java resource pack instructions](../data/java_object_resources/README.md) for artwork and manual inspection.
+Use disposable worlds for testing. Java and Bedrock can be started independently from CraftMaster. To refresh a playable Bedrock copy after Java edits, stop the affected servers, select the Java world, click **Update for Bedrock**, and confirm replacement only when you intend to discard changes made in the separate playable Bedrock copy. Start Bedrock and join when it is available. Pack-only updates do not require reconverting the world. See the [Atlas User Guide](AtlasUserGuide.md) for map navigation and the [Java resource pack instructions](../../Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/java_object_resources/README.md) for artwork and manual inspection.
 
 **Meet Cinter. Build in Java. Discover with Atlas. Play in Bedrock.**

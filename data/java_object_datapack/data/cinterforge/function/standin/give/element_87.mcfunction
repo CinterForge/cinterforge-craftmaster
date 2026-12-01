@@ -1,1 +1,0 @@
-give @s minecraft:paper[minecraft:item_model="cinterforge:craftu/element_87",minecraft:custom_name={"text":"Francium (Fr, 87)","italic":false},minecraft:custom_data={cinterforge:{kind:"education_standin",id:"element_87"}}] 1
