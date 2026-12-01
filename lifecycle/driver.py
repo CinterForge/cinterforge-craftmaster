@@ -1706,31 +1706,38 @@ def convert_world(name: str) -> None:
     say('Map: ' + result['viewer'])
 
 
-def _deployment_members(archive: ZipFile, *, limit: int = 64 * 1024**2) -> dict:
-    """Check portable member names and regular-file inventory before extraction."""
+def _deployment_members(archive: ZipFile, *, limit: int = 64 * 1024**2,
+                        case_sensitive: bool = False) -> dict:
+    """Validate archive paths and regular files; retain exact Linux names when requested."""
     members = {}
-    folded = set()
+    seen = set()
     total = 0
     for member in archive.infolist():
         name = member.filename
         rel = PurePosixPath(name)
         mode = (member.external_attr >> 16) & 0o170000
+        key = name if case_sensitive else name.casefold()
         if (not name or name != rel.as_posix() or rel.is_absolute() or '..' in rel.parts or
                 '\\' in name or ':' in name or any(ord(c) < 32 for c in name) or
-                member.is_dir() or mode not in (0, stat.S_IFREG) or name.casefold() in folded):
+                member.is_dir() or mode not in (0, stat.S_IFREG) or key in seen):
             raise RuntimeError('Unsafe standalone deployment member: ' + repr(name))
         total += member.file_size
         if total > limit or len(members) >= 25000:
             raise RuntimeError('Standalone deployment archive exceeds limits')
         members[name] = member
-        folded.add(name.casefold())
+        seen.add(key)
     return members
 
 
 
-def _host_runtime_members(package: ZipFile) -> dict:
+def _host_runtime_members(package: ZipFile, target: str) -> dict:
     """Validate owner inventory, excluding verified legacy Finder sidecars."""
-    members = _deployment_members(package, limit=8 * 1024**3)
+    # Linux terminfo contains distinct case-sensitive names (e.g. 2621A
+    # and 2621a). Never fold the Linux owner archive inventory. Extraction
+    # still uses exclusive creation, so a case-insensitive destination fails
+    # closed rather than silently overwriting either file.
+    members = _deployment_members(package, limit=8 * 1024**3,
+                                  case_sensitive=(target == 'linux'))
     manifest = json.loads(package.read('manifest.json'))
     files = manifest['files']
     if set(members) != set(files) | {'manifest.json'}:
@@ -1764,7 +1771,7 @@ def extract_host_runtime(archive: Path, target: str, scratch: Path, *, arch: str
     _runtime_env_test(test, target, arch, digest, size)
     _runtime_env_archive(archive, target, arch, digest, size)
     with ZipFile(archive) as package:
-        for name, expected in _host_runtime_members(package).items():
+        for name, expected in _host_runtime_members(package, target).items():
             rel = PurePosixPath(name)
             output = scratch.joinpath(*rel.parts)
             output.parent.mkdir(parents=True, exist_ok=True)
@@ -1796,7 +1803,7 @@ def cached_host_runtime(archive: Path, target: str, *, arch: str | None = None) 
     parent.mkdir(parents=True, exist_ok=True)
     cache = parent / digest
     with ZipFile(archive) as package:
-        files = _host_runtime_members(package)
+        files = _host_runtime_members(package, target)
     def verify(root):
         if root.is_symlink() or not root.is_dir():
             raise RuntimeError('Missing or linked cached RuntimeEnv')
@@ -2341,7 +2348,7 @@ def verify_installed_essentials(server: Path, world: Path, deployment: Path) -> 
         say(message + ' path=' + str(installed))
 
 
-def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=None):
+def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=None, report=say):
     target = native_target()
     if manager.status()['running']:
         raise RuntimeError('Stop the existing CraftMaster Bedrock session before launching another')
@@ -2349,8 +2356,11 @@ def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=No
         raise RuntimeError(f'Bedrock EULA acceptance required; run ./Cinter setup {target}')
     ROOT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='standalone-bedrock-', dir=ROOT) as temp:
+        report('Verifying Server hosting deployment and display provider')
         deploy, provider, launcher, evidence = prepare_standalone_inputs(manager, Path(temp))
+        report('Verifying and installing official Bedrock runtime')
         manager.install_from_setup()
+        report('Resolving selected playable world')
         source = select_source()
         direct = direct_bedrock_host()
         source_path = Path(source['path']) if direct else None
@@ -2358,6 +2368,7 @@ def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=No
             roots = (java_saves_root(), Path(os.environ['CINTER_CRAFTMASTER_BEDROCK_SAVES_ROOT']))
             if not any(source_path.is_relative_to(root) for root in roots):
                 raise RuntimeError('Direct Bedrock world is outside the configured save roots')
+        report('Preparing ' + ('direct Linux world reference' if direct else 'managed Bedrock world'))
         state = manager.run_world(source['folder'], launch=False, source_world=source, **({'direct':True} if direct else {}))
         executable = 'bedrock_server.exe' if manager.target == 'win' else 'bedrock_server'
         if sha(manager.run_root / executable) != sha(manager.package / executable):
@@ -2370,6 +2381,7 @@ def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=No
             pack_version = json.loads((deploy/'bedrock_status_bridge/manifest.json').read_text('utf-8'))['header']['version']
             if tuple(pack_version)<(1,0,22):
                 raise RuntimeError('Converted Terminals require CinterForge Essentials 1.0.22 or newer; rebuild/stage the Server hosting candidate and run CraftMaster Setup.')
+        report('Installing Endstone, Essentials and display adapter')
         install_standalone_adapter(manager, alias, deploy, provider, launcher, evidence, **({'direct_source':source_path} if direct else {}))
         source = {**source,'converted_terminals':seeds}
         # No runtime depends on the temporary preparation directory after launch.
@@ -2379,12 +2391,14 @@ def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=No
             if path.parent.name == 'Bedrock' and path.parent.parent.name == 'CinterForge' and path.parent.parent.parent.parent == java_saves_root():
                 pack_world = {'path': str(path.parent.parent.parent)}
         from lifecycle.admin_properties import apply_saved_world_properties
+        report('Applying saved world settings and selected content pack')
         apply_saved_world_properties(pack_world or source,active/'level.dat')
         record, addon = selected_world_pack(pack_world or source)
         kwargs = {'direct_source':source_path} if direct else {}
         install_selected_world_pack(manager.run_root, alias, record, addon, report=say, **kwargs)
         retire_legacy_fixture_registration(active, deploy)
         install_cinter_utility_pack(manager.run_root, alias, report=say, **kwargs)
+        report('Verifying installed Essentials and pack registrations')
         verify_installed_essentials(manager.run_root, active, deploy)
     return source
 
@@ -2700,9 +2714,12 @@ class CraftMasterManagement:
         self.target, self.binary, self.data, self.manager = target, binary, data, manager
         self.lock = threading.RLock()
         self.discord_lock = threading.RLock()
+        self.discord_sync_stop = None
         self.java = None; self.java_log = None; self.java_key = None
         self.service_log = None
         self.bedrock_key = None; self.bedrock_offset = 0; self.bedrock_started = 0
+        self.bedrock_attempt_offset = None; self.bedrock_start_stage = None
+        self.bedrock_launch_error = None
         self.display = None
         self.bedrock_markers = set(); self.java_ready = False
         self.comms_last = None
@@ -2723,6 +2740,9 @@ class CraftMasterManagement:
                  'bedrock': self.manager._log_path(), 'bedrock-install': self.manager.install_log,
                  'display': display.log if display else None}
         if source not in paths: raise ValueError('Unknown log source')
+        if source == 'bedrock':
+            return {'source': source, **tail(paths[source], since=self.bedrock_attempt_offset),
+                    'startup_stage': self.bedrock_start_stage, 'startup_error': self.bedrock_launch_error}
         return {'source': source, **tail(paths[source])}
 
     def resource_pids(self):
@@ -2797,6 +2817,8 @@ class CraftMasterManagement:
         return 'running' if self.java_ready else 'starting'
 
     def bedrock_status(self):
+        if self.bedrock_start_stage is not None:
+            return 'starting'
         state = self.manager.status()
         if not state['running']: return 'failed' if self.bedrock_key else 'stopped'
         if state.get('externally_managed') and not self.bedrock_key: return 'external'
@@ -2966,13 +2988,40 @@ class CraftMasterManagement:
             self.players.capture(self.rows.get(self.java_key),'java')
             self.java.stdin.close(); self.java = None; self.java_key = None
 
+    def _bedrock_progress(self, message):
+        from lifecycle.server_logs import append
+        self.bedrock_start_stage = message
+        say('Bedrock startup: ' + message)
+        return append(self.manager._log_path(), message)
+
     def start_bedrock(self, row):
         if self.manager.status()['running']:
             if self.bedrock_key == row['id']: return
             raise RuntimeError('Bedrock is already running outside this selection')
-        archive = verified_runtime_env(self.target)
-        startup_commands=bedrock_startup_commands(row['path'] if row['edition']=='java' else None)
-        self.players.before_bedrock_prepare(row)
+        # Record the attempt before any dependency/world preparation. BDS does
+        # not open its console until much later; showing the previous run here
+        # hides every early failure. No change to the playable save contract.
+        self.bedrock_launch_error = None
+        self.bedrock_attempt_offset = None
+        self.bedrock_start_stage = None
+        try:
+            self.bedrock_attempt_offset = self._bedrock_progress('Start requested: ' + row['name'])
+            self._bedrock_progress('Verifying Server RuntimeEnv')
+            archive = verified_runtime_env(self.target)
+            self._bedrock_progress('Reading world spawn and saved player access policy')
+            startup_commands=bedrock_startup_commands(row['path'] if row['edition']=='java' else None)
+            self.players.before_bedrock_prepare(row)
+            self._launch_bedrock(row, archive, startup_commands)
+        except BaseException as exc:
+            stage = self.bedrock_start_stage or 'initialization'
+            self.bedrock_launch_error = f'{stage}: {type(exc).__name__}: {exc}'
+            try: self._bedrock_progress('START FAILED: ' + self.bedrock_launch_error)
+            except OSError as log_exc: say('Bedrock diagnostic write failed: ' + str(log_exc))
+            raise
+        finally:
+            self.bedrock_start_stage = None
+
+    def _launch_bedrock(self, row, archive, startup_commands):
         def source():
             path = Path(row['path'])
             if row['edition'] == 'bedrock':
@@ -2987,22 +3036,33 @@ class CraftMasterManagement:
                 result = verify_converted_world(root/'Maps', root/'Worlds', path.name, export, row['dimensions'], data=self.data)
                 path = install_converted_bedrock_world(Path(result['mcworld']), export)
             return {'path': str(path), 'name': export, 'folder': path.name, 'root': str(path.parent)}
-        prepared = prepare_bedrock_world(self.manager, self.binary, self.data, source, pack_world=row)
+        prepared = prepare_bedrock_world(self.manager, self.binary, self.data, source, pack_world=row, report=self._bedrock_progress)
+        self._bedrock_progress('Applying saved Bedrock player access policy')
         self.players.apply(row,'bedrock')
         self.converted_terminals_pending = prepared.get('converted_terminals',[])
-        log = self.manager._log_path(); self.bedrock_offset = log.stat().st_size if log.is_file() else 0
-        self.bedrock_markers = set(); self.bedrock_started = time.monotonic()
-        self.comms_last = None
+        self._bedrock_progress('Starting host display worker')
         self.display = HostedDisplay(self.manager, self.target, archive,
                                      {'worlds':list(self.rows.values())},
                                      row['id'] if row['edition']=='java' else '', self.data)
         self.bedrock_key = row['id']
+        self.bedrock_markers = set(); self.bedrock_started = time.monotonic()
+        self.comms_last = None
         try:
+            self._bedrock_progress('Launching native Bedrock server')
+            log = self.manager._log_path(); self.bedrock_offset = log.stat().st_size if log.is_file() else 0
             self.manager.start()
+            self._bedrock_progress('Waiting for native Bedrock console readiness')
             enforce_bedrock_startup(self.manager,startup_commands)
+            self._bedrock_progress('Native console ready; startup commands submitted')
         except BaseException:
-            if self.manager.status()['running']: self.manager.stop(graceful_only=True)
-            self.display.close(); self.display = None; self.bedrock_key = None
+            # Keep the original exception even if cleanup also fails. Never
+            # discard the owner of a still-running world or force-stop it.
+            try:
+                if self.manager.status()['running']: self.manager.stop(graceful_only=True)
+                if not self.manager.status()['running']:
+                    self.display.close(); self.display = None; self.bedrock_key = None
+            except Exception as cleanup:
+                say('Bedrock launch cleanup failed: ' + str(cleanup))
             raise
 
     def stop_bedrock(self):
@@ -3556,6 +3616,8 @@ class CraftMasterManagement:
 
     def close(self):
         self.closing = True
+        if self.discord_sync_stop is not None:
+            self.discord_sync_stop.set()
         if self.background_update:
             self.background_update.cancel.set()
         with self.lock:
@@ -3611,6 +3673,11 @@ def _start_craftmaster(*, installed=None, bind_address=None, service_log=None):
                 with preview:
                     say('CraftMaster management: http://127.0.0.1:20330/ (' + ('private loopback' if bind_address == '127.0.0.1' else 'management available on all IPv4 interfaces') + ')')
                     try:
+                        discord_config = globals().get('DISCORD_LOBBY_CONFIG')
+                        if discord_config is not None:
+                            from lifecycle.discord_lobby import start as start_discord_sync
+                            try: control.discord_sync_stop = start_discord_sync(discord_config, say)
+                            except (ValueError, RuntimeError): say('Discord lobby synchronization disabled: invalid private configuration')
                         next_players=0
                         while not stop.wait(.5):
                             control.maybe_background_update()
@@ -3635,7 +3702,14 @@ def _start_craftmaster(*, installed=None, bind_address=None, service_log=None):
                                     continue
                                 try:
                                     if control.bedrock_key and control.bedrock_status() == 'starting':
-                                        say('Bedrock display startup timed out; stopping owned instance')
+                                        required = {'Server started.', 'CINTERFORGE_DISPLAY_PROVIDER_READY',
+                                                    'CINTERFORGE_TERMINAL_MOUNT_READY', 'CINTERFORGE_RUNTIME_STANDALONE_READY'}
+                                        missing = ', '.join(sorted(required - control.bedrock_markers))
+                                        control.bedrock_launch_error = 'Bedrock readiness timed out; missing: ' + missing
+                                        from lifecycle.server_logs import append
+                                        try: append(control.manager._log_path(), 'START FAILED: ' + control.bedrock_launch_error)
+                                        except OSError as exc: say('Bedrock diagnostic write failed: ' + str(exc))
+                                        say(control.bedrock_launch_error + '; stopping owned instance')
                                         try: control.stop_bedrock()
                                         except (OSError, RuntimeError) as exc:
                                             say('Bedrock stop failed; management remains active: ' + str(exc))

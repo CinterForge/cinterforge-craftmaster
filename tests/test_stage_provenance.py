@@ -619,6 +619,44 @@ class HostingDispatchTest(unittest.TestCase):
                     driver._deployment_members(archive)
 
 
+    def test_linux_standalone_archive_retains_case_distinct_names_but_rejects_unsafe_members(self):
+        import io
+        from zipfile import ZipFile, ZipInfo
+        names = ('python/share/terminfo/2/2621A', 'python/share/terminfo/2/2621a')
+        buffer = io.BytesIO()
+        with ZipFile(buffer, 'w') as archive:
+            for name in names:
+                archive.writestr(name, name.encode())
+        with ZipFile(buffer) as archive:
+            self.assertEqual(tuple(driver._deployment_members(archive, case_sensitive=True)), names)
+            with self.assertRaisesRegex(RuntimeError, 'Unsafe standalone deployment member'):
+                driver._deployment_members(archive)
+        for name in ('../outside', 'a//b', 'C:/absolute', 'a\\b', 'dir/'):
+            buffer = io.BytesIO()
+            with ZipFile(buffer, 'w') as archive:
+                archive.writestr(name, b'unsafe')
+            with ZipFile(buffer) as archive:
+                with self.assertRaisesRegex(RuntimeError, 'Unsafe standalone deployment member'):
+                    driver._deployment_members(archive, case_sensitive=True)
+        buffer = io.BytesIO()
+        with ZipFile(buffer, 'w') as archive:
+            archive.writestr(names[0], b'first')
+            with self.assertWarns(UserWarning):
+                archive.writestr(names[0], b'duplicate')
+        with ZipFile(buffer) as archive:
+            with self.assertRaisesRegex(RuntimeError, 'Unsafe standalone deployment member'):
+                driver._deployment_members(archive, case_sensitive=True)
+        buffer = io.BytesIO()
+        with ZipFile(buffer, 'w') as archive:
+            info = ZipInfo('python/share/terminfo/2/2621a')
+            info.create_system = 3
+            info.external_attr = 0o120777 << 16
+            archive.writestr(info, b'../outside')
+        with ZipFile(buffer) as archive:
+            with self.assertRaisesRegex(RuntimeError, 'Unsafe standalone deployment member'):
+                driver._deployment_members(archive, case_sensitive=True)
+
+
 class HostedRuntimeTest(unittest.TestCase):
     def test_runtime_extraction_preserves_exact_files_and_modes(self):
         import hashlib
@@ -634,6 +672,16 @@ class HostedRuntimeTest(unittest.TestCase):
                 metadata = ('python/.DS_Store', 'python/lib/.DS_Store')
                 payloads = {member: data, library: b'fixture library bytes',
                             **{name: b'original Finder metadata' for name in metadata}}
+                # Only exercise distinct Linux paths on a case-sensitive test
+                # filesystem. The archive-only test covers other hosts too.
+                probe = root / 'CaseProbe'
+                probe.touch()
+                case_sensitive = not (root / 'caseprobe').exists()
+                probe.unlink()
+                linux_names = ()
+                if target == 'linux' and case_sensitive:
+                    linux_names = ('python/share/terminfo/2/2621A', 'python/share/terminfo/2/2621a')
+                    payloads.update({name: name.encode() for name in linux_names})
                 manifest = {'schema': 'cinterforge.python-environment.candidate.v1',
                             'version': driver.SERVER_RUNTIME_VERSION, 'profile': 'RuntimeEnv',
                             'inputs': {'platform': target, 'arch': arch},
@@ -661,6 +709,8 @@ class HostedRuntimeTest(unittest.TestCase):
                     result = driver.extract_host_runtime(archive, target, scratch)
                     self.assertEqual(result.read_bytes(), data)
                     self.assertEqual((scratch/library).read_bytes(), payloads[library])
+                    for name in linux_names:
+                        self.assertEqual((scratch/name).read_bytes(), payloads[name])
                     for name in metadata:
                         self.assertFalse((scratch/name).exists())
                     if os.name != 'nt':
@@ -674,6 +724,8 @@ class HostedRuntimeTest(unittest.TestCase):
                     with patch.object(driver, 'extract_host_runtime', side_effect=finder_during_extract):
                         cached = driver.cached_host_runtime(archive, target)
                     cache = driver.ROOT/'Intermediates/HostedRuntime'/target/arch/test['archive_sha256']
+                    for name in linux_names:
+                        self.assertEqual((cache/name).read_bytes(), payloads[name])
                     (cache/'.DS_Store').write_bytes(b'Unlisted Finder metadata')
                     (cache/metadata[0]).unlink()
                     (cache/metadata[1]).write_bytes(b'Finder modified on restart')

@@ -54,3 +54,75 @@ def test_management_log_routes_during_operation(tmp_path):
         assert b'server-log-link' not in get(view,'/')[2]
         assert get(view,'/server-log/')[0]==404
         assert get(view,'/api/craftmaster/logs?source=java')[0]==404
+
+
+def test_bedrock_prelaunch_failure_is_visible_in_live_console(tmp_path, monkeypatch):
+    import pytest
+    manager = Mock(); manager._world_settings.return_value = {}
+    manager.status.return_value = {'running': False}
+    path = tmp_path/'bedrock.log'; path.write_text('OLD RUN: Server started.\n')
+    manager._log_path.return_value = path
+    control = driver.CraftMasterManagement('linux', tmp_path/'bin', tmp_path, manager)
+    def fail(target):
+        assert control.bedrock_status() == 'starting'
+        report = control.server_logs('bedrock')
+        assert report['startup_stage'] == 'Verifying Server RuntimeEnv'
+        assert 'Start requested: Candlewood' in report['text']
+        assert 'OLD RUN' not in report['text']
+        raise RuntimeError('RuntimeEnv fixture missing')
+    monkeypatch.setattr(driver, 'verified_runtime_env', fail)
+    with pytest.raises(RuntimeError, match='RuntimeEnv fixture missing'):
+        control.start_bedrock({'id':'world','name':'Candlewood','edition':'java','path':str(tmp_path)})
+    log = control.server_logs('bedrock')
+    assert log['startup_stage'] is None
+    assert 'RuntimeEnv fixture missing' in log['startup_error']
+    assert 'START FAILED' in log['text']
+    assert 'OLD RUN' not in log['text'] and 'OLD RUN' in path.read_text()
+    assert control.bedrock_status() == 'stopped'
+    manager.start.assert_not_called()
+    assert control.bedrock_key is None
+
+
+def test_bedrock_launch_progress_and_retry(tmp_path, monkeypatch):
+    manager = Mock(); manager._world_settings.return_value = {}
+    manager.status.return_value = {'running': False}
+    path = tmp_path/'bedrock.log'; manager._log_path.return_value = path
+    control = driver.CraftMasterManagement('linux', tmp_path/'bin', tmp_path, manager)
+    control.players = Mock()
+    monkeypatch.setattr(driver, 'verified_runtime_env', lambda target: tmp_path/'runtime.zip')
+    monkeypatch.setattr(driver, 'bedrock_startup_commands', lambda source: ('gamerule spawnradius 0',))
+    def prepare(*args, report, **kwargs):
+        report('Preparing direct Linux world reference')
+        assert 'Preparing direct Linux world reference' in control.server_logs('bedrock')['text']
+        return {'converted_terminals': []}
+    monkeypatch.setattr(driver, 'prepare_bedrock_world', prepare)
+    display = Mock(); monkeypatch.setattr(driver, 'HostedDisplay', lambda *args: display)
+    def fail(): raise RuntimeError('Endstone fixture failure')
+    manager.start.side_effect = fail
+    import pytest
+    row = {'id':'world','name':'Candlewood','edition':'bedrock','path':str(tmp_path)}
+    with pytest.raises(RuntimeError, match='Endstone fixture failure'):
+        control.start_bedrock(row)
+    assert 'Launching native Bedrock server' in control.server_logs('bedrock')['startup_error']
+    display.close.assert_called_once()
+    assert control.bedrock_key is None
+    manager.start.side_effect = None
+    def ready(manager, commands):
+        with path.open('a') as stream: stream.write('Server started.\n')
+    monkeypatch.setattr(driver, 'enforce_bedrock_startup', ready)
+    control.start_bedrock(row)
+    log = control.server_logs('bedrock')
+    assert log['startup_error'] is None and log['startup_stage'] is None
+    assert 'Server started.' in log['text'] and 'START FAILED' not in log['text']
+    assert 'START FAILED' in path.read_text()
+
+
+def test_log_append_preserves_native_output_and_rejects_symlink(tmp_path):
+    import pytest
+    path = tmp_path/'bedrock.log'; path.write_text('old\n')
+    offset = server_logs.append(path, 'new launch')
+    assert offset == len(b'old\n')
+    assert server_logs.tail(path, since=offset)['text'].endswith('new launch\n')
+    assert not server_logs.tail(path, since=offset)['truncated']
+    alias = tmp_path/'alias.log'; alias.symlink_to(path)
+    with pytest.raises(OSError, match='Linked'): server_logs.append(alias, 'no')

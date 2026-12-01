@@ -258,11 +258,12 @@
     logPolling=true;
     const pre=$(edition+'-console-log'),status=$(edition+'-console-status');
     try{
-      const log=await api('/api/craftmaster/logs?source='+edition);
+      const log=await api('/api/craftmaster/logs?source='+edition,undefined,10000);
       const text=log.available?(log.truncated?'[Showing latest log output]\n':'')+log.text:'No log output yet.';
       if(pre.textContent!==text){const scroll=pre.scrollTop;pre.textContent=text;pre.scrollTop=$(edition+'-follow').checked?pre.scrollHeight:scroll;}
-      status.textContent=edition[0].toUpperCase()+edition.slice(1)+' · '+(inventory?.[edition+'_status']||'unknown')+' · '+(log.available?'Live log':'Waiting for log');
-    }catch(error){status.textContent=error.message;}
+      const state=log.startup_stage?'starting':log.startup_error?'failed':(inventory?.[edition+'_status']||'unknown');
+      status.textContent=edition[0].toUpperCase()+edition.slice(1)+' · '+state+' · '+(log.startup_error||log.startup_stage||(log.available?'Live log · '+new Date().toLocaleTimeString():'Waiting for log'));
+    }catch(error){status.textContent='Log unavailable: '+error.message+' · retrying';}
     finally{logPolling=false;}
   }
   let playerState=null,playerLoading=false,playerRequest=0,playerRendered='',profileLoading=false,playerMutation=false;
@@ -505,14 +506,19 @@
     notice.textContent = String(text || '');notice.classList.toggle('error', error);
     lastNoticeAt = Date.now();
   };
-  async function api(url, data) {
+  async function api(url, data, timeout=0) {
+    const controller=timeout?new AbortController():null;
+    const timer=controller?setTimeout(()=>controller.abort(),timeout):null;
+    try {
     const response = await fetch(url, {method: data === undefined ? 'GET' : 'POST', credentials:'same-origin', cache:'no-store',
       headers: data === undefined ? {} : {'Content-Type':'application/json'},
+      ...(controller?{signal:controller.signal}:{}),
       ...(data === undefined ? {} : {body:JSON.stringify(data)})});
     const result = await response.json().catch(() => null);
     if (!response.ok) throw new Error(result?.error || `HTTP ${response.status} from ${url}`);
     if (!result) throw new Error(`Invalid response from ${url} (HTTP ${response.status})`);
     return result;
+    }finally{if(timer!==null)clearTimeout(timer);}
   }
   const send = (action, payload = {}) => parent.postMessage({type:'cinter-bedrock-report', action, ...payload}, location.origin);
   function date(value) {return value ? new Date(value * 1000).toLocaleString() : 'Unknown';}
