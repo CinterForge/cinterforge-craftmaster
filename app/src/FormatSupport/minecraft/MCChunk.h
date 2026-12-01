@@ -77,10 +77,8 @@ struct MCDecodedSection
 
 struct MCVillageEntityPoint
 {
-    int x;
-    int z;
-    
-    std::string extra;
+    int x=0, z=0, y=0;
+    std::string extra, name, uuid;
 };
 class MCChunk{
 public:

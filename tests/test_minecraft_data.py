@@ -209,6 +209,88 @@ class ReferenceDataTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'merchandise list mismatch'):
             c.faculty_offers(broken,items,art,data)
 
+    def test_craftu_variable_authoring_inventory(self):
+        import copy, shutil
+        from data import craftu_construct as c
+        project=c.craftu_project(driver.REPO,driver.BUILDS); models=driver.BUILDS/'Assets/Mosaicary'
+        if project is None or not (models/'Structures/Index.json').is_file():
+            self.skipTest('Current project and prepared structures required')
+        scratch=driver.ROOT/'Tests'; scratch.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as temp:
+            candidate=Path(temp)/project.name; shutil.copytree(project/'Data',candidate/'Data')
+            data=candidate/'Data'; world=m.json_read(data/'World.json'); campus=m.json_read(data/'Campus.json')
+            source=candidate/world['source']; source.parent.mkdir(parents=True)
+            source.write_bytes((project/world['source']).read_bytes()+b'\n[fixture-only source change]\n')
+            art=m.json_read(data/'craftu/item-artwork.json'); records=art['records']
+            baseline_world=(project/'Data/World.json').read_bytes()
+            baseline_campus=(project/'Data/Campus.json').read_bytes()
+            def add(kind,row):
+                key=row['id']; folder=data/kind/key; folder.mkdir()
+                m.json_write(folder/'data.json',row)
+                world['entities'][kind].append({'id':key,'name':row['name'],'inform_name':row['inform_name'],'path':f'{kind}/{key}/data.json'})
+            def clone(kind,old,key,name):
+                row=copy.deepcopy(m.json_read(data/kind/old/'data.json'))
+                row.update(id=key,name=name,inform_name=name)
+                return row
+            room=clone('Locations','computer-science-and-ai-building','fixture-room','Fixture Room')
+            room['kind']='room'; room['properties']['location-key']=room['id']; room['connections']={}
+            add('Locations',room)
+            person=clone('Characters','alan-turing','fixture-professor','Fixture Professor')
+            person.update(workstation_id='station-fixture-professor',merchandise_list_id='fixture-merchandise-list',merchandise_ids=['fixture-supply'])
+            person['properties']['character-key']=person['id']; add('Characters',person)
+            station=clone('Items','station-alan-turing',person['workstation_id'],'Fixture Workstation')
+            station.update(assigned_worker_id=person['id']); station['properties'].update({'assigned-worker':person['name'],'instance-key':station['id']}); add('Items',station)
+            listing=clone('Items','alan-turing-merchandise-list',person['merchandise_list_id'],'Fixture Merchandise')
+            listing.update(list_owner_id=person['id'],merchandise_ids=person['merchandise_ids']); listing['properties']['list-owner']=person['name']; add('Items',listing)
+            supply=clone('Items','alan-turing-supply','fixture-supply','Fixture Supply')
+            supply.update(seller_id=person['id'],initial_holder={'category':'Characters','id':person['id']},initial_holder_name=person['name'],runtime_id=10000,short_id='I10000'); supply['properties']['seller']=person['name']; add('Items',supply)
+            for old,row in (('station-alan-turing',station),('alan-turing-merchandise-list',listing),('alan-turing-supply',supply)):
+                records[row['id']]=dict(records[old],name=row['name'])
+            m.json_write(data/'World.json',world); m.json_write(data/'craftu/item-artwork.json',art)
+            # Historical counts/source hash intentionally unchanged. The explicit
+            # inventory and real references determine the actual input closure.
+            groups=c.validate_project_records(candidate,world,campus)
+            original=tuple(len(c.entities(project,k)) for k in ('Locations','Characters','Items'))
+            self.assertEqual(tuple(map(len,groups)),(original[0]+1,original[1]+1,original[2]+3))
+            resolved=c.resolve_campus(candidate,models,driver.BUILDS/'Assets')
+            (Path(temp)/'Resolved').mkdir()
+            closure=m._craftu_construction_sources(candidate,models,models/'Structures',resolved=resolved,generated=Path(temp)/'Resolved')
+            self.assertIn('craftu_construction/Project/Data/Items/fixture-supply/data.json',closure)
+            plan=Path(temp)/'Plan.mcfunction'; logs=[]
+            c.create(candidate,models,(0,64,0),plan,logs.append,structures=models/'Structures',data=data,authoring=True)
+            text=plan.read_text(); self.assertIn('craftu.fixture-professor',text); self.assertIn('fixture-supply',text)
+            self.assertIn('cinterforge:workstation/alan-turing',text)
+            self.assertTrue(any('Inform source differs' in line for line in logs))
+            # Incomplete additions and dangling references must fail with IDs.
+            (data/'Items/fixture-supply/data.json').unlink()
+            with self.assertRaisesRegex(ValueError,'missing records=.*fixture-supply'):
+                c.validate_project_records(candidate,world,campus)
+            world['entities']['Items']=[r for r in world['entities']['Items'] if r['id']!='fixture-supply']
+            with self.assertRaisesRegex(ValueError,'merchandise_ids references missing Items record.*fixture-supply'):
+                c.validate_project_records(candidate,world,campus)
+            for kind,keys in (('Characters',[person['id']]),('Items',[station['id'],listing['id']]),('Locations',[room['id']])):
+                for key in keys: shutil.rmtree(data/kind/key)
+                world['entities'][kind]=[r for r in world['entities'][kind] if r['id'] not in keys]
+            for key in (station['id'],listing['id'],supply['id']): del records[key]
+            m.json_write(data/'World.json',world); m.json_write(data/'craftu/item-artwork.json',art)
+            self.assertEqual(tuple(map(len,c.validate_project_records(candidate,world,campus))),original)
+            c.create(candidate,models,(0,64,0),plan,lambda _:None,structures=models/'Structures',data=data,authoring=True)
+            self.assertNotIn('craftu.fixture-professor',plan.read_text())
+            # Also remove an original product, proving counts below the original
+            # snapshot work rather than only restoring the original counts.
+            removed='alan-turing-supply'
+            for kind,key in (('Characters','alan-turing'),('Items','alan-turing-merchandise-list')):
+                path=data/kind/key/'data.json'; row=m.json_read(path); row['merchandise_ids'].remove(removed); m.json_write(path,row)
+            shutil.rmtree(data/'Items'/removed)
+            world['entities']['Items']=[r for r in world['entities']['Items'] if r['id']!=removed]
+            del records[removed]
+            m.json_write(data/'World.json',world); m.json_write(data/'craftu/item-artwork.json',art)
+            self.assertEqual(tuple(map(len,c.validate_project_records(candidate,world,campus))), (original[0],original[1],original[2]-1))
+            c.create(candidate,models,(0,64,0),plan,lambda _:None,structures=models/'Structures',data=data,authoring=True)
+            self.assertNotIn('"craftu_id":"alan-turing-supply"',plan.read_text())
+            self.assertEqual((project/'Data/World.json').read_bytes(),baseline_world)
+            self.assertEqual((project/'Data/Campus.json').read_bytes(),baseline_campus)
+
     def test_craftu_staged_construction_without_authoring_workspace(self):
         import subprocess, sys
         from data import craftu_construct as c
@@ -225,9 +307,8 @@ class ReferenceDataTest(unittest.TestCase):
             isolated.mkdir(); world=root/'World';world.mkdir()
             m.setup_references(driver.BUILDS,lambda _:None)
             m.compiled_overlay(authored,lambda _:None,write=True)
-            m.stage_build_resources(driver.BUILDS,authored,staged,driver.DATA)
-            self.assertEqual({p.relative_to(staged).as_posix():m.digest(p) for p in staged.rglob('*') if p.is_file()},
-                             m.runtime_resource_hashes(driver.BUILDS,authored,driver.DATA))
+            sealed=m.stage_build_resources(driver.BUILDS,authored,staged,driver.DATA)
+            self.assertEqual({p.relative_to(staged).as_posix():m.digest(p) for p in staged.rglob('*') if p.is_file()}, sealed)
             # Exercise the real named-deployment packager and archive extractor,
             # not only the Build data copier. ELF-shaped fixture is not a native test.
             binary=stage/'bin/CinterForgeCraftMaster'; binary.parent.mkdir()
@@ -311,8 +392,43 @@ print('Pack and plan verified:',count)
             with self.assertRaisesRegex(RuntimeError,'checksum mismatch'):
                 dep.activate_content(builds,authored,archive,'0'*64)
             self.assertEqual(pointer.read_bytes(),before)
+            # Install the exact published package from local distribution with
+            # only the runtime scripts and receipt, not the authoring checkout.
+            import shutil, subprocess, io
+            engine=root/'Installed/data'; engine.mkdir(parents=True)
+            files={}
+            for name, source in (('minecraft_data.py',driver.REPO/'lifecycle/minecraft_data.py'),
+                                 ('world_artifacts.py',driver.REPO/'lifecycle/world_artifacts.py'),
+                                 ('craftu_construct.py',authored/'craftu_construct.py'),
+                                 ('java_server.py',authored/'java_server.py')):
+                shutil.copyfile(source,engine/name); files['data/'+name]=m.digest(engine/name)
+            m.json_write(engine.parent/'manifest.json',{'schema':'cinterforge.craftmaster.stage.v1','files':files})
+            state=root/'TerminalState'; state.mkdir()
+            env=dict(os.environ,PYTHONPATH='',CINTER_BUILDS_ROOT='',CINTER_CRAFTU_PROJECT='',CINTER_CRAFTU_MODELS='')
+            result=subprocess.run([sys.executable,'-I','-B','-c',
+                'import sys,runpy; sys.path.insert(0,sys.argv[1]); sys.argv=sys.argv[2:]; runpy.run_path(sys.argv[0],run_name="__main__")',
+                str(engine),str(engine/'minecraft_data.py'),'setup-content',str(state),'local',str(archive.parent),''],
+                cwd=state,env=env,capture_output=True,text=True,timeout=90)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+            self.assertEqual(m.json_read(m.content_root(state)/'Active.json'),{'sha256':revision})
+            self.assertFalse((state/'Assets').exists())
+            catalog=m.content_receipt(archive); payload=archive.read_bytes(); requests=[]
+            def open_url(request,timeout):
+                requests.append(request.full_url)
+                return io.BytesIO(json.dumps(catalog).encode() if request.full_url.endswith('/catalog.json') else payload)
+            for channel in ('beta','release'):
+                with patch.object(m.urllib.request,'urlopen',side_effect=open_url):
+                    m.setup_content(builds,authored,channel,report=lambda _:None)
+                self.assertEqual(requests[-2:], [world_artifacts.PUBLIC_WORLD_ORIGIN+m.content_prefix(channel)+'/catalog.json',world_artifacts.PUBLIC_WORLD_ORIGIN+m.content_prefix(channel)+'/'+revision+'.zip'])
+            payload=b'corrupt'
+            with patch.object(m.urllib.request,'urlopen',side_effect=open_url):
+                with self.assertRaisesRegex(RuntimeError,'checksum mismatch'):
+                    m.setup_content(builds,authored,'beta',report=lambda _:None)
+            self.assertEqual(pointer.read_bytes(),before)
             with patch.dict(sys.modules,{'minecraft_data':m,'world_artifacts':world_artifacts}):
                 j=runpy.run_path(str(authored/'java_server.py'))
+            with patch.dict(os.environ,{'CINTER_TERMINAL_RUNTIME_MODE':'installed','CINTER_TERMINAL_STATE_ROOT':str(state),'CINTER_BUILDS_ROOT':str(builds)}):
+                self.assertEqual(j['selected_content'](hosting,engine),m.content_root(state)/revision/'data')
             j['install_addon_data'](world,self.project_data)
             j['install_mosaicary_pack'](world,hosting,data)
             original=(world/'datapacks'/j['PACK_NAME']).read_bytes()
@@ -474,6 +590,121 @@ print('Pack and plan verified:',count)
                 path.write_text(json.dumps({'placements':[dict(authored['placements'][0],source_path=invalid)]}))
                 with self.assertRaisesRegex(ValueError,'schematic'):
                     c.resolve_campus(project,models,assets)
+
+    def test_craftu_project_construction_steps(self):
+        from data import craftu_construct as c
+        root=driver.ROOT/'Tests'; root.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root) as temp:
+            temp=Path(temp); data=self.project_data
+            campus={'overall_xz':[-212,-212,211,211],'land_xz':[-204,-204,203,203],'moat_width':8,
+                    'construction':{'steps':['terrain',{'function':'cinter:campus/garden_bench','at_xyz':[20,1,20],'bounds_xz':[20,20,21,20]},'buildings']}}
+            plan,_=c.construction_plan(campus,data,(17,64,-29))
+            plan.command(6,0,37,-9,'setblock 37 65 -9 minecraft:stone')
+            plan.command(4,0,37,-9,'setblock 37 64 -9 minecraft:grass_block')
+            plan.command(7,0,37,-9,'setblock 37 65 -9 minecraft:gold_block')
+            path=temp/'Plan.mcfunction'; self.assertEqual(plan.write(path),3)
+            text=path.read_text(); self.assertIn('# window 101 0 32 -16 47 -1',text)
+            self.assertIn('execute positioned 37 65 -9 run function cinter:campus/garden_bench',text)
+            self.assertLess(text.index('minecraft:grass_block'),text.index('run function cinter:campus/'))
+            self.assertLess(text.index('run function cinter:campus/'),text.index('minecraft:stone'))
+            self.assertNotIn('minecraft:gold_block',text)
+            hook=campus['construction']['steps'][1]
+            hook['bounds_xz']=[-212,-212,211,211]
+            with self.assertRaisesRegex(ValueError,'256 chunks'): c.construction_plan(campus,data,(0,64,0))
+            hook['bounds_xz']=[20,20,21,20]; hook['function']='cinter:campus/missing'
+            with self.assertRaisesRegex(ValueError,'Missing or unsafe campus script'): c.construction_plan(campus,data,(0,64,0))
+            hook['function']='cinter:construct_craftu'
+            with self.assertRaisesRegex(ValueError,'under cinter:campus'): c.construction_plan(campus,data,(0,64,0))
+            campus['construction']['steps']=['faculty','workstations']
+            with self.assertRaisesRegex(ValueError,'workstations first'): c.construction_plan(campus,data,(0,64,0))
+
+    def test_craftu_data_driven_regions(self):
+        from data import craftu_construct as c
+        data=self.project_data
+        campus=json.loads((data/'Campus.json').read_text())
+        cfg=campus['construction']
+        # Removing these references must not emit their commands; arbitrary
+        # new names use the same generic primitive, not hardcoded Python stages.
+        for region in ('walls','moat_floor','moat','water'):
+            cfg['steps'].remove({'region':region})
+        cfg['regions']['plaza']=[{'from_xyz':[10,0,10],'to_xyz':[12,0,12],'block':'minecraft:gold_block'}]
+        cfg['steps'].insert(cfg['steps'].index('buildings'),{'region':'plaza'})
+        plan,_=c.construction_plan(campus,data,(17,70,-29))
+        self.assertEqual(plan.region_min_y,66)
+        self.assertEqual(set(plan.names.values()),{'foundation','clear','grade','paths','plaza'})
+        commands=[v for batch in plan.groups.values() for v in batch]
+        self.assertIn('fill 27 70 -19 29 70 -17 minecraft:gold_block',commands)
+        self.assertTrue(any('minecraft:grass_block' in v for v in commands))
+        self.assertTrue(any('minecraft:stone_bricks' in v for v in commands))
+        self.assertFalse(any('minecraft:water' in v for v in commands))
+        self.assertTrue(all('minecraft:stone_bricks' not in v or (v.split()[2]==v.split()[5]=='70') for v in commands))
+        campus['land_xz']=campus['overall_xz'][:]
+        c.construction_plan(campus,data,(17,70,-29))  # no mandatory moat margin
+        cfg['regions']['plaza'][0]['to_xyz']=[999,0,12]
+        with self.assertRaisesRegex(ValueError,'outside campus'): c.construction_plan(campus,data,(17,70,-29))
+        cfg['regions']['plaza'][0]['to_xyz']=[12,0,12]
+        cfg['regions']['plaza'][0]['block']='minecraft:stone\nkill @a'
+        with self.assertRaisesRegex(ValueError,'Invalid region block'): c.construction_plan(campus,data,(17,70,-29))
+
+    def test_craftu_manual_campus_controls(self):
+        import shutil
+        from data import craftu_construct as c
+        project=c.craftu_project(driver.REPO,driver.BUILDS); models=driver.BUILDS/'Assets/Mosaicary'
+        scratch=driver.ROOT/'Tests'; scratch.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as temp:
+            temp=Path(temp); candidate=temp/project.name
+            shutil.copytree(project/'Data',candidate/'Data')
+            world=m.json_read(project/'Data/World.json'); source=candidate/world['source']; source.parent.mkdir(parents=True)
+            shutil.copy2(project/world['source'],source)
+            path=candidate/'Data/Campus.json'; campus=m.json_read(path)
+            before=(project/'Data/Campus.json').read_bytes()
+            p=next(p for p in campus['placements'] if p['id']=='north-pyramid'); p.update(rotation=90,elevation=2)
+            cfg=campus['construction']
+            for row in cfg['regions']['paths']: row['block']='minecraft:polished_andesite'
+            cfg['faculty']['alan-turing']={'position_xyz':[-137,1,102],'facing':'east'}
+            cfg['fixtures']['chemistry-building-equipment-chest']={'position_xyz':[-140,1,-113],'facing':'east'}
+            cfg['steps'].insert(cfg['steps'].index('buildings')+1,{'function':'cinter:campus/garden_bench','at_xyz':[20,1,20],'bounds_xz':[20,20,21,20]})
+            m.json_write(path,campus); authored=path.read_bytes()
+            plan=temp/'Plan.mcfunction'; total=c.create(candidate,models,(0,64,0),plan,lambda _:None,structures=models/'Structures',data=candidate/'Data',authoring=True)
+            text=plan.read_text(); self.assertGreater(total,1000)
+            self.assertIn('minecraft:polished_andesite',text)
+            self.assertIn('execute positioned 20 65 20 run function cinter:campus/garden_bench',text)
+            self.assertIn('place template mosaicary:large_sand_pyramid/1x1x1/',text)
+            self.assertRegex(text,r'place template mosaicary:large_sand_pyramid/1x1x1/[^\n]+ clockwise_90')
+            self.assertIn('summon minecraft:villager -136.5 65 102.5 {Tags:["craftu.faculty","craftu.alan-turing"]',text)
+            self.assertIn('setblock -140 65 -113 minecraft:chest[facing=east,type=single]{CustomName:{"text":"Chemistry Building equipment chest"}',text)
+            resolved,_,_=c.resolve_campus(candidate,models,driver.BUILDS/'Assets')
+            row=next(p for p in resolved['placements'] if p['id']=='north-pyramid')
+            self.assertEqual(row['bounds_xz'],[-23,-190,22,-143])
+            self.assertEqual(path.read_bytes(),authored); self.assertEqual((project/'Data/Campus.json').read_bytes(),before)
+            cfg['faculty']['alan-turing']['position_xyz']=[999,1,999]; m.json_write(path,campus)
+            with self.assertRaisesRegex(ValueError,'Manual faculty/workstation position'):
+                c.create(candidate,models,(0,64,0),plan,lambda _:None,structures=models/'Structures',data=candidate/'Data',authoring=True)
+
+    def test_craftu_atlas_label_stage(self):
+        import shutil
+        from data import craftu_construct as c
+        project=c.craftu_project(driver.REPO,driver.BUILDS); models=driver.BUILDS/'Assets/Mosaicary'
+        scratch=driver.ROOT/'Tests'; scratch.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as temp:
+            temp=Path(temp); candidate=temp/project.name
+            shutil.copytree(project/'Data',candidate/'Data')
+            world=m.json_read(project/'Data/World.json'); source=candidate/world['source']; source.parent.mkdir(parents=True)
+            shutil.copy2(project/world['source'],source)
+            path=candidate/'Data/Campus.json'; campus=m.json_read(path)
+            campus['construction']['steps']=['labels']
+            campus['placements'][0]['atlas_name']='Manual School Name'
+            m.json_write(path,campus); authored=path.read_bytes()
+            plan=temp/'Plan.mcfunction'
+            total=c.create(candidate,models,(17,64,-29),plan,lambda _:None,structures=models/'Structures',data=candidate/'Data',authoring=True)
+            self.assertEqual(total,23)
+            lines=[line for line in plan.read_text().splitlines() if line and not line.startswith('#')]
+            self.assertTrue(all(line.startswith('setblock ') and 'minecraft:oak_sign' in line for line in lines))
+            self.assertEqual(sum('[Place]' in line for line in lines),22)
+            self.assertEqual(sum('[Campus]' in line for line in lines),1)
+            self.assertTrue(any('Manual School Name' in line for line in lines))
+            self.assertTrue(any('-195 -241' in line and '228 182' in line for line in lines))
+            self.assertEqual(path.read_bytes(),authored)
 
     def test_craftu_dorm_floor_template(self):
         from data import craftu_construct as c
@@ -986,12 +1217,12 @@ print('Pack and plan verified:',count)
             m.json_write(draft, {'blocks': [{'minecraft_id': 'minecraft:fixture'}]})
             m.compiled_overlay(authored, print, write=True)
             destination = m.data_root() / 'TestRuntime'
-            m.stage_build_resources(builds, authored, destination, driver.DATA)
+            sealed=m.stage_build_resources(builds, authored, destination, driver.DATA)
             self.assertTrue((destination / 'ResourcesNew.json').is_file())
             self.assertNotEqual(m.digest(draft), m.digest(destination / 'ResourcesNew.json'))
             self.assertEqual({p.relative_to(destination).as_posix() for p in destination.rglob('*') if p.is_file()}, set(m.authored_runtime_sources(authored, driver.DATA)) | set(m.REFERENCE_NAMES) | {'ResourcesNew.json'})
             self.assertEqual({p.relative_to(destination).as_posix(): m.digest(p) for p in destination.rglob('*') if p.is_file()},
-                             m.runtime_resource_hashes(builds, authored, driver.DATA))
+                             sealed)
             self.assertFalse(builds.exists())
             (m.reference_root(builds) / m.REFERENCE_NAMES[0]).write_text('invalid')
             with self.assertRaisesRegex(RuntimeError, 'not provisioned'):
@@ -1285,7 +1516,7 @@ print('Pack and plan verified:',count)
         registry=catalog['public_give']
         prefix='data/cinter/function/'
         with ZipFile(io.BytesIO(runtime['addon_archive'](data, 'java_object_datapack', 'data'))) as pack:
-            self.assertEqual({n for n in pack.namelist() if n.startswith(prefix)}, {prefix+name+'.mcfunction' for name in ('give','help','construct_craftu','construct_testgrounds','cancel')})
+            self.assertEqual({n for n in pack.namelist() if n.startswith(prefix) and '/' not in n[len(prefix):]}, {prefix+name+'.mcfunction' for name in ('give','help','construct_craftu','construct_testgrounds','cancel')})
             load=pack.read('data/cinterforge/function/load.mcfunction').decode()
             for alias, entry in registry.items():
                 self.assertIn('data modify storage cinterforge:public_give items.'+json.dumps(alias)+' set value '+json.dumps(entry,ensure_ascii=False,separators=(',',':')),load)

@@ -814,10 +814,17 @@ def project_pack_sources(root: Path):
 def authored_runtime_sources(authored: Path, names):
     """Compose application and project sources; only Build materializes runtime copies."""
     sources = {name: authored / name for name in names}
+    # Enumerate owned pack members only when actually assembling authored content.
+    for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds'):
+        for path in sorted((authored / pack).rglob('*')):
+            relative = path.relative_to(authored)
+            if path.is_file() and not any(part.startswith('.') or part == '__pycache__' for part in relative.parts):
+                sources[relative.as_posix()] = path
     sources.update({'world_artifacts.py': authored.parent / 'lifecycle/world_artifacts.py',
                     'minecraft_data.py': authored.parent / 'lifecycle/minecraft_data.py'})
     sources.update(project_pack_sources(project_content_data(authored)))
     return sources
+
 
 
 def craftu_runtime_sources(builds: Path, authored: Path):
@@ -836,9 +843,9 @@ def craftu_runtime_sources(builds: Path, authored: Path):
 
 def _craftu_construction_sources(project: Path, models: Path, structures: Path, *, resolved=None, generated=None):
     try:
-        from data.craftu_construct import load_structure_index, variant_key
+        from data.craftu_construct import load_structure_index, variant_key, validate_project_records
     except ModuleNotFoundError:
-        from craftu_construct import load_structure_index, variant_key
+        from craftu_construct import load_structure_index, variant_key, validate_project_records
     index = load_structure_index(structures)
     pack = structures.parent/'MosaicaryStructures.zip'
     if not pack.is_file() or digest(pack) != index['pack_sha256']:
@@ -868,14 +875,10 @@ def _craftu_construction_sources(project: Path, models: Path, structures: Path, 
         add('Project',project,'Data/Campus.json')
     else:
         sources['craftu_construction/Project/Data/Campus.json']=generated_json(campus)
-    if digest(project/world['source']) != world['source_sha256'] or campus['source_sha256'] != world['source_sha256']:
-        raise RuntimeError('CraftU source and campus hashes disagree; refresh authored outputs')
-    for kind, count in (('Locations',66),('Characters',30),('Items',682)):
-        records = sorted((project/'Data'/kind).glob('*/data.json'))
-        if len(records) != count:
-            raise RuntimeError('Incomplete CraftU '+kind+' records')
-        for path in records:
-            add('Project',project,path.relative_to(project))
+    records = validate_project_records(project, world, campus)
+    for kind, rows in zip(('Locations','Characters','Items'), records):
+        for key in sorted(rows):
+            add('Project',project,Path('Data')/kind/key/'data.json')
     for placement in campus['placements']:
         relative = Path('Models')/placement['source_name']/'Asset.schem'
         if resolved is not None:
@@ -984,25 +987,205 @@ def stage_build_resources(builds: Path, authored: Path, destination: Path, names
     with tempfile.TemporaryDirectory(prefix='Resources-', dir=destination.parent) as temp:
         pending = Path(temp) / 'data'
         pending.mkdir()
-        for name, source in {**authored_runtime_sources(authored, names),
-                             **craftu_runtime_sources(builds, authored)}.items():
+        sources = {**authored_runtime_sources(authored, names),
+                   **craftu_runtime_sources(builds, authored),
+                   **{name: refs / name for name in REFERENCE_NAMES},
+                   'ResourcesNew.json': reviewed_overlay(builds, authored)}
+        hashes = {}
+        for name, source in sources.items():
             output = pending / name
             output.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, output)
-        for name in REFERENCE_NAMES:
-            shutil.copy2(refs / name, pending / name)
-        overlay = reviewed_overlay(builds, authored)
-        shutil.copy2(overlay, pending / 'ResourcesNew.json')
+            hasher = hashlib.sha256()
+            with source.open('rb') as src, output.open('wb') as dst:
+                for block in iter(lambda: src.read(1024 * 1024), b''):
+                    dst.write(block)
+                    hasher.update(block)
+            hashes[name] = hasher.hexdigest()
         if destination.exists():
             shutil.rmtree(destination)
         os.replace(pending, destination)
+    return hashes
 
 
-def runtime_resource_hashes(builds: Path, authored: Path, names):
-    result = {name: digest(path) for name, path in {**authored_runtime_sources(authored, names),
-              **craftu_runtime_sources(builds, authored)}.items()}
-    refs = setup_references(builds, lambda _: None, offline=True)
-    result.update(refs['files'])
-    overlay = reviewed_overlay(builds, authored)
-    result['ResourcesNew.json'] = digest(overlay)
-    return result
+# Content distribution is runtime-owned: it does not import the authoring driver.
+CONTENT_CATALOG_SCHEMA = 'cinterforge.craftmaster.content-catalog.v1'
+CONTENT_LIMIT = 256*1024**2
+
+
+def content_artifacts():
+    try:
+        from lifecycle import world_artifacts
+    except ModuleNotFoundError:
+        import world_artifacts
+    return world_artifacts
+
+
+def content_catalog(record):
+    if (not isinstance(record, dict) or set(record) != {'schema','sha256','bytes'} or
+            record['schema'] != CONTENT_CATALOG_SCHEMA or not isinstance(record['sha256'],str) or
+            not re.fullmatch(r'[a-f0-9]{64}',record['sha256']) or
+            type(record['bytes']) is not int or not 0 < record['bytes'] <= CONTENT_LIMIT):
+        raise RuntimeError('Invalid content distribution catalog')
+    return record
+
+
+def content_receipt(archive):
+    return content_catalog({'schema':CONTENT_CATALOG_SCHEMA,'sha256':digest(archive),'bytes':archive.stat().st_size})
+
+
+def store_content_distribution(directory, archive, revision):
+    record=content_receipt(archive)
+    if record['sha256']!=revision: raise RuntimeError('Content archive checksum mismatch')
+    directory.mkdir(parents=True,exist_ok=True)
+    if directory.resolve()!=directory: raise RuntimeError('Unsafe content distribution directory')
+    destination=directory/(revision+'.zip')
+    if destination.is_symlink(): raise RuntimeError('Linked content archive')
+    if not destination.exists():
+        with tempfile.TemporaryDirectory(prefix='Publish-',dir=directory) as temp:
+            pending=Path(temp)/'Content.zip'; shutil.copyfile(archive,pending)
+            if content_receipt(pending)!=record: raise RuntimeError('Content changed during publication')
+            os.replace(pending,destination)
+    elif content_receipt(destination)!=record: raise RuntimeError('Stored content checksum mismatch')
+    json_write(directory/'catalog.json',record)
+    return record
+
+
+def install_content(builds, engine, archive, revision, report=print):
+    """Verify a portable content package, then atomically select it. No world edits."""
+    if not isinstance(revision,str) or not re.fullmatch(r'[a-f0-9]{64}',revision): raise ValueError('Invalid content revision')
+    root=content_root(builds)
+    root.mkdir(parents=True,exist_ok=True)
+    if root.resolve()!=root: raise RuntimeError('Unsafe content root')
+    if content_receipt(archive)['sha256']!=revision: raise RuntimeError('Content archive checksum mismatch')
+    with tempfile.TemporaryDirectory(prefix='Content-',dir=root) as temp:
+        pending=Path(temp)/'Revision'; pending.mkdir()
+        content_artifacts().extract_regular_zip(archive,pending,report,limit=CONTENT_LIMIT)
+        verify_content(pending,engine)
+        if digest(archive)!=revision: raise RuntimeError('Content archive changed during verification')
+        destination=root/revision
+        if destination.is_symlink(): raise RuntimeError('Linked content revision')
+        if not destination.exists():
+            try: os.replace(pending,destination)
+            except OSError:
+                if not destination.is_dir(): raise
+        verify_content(destination,engine)
+        if (root/'Active.json').is_symlink(): raise RuntimeError('Linked content pointer')
+        json_write(root/'Active.json',{'sha256':revision})
+    report('CraftU content activated: '+revision+'; use cinter:construct_craftu or cinter:reload_content in the Java console')
+    return destination/'data'
+
+
+def content_prefix(channel):
+    if channel not in ('beta','release'): raise ValueError('Content channel must be beta or release')
+    return 'CinterForgeCraftMaster/Content'+('/beta' if channel=='beta' else '')
+
+
+def download_content_catalog(open_url, base):
+    with open_url(base+'/catalog.json') as response:
+        raw=response.read(8193)
+    if len(raw)>8192: raise RuntimeError('Oversized content catalog')
+    return content_catalog(json.loads(raw))
+
+
+def download_content_archive(open_url, base, record, archive, report):
+    record=content_catalog(record)
+    total=0; last=0; h=hashlib.sha256()
+    report(f'Downloading content: {record["bytes"]:,} bytes')
+    with open_url(base+'/'+record['sha256']+'.zip') as response, archive.open('xb') as output:
+        for chunk in iter(lambda:response.read(1024*1024),b''):
+            total+=len(chunk)
+            if total>record['bytes']: raise RuntimeError('Oversized content download')
+            output.write(chunk); h.update(chunk)
+            if time.monotonic()-last>=5:
+                report(f'Downloading content: {total:,}/{record["bytes"]:,} bytes'); last=time.monotonic()
+    if total!=record['bytes'] or h.hexdigest()!=record['sha256']:
+        raise RuntimeError('Content download checksum mismatch')
+    report(f'Download verified: {total:,} bytes')
+
+
+def setup_content(builds, engine, target, *, local_directory=None, interserver_url=None, report=print):
+    """Consumer path for local distributions, public CDN, or authenticated InterServer."""
+    if target=='local':
+        directory=local_directory or builds/'Assets/CraftUContent'
+        if any(p.is_symlink() for p in (directory, directory/'catalog.json', directory/'Content.zip')):
+            raise RuntimeError('Linked local content distribution')
+        record=content_catalog(json_read(directory/'catalog.json'))
+        archive=directory/'Content.zip'
+        if archive.is_symlink() or content_receipt(archive)!=record: raise RuntimeError('Local distribution checksum mismatch')
+        return install_content(builds,engine,archive,record['sha256'],report)
+    logout=None
+    if target in ('beta','release'):
+        artifacts=content_artifacts()
+        base=artifacts.PUBLIC_WORLD_ORIGIN+content_prefix(target)
+        def open_url(url): return urllib.request.urlopen(artifacts.public_request(url),timeout=90)
+    else:
+        import getpass
+        import warnings
+        from urllib.parse import urlsplit, urlencode
+        # Do not forward credentials or session cookies through redirects.
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,*args,**kwargs): return None
+        origin=(interserver_url or '').rstrip('/')
+        parsed=urlsplit(origin)
+        if parsed.scheme!='https' or not parsed.hostname or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+            raise RuntimeError('Configure an InterServer HTTPS origin (CINTER_CRAFTMASTER_INTERSERVER_URL)')
+        opener=urllib.request.build_opener(NoRedirect())
+        from urllib.error import HTTPError
+        from http.cookies import SimpleCookie
+        with warnings.catch_warnings():
+            warnings.simplefilter('error',getpass.GetPassWarning)
+            try: password=getpass.getpass('InterServer administrator password: ')
+            except getpass.GetPassWarning as exc: raise RuntimeError('An interactive, non-echoing terminal is required for InterServer login') from exc
+        request=urllib.request.Request(origin+'/admin/login',data=urlencode({'password':password}).encode(),headers={'Origin':origin})
+        del password
+        try:
+            with opener.open(request,timeout=30): raise RuntimeError('Unexpected InterServer login response')
+        except HTTPError as response:
+            with response:
+                if response.code!=303: raise RuntimeError('InterServer login failed: HTTP '+str(response.code)) from None
+                cookies=SimpleCookie(); cookies.load(response.headers.get('Set-Cookie',''))
+        token=cookies['craftmaster_admin'].value if 'craftmaster_admin' in cookies else ''
+        if not re.fullmatch(r'[A-Za-z0-9_-]{43}',token): raise RuntimeError('Invalid InterServer session')
+        base=origin+'/api/craftmaster/content'
+        def open_url(url): return opener.open(urllib.request.Request(url,headers={'Cookie':'craftmaster_admin='+token}),timeout=90)
+        def logout():
+            request=urllib.request.Request(origin+'/admin/logout',data=b'',headers={'Origin':origin,'Cookie':'craftmaster_admin='+token})
+            try:
+                with opener.open(request,timeout=15): pass
+            except HTTPError as response:
+                with response:
+                    if response.code!=303: raise RuntimeError('InterServer logout failed: HTTP '+str(response.code)) from None
+    try:
+        root=content_root(builds); root.mkdir(parents=True,exist_ok=True)
+        if root.resolve()!=root: raise RuntimeError('Unsafe content root')
+        with tempfile.TemporaryDirectory(prefix='Download-',dir=root) as temp:
+            archive=Path(temp)/'Content.zip'
+            record=download_content_catalog(open_url,base)
+            download_content_archive(open_url,base,record,archive,report)
+            return install_content(builds,engine,archive,record['sha256'],report)
+    finally:
+        if logout is not None:
+            try: logout()
+            except (OSError,RuntimeError): report('InterServer session logout could not be confirmed; session expires automatically')
+
+
+def installed_content_setup(engine, state, target, local_directory=None, interserver_url=None):
+    """Validate the packaged runtime before any content installation."""
+    manifest_path=engine.parent/'manifest.json'
+    if manifest_path.is_symlink(): raise RuntimeError('Linked CraftMaster Stage manifest')
+    manifest=json_read(manifest_path)
+    if manifest.get('schema')!='cinterforge.craftmaster.stage.v1': raise RuntimeError('Invalid CraftMaster Stage')
+    for name in ('minecraft_data.py','world_artifacts.py','craftu_construct.py','java_server.py'):
+        path=engine/name
+        if path.is_symlink() or digest(path)!=manifest['files'].get('data/'+name):
+            raise RuntimeError('CraftMaster runtime checksum mismatch: '+name)
+    return setup_content(state,engine,target,local_directory=local_directory,interserver_url=interserver_url)
+
+
+if __name__=='__main__':
+    # Called only by the existing Terminal command adapter; no authoring imports.
+    if len(sys.argv)!=6 or sys.argv[1]!='setup-content': raise SystemExit('Invalid packaged content command')
+    try:
+        installed_content_setup(Path(__file__).resolve().parent,Path(sys.argv[2]).resolve(),sys.argv[3],Path(sys.argv[4]) if sys.argv[4] else None,sys.argv[5] or None)
+    except (OSError,ValueError,RuntimeError,KeyError,TypeError) as exc:
+        raise SystemExit('CraftMaster content setup failed: '+str(exc)) from None

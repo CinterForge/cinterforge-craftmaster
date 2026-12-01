@@ -268,27 +268,8 @@ def zip_files(files, archive, report):
 
 
 def extract(archive, dest, report, *, limit=64*1024**3):
-    from lifecycle.world_artifacts import safe_member, check_portable_paths
-    with ZipFile(archive) as package:
-        infos=package.infolist(); names=[i.filename for i in infos]
-        check_portable_paths(names)
-        if len({n.casefold() for n in names}) != len(names): raise RuntimeError('Duplicate deployment members')
-        total=sum(i.file_size for i in infos)
-        if total>limit: raise RuntimeError('Deployment extraction exceeds limit')
-        for info in infos:
-            safe_member(info.filename)
-            if info.is_dir() or stat.S_IFMT(info.external_attr>>16) not in (0,stat.S_IFREG):
-                raise RuntimeError('Unsafe deployment ZIP member')
-        done=0; last=0
-        for index,info in enumerate(infos,1):
-            path=dest.joinpath(*safe_member(info.filename).parts); path.parent.mkdir(parents=True,exist_ok=True)
-            with package.open(info) as src,path.open('xb') as dst:
-                for chunk in iter(lambda:src.read(1024*1024),b''):
-                    dst.write(chunk); done+=len(chunk)
-                    if time.monotonic()-last>=5:
-                        report(_progress(f'Extracting {index}/{len(infos)} files',done,total)); last=time.monotonic()
-            path.chmod(0o755 if info.external_attr>>16 & 0o111 else 0o644)
-        report(_progress('Extraction complete',done,total))
+    from lifecycle.world_artifacts import extract_regular_zip
+    return extract_regular_zip(archive, dest, report, limit=limit)
 
 
 # Bootstrap has no dependency on the remote installation. It accepts only a
@@ -629,7 +610,7 @@ def local(driver, action, name, world=None, *, saved=False, host_locked=False, a
             if len(matches)==1:
                 entry=matches[0]; export=entry['name']; source=driver.java_saves_root()/entry['folder']; local_export=export
             else:
-                binary,_=driver.validate_staged(driver.native_target(),allow_publisher_update=True)
+                binary,_=driver.validate_staged(driver.native_target())
                 source,_,export=driver.select_java_world(binary,world);local_export=export
             if source.is_symlink() or not source.is_dir(): raise RuntimeError('Unsafe or unavailable world')
             require_closed_java_save(source)
@@ -1809,29 +1790,16 @@ def _test(cfg, fixture):
 
 
 def activate_content(builds, engine, archive, revision):
-    """Install content beside the application; never stop games or mutate worlds."""
     from lifecycle import minecraft_data
-    if not re.fullmatch(r'[a-f0-9]{64}',revision): raise ValueError('Invalid content revision')
-    root = minecraft_data.content_root(builds)
-    root.mkdir(parents=True,exist_ok=True)
-    if root.resolve()!=root: raise RuntimeError('Unsafe content root')
-    if digest(archive)!=revision: raise RuntimeError('Content archive checksum mismatch')
-    with tempfile.TemporaryDirectory(prefix='Content-',dir=root) as temp:
-        pending=Path(temp)/'Revision'; pending.mkdir()
-        extract(archive,pending,_say,limit=256*1024**2)
-        minecraft_data.verify_content(pending,engine)
-        destination=root/revision
-        if destination.is_symlink(): raise RuntimeError('Linked content revision')
-        if destination.exists():
-            minecraft_data.verify_content(destination,engine)
-        else: os.replace(pending,destination)
-        _write_atomic(root/'Active.json',json.dumps({'sha256':revision}))
-    _say('CraftU content activated: '+revision+'; use cinter:construct_craftu or cinter:reload_content in the running Java console')
+    return minecraft_data.install_content(builds, engine, archive, revision, _say)
 
 
 def _install_content(cfg, archive, revision):
     _, engine = _stage(_release(cfg))
-    return activate_content(Path(cfg['dataRoot'])/'Builds',engine,archive,revision)
+    from lifecycle import minecraft_data
+    builds=Path(cfg['dataRoot'])/'Builds'
+    activate_content(builds,engine,archive,revision)
+    minecraft_data.store_content_distribution(minecraft_data.content_root(builds)/'Distribution',archive,revision)
 
 
 def remote(action,cfg,args):

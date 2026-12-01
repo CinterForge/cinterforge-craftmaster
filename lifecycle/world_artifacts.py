@@ -947,3 +947,29 @@ def require_closed_java_save(source: Path) -> None:
                 fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
             raise RuntimeError('Quit Minecraft before updating ' + source.name) from error
+
+
+def extract_regular_zip(archive, dest, report, *, limit=64*1024**3):
+    def progress(label, done, total):
+        return f"{label}: {done:,}/{total:,} bytes ({100*done/max(total,1):.1f}%)"
+    with ZipFile(archive) as package:
+        infos=package.infolist(); names=[i.filename for i in infos]
+        check_portable_paths(names)
+        if len({n.casefold() for n in names}) != len(names): raise RuntimeError('Duplicate deployment members')
+        total=sum(i.file_size for i in infos)
+        if total>limit: raise RuntimeError('Deployment extraction exceeds limit')
+        for info in infos:
+            safe_member(info.filename)
+            if info.is_dir() or stat.S_IFMT(info.external_attr>>16) not in (0,stat.S_IFREG):
+                raise RuntimeError('Unsafe deployment ZIP member')
+        done=0; last=0
+        for index,info in enumerate(infos,1):
+            path=dest.joinpath(*safe_member(info.filename).parts); path.parent.mkdir(parents=True,exist_ok=True)
+            with package.open(info) as src,path.open('xb') as dst:
+                for chunk in iter(lambda:src.read(1024*1024),b''):
+                    dst.write(chunk); done+=len(chunk)
+                    if time.monotonic()-last>=5:
+                        report(progress(f'Extracting {index}/{len(infos)} files',done,total)); last=time.monotonic()
+            path.chmod(0o755 if info.external_attr>>16 & 0o111 else 0o644)
+        report(progress('Extraction complete',done,total))
+

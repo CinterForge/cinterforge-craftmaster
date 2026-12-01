@@ -22,6 +22,23 @@ def owner(tmp_path, monkeypatch):
     return control,manager,world
 
 
+def test_atlas_cached_player_profile_readonly(tmp_path):
+    import base64
+    from lifecycle.admin_players import Players
+    uuid='00000000-0000-0000-0000-000000000001'
+    players=Players(Mock(),tmp_path)
+    players.persisted=Mock(return_value={'java:'+uuid:{'name':'SavedPlayer'}})
+    assert players.atlas_cached_profile(uuid)==('SavedPlayer',None)
+    assert not (tmp_path/'PlayerProfiles').exists()
+    folder=tmp_path/'PlayerProfiles/java';folder.mkdir(parents=True)
+    record=folder/(uuid+'.json');record.write_text(json.dumps({'name':'CachedPlayer','skin':True}))
+    png=folder/(uuid+'.png');png.write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='))
+    before={p.name:p.read_bytes() for p in folder.iterdir()}
+    assert players.atlas_cached_profile(uuid)==('CachedPlayer',before[png.name])
+    assert {p.name:p.read_bytes() for p in folder.iterdir()}==before
+    with pytest.raises(ValueError,match='Invalid Atlas player UUID'):players.atlas_cached_profile('../bad')
+
+
 def test_native_java_property_round_trip(tmp_path,monkeypatch):
     c,_,world=owner(tmp_path,monkeypatch)
     path=CinterForgeJava.hosting_directory(driver.ROOT/'Server/Java',world)/'server.properties';path.parent.mkdir(parents=True)

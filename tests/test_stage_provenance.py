@@ -296,37 +296,10 @@ class StageProvenanceTest(unittest.TestCase):
                 self.assertFalse(receipt.exists())
                 with self.assertRaisesRegex(RuntimeError, 'No successful current Build'):
                     driver.stage('linux')
-                with self.assertRaisesRegex(RuntimeError, 'No successful current Build'):
+                with self.assertRaisesRegex(RuntimeError, 'No staged application'):
                     driver.validate_staged('linux')
 
-    def test_build_reports_project_resource_mutation_and_invalidates_receipt(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            receipt = root/'Build/linux/receipt.json'
-            driver.write_json(receipt, {'schema': 'cinterforge.craftmaster.build.v2'})
-            intermediate = root/'Intermediates/linux'
-            intermediate.mkdir(parents=True)
-            (intermediate/'CinterForgeCraftMaster').write_bytes(b'fixture only')
-            data = root/'Resources'
-            data.mkdir()
-            (data/'removed.txt').write_text('old')
-            (data/'changed.txt').write_text('old')
-            current = {'added.txt': 'new', 'changed.txt': 'new'}
-            with (patch.object(driver, 'ROOT', root),
-                  patch.object(driver, 'validate_setup', return_value={
-                      'cmake': 'fixture', 'leveldb_source': 'fixture', 'cross_toolchain': None}),
-                  patch.object(driver, 'build_runtime_data', return_value=data),
-                  patch.object(driver, 'build_source_inputs', return_value=['CMakeLists.txt']),
-                  patch.object(driver, 'build_source_sha256', return_value='stable'),
-                  patch.object(driver.minecraft_data, 'build_data'),
-                  patch.object(driver.minecraft_data, 'stage_build_resources'),
-                  patch.object(driver.minecraft_data, 'runtime_resource_hashes', return_value=current),
-                  patch.object(driver, 'run_command'), patch.object(driver, 'verify_magic')):
-                with self.assertRaisesRegex(RuntimeError, r"added=.*added.txt.*removed=.*removed.txt.*changed=.*changed.txt"):
-                    driver.build('linux')
-            self.assertFalse(receipt.exists())
-
-    def test_build_receipt_rejects_changed_source_and_incomplete_receipts(self):
+    def test_stage_copies_product_and_test_ignores_authoring_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             output = root / 'Build/linux'
@@ -336,115 +309,23 @@ class StageProvenanceTest(unittest.TestCase):
             receipt = {'schema': 'cinterforge.craftmaster.build.v2',
                        'version': driver.VERSION, 'platform': 'linux',
                        'filename': binary.name, 'converter_linked': True,
-                       'sha256': driver.sha(binary), 'bytes': binary.stat().st_size,
-                       'source_sha256': 'stale'}
-            receipt['resources'] = fixture_resources('linux')
-            driver.write_json(output / 'receipt.json', receipt)
-            with (patch.object(driver, 'ROOT', root), patch.object(driver, 'verify_magic'),
-                  patch.object(driver.minecraft_data, 'runtime_resource_hashes', return_value=receipt['resources'])):
-                with self.assertRaisesRegex(RuntimeError, 'source/assets changed'):
-                    driver.stage('linux')
-                receipt['source_sha256'] = driver.build_source_sha256()
-                driver.write_json(output / 'receipt.json', receipt)
-                self.assertEqual(driver.valid_build('linux')[0], binary)
-                receipt.pop('source_sha256')
-                driver.write_json(output / 'receipt.json', receipt)
-                with self.assertRaisesRegex(RuntimeError, 'source/assets changed'):
-                    driver.valid_build('linux')
-
-    def test_only_world_publish_may_use_verified_previous_publisher(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory); output = root/'Build/linux'; output.mkdir(parents=True)
-            binary = output/'CinterForgeCraftMaster'; binary.write_bytes(b'test-native-build')
-            with patch.object(driver,'ROOT',root), patch.object(driver,'verify_magic'):
-                current = fixture_resources('linux')
-                data = driver.build_runtime_data('linux')
-                (data/'world_artifacts.py').write_bytes(b'previous publisher')
-                resources = {**current,'world_artifacts.py':driver.sha(data/'world_artifacts.py')}
-                receipt = {'schema':'cinterforge.craftmaster.build.v2','version':driver.VERSION,
-                           'platform':'linux','filename':binary.name,'converter_linked':True,
-                           'sha256':driver.sha(binary),'bytes':binary.stat().st_size,
-                           'source_sha256':driver.build_source_sha256(publisher_hash=resources['world_artifacts.py']),
-                           'resources':resources}
-                driver.write_json(output/'receipt.json',receipt)
-                with patch.object(driver.minecraft_data,'runtime_resource_hashes',return_value=current):
-                    with self.assertRaisesRegex(RuntimeError,'source/assets changed'):
-                        driver.valid_build('linux')
-                    self.assertEqual(driver.valid_build('linux',allow_publisher_update=True)[0],binary)
-                    with patch.object(driver,'build_source_sha256',return_value='different native source'):
-                        with self.assertRaisesRegex(RuntimeError,'source/assets changed'):
-                            driver.valid_build('linux',allow_publisher_update=True)
-                    (data/'world_artifacts.py').write_bytes(b'corrupt previous publisher')
-                    with self.assertRaisesRegex(RuntimeError,'resource integrity failure'):
-                        driver.valid_build('linux',allow_publisher_update=True)
-
-    def test_stage_and_test_share_current_build_provenance(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            output = root / 'Build/linux'
-            output.mkdir(parents=True)
-            binary = output / 'CinterForgeCraftMaster'
-            binary.write_bytes(b'test-native-build')
-            receipt = {'schema': 'cinterforge.craftmaster.build.v2',
-                       'version': driver.VERSION, 'platform': 'linux',
-                       'filename': binary.name, 'converter_linked': True,
-                       'sha256': driver.sha(binary), 'bytes': binary.stat().st_size,
-                       'source_sha256': driver.build_source_sha256()}
+                       'sha256': driver.sha(binary), 'bytes': binary.stat().st_size}
             receipt['resources'] = fixture_resources('linux')
             driver.write_json(output / 'receipt.json', receipt)
             with (patch.object(driver, 'ROOT', root), patch.object(driver, 'BUILDS', root),
-                  patch.object(driver, 'verify_magic'),
-                  patch.object(driver.minecraft_data, 'runtime_resource_hashes', return_value=receipt['resources'])):
+                  patch.object(driver, 'verify_magic')):
                 driver.stage('linux')
                 staged_binary, _ = driver.validate_staged('linux')
                 self.assertEqual(driver.sha(staged_binary), receipt['sha256'])
-                # The independently activated current content revision permits
-                # hosting with the original sealed Stage, but not a new Stage/Test.
-                changed = dict(receipt['resources'])
-                changed['craftu/index.html'] = '1'*64
-                active = root/'Revision/data'; active.mkdir(parents=True)
-                content = {'data/'+n:h for n,h in changed.items()
-                           if n.split('/',1)[0] in (*driver.minecraft_data.PROJECT_PACKS,'craftu_construction')}
-                driver.write_json(active.parent/'Content.json', {'files':content})
-                with patch.object(driver.minecraft_data,'runtime_resource_hashes',return_value=changed):
-                    with self.assertRaisesRegex(RuntimeError,'Runtime resources changed'):
-                        driver.validate_staged('linux')
-                    with patch.object(driver.minecraft_data,'active_content',return_value=active):
-                        self.assertEqual(driver.validate_staged('linux',allow_content_update=True)[0], staged_binary)
-                        changed['java_server.py']='2'*64
-                        with self.assertRaisesRegex(RuntimeError,'Runtime resources changed'):
-                            driver.validate_staged('linux',allow_content_update=True)
-                        changed['java_server.py']=receipt['resources']['java_server.py']
-                        driver.write_json(active.parent/'Content.json', {'files':{}})
-                        with self.assertRaisesRegex(RuntimeError,'publish content local'):
-                            driver.validate_staged('linux',allow_content_update=True)
-                # Finder may browse the Build resource closure after Stage.
-                # Start uses validate_staged, which must still accept it.
+                # Test/host only need their staged product, not source or the Build tree.
                 build_data = driver.build_runtime_data('linux')
-                for folder in (build_data, build_data / 'craftu'):
-                    (folder / '.DS_Store').write_bytes(b'Finder metadata')
-                self.assertEqual(driver.validate_staged('linux')[0], staged_binary)
-                unexpected = build_data / 'unexpected.json'
-                unexpected.write_text('{}')
-                with self.assertRaisesRegex(RuntimeError, r'Build resource inventory changed.*unexpected\.json'):
-                    driver.validate_staged('linux')
-                unexpected.unlink()
-                finder = build_data / '.DS_Store'
-                finder.unlink()
-                finder.symlink_to(binary)
-                with self.assertRaisesRegex(RuntimeError, 'Unsafe Build resource entry'):
-                    driver.validate_staged('linux')
-                finder.unlink()
-                model = build_data / 'craftu/index.html'
-                original = model.read_bytes()
-                model.unlink()
-                with self.assertRaisesRegex(RuntimeError, r'Build resource inventory changed.*missing=.*craftu/index\.html'):
-                    driver.validate_staged('linux')
-                model.write_bytes(b'changed')
-                with self.assertRaisesRegex(RuntimeError, r'Build resource integrity failure: craftu/index\.html'):
-                    driver.validate_staged('linux')
-                model.write_bytes(original)
-                self.assertEqual(driver.validate_staged('linux')[0], staged_binary)
+                (build_data / '.DS_Store').write_bytes(b'Finder metadata')
+                (build_data / 'unexpected.json').write_text('{}')
+                with patch.object(driver.minecraft_data, 'authored_runtime_sources', side_effect=AssertionError('source scan')), \
+                     patch.object(driver, 'valid_build', side_effect=AssertionError('Build audit')):
+                    self.assertEqual(driver.validate_staged('linux')[0], staged_binary)
+                # Extra files were not declared Build inputs and must not enter Stage.
+                self.assertFalse((root/'Stage/linux/data/unexpected.json').exists())
                 from html.parser import HTMLParser
                 from urllib.parse import urlsplit, unquote
                 import json
@@ -492,10 +373,9 @@ class StageProvenanceTest(unittest.TestCase):
                 driver.write_json(output/'receipt.json', receipt)
                 driver.stage('linux')
                 self.assertFalse(accepted_path.exists())
-                # No source recompile, no current Build receipt: Test must stop.
+                # A staged product remains independently testable after the authoring Build is removed.
                 (output / 'receipt.json').unlink()
-                with self.assertRaisesRegex(RuntimeError, 'No successful current Build'):
-                    driver.validate_staged('linux')
+                self.assertEqual(driver.validate_staged('linux')[0], staged_binary)
 
     def test_package_requires_native_and_incremental_acceptance_and_exact_stage(self):
         from zipfile import ZipFile
@@ -526,25 +406,23 @@ class StageProvenanceTest(unittest.TestCase):
                     driver.package('linux')
                 accepted['result']['incremental'] = {'status': 'PASS'}
                 driver.write_json(receipt, accepted)
+                # Only declared members are packed. Finder and unrelated files are ignored.
                 (stage / 'unlisted').write_text('not part of Stage')
-                with self.assertRaisesRegex(RuntimeError, 'inventory differs'):
-                    driver.package('linux')
-                (stage / 'unlisted').unlink()
-                # Finder can touch staged directories while guest Test runs.
                 for folder in (stage, binary.parent, data):
                     (folder / '.DS_Store').write_bytes(b'Finder metadata')
                 accepted['resources']['.DS_Store'] = driver.sha(data / '.DS_Store')
                 driver.write_json(receipt, accepted)
                 result = driver.package('linux')
                 (stage / 'unexpected.dll').write_bytes(b'extra')
-                with self.assertRaisesRegex(RuntimeError, r"linux.*unexpected\.dll.*stage linux"):
-                    driver.package('linux')
-                (stage / 'unexpected.dll').unlink()
                 (stage / '.DS_Store').unlink()
                 (stage / '.DS_Store').symlink_to(binary)
-                with self.assertRaisesRegex(RuntimeError, 'Unsafe CraftMaster Stage entry'):
+                result = driver.package('linux')
+                # Declared linked or changed files still cannot be distributed.
+                (data / 'fixture.json').unlink()
+                (data / 'fixture.json').symlink_to(binary)
+                with self.assertRaisesRegex(RuntimeError, 'unsafe staged package member'):
                     driver.package('linux')
-                (stage / '.DS_Store').unlink()
+                (data / 'fixture.json').unlink()
                 (data / 'fixture.json').write_text('changed')
                 with self.assertRaisesRegex(RuntimeError, 'Stage changed during packaging'):
                     driver.package('linux')
@@ -556,6 +434,33 @@ class StageProvenanceTest(unittest.TestCase):
                     self.assertEqual(set(package.namelist()), {'CinterForgeCraftMaster/' + name for name in files} | {'CinterForgeCraftMaster/manifest.json'})
                     mode = package.getinfo('CinterForgeCraftMaster/bin/CinterForgeCraftMaster').external_attr >> 16
                     self.assertTrue(mode & stat.S_IXUSR)
+
+    def test_routine_test_runs_fixture_without_source_or_user_world_audit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage = root/'Stage/linux'; binary = stage/'bin/CinterForgeCraftMaster'
+            binary.parent.mkdir(parents=True); binary.write_bytes(b'\x7fELF'+b'x'*2048)
+            (stage/'data').mkdir()
+            files = {'bin/'+binary.name: driver.sha(binary), 'data/fixture.json': 'f'*64}
+            driver.write_json(stage/'manifest.json', {'schema':'cinterforge.craftmaster.stage.v1',
+                'platform':'linux','version':driver.VERSION,'files':files})
+            results = root/'Acceptance'; results.mkdir()
+            def run(*args, **kwargs):
+                result = {'status':'PASS'}
+                driver.write_json(results/'IncrementalResult.json', result)
+                driver.write_json(results/'TestResult.json', {'status':'PASS','incremental':result})
+            with patch.object(driver,'ROOT',root), patch.object(driver,'native_target',return_value='linux'), \
+                 patch.object(driver,'acceptance_root',return_value=results), \
+                 patch.object(driver,'run_command',side_effect=run) as smoke, \
+                 patch.object(driver,'valid_build',side_effect=AssertionError('Build audit')), \
+                 patch.object(driver,'asset_check',side_effect=AssertionError('resource audit')), \
+                 patch.object(driver,'discover_java_worlds',side_effect=AssertionError('user save scan')), \
+                 patch.object(Path,'rglob',side_effect=AssertionError('recursive filesystem scan')):
+                driver.test('linux')
+                smoke.assert_called_once()
+                accepted=driver.json.loads((results/'acceptance.json').read_text())
+                self.assertEqual(accepted['result']['status'],'PASS')
+                self.assertEqual(accepted['resources'],{'fixture.json':'f'*64})
 
     def test_cross_target_integrity_skip_does_not_erase_valid_native_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1645,80 +1550,6 @@ def test_managed_guest_test_mounts_only_fixture_and_runs_target_interpreter(tmp_
                 integration._guest_lifecycle(builds, 'test', 'linux', cross=cross, acceptance=saves)
     finally:
         sys.path.remove(str(terminal))
-
-
-def test_wine_replays_compiler_inventory_without_weakening_host_gate(tmp_path):
-    import pytest
-    root = tmp_path / 'software'
-    output = root / 'Build/win'
-    output.mkdir(parents=True)
-    binary = output / driver.target_exe('win')
-    binary.write_bytes(b'test-native-build')
-    names = driver.build_source_inputs()
-    fingerprint = driver.build_source_sha256()
-    assert driver.build_source_sha256(input_names=names) == fingerprint
-    with patch.object(driver, 'ROOT', root), \
-         patch.dict(os.environ, {'CINTER_CRAFTMASTER_SAVES_ROOT': str(tmp_path / 'saves')}), \
-         patch.object(driver, 'verify_magic'):
-        resources = fixture_resources('win')
-        receipt = {'schema': 'cinterforge.craftmaster.build.v2', 'version': driver.VERSION,
-                   'platform': 'win', 'filename': binary.name, 'converter_linked': True,
-                   'sha256': driver.sha(binary), 'bytes': binary.stat().st_size,
-                   'source_sha256': fingerprint, 'source_inputs': names, 'resources': resources}
-        receipt_path = output / 'receipt.json'
-        driver.write_json(receipt_path, receipt)
-        with patch.object(driver.minecraft_data, 'runtime_resource_hashes', return_value=resources), \
-             patch.object(driver, 'build_source_inputs', return_value=names[:-1]), \
-             patch.object(driver, 'native_target', return_value='win'):
-            with patch.object(driver, 'isolated_guest_acceptance', return_value=True):
-                assert driver.valid_build('win')[0] == binary
-                real_sha = driver.sha
-                with patch.object(driver, 'sha', side_effect=lambda p: '0'*64 if p == driver.REPO / 'CMakeLists.txt' else real_sha(p)):
-                    with pytest.raises(RuntimeError, match='input bytes differ inside Wine'):
-                        driver.valid_build('win')
-                driver.write_json(receipt_path, {**receipt, 'source_inputs': ['../outside']})
-                with pytest.raises(RuntimeError, match='Unsafe Build source input'):
-                    driver.valid_build('win')
-                driver.write_json(receipt_path, {k: v for k, v in receipt.items() if k != 'source_inputs'})
-                with pytest.raises(RuntimeError, match='lacks compiler input inventory'):
-                    driver.valid_build('win')
-                driver.write_json(receipt_path, receipt)
-            with patch.object(driver, 'isolated_guest_acceptance', return_value=False):
-                with pytest.raises(RuntimeError, match='input inventory differs'):
-                    driver.valid_build('win')
-        with patch.object(driver.minecraft_data, 'runtime_resource_hashes', return_value=resources), \
-             patch.object(driver, 'native_target', return_value='mac'):
-            # Previously accepted v2 builds with no inventory remain valid on
-            # the producer/host, and still require the identical live digest.
-            driver.write_json(receipt_path, {k: v for k, v in receipt.items() if k != 'source_inputs'})
-            assert driver.valid_build('win')[0] == binary
-
-
-def test_compiler_receipt_unicode_path_roundtrip_and_missing_diagnostic(tmp_path):
-    import pytest
-    name = 'data/mappings/Block states \u2013 Minecraft Wiki.html'
-    # Use the actual authored filename and bytes, not a renamed ASCII fixture.
-    authored = driver.REPO / name
-    assert authored.is_file()
-    assert name in driver.build_source_inputs()
-    receipt = tmp_path / 'receipt.json'
-    source = tmp_path / 'source'
-    copied = source / name
-    copied.parent.mkdir(parents=True)
-    shutil.copy2(authored, copied)
-    driver.write_json(receipt, {'source_inputs': [name]})
-    recorded = driver.json.loads(receipt.read_text(encoding='utf-8'))['source_inputs']
-    assert recorded == [name]
-    assert b'\\u2013' in receipt.read_bytes()
-    with patch.object(driver, 'REPO', source):
-        before = driver.build_source_sha256(input_names=recorded)
-        copied.write_bytes(b'changed input')
-        assert driver.build_source_sha256(input_names=recorded) != before
-        copied.unlink()
-        with pytest.raises(RuntimeError, match='Missing or invalid native build input') as error:
-            driver.build_source_sha256(input_names=recorded)
-        assert r'\u2013' in str(error.value)
-        assert str(error.value).isascii()
 
 
 def test_current_essentials_deployment_rejects_stale_verified_pack(tmp_path):

@@ -172,3 +172,8 @@ Build now includes only the current Server-authored Campus/World records, refere
 ## Project-owned University content — 2026-11-30
 
 The uploaded University project is authoritative for all four migrated folders: `Data/java_object_datapack`, `Data/java_object_resources`, `Data/bedrock_craftu_resources`, `Data/craftu`. Setup validates them there; Build seals them into its ordinary runtime resource inventory and Stage preserves the installed names. The separate content publisher reads the same source, prepares Mosaicary structures, seals the full revision, and exports the portable site. No duplicate authored copy in CraftMaster. Native application inputs remain independently hashed; content changes are checked against resource receipts, and local Java hosting can use a matching independently activated revision. Normal application Stage/Test/Publish still require the complete exact Build. Native and live InterServer acceptance remain outstanding.
+
+
+## Lightweight application lifecycle — current
+
+Routine Test runs only the staged native conversion/incremental fixture. The older live-source fingerprint gates, guest replays, recursive Build/Stage audits and optional user-save enumeration have been removed. Setup owns dependencies; Build copies and hashes the actual runtime resources once; Stage assembles the application. Publish uses only the declared Stage members and verifies the package itself; unrelated authoring edits or Finder metadata are not publication inputs. Explicit TestGrounds and selected-world testing remain available. Receiver-side archive and content integrity checks remain intact. This supersedes the older source-provenance gates described above.

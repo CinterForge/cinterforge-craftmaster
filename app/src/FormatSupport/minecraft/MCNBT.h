@@ -383,7 +383,7 @@ class MCSign : public MCTileEntity {
 		MCSign(MCNodeMap &entityNodeMap);
         ~MCSign() {}
     
-    std::string             text[4];
+    std::string             text[4], backText[4];
     std::string             villageName;
 };
 
@@ -392,6 +392,7 @@ std::string MCJavaObjectKind(MCNodeMap& fields, std::string* size = nullptr);
 bool MCJavaTerminalPlacement(MCNodeMap& fields, std::string& size, int& x, int& y, int& z, int& dx, int& dz);
 std::string MCObjectItemIdentifier(const MCSlot& slot);
 std::string MCNBTString(MCNode* node);
+std::string MCNBTText(MCNode* node);
 double MCNBTNumber(MCNode* node);
 bool MCJavaStorageEntity(MCNodeMap& fields);
 // Native little-endian NBT conversion; unrepresented source data is counted
@@ -451,6 +452,7 @@ public:
     int villagerCount;
     int ironGolemCount;
     int bellCount;
+    bool authoredPlace=false;
 
     
     int chestCount;

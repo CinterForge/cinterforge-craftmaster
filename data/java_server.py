@@ -792,7 +792,7 @@ def craftu_groups(commands):
     group=[]; volume=0
     for command in commands:
         parts=command.split()
-        work=1
+        work=32768 if ' run function cinter:campus/' in command else 1
         if parts[0]=='fill':
             coords=list(map(int,parts[1:7]))
             work=(abs(coords[3]-coords[0])+1)*(abs(coords[4]-coords[1])+1)*(abs(coords[5]-coords[2])+1)
@@ -863,7 +863,7 @@ def craftu_construction_inputs(root, data_dir=None):
 
 
 def selected_content(root, fallback):
-    builds=os.environ.get('CINTER_BUILDS_ROOT')
+    builds=(os.environ.get('CINTER_TERMINAL_STATE_ROOT') if os.environ.get('CINTER_TERMINAL_RUNTIME_MODE')=='installed' else None) or os.environ.get('CINTER_BUILDS_ROOT')
     if not builds:
         builds=next((p for p in Path(root).resolve().parents if p.name=='Builds'),None)
     if builds is None: return fallback
@@ -946,7 +946,7 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
     plan.parent.mkdir(exist_ok=True)
     authoring=data_dir is None or not (Path(data_dir)/'craftu_construction').is_dir()
     total=create(project, models, origin, plan, log, structures=pack.parent/'Structures', data=data_dir, authoring=authoring)
-    phases={0:'Clear existing campus entities',1:'Foundation',4:'Ground and moat walls',5:'Fill moat',6:'Buildings',7:'Outdoor lanterns and departmental furnishings',8:'Workstations',9:'Faculty and merchandise',10:'Clear hostile mobs and dropped items'}
+    phases={0:'Clear existing campus entities',1:'Foundation',4:'Ground and moat walls',5:'Fill moat',6:'Buildings',7:'Outdoor lanterns and departmental furnishings',8:'Workstations',9:'Faculty and merchandise',10:'Clear hostile mobs and dropped items',11:'Campus and building signs'}
     ox,gy,oz=origin
     audience=f'@a[x={ox-260},y=-64,z={oz-260},dx=520,dy=383,dz=520]'
     def experience(message, sound=None):
@@ -997,21 +997,22 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
                 check()
                 # Native template commands have explicit success evidence, not
                 # merely a later barrier. Stop before counting a failed section.
-                checks={i:c for i,c in enumerate(group) if c.startswith('place template ') or (' if data entity ' in c and ' Offers.Recipes[' in c and ' unless data entity ' in c)}
+                hooks={i for i,c in enumerate(group) if phase>=100 and ' run function cinter:campus/' in c}
+                checks={i:c for i,c in enumerate(group) if i in hooks or c.startswith('place template ') or (' if data entity ' in c and ' Offers.Recipes[' in c and ' unless data entity ' in c)}
                 batch=['data modify storage cinterforge:craftu placed set value {}'] if checks else []
-                batch += [('execute in minecraft:overworld store success storage cinterforge:craftu placed.t'+str(i)+' byte 1 run ' if i in checks else 'execute in minecraft:overworld run ')+c for i,c in enumerate(group)]
+                batch += [('execute in minecraft:overworld store '+('result' if i in hooks else 'success')+' storage cinterforge:craftu placed.t'+str(i)+(' int 1 run ' if i in hooks else ' byte 1 run ') if i in checks else 'execute in minecraft:overworld run ')+c for i,c in enumerate(group)]
                 if checks: batch.append('data get storage cinterforge:craftu placed')
                 now=time.monotonic()
                 if now-last_sound>=1.25:
                     sound='water.ambient' if phase==5 else 'piston.extend' if phase in (1,4) else 'stone.place' if phase in (6,7) else 'wood.place'
-                    batch+=experience(f'CraftU: {phases[phase]} — {done:,}/{total:,}',sound)
+                    batch+=experience(f'CraftU: {phases.get(phase,"Project construction step")} — {done:,}/{total:,}',sound)
                     last_sound=now
                 result=craftu_batch(server,batch)
                 if checks:
-                    snapshots=[line for line in result if 'has the following' in line and re.search(r't\d+:\s*[01]b',line)]
-                    successes={int(i):int(v) for i,v in re.findall(r't(\d+):\s*([01])b',snapshots[-1])} if snapshots else {}
+                    snapshots=[line for line in result if 'has the following' in line and re.search(r't\d+:\s*-?\d+b?',line)]
+                    successes={int(i):int(v) for i,v in re.findall(r't(\d+):\s*(-?\d+)b?',snapshots[-1])} if snapshots else {}
                     failed=[c for i,c in checks.items() if successes.get(i)!=1]
-                    if failed: raise RuntimeError('CraftU template placement or faculty trade-count verification failed: '+failed[0])
+                    if failed: raise RuntimeError('CraftU template, faculty trade count or project script verification failed: '+failed[0])
                 done+=len(group)
         finally:
             if owned and server.proc.poll() is None:
@@ -1031,13 +1032,16 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
         craftu_batch(server,['data modify storage cinterforge:craftu loaded set value "pending"'])
         with plan.open(encoding='utf-8') as source:
             for line in source:
-                if line.startswith('# window '):
+                if line.startswith('# stage '):
+                    _,_,number,label=line.strip().split(' ',3)
+                    phases[int(number)]=label
+                elif line.startswith('# window '):
                     if bounds is not None: window(bounds,commands,phase)
                     phase,order,x,z,x1,z1=map(int,line.split()[2:])
                     bounds=(x,z,x1,z1); commands=[]
                     if phase!=previous:
-                        log(f'CraftU: {phases[phase]} ({done:,}/{total:,})')
-                        craftu_batch(server,experience('CraftU: '+phases[phase]))
+                        log(f'CraftU: {phases.get(phase,"Project construction step")} ({done:,}/{total:,})')
+                        craftu_batch(server,experience('CraftU: '+phases.get(phase,'Project construction step')))
                         previous=phase
                 elif line.strip() and not line.startswith('#'):
                     commands.append(line.strip())

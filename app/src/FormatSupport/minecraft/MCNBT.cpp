@@ -77,6 +77,7 @@ MCSign::MCSign(MCSign &other) {
     text[1] = other.text[1];
     text[2] = other.text[2];
     text[3] = other.text[3];
+    for(int i=0;i<4;++i) backText[i]=other.backText[i];
     
 }
 
@@ -85,6 +86,15 @@ MCSign::MCSign(MCNodeMap &entityNodeMap) : MCTileEntity(entityNodeMap)
     villageName = "None";
     for (int i = 0; i < 4; i++)
         text[i] = "";
+
+    auto* back=entityNodeMap["back_text"];
+    if(back && back->GetType()==TAG_COMPOUND) {
+        auto* messages=static_cast<MCCompoundNode*>(back)->GetNodeMap()["messages"];
+        if(messages && messages->GetType()==TAG_LIST) {
+            auto& values=static_cast<MCListNode*>(messages)->GetValue();
+            for(size_t i=0;i<values.size() && i<4;++i) backText[i]=BookText(values[i]);
+        }
+    }
 
     // Old format
     MCStringNode *text1Node = (MCStringNode*)entityNodeMap["Text1"];
@@ -230,6 +240,7 @@ static MCNode* ItemField(const MCNodeMap* fields,const std::string& key) {
     auto it=fields->find(key); return it==fields->end()?nullptr:it->second;
 }
 namespace { static std::string PlainText(const std::string& raw); }
+std::string MCNBTText(MCNode* node) { return PlainText(BookText(node)); }
 static bool ItemInteger(MCNode* node,int& value,int maximum) {
     if(!node || (node->GetType()!=TAG_BYTE && node->GetType()!=TAG_SHORT && node->GetType()!=TAG_INT && node->GetType()!=TAG_LONG)) return false;
     const double number=MCNBTNumber(node);
@@ -1155,6 +1166,7 @@ MCVillageInfo::MCVillageInfo(MCVillageInfo &other)
     villagerCount = other.villagerCount;
     ironGolemCount = other.ironGolemCount;
     bellCount = other.bellCount;
+    authoredPlace = other.authoredPlace;
 
     chestCount = other.chestCount;
     signCount = other.signCount;

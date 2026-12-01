@@ -147,6 +147,7 @@ private:
     std::vector<MCChest*>                   fChests;
     std::vector<MCStructure*>               fStructures;
     std::vector<MCVillageInfo*>             fVillages;
+    std::vector<MCVillageEntityPoint>       fIndexedVillagers;
      
 public:
     

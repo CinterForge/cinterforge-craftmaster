@@ -421,6 +421,8 @@ main[data-gps=active] .atlas-map-pane{padding:0!important}
 main[data-gps=active] .atlas-nav{left:max(8px,env(safe-area-inset-left));top:max(8px,env(safe-area-inset-top));width:clamp(132px,24vw,210px);max-width:40%;padding:5px;pointer-events:none}
 main[data-gps=active] .atlas-nav canvas{height:auto;aspect-ratio:320/208}
 main[data-gps=active] .atlas-nav figcaption{font-size:13px;font-style:normal;font-weight:600;overflow-wrap:anywhere}
+.atlas-player-fallback{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;flex-shrink:0;font-weight:700;background:#e5cfa2;color:#59432c;border:1px solid #b69b6a;box-sizing:border-box}
+.atlas-villager-face{display:inline-block;width:19px;height:19px;vertical-align:middle;margin-right:6px;image-rendering:pixelated;background:linear-gradient(#795e43,#795e43) center 65%/4px 7px no-repeat,linear-gradient(#355e39,#355e39) 25% 39%/4px 3px no-repeat,linear-gradient(#355e39,#355e39) 75% 39%/4px 3px no-repeat,#c7ac82;border:1px solid #614a30;box-sizing:border-box}
 .atlas-player-presence{flex-shrink:0;font:600 11px/1.2 system-ui,sans-serif;white-space:nowrap;color:#665c50}
 .atlas-player-presence[data-state=online]{color:#226b36}
 .atlas-player-swatch{width:14px;height:14px;box-sizing:border-box;flex-shrink:0;border-radius:50%;border:2px solid var(--player-color);position:relative}
@@ -440,7 +442,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     document.head.append(atlasStyle);
     const palette = ['#f97316', '#38bdf8', '#a3e635', '#f472b6', '#a78bfa', '#facc15', '#2dd4bf', '#fb7185'];
     let worldOrigin = null, places = [], people = [], annotations = {}, metadataBusy = false, metadataKey = '', mapRoot = '';
-    const profiles = new Map();
+    const profiles = new Map(), profileRetry = new Map();
     let editable = false, editing = false, selectedVillage = '', worldPOIs = [], searchKey = '', worldFolder = '';
     const managedAtlas = /^\/atlas\/[0-9a-f]{24}\//.test(location.pathname);
     const gpsScope = location.pathname.match(/^\/atlas\/[0-9a-f]{24}\//)?.[0];
@@ -832,6 +834,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         return name;
     }
     function resolveTown(v, signs, key) {
+        if(v.authoredPlace && typeof v.name==='string' && v.name.trim()) return {name:v.name.trim(),source:'Authored place sign'};
         const candidates = [];
         for (const sign of signs) {
             if (!sign || !inVillage(sign, v))
@@ -1241,6 +1244,8 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
                 im.style.cssText = 'position:absolute;width:224px;max-width:none;height:auto;left:-28px;top:-28px;image-rendering:pixelated';
                 face.append(im);
                 r.append(face);
+            } else {
+                const face=document.createElement('span');face.className='atlas-player-fallback';face.setAttribute('aria-hidden','true');face.textContent=p.playerName?String(p.playerName).slice(0,1).toUpperCase():'?';r.append(face);
             }
             const state=presence(p),stateLabel=state==='online'?'Online':state==='offline'?'Offline':managedAtlas&&!live?'Unknown':'Saved';
             const b = labelButton(`${n}. ${p.playerName || p.uuid}${p.edition==='bedrock'?' (Bedrock)':''}`, () => {
@@ -1295,11 +1300,11 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             if (Number.isFinite(v.bellX) && Number.isFinite(v.bellZ))
                 villages.set(placeKey({...v,dimension}),v);
         }
-        const population = [...villages.values()].reduce((total,v)=>total+(Number.isFinite(v.villagerCount)?v.villagerCount:0),0);
+        const population = records.reduce((total,{record})=>total+(Array.isArray(record.villagers)?record.villagers.length:(record.villages||[]).reduce((n,v)=>n+(Number.isFinite(v.villagerCount)?v.villagerCount:0),0)),0);
         const dates = [...villages.values()].map(v=>v.firstSeen).filter(v=>typeof v==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(v)).sort();
         const populationText = document.createElement('span');
         populationText.textContent = 'Population: '+(records.length?population.toLocaleString():'Unknown');
-        populationText.title = 'Indexed villager population across detected villages, from the last map scan';
+        populationText.title = 'Indexed villager population from the last map scan';
         const areaText = document.createElement('span');
         areaText.textContent = 'Area: '+(overworldArea===null?'Unknown':overworldArea.toLocaleString()+' m²');
         areaText.title = 'Mapped Overworld bounding rectangle, including gaps';
@@ -1347,12 +1352,12 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             worldFolder = folder;
             if (!annotationWrites && revision === annotationRevision) people = (players?.players || []).filter(p => typeof p.uuid === 'string').map(p => ({ ...p, ...(profiles.get(p.uuid) || {}) }));
             for (const p of people) {
-                if (!profiles.has(p.uuid)) {
-                    profiles.set(p.uuid, {});
+                if (!profiles.get(p.uuid)?.skin && Date.now() >= (profileRetry.get(p.uuid)||0)) {
+                    profileRetry.set(p.uuid,Date.now()+60000);
                     fetch(new URL('Profiles/' + p.uuid + '.json', mapRoot), { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(profile => {
                         if (!profile)
                             return;
-                        const actual = {};
+                        const actual = {...(profiles.get(p.uuid)||{})};
                         if (profile.name)
                             actual.playerName = profile.name;
                         if (profile.skin)
@@ -1423,8 +1428,8 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     let scope = 'world', searchTab = 'chests', contentMarkers = [];
     // Future portable objects join the existing dimension POI feed when their owners
     // implement indexing. Missing arrays mean no index, never invented locations.
-    const contentKinds = {chests:{label:'Chests',color:'#ffd24a'},signs:{label:'Signs',color:'#55e8ff'},books:{label:'Books',color:'#f78bd4'},terminals:{label:'Terminals',color:'#83f28e'},binders:{label:'Binders',color:'#ff9b51'},cards:{label:'Cards',color:'#bca4ff'},graphic_novels:{label:'Graphic Novels',color:'#ff8fa5'},collections:{label:'Collections',color:'#6ab0ef'},magazine_racks:{label:'Magazine Racks',color:'#c9ab78'},arcades:{label:'CinterForge Arcades',color:'#ff783b'}};
-    const enabledContentKinds = new Set();
+    const contentKinds = {villagers:{label:'Villagers',color:'#a8c96a'},chests:{label:'Chests',color:'#ffd24a'},signs:{label:'Signs',color:'#55e8ff'},books:{label:'Books',color:'#f78bd4'},terminals:{label:'Terminals',color:'#83f28e'},binders:{label:'Binders',color:'#ff9b51'},cards:{label:'Cards',color:'#bca4ff'},graphic_novels:{label:'Graphic Novels',color:'#ff8fa5'},collections:{label:'Collections',color:'#6ab0ef'},magazine_racks:{label:'Magazine Racks',color:'#c9ab78'},arcades:{label:'CinterForge Arcades',color:'#ff783b'}};
+    const enabledContentKinds = new Set(['villagers']);
     const searchStates = Object.fromEntries(Object.keys(contentKinds).map(k=>[k,{query:'',page:0,dimension:'all',minCount:0,nonempty:false,author:''}]));
     function smallButton(text, fn) { const b=document.createElement('button'); b.type='button'; b.textContent=text; b.onclick=fn; return b; }
     function panMap(dx,dz) {
@@ -1451,14 +1456,14 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     function updateSearchControls() {
         for (const [k,b] of scopeButtons) b.setAttribute('aria-pressed',String(scope===k));
         for (const [k,b] of tabButtons) b.setAttribute('aria-pressed',String(searchTab===k));
-        searchInput.placeholder = {chests:'Search item names…',signs:'Search sign text…',books:'Search book text…'}[searchTab]||`Search ${contentKinds[searchTab].label.toLowerCase()}…`; 
+        searchInput.placeholder = {villagers:'Search villager names or professions…',chests:'Search item names…',signs:'Search sign text…',books:'Search book text…'}[searchTab]||`Search ${contentKinds[searchTab].label.toLowerCase()}…`; 
         searchInput.value=searchStates[searchTab].query;
         const state=searchStates[searchTab];dimensionFilter.value=state.dimension;
         minCount.hidden=searchTab!=='chests';minCount.value=String(state.minCount||'');
         signFilter.hidden=searchTab!=='signs';signFilter.value=state.nonempty?'nonempty':'all';
         authorFilter.hidden=searchTab!=='books'&&searchTab!=='graphic_novels';authorFilter.value=state.author;
     }
-    const scopeButtons = ['village','world'].map(k=>[k,smallButton(k==='village'?'Village':'World',()=>{scope=k;searchStates[searchTab].page=0;updateSearchControls();refreshSearch(true);draw();})]);
+    const scopeButtons = ['village','world'].map(k=>[k,smallButton(k==='village'?'Place':'World',()=>{scope=k;searchStates[searchTab].page=0;updateSearchControls();refreshSearch(true);draw();})]);
     for (const [,b] of scopeButtons) {b.style.flex='1';scopeRow.append(b);}
     const overlayButton = smallButton('Show all',()=>{
         const all=enabledContentKinds.size===Object.keys(contentKinds).length;
@@ -1547,8 +1552,8 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         for (const kind of enabledContentKinds) for (const p of Array.isArray(record[kind])?record[kind]:[]) {
             if (!inContentScope(p,places)) continue;
             const key=`${p.x}:${p.z}`;
-            if (!positions.has(key)) positions.set(key,{x:p.x,z:p.z,kinds:new Set()});
-            positions.get(key).kinds.add(kind);
+            if (!positions.has(key)) positions.set(key,{x:p.x,z:p.z,kinds:new Set(),names:[]});
+            const marker=positions.get(key);marker.kinds.add(kind);if(kind==='villagers'&&p.name)marker.names.push(p.name);
         }
         contentMarkers=[...positions.values()];
     }
@@ -1557,14 +1562,18 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         c.save();
         const size=4*pixelScale;
         c.lineWidth=pixelScale;c.strokeStyle='#352719';
-        for (const {x,z,kinds} of markers) {
+        for (const {x,z,kinds,names} of markers) {
             const [sx,sy]=project(x+.5,z+.5);
             if (sx < -size*2 || sx > width+size*2 || sy < -size*2 || sy > height+size*2) continue;
             let index=0;
             for (const kind of kinds) {
                 // Tiny adjacent squares only when multiple categories share X/Z.
                 const left=sx+(index++-(kinds.size-1)/2)*(size+pixelScale)-size/2,top=sy-size/2;
-                c.fillStyle=contentKinds[kind].color;c.fillRect(left,top,size,size);c.strokeRect(left,top,size,size);
+                if(kind==='villagers'){
+                    const r=5*pixelScale;c.fillStyle='#c7ac82';c.fillRect(left-r/2,top-r/2,r*2,r*2);c.strokeRect(left-r/2,top-r/2,r*2,r*2);
+                    c.fillStyle='#385839';c.fillRect(left,top,r/2,pixelScale);c.fillRect(left+r,top,r/2,pixelScale);c.fillStyle='#8b6747';c.fillRect(left+r/2,top+pixelScale,r/2,3*pixelScale);
+                    if(names?.length&&map.viewport().scale>=4&&pixelScale===1){c.font='11px system-ui';const label=names[0]+(names.length>1?` +${names.length-1}`:'');c.lineWidth=3;c.strokeStyle='#fff4d0';c.strokeText(label,sx+9,sy-6);c.fillStyle='#352719';c.fillText(label,sx+9,sy-6);c.lineWidth=pixelScale;c.strokeStyle='#352719';}
+                }else{c.fillStyle=contentKinds[kind].color;c.fillRect(left,top,size,size);c.strokeRect(left,top,size,size);}
             }
         }
         c.restore();
@@ -1583,8 +1592,10 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             for (const p of record[searchTab]||[]) {
                 if (!inContentScope(p,villages)) continue;
                 const member=scope==='village'?visible.find(v=>placeKey(v)===selectedVillage):closestVillage(p,visible.filter(v=>inVillage(p,v)));
-                const nearest=member||closestVillage(p,visible), town=member?townName(member):nearest?'Near '+townName(nearest):'No village';
-                if (searchTab==='chests') {
+                const nearest=member||closestVillage(p,visible), town=member?townName(member):nearest?'Near '+townName(nearest):'No place';
+                if (searchTab==='villagers') {
+                    if((String(p.name||'Unnamed villager')+' '+itemName(p.profession)).toLowerCase().includes(query)) results.push({...p,dimension,town});
+                } else if (searchTab==='chests') {
                     // Combine matching stacks in this chest, not across locations.
                     const counts=new Map();for(const slot of p.contents||[]){if(typeof slot.item!=='string'||!Number.isFinite(slot.count))continue;counts.set(slot.item,(counts.get(slot.item)||0)+slot.count);}
                     for (const [item,count] of counts) if (count>=state.minCount&&(itemName(item)+' '+item).toLowerCase().includes(query)) results.push({x:p.x,y:p.y,z:p.z,dimension,town,item,count});
@@ -1652,8 +1663,8 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     function refreshSearch(force=false) {
         const selected=activeVillage(), v=selected?.v;
         updateOverlayControls();refreshContentMarkers();
-        villageTitle.textContent=v?townName(v):'No village selected';
-        villageStats.textContent=v?`Population: ${v.villagerCount} · Area: ${((v.maxX-v.minX+1)*(v.maxZ-v.minZ+1)).toLocaleString()} m²`:'Select a village to view its information.';
+        villageTitle.textContent=v?townName(v):'No place selected';
+        villageStats.textContent=v?`Population: ${v.villagerCount} · Area: ${((v.maxX-v.minX+1)*(v.maxZ-v.minZ+1)).toLocaleString()} m²`:'Select a place to view its information.';
         if(v){
             const date=document.createElement('div');date.textContent='Discovered: '+(v.firstSeen||'Unknown');villageStats.append(date);
             const bounds=document.createElement('div');bounds.textContent=`N (Z): ${v.minZ} · S (Z): ${v.maxZ} · W (X): ${v.minX} · E (X): ${v.maxX}`;bounds.style.cssText='font-size:12px;overflow-wrap:anywhere';villageStats.append(bounds);
@@ -1665,12 +1676,13 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         resultPane.replaceChildren();resultPane.classList.toggle('signs',searchTab==='signs');resultPane.style.display=searchTab==='signs'?'grid':'block';resultPane.style.gridTemplateColumns='repeat(2,minmax(0,1fr))';resultPane.style.alignContent='start';resultPane.style.gap='8px';
         for(const p of results.slice(state.page*20,state.page*20+20)){
             const entry=document.createElement('div'),text=document.createElement('div');entry.className='atlas-result';text.className='atlas-result-text';entry.append(text);resultPane.append(entry);
-            if(searchTab==='signs'){const sign=document.createElement('div');sign.className='atlas-sign';const lines=Array.isArray(p.lines)?p.lines:[p.text||''];for(let i=0;i<4;i++){const line=document.createElement('span');line.textContent=lines[i]||'';sign.append(line);}text.append(sign);}
+            if(searchTab==='villagers'){const name=document.createElement('strong');name.textContent=p.name||'Unnamed villager';const profession=document.createElement('div');profession.textContent=itemName(p.profession)||'Unknown profession';const face=document.createElement('span');face.className='atlas-villager-face';face.setAttribute('aria-hidden','true');name.prepend(face);text.append(name,profession);}
+            else if(searchTab==='signs'){const sign=document.createElement('div');sign.className='atlas-sign';const lines=Array.isArray(p.lines)?p.lines:[p.text||''];for(let i=0;i<4;i++){const line=document.createElement('span');line.textContent=lines[i]||'';sign.append(line);}text.append(sign);}
             else if(searchTab==='books'||searchTab==='graphic_novels'){text.append(labelButton(p.title||'Untitled book',()=>showBook(p)));}
             else{const title=document.createElement('strong');title.textContent=searchTab==='chests'?`${itemName(p.item)} × ${p.count}`:`${contentKinds[searchTab].label}${p.size?' '+p.size:''} × ${p.count} · ${p.placed?'Placed':'Stored '+(p.path||'')}`;text.append(title);}
             addLocation(entry,text,p);
         }
-        if(!results.length){const e=document.createElement('p');e.textContent=searchTab==='books'&&!worldPOIs.some(({record})=>Array.isArray(record.books))?'Book index unavailable; update this world with a book-capable converter.':'No matching results';resultPane.append(e);}
+        if(!results.length){const e=document.createElement('p');e.textContent=searchTab==='villagers'&&!worldPOIs.some(({record})=>Array.isArray(record.villagers))?'Villager index unavailable; update the world map with the new converter.':searchTab==='books'&&!worldPOIs.some(({record})=>Array.isArray(record.books))?'Book index unavailable; update this world with a book-capable converter.':'No matching results';resultPane.append(e);}
         pageRow.replaceChildren();const prev=smallButton('‹',()=>{state.page--;refreshSearch(true);}),next=smallButton('›',()=>{state.page++;refreshSearch(true);}),first=smallButton('«',()=>{state.page=0;refreshSearch(true);}),last=smallButton('»',()=>{state.page=pages-1;refreshSearch(true);});first.disabled=prev.disabled=state.page===0;last.disabled=next.disabled=state.page===pages-1;const indicator=document.createElement('span');indicator.style.fontSize='11px';indicator.textContent=`${results.length?state.page*20+1:0}–${Math.min(results.length,(state.page+1)*20)} of ${results.length} · ${state.page+1}/${pages}`;pageRow.append(first,prev,indicator,next,last);resultPane.scrollTop=0;
     }
     function boundsHandles() {

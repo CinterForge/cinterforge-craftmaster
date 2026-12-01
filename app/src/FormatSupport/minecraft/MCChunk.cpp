@@ -365,8 +365,9 @@ void MCChunk::GetVillageEntityPoints(std::vector<MCVillageEntityPoint> &villager
         };
 
         MCVillageEntityPoint point;
-        point.x = (int)ReadCoord(posList[0]);
-        point.z = (int)ReadCoord(posList[2]);
+        const double x=ReadCoord(posList[0]), y=ReadCoord(posList[1]), z=ReadCoord(posList[2]);
+        if (!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(z)||std::abs(x)>30000000||std::abs(z)>30000000||std::abs(y)>1000000) continue;
+        point.x = int(std::floor(x)); point.y=int(std::floor(y)); point.z = int(std::floor(z));
         point.extra = "";
 
         if (isVillager)
@@ -420,6 +421,17 @@ void MCChunk::GetVillageEntityPoints(std::vector<MCVillageEntityPoint> &villager
                 }
             }
 
+            point.name=MCNBTText(entityNodeMap["CustomName"]);
+            if(point.name.empty()) point.name=MCNBTText(entityNodeMap["custom_name"]);
+            auto* uuid=entityNodeMap["UUID"];
+            if(uuid && uuid->GetType()==TAG_INT_ARRAY) {
+                auto* array=static_cast<MCIntArrayNode*>(uuid);
+                if(array->GetDataSize()==4) {
+                    char value[33]; const auto* ids=array->GetValue();
+                    snprintf(value,sizeof(value),"%08x%08x%08x%08x",(unsigned)ids[0],(unsigned)ids[1],(unsigned)ids[2],(unsigned)ids[3]);
+                    point.uuid=value;
+                }
+            }
             // Store all villager info in extra string
             point.extra = biome + "|" + profession + "|" + std::to_string(level);
 

@@ -922,6 +922,28 @@ class TestPreview:
                 path = urlsplit(self.path).path
                 if not owner.private_host_allowed(self):
                     self.send_error(403, 'Private deployment management requires a loopback Host'); return None
+                content = re.fullmatch(r'/api/craftmaster/content/(catalog\.json|[a-f0-9]{64}\.zip)',path)
+                if owner.management and content:
+                    if not owner.management_authorized(self):
+                        self.send_error(403); return None
+                    try:
+                        from lifecycle import minecraft_data as cm
+                        directory=cm.content_root(Path(os.environ['CINTER_BUILDS_ROOT']))/'Distribution'
+                        catalog=directory/'catalog.json'
+                        if not owner.safe_file(catalog): raise ValueError('No published content')
+                        record=cm.content_catalog(cm.json_read(catalog))
+                        name=content.group(1)
+                        # Immutable revision files are retained; only the explicitly published current one is served.
+                        if name not in ('catalog.json',record['sha256']+'.zip'): raise ValueError('Unknown content revision')
+                        file=directory/name
+                        if not owner.safe_file(file): raise ValueError('Missing published content')
+                        if name!='catalog.json' and file.stat().st_size!=record['bytes']: raise ValueError('Invalid content size')
+                    except (OSError,ValueError,KeyError,RuntimeError,TypeError):
+                        self.send_error(404); return None
+                    self.send_response(200)
+                    self.send_header('Content-Type','application/json' if name=='catalog.json' else 'application/zip')
+                    self.send_header('Content-Length',str(file.stat().st_size)); self.send_header('Cache-Control','no-store')
+                    self.end_headers(); return file.open('rb')
                 positions = re.fullmatch(r'/atlas/([0-9a-f]{24})/positions',path)
                 if owner.management and positions:
                     key=positions.group(1)
@@ -1218,15 +1240,32 @@ class TestPreview:
                 elif unquote(path).startswith('/Maps/' + owner.world + '/Profiles/'):
                     name=unquote(path).rsplit('/',1)[-1]
                     try:
-                        if owner.hosted and name.endswith('.json'):
-                            # GET must not write a cache or fetch remote profiles.
-                            directory = _profile_directory(owner.maps, name[:-5], create=False)
-                            profile = directory / name
-                            if profile.is_symlink() or not profile.is_file() or profile.stat().st_size > 4096:
-                                raise ValueError('Profile unavailable')
-                            record = json.loads(profile.read_text('utf-8'))
-                            skin = directory / (name[:-5] + '.png')
-                            body = json.dumps({'name': record.get('name'), 'skin': 'Profiles/'+skin.name if record.get('skin') and skin.is_file() and not skin.is_symlink() else None}).encode('utf-8'); ctype='application/json'
+                        if owner.hosted and name.endswith(('.json','.png')):
+                            # Public and managed GETs remain read-only. Reuse the
+                            # already verified management profile cache if the
+                            # world-local profile has not been populated.
+                            uuid=name[:-5] if name.endswith('.json') else name[:-4]
+                            directory=_profile_directory(owner.maps,uuid,create=False)
+                            profile=directory/(uuid+'.json'); skin=directory/(uuid+'.png')
+                            record={}; raw=None
+                            if owner.safe_file(profile) and profile.stat().st_size<=4096:
+                                record=json.loads(profile.read_text('utf-8'))
+                            if not isinstance(record,dict): raise ValueError('Invalid world profile')
+                            if record.get('skin') and owner.safe_file(skin) and 33<=skin.stat().st_size<=512*1024:
+                                candidate=skin.read_bytes()
+                                if candidate[:8]==b'\x89PNG\r\n\x1a\n' and candidate[12:16]==b'IHDR': raw=candidate
+                            actual=record.get('name')
+                            if listener.management and (not actual or raw is None):
+                                try:
+                                    cached_name,cached_skin=listener.management.players.atlas_cached_profile(uuid)
+                                    actual=actual or cached_name; raw=raw or cached_skin
+                                except (OSError,ValueError,TypeError,AttributeError): pass
+                            if name.endswith('.png'):
+                                if raw is None: raise ValueError('Profile skin unavailable')
+                                body=raw;ctype='image/png'
+                            else:
+                                if not actual and raw is None and not record: raise ValueError('Profile unavailable')
+                                body=json.dumps({'name':actual,'skin':'Profiles/'+uuid+'.png' if raw is not None else None}).encode('utf-8');ctype='application/json'
                         elif name.endswith('.json'):
                             body=json.dumps(map_profile(owner.maps,name[:-5])).encode('utf-8');ctype='application/json'
                         elif name.endswith('.png'):

@@ -42,11 +42,7 @@ DATA = ('Resources.json', 'Contours.json', 'MCTemplate.mcworld',
         'BedrockReport/views/BedrockReport.html', 'BedrockReport/client/minecraft/CinterForgeBedrockReport.js',
         'BedrockReport/css/card-frames.css', 'BedrockReport/cards/WorldCard.png',
         'java_server.py', 'craftu_construct.py', 'JavaGenerate.mcfunction', 'CinterForgeJava.py',
-        'CinterForgeBedrockAccess.py', 'CinterForgeBedrockProperties.py', 'CinterForgeLifecycleBedrock.py',
-        *(path.relative_to(REPO / 'data').as_posix()
-          for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds')
-          for path in sorted((REPO / 'data' / pack).rglob('*')) if path.is_file()
-          and not any(part.startswith('.') for part in path.relative_to(REPO / 'data').parts)))
+        'CinterForgeBedrockAccess.py', 'CinterForgeBedrockProperties.py', 'CinterForgeLifecycleBedrock.py')
 # Acceptance world is deliberately fixed: never substitute the newest save.
 ACCEPTANCE_WORLD = 'Candlewood (Candlewood)'
 JAVA_SMOKE_NAME = 'CinterForge TestGrounds'
@@ -67,51 +63,6 @@ def sha(path: Path) -> str:
         for block in iter(lambda: handle.read(4 * 1024 * 1024), b''):
             hasher.update(block)
     return hasher.hexdigest()
-
-
-def build_source_inputs() -> list[str]:
-    """Discover the exact compiler input inventory on the producer/host filesystem."""
-    inputs = [REPO / 'CMakeLists.txt']
-    inputs.extend(path for path in (REPO / 'app').rglob('*')
-                  if path.suffix.lower() in ('.c', '.cc', '.cpp', '.h', '.hpp', '.mm'))
-    # Project content is sealed separately by the Setup and Build resource receipts.
-    inputs.extend(REPO / 'data' / name for name in DATA)
-    inputs.append(REPO / 'lifecycle/world_artifacts.py')
-    inputs.append(REPO / 'lifecycle/minecraft_data.py')
-    inputs.append(REPO / 'lifecycle/minecraft_data.py')
-    inputs.extend((REPO / 'lifecycle/mappings').glob('*.py'))
-    inputs.extend(p for p in (REPO / 'data/mappings').iterdir() if p.is_file())
-    if (REPO / 'data/ResourcesNew.json').exists():
-        inputs.append(REPO / 'data/ResourcesNew.json')
-    # Preserve the v2 receipt digest order (including existing duplicate inputs)
-    # so previously accepted Mac/Linux builds remain valid.
-    return sorted(path.relative_to(REPO).as_posix() for path in inputs)
-
-
-def build_source_sha256(*, publisher_hash: str | None = None,
-                        input_names: list[str] | None = None) -> str:
-    """Hash every exact input byte; the compiler inventory can be replayed in Wine."""
-    names = build_source_inputs() if input_names is None else input_names
-    if not isinstance(names, list) or not names or any(not isinstance(name, str) for name in names):
-        raise RuntimeError('Invalid Build source input inventory')
-    if names != sorted(names):
-        raise RuntimeError('Invalid Build source input order')
-    digest = hashlib.sha256()
-    for name in names:
-        relative = PurePosixPath(name)
-        if (not relative.parts or relative.is_absolute() or relative.as_posix() != name or
-                '..' in relative.parts or '\\' in name or ':' in name or '\0' in name):
-            raise RuntimeError('Unsafe Build source input: ' + repr(name))
-        path = REPO.joinpath(*relative.parts)
-        if not path.is_file() or path.is_symlink():
-            # Report exact receipt code points even if a guest console cannot
-            # encode them. Never replace or normalize the producer filename.
-            raise RuntimeError('Missing or invalid native build input: ' + ascii(str(path)))
-        digest.update(name.encode('utf-8'))
-        digest.update(b'\0')
-        digest.update(bytes.fromhex(publisher_hash if publisher_hash is not None and
-                                   path == REPO / 'lifecycle/world_artifacts.py' else sha(path)))
-    return digest.hexdigest()
 
 
 def write_json(path: Path, data: dict) -> None:
@@ -907,7 +858,6 @@ def setup_mosaicary_structures():
 def setup(target: str) -> None:
     # An unsuccessful Setup must not leave a previously successful receipt.
     (ROOT / 'Setup' / (target + '.json')).unlink(missing_ok=True)
-    asset_check(REPO / 'data', authored=True)
     structures = setup_mosaicary_structures()
     offline = os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1'
     mac_jdk, reference_data = setup_minecraft_data(target, offline=offline)
@@ -953,7 +903,6 @@ def setup(target: str) -> None:
              'version': VERSION, 'cmake': cmake, 'cmake_version': version,
              'compiler': compiler, 'cross_toolchain': str(tc) if tc else None,
              'leveldb_source': str(leveldb), 'libarchive': libarchive,
-             'assets': {name: sha(path) for name, path in minecraft_data.authored_runtime_sources(REPO / 'data', DATA).items()},
              'reference_data': reference_data, 'mac_java_runtime': mac_jdk}
     if structures is not None:
         stamp['mosaicary_structures'] = structures
@@ -979,43 +928,10 @@ def read_setup_receipt(target: str) -> dict:
     return doc
 
 
-def validate_setup_data_receipts(targets: tuple[str, ...]) -> dict:
-    """Check shared data inputs on the host or guest, without provisioning.
-
-    Guest compiler and LevelDB paths are deliberately validated only in
-    their actual compiler environment by validate_setup().
-    """
-    asset_check(REPO / 'data', authored=True)
-    reference_data = minecraft_data.setup_data(BUILDS, say, run_command, offline=True)
-    assets = {name: sha(path) for name, path in minecraft_data.authored_runtime_sources(REPO / 'data', DATA).items()}
-    receipts = {}
-    for target in targets:
-        doc = read_setup_receipt(target)
-        if doc.get('reference_data') != reference_data:
-            raise RuntimeError(f'{target}: Minecraft reference data changed since Setup; rerun Setup')
-        if doc.get('assets') != assets:
-            raise RuntimeError(f'{target}: CraftMaster data changed since Setup: rerun Setup')
-        receipts[target] = doc
-    return receipts
-
-
 def validate_setup(target: str) -> dict:
-    doc = validate_setup_data_receipts((target,))[target]
-    if doc.get('leveldb_source') != str(leveldb_source()):
-        raise RuntimeError('LevelDB source changed since Setup: rerun Setup')
-    if target == 'mac' and native_target() == 'mac':
-        if doc.get('mac_java_runtime') != minecraft_data.verify_mac_jdk(BUILDS):
-            raise RuntimeError('Managed Java runtime changed since Setup; rerun ./Cinter setup mac')
-        libarchive = doc.get('libarchive')
-        if (not isinstance(libarchive, dict) or
-            not Path(libarchive.get('include', '')).joinpath('archive.h').is_file() or
-            not Path(libarchive.get('include', '')).joinpath('archive_entry.h').is_file() or
-            not Path(libarchive.get('library', '')).is_file()):
-            raise RuntimeError('Mac libarchive SDK missing or changed: rerun ./Cinter setup mac')
-    tc = toolchain_path(target)
-    if doc.get('cross_toolchain') != (str(tc) if tc else None):
-        raise RuntimeError('Toolchain changed since Setup: rerun Setup')
-    return doc
+    # Setup owns dependency acquisition and validation. Build uses its receipt;
+    # CMake and the compiler report missing actual inputs directly.
+    return read_setup_receipt(target)
 
 
 def verify_magic(path: Path, target: str) -> None:
@@ -1161,107 +1077,22 @@ def build_runtime_data(target: str) -> Path:
     return minecraft_data.data_root() / 'Runtime' / target / 'data'
 
 
-def valid_build(target: str, *, allow_publisher_update: bool = False, allow_content_update: bool = False) -> tuple[Path, dict]:
-    """Require a successful Build of the *current* source before Stage or Test."""
+def valid_build(target: str) -> tuple[Path, dict]:
+    """Read the completed Build output, not the live authoring checkout."""
     build_dir = ROOT / 'Build' / target
     receipt_path = build_dir / 'receipt.json'
     if not receipt_path.is_file():
-        raise RuntimeError('No successful current Build for ' + target +
-                           '; run ./Cinter build ' + target + ' before Stage/Test')
+        raise RuntimeError('No successful current Build for ' + target + '; run ./Cinter build ' + target)
     receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
     binary = build_dir / target_exe(target)
     if (receipt.get('schema') != 'cinterforge.craftmaster.build.v2' or
             receipt.get('version') != VERSION or receipt.get('platform') != target or
-            receipt.get('filename') != binary.name or
-            receipt.get('converter_linked') is not True):
-        raise RuntimeError('Stale or invalid Build receipt for ' + target +
-                           '; run ./Cinter build ' + target)
-    # World publication may use an updated publisher against the exact previous
-    # tested binary/resource closure. No native or other resource changes qualify.
-    old_publisher = receipt.get('resources', {}).get('world_artifacts.py') if allow_publisher_update else None
-    if old_publisher is not None and not re.fullmatch(r'[0-9a-f]{64}', old_publisher):
-        raise RuntimeError('Invalid Build publisher hash')
-    # The MinGW producer and Mac host independently enumerate the checkout.
-    # Wine's Windows directory view may differ (hidden files, Unicode names,
-    # glob semantics). In the isolated Windows fixture runner only, replay the
-    # producer inventory using the same exact names and verify every file byte.
-    # The Mac caller validates the live inventory before AND after guest Test.
-    recorded_inputs = receipt.get('source_inputs')
-    wine_fixture = target == 'win' and native_target() == 'win' and isolated_guest_acceptance()
-    if wine_fixture:
-        if recorded_inputs is None:
-            raise RuntimeError('Windows Build receipt lacks compiler input inventory; run ./Cinter build win')
-        current_hash = build_source_sha256(publisher_hash=old_publisher, input_names=recorded_inputs)
-        if current_hash != receipt.get('source_sha256'):
-            raise RuntimeError('Windows Build input bytes differ inside Wine: expected ' +
-                               str(receipt.get('source_sha256')) + ', observed ' + current_hash +
-                               '; run ./Cinter build win')
-    else:
-        if recorded_inputs is not None and recorded_inputs != build_source_inputs():
-            raise RuntimeError('Native source/assets changed since last Build for ' + target +
-                               ' (input inventory differs); run ./Cinter build ' + target)
-        if receipt.get('source_sha256') != build_source_sha256(publisher_hash=old_publisher):
-            raise RuntimeError('Native source/assets changed since last Build for ' + target +
-                               '; run ./Cinter build ' + target)
-    if not binary.is_file() or binary.is_symlink():
-        raise RuntimeError('Missing native Build binary: ' + str(binary))
+            receipt.get('filename') != binary.name or receipt.get('converter_linked') is not True or
+            not isinstance(receipt.get('resources'), dict)):
+        raise RuntimeError('Invalid Build receipt for ' + target + '; run ./Cinter build ' + target)
     verify_magic(binary, target)
-    if receipt.get('sha256') != sha(binary) or receipt.get('bytes') != binary.stat().st_size:
+    if binary.stat().st_size != receipt.get('bytes') or sha(binary) != receipt.get('sha256'):
         raise RuntimeError('Build binary changed after receipt: ' + str(binary))
-    dlls = receipt.get('runtime_dlls', {})
-    if not isinstance(dlls, dict):
-        raise RuntimeError('Invalid Build Windows DLL receipt')
-    for name, expected in dlls.items():
-        if target != 'win' or not re.fullmatch(r'[A-Za-z0-9_.+-]+\.dll', name, re.I):
-            raise RuntimeError('Unsafe Build Windows DLL member: ' + name)
-        dll = build_dir / name
-        if dll.is_symlink() or not dll.is_file() or sha(dll) != expected:
-            raise RuntimeError('Build Windows DLL integrity failure: ' + name)
-    data = build_runtime_data(target)
-    resources = receipt.get('resources')
-    if not isinstance(resources, dict):
-        raise RuntimeError('Build resource receipt missing; rebuild ' + target)
-    expected_resources = minecraft_data.runtime_resource_hashes(BUILDS, REPO / 'data', DATA)
-    if old_publisher is not None:
-        expected_resources['world_artifacts.py'] = old_publisher
-    if resources != expected_resources:
-        # A local hosting restart may use a separately activated content bundle.
-        # Native/management sources and the original staged payload remain sealed.
-        # Stage/Test/application Publish still require an exact current Build.
-        def content_member(name):
-            return name.split('/',1)[0] in (*minecraft_data.PROJECT_PACKS, 'craftu_construction')
-        old_engine = {n:h for n,h in resources.items() if not content_member(n)}
-        new_engine = {n:h for n,h in expected_resources.items() if not content_member(n)}
-        if not allow_content_update or old_engine != new_engine:
-            raise RuntimeError('Runtime resources changed since Build; rebuild ' + target)
-        active = minecraft_data.active_content(BUILDS, data)
-        expected_content = {'data/'+n:h for n,h in expected_resources.items() if content_member(n)}
-        if active == data or json.loads((active.parent/'Content.json').read_text())['files'] != expected_content:
-            raise RuntimeError('Project content changed; run ./Cinter publish content local before restarting hosting')
-        say('Verified current independently published CraftU content; retaining sealed native Stage')
-    # The build-owned resource tree can be browsed in Finder. As with Stage,
-    # only unlisted regular Finder metadata is outside the payload contract.
-    # Declared files must still match exactly; unexpected files and links fail.
-    if data.is_symlink() or not data.is_dir():
-        raise RuntimeError('Missing or linked Build resource directory: ' + str(data) + '; rebuild ' + target)
-    observed = set()
-    for path in data.rglob('*'):
-        if path.is_symlink() or not (path.is_file() or path.is_dir()):
-            raise RuntimeError('Unsafe Build resource entry: ' + str(path) + '; rebuild ' + target)
-        if path.is_file():
-            name = path.relative_to(data).as_posix()
-            if name not in resources and path.name == '.DS_Store':
-                continue
-            observed.add(name)
-    if observed != set(resources):
-        raise RuntimeError('Build resource inventory changed; rebuild ' + target +
-                           ': extra=' + repr(sorted(observed - set(resources))) +
-                           '; missing=' + repr(sorted(set(resources) - observed)))
-    for name, expected in resources.items():
-        path = data / name
-        if not path.is_file() or path.is_symlink() or sha(path) != expected:
-            raise RuntimeError('Build resource integrity failure: ' + name)
-    asset_check(data)
     return binary, receipt
 
 
@@ -1271,13 +1102,10 @@ def build(target: str) -> None:
     output = ROOT / 'Build' / target
     (output / 'receipt.json').unlink(missing_ok=True)
     setup_doc = validate_setup(target)
-    source_inputs = build_source_inputs()
-    source_hash = build_source_sha256(input_names=source_inputs)
     # Produce the exact runtime resource closure in Build, not Stage.
     build_data = build_runtime_data(target)
     minecraft_data.build_data(BUILDS, REPO / 'data', say)
-    minecraft_data.stage_build_resources(BUILDS, REPO / 'data', build_data, DATA)
-    resource_hashes = {p.relative_to(build_data).as_posix(): sha(p) for p in build_data.rglob('*') if p.is_file()}
+    resource_hashes = minecraft_data.stage_build_resources(BUILDS, REPO / 'data', build_data, DATA)
     source = ROOT / 'Intermediates' / target
     # A Terminal-managed source migration changes the native CMake source
     # directory. Never reuse a cache tied to the old sibling checkout.
@@ -1318,20 +1146,6 @@ def build(target: str) -> None:
     if binary is None:
         raise RuntimeError('CMake succeeded but produced no target executable: ' + str(candidates))
     verify_magic(binary, target)
-    current_inputs = build_source_inputs()
-    if current_inputs != source_inputs:
-        raise RuntimeError('Native source/assets changed during Build; refusing receipt: '
-                           'added=' + repr(sorted(set(current_inputs) - set(source_inputs))) +
-                           '; removed=' + repr(sorted(set(source_inputs) - set(current_inputs))))
-    if build_source_sha256(input_names=source_inputs) != source_hash:
-        raise RuntimeError('Native source/assets changed during Build; refusing receipt: compiler input bytes changed')
-    current_resources = minecraft_data.runtime_resource_hashes(BUILDS, REPO / 'data', DATA)
-    if resource_hashes != current_resources:
-        raise RuntimeError('Native source/assets changed during Build; refusing receipt: runtime resources '
-                           'added=' + repr(sorted(current_resources.keys() - resource_hashes.keys())) +
-                           '; removed=' + repr(sorted(resource_hashes.keys() - current_resources.keys())) +
-                           '; changed=' + repr(sorted(n for n in resource_hashes.keys() & current_resources.keys()
-                                                     if resource_hashes[n] != current_resources[n])))
     output.mkdir(parents=True, exist_ok=True)
     destination = output / target_exe(target)
     shutil.copy2(binary, destination)
@@ -1339,7 +1153,6 @@ def build(target: str) -> None:
         destination.chmod(destination.stat().st_mode | stat.S_IXUSR)
     write_json(output / 'receipt.json', {'schema': 'cinterforge.craftmaster.build.v2',
                  'version': VERSION, 'platform': target, 'filename': destination.name,
-                 'source_sha256': source_hash, 'source_inputs': source_inputs,
                  'resources': resource_hashes,
                  'sha256': sha(destination), 'bytes': destination.stat().st_size,
                  'converter_linked': True,
@@ -1406,11 +1219,6 @@ def stage_craftu_site(data: Path, destination: Path) -> None:
                 raise RuntimeError('CraftU viewer pack path changed: ' + old)
             source = source.replace(old, new)
         script.write_text(source, encoding='utf-8')
-        # Verify that the exported pack files retain their exact staged bytes.
-        for pack in ('java_object_resources', 'java_object_datapack', 'bedrock_craftu_resources'):
-            for path in (data / pack).rglob('*'):
-                if path.is_file() and sha(pending / path.relative_to(data)) != sha(path):
-                    raise RuntimeError('CraftU export pack mismatch: ' + str(path))
         previous = Path(temp) / 'Previous'
         if destination.exists():
             os.replace(destination, previous)
@@ -1433,24 +1241,32 @@ def stage(target: str) -> None:
         (staged / 'bin').mkdir(parents=True)
         (staged / 'data').mkdir(parents=True)
         shutil.copy2(binary, staged / 'bin' / binary.name)
-        for name in receipt.get('runtime_dlls', {}):
-            shutil.copy2(binary.parent / name, staged / 'bin' / name)
-        for name in receipt['resources']:
-            output = staged / 'data' / name
+        contents = {'bin/' + binary.name: receipt['sha256']}
+        for name, expected in receipt.get('runtime_dlls', {}).items():
+            if target != 'win' or not re.fullmatch(r'[A-Za-z0-9_.+-]+\.dll', name, re.I):
+                raise RuntimeError('Unsafe Build Windows DLL member: ' + name)
+            source = binary.parent / name
+            if source.is_symlink(): raise RuntimeError('Linked Build DLL: ' + name)
+            shutil.copy2(source, staged / 'bin' / name)
+            contents['bin/' + name] = expected
+        from lifecycle.world_artifacts import safe_member
+        for name, expected in receipt['resources'].items():
+            relative = safe_member(name)
+            source = build_runtime_data(target).joinpath(*relative.parts)
+            if source.is_symlink(): raise RuntimeError('Linked Build resource: ' + name)
+            output = staged / 'data' / relative
             output.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(build_runtime_data(target) / name, output)
+            shutil.copy2(source, output)
+            contents['data/' + name] = expected
         asset_check(staged / 'data')
-        contents = {file.relative_to(staged).as_posix(): sha(file) for file in staged.rglob('*') if file.is_file()}
         write_json(staged / 'manifest.json', {'schema': 'cinterforge.craftmaster.stage.v1',
                     'platform': target, 'version': VERSION, 'files': contents,
                     'build_sha256': receipt['sha256'],
-                    'source_sha256': receipt['source_sha256'],
                     'capabilities': {'java_to_bedrock': bool(receipt.get('converter_linked')),
                                      'maps': bool(receipt.get('converter_linked'))}})
         if staging.exists():
             shutil.rmtree(staging)
         os.replace(staged, staging)
-    validate_staged(target)
     stage_craftu_site(staging / 'data', BUILDS / 'Assets/craftu')
     # Restaging the exact accepted binary/resources does not invalidate Test.
     accepted_path = acceptance_root(target) / 'acceptance.json'
@@ -1467,36 +1283,28 @@ def stage(target: str) -> None:
     say('Stage PASS ' + target + ': ' + str(staging))
 
 
-def validate_staged(target: str, *, allow_publisher_update: bool = False, allow_content_update: bool = False) -> tuple[Path, Path]:
-    options = {}
-    if allow_publisher_update: options['allow_publisher_update'] = True
-    if allow_content_update: options['allow_content_update'] = True
-    built, receipt = valid_build(target, **options)
+def read_stage_manifest(target: str) -> dict:
+    """Read the staged product manifest; no recursive disk or source inspection."""
     staging = ROOT / 'Stage' / target
-    manifest = json.loads((staging / 'manifest.json').read_text())
-    if (manifest.get('source_sha256') != receipt['source_sha256'] or
-            manifest.get('build_sha256') != receipt['sha256']):
-        raise RuntimeError('Staged executable is from an older Build for ' + target +
-                           '; run ./Cinter stage ' + target)
-    if manifest.get('platform') != target or manifest.get('version') != VERSION:
-        raise RuntimeError('Staged receipt wrong platform/version')
-    if {name.removeprefix('data/'): expected for name, expected in manifest['files'].items()
-            if name.startswith('data/')} != receipt['resources']:
-        raise RuntimeError('Staged data differs from current Build; run Stage')
-    expected_bin = {'bin/' + built.name: receipt['sha256'],
-                    **{'bin/' + name: digest for name, digest in receipt.get('runtime_dlls', {}).items()}}
-    if {name: digest for name, digest in manifest['files'].items() if name.startswith('bin/')} != expected_bin:
-        raise RuntimeError('Staged Windows runtime DLL closure differs from Build')
-    for name, expected in manifest['files'].items():
-        p = staging / name
-        if p.is_symlink() or not p.is_file() or sha(p) != expected:
-            raise RuntimeError('Staged file integrity failure: ' + name)
-    verify_stage_inventory(staging, manifest['files'], target)
+    manifest_path = staging / 'manifest.json'
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        raise RuntimeError('No staged application for ' + target + '; run ./Cinter stage ' + target)
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    if (manifest.get('schema') != 'cinterforge.craftmaster.stage.v1' or
+            manifest.get('platform') != target or manifest.get('version') != VERSION or
+            not isinstance(manifest.get('files'), dict)):
+        raise RuntimeError('Invalid Stage manifest for ' + target)
+    return manifest
+
+
+def validate_staged(target: str) -> tuple[Path, Path]:
+    """Locate the staged executable and resources; functional Test uses these only."""
+    manifest = read_stage_manifest(target)
+    staging = ROOT / 'Stage' / target
     binary = staging / 'bin' / target_exe(target)
+    if 'bin/' + binary.name not in manifest['files'] or not (staging / 'data').is_dir():
+        raise RuntimeError('Incomplete Stage for ' + target + '; run ./Cinter stage ' + target)
     verify_magic(binary, target)
-    if sha(binary) != receipt['sha256']:
-        raise RuntimeError('Staged binary differs from current Build for ' + target)
-    asset_check(staging / 'data')
     return binary, staging / 'data'
 
 
@@ -1583,13 +1391,13 @@ def isolated_guest_acceptance() -> bool:
 def test(target: str, world_name: str | None = None) -> None:
     binary, data = validate_staged(target)
     if target != native_target():
-        say('Test SKIPPED ' + target + ' (cross-target integrity only; native conversion not run)')
+        say('Test SKIPPED ' + target + ' (native conversion not run)')
         return
     (acceptance_root(target) / 'acceptance.json').unlink(missing_ok=True)
+    manifest = read_stage_manifest(target)
     if target == 'mac' and native_target() == 'mac':
         (acceptance_root(target) / 'JavaSmoke.json').unlink(missing_ok=True)
         (acceptance_root(target) / 'PublishedSmoke.json').unlink(missing_ok=True)
-        minecraft_data.require_java_eula(ROOT / 'Server' / 'Java', interactive=False)
     # Test only the staged product on a small real Java save. Full converter
     # regression scripts remain available directly to developers, not All/Publish.
     root = acceptance_root(target)
@@ -1620,14 +1428,15 @@ def test(target: str, world_name: str | None = None) -> None:
     # Large user worlds are optional, selected explicitly by their owner.
     # All native hosts must pass the small real conversion first.
     def finish():
-        validate_staged(target)
-        receipt = json.loads((ROOT / 'Build' / target / 'receipt.json').read_text(encoding='utf-8'))
         scope = ('wine-x64' if target == 'win' else 'linux-x64-guest') if isolated_guest_acceptance() else 'native'
         write_json(acceptance_root(target) / 'acceptance.json',
                    {'schema': 'cinterforge.craftmaster.acceptance.v1', 'target': target,
                     'version': VERSION, 'binary_sha256': sha(binary),
-                    'execution_scope': scope, 'runtime_dlls': receipt.get('runtime_dlls', {}),
-                    'resources': receipt['resources'], 'result': result})
+                    'execution_scope': scope,
+                    'runtime_dlls': {name.removeprefix('bin/'): digest for name, digest in manifest['files'].items()
+                                     if name.startswith('bin/') and name != 'bin/' + binary.name},
+                    'resources': {name.removeprefix('data/'): digest for name, digest in manifest['files'].items()
+                                  if name.startswith('data/')}, 'result': result})
         say('Test PASS ' + target + ' (real Java -> Bedrock conversion; execution=' + scope + ')')
     if world_name is not None:
         world, dimensions, export_name = select_java_world(binary, world_name)
@@ -1654,12 +1463,7 @@ def test(target: str, world_name: str | None = None) -> None:
                 else:
                     # Noninteractive lifecycle invocations must not hang.
                     say('Noninteractive Test: closing the owned preview server.')
-    elif isolated_guest_acceptance():
-        finish()
     else:
-        discovered = discover_java_worlds(binary)
-        say('Optional real-world test candidates: ' + ', '.join(w['name'] for w in discovered)
-            if discovered else 'none (self-contained acceptance remains PASS)')
         finish()
 
 
@@ -3503,7 +3307,7 @@ def _start_craftmaster(*, installed=None, bind_address=None, service_log=None):
     import importlib.util
     import signal
     import threading
-    target = native_target(); binary, data = installed if installed is not None else validate_staged(target, allow_content_update=True)
+    target = native_target(); binary, data = installed if installed is not None else validate_staged(target)
     manager = standalone_manager(target)
     with bedrock_host_lock(), bedrock_host_lock('Java'):
         if manager.status()['running']: raise RuntimeError('Stop existing Bedrock hosting before starting CraftMaster')
@@ -3599,7 +3403,7 @@ def start_world(arguments: list[str]) -> None:
     if args.memory_mib < 1024:
         raise ValueError('Java memory must be at least 1024 MiB')
     target = native_target()
-    binary, data = validate_staged(target, allow_content_update=not args.check)
+    binary, data = validate_staged(target)
     world, _, _ = select_java_world(binary, args.world)
     from lifecycle.world_artifacts import require_closed_java_save
     require_closed_java_save(world)
@@ -3684,7 +3488,7 @@ def verified_java_smoke_world() -> tuple[Path, dict]:
                 json.loads((root / name).read_text(encoding='utf-8')).get('status') != 'PASS'
                 for name in ('TestResult.json', 'IncrementalResult.json')):
             raise RuntimeError('Missing aggregate acceptance and no matching complete native smoke evidence; rerun Test mac')
-    binary, data = validate_staged('mac', allow_publisher_update=True)
+    binary, data = validate_staged('mac')
     if (receipt.get('status') != 'PASS' or
             receipt.get('binary_sha256') != sha(binary) or
             receipt.get('resources') != {p.relative_to(data).as_posix(): sha(p) for p in data.rglob('*') if p.is_file()}):
@@ -4011,6 +3815,7 @@ def diagnostics(args: list[str]) -> None:
     say('Private diagnostic downloaded: ' + str(archive))
 
 
+
 def build_content() -> Path:
     """Prepare content with the existing Mosaicary converter; no native build."""
     from lifecycle import deployment
@@ -4045,40 +3850,45 @@ def build_content() -> Path:
         result = destination/'Content.zip'
         stage_craftu_site(data, BUILDS/'Assets/craftu')
         os.replace(archive,result)
+        minecraft_data.json_write(destination/'catalog.json',minecraft_data.content_receipt(result))
         say('CraftU content ready: '+str(result)+' SHA-256='+sha(result))
         return result
 
 
+def publish_content_channel(channel):
+    from lifecycle import r2_transport as r2
+    m=minecraft_data
+    prefix=m.content_prefix(channel)
+    cfg=cloudflare_config(CHANNELS[channel][0])
+    r2._cache_purge_settings(cfg)
+    archive=build_content(); record=m.content_receipt(archive)
+    key=prefix+'/'+record['sha256']+'.zip'
+    with tempfile.TemporaryDirectory(prefix='ContentPublish-',dir=ROOT/'Intermediates') as tmp:
+        scratch=Path(tmp); check=scratch/'verify.zip'
+        if record['sha256']+'.zip' not in r2._list_remote(cfg,prefix): r2._put_file(cfg,key,archive)
+        r2._get_file(cfg,key,check,expected_size=record['bytes'])
+        if m.content_receipt(check)!=record: raise RuntimeError('R2 content verification failed')
+        check.unlink(); r2.purge_bucket_cache(cfg)
+        a=m.content_artifacts(); base=a.PUBLIC_WORLD_ORIGIN+prefix
+        def open_url(url): return urllib.request.urlopen(a.public_request(url),timeout=90)
+        m.download_content_archive(open_url,base,record,check,say)
+        catalog=scratch/'catalog.json'; write_json(catalog,record)
+        r2._put_file(cfg,prefix+'/catalog.json',catalog)
+        r2.purge_bucket_cache(cfg)
+        if m.download_content_catalog(open_url,base)!=record: raise RuntimeError('Public content catalog verification failed')
+    say('Published CraftU content '+channel+': '+record['sha256'])
+
+
 def package(target: str, *, allow_wine: bool = False, deployment: bool = False) -> dict:
     staging = ROOT / 'Stage' / target
-    if deployment:
-        if target != 'linux': raise ValueError('Named deployment requires Linux Stage')
-        from lifecycle.deployment import validate_deployment_stage
-        binary, data = validate_deployment_stage(staging)
-        # A verified old ZIP is not necessarily the requested source revision.
-        # The deployed controller owns Python handlers; packaged UI/native
-        # changes must be built and staged before publishing from Stage.
-        manifest = json.loads((staging / 'manifest.json').read_text('utf-8'))
-        for name, source in minecraft_data.authored_runtime_sources(REPO/'data', DATA).items():
-            if name.endswith('.py'): continue
-            if manifest['files'].get('data/' + name) != sha(source):
-                raise RuntimeError('Linux Stage asset is stale: ' + name +
-                                   '; run ./Cinter setup linux && ./Cinter build linux && ./Cinter stage linux')
-        # Generated construction inputs are not authored DATA members. Seal
-        # the same current Build closure into named deployments, too.
-        construction = minecraft_data.craftu_runtime_sources(BUILDS, REPO/'data')
-        expected = {'data/'+name: sha(path) for name,path in construction.items()}
-        staged_construction = minecraft_data.verify_craftu_deployment_sources(data, manifest['files'])
-        if (expected and expected != staged_construction) or any(
-                manifest['files'].get('data/'+name) != sha(REPO/'data'/name)
-                for name in ('java_server.py','craftu_construct.py')):
-            raise RuntimeError('Linux Stage CraftU construction inputs or controller are stale or missing; run ./Cinter setup linux && ./Cinter build linux && ./Cinter stage linux')
-        say(f'CraftU deployment payload verified: {len(staged_construction)} files in {data / "craftu_construction"}')
-    else:
-        binary, data = validate_staged(target)
+    if deployment and target != 'linux':
+        raise ValueError('Named deployment requires Linux Stage')
+    binary, data = validate_staged(target)
     manifest_bytes = (staging / 'manifest.json').read_bytes()
     stage_manifest = json.loads(manifest_bytes)
-    members = verify_stage_inventory(staging, stage_manifest['files'], target)
+    members = set(stage_manifest['files']) | {'manifest.json'}
+    if deployment and 'data/craftu_construction/Project/Data/Campus.json' not in members:
+        raise RuntimeError('Missing craftu_construction directory in staged deployment')
     resources = {name.removeprefix('data/'): digest for name, digest in stage_manifest['files'].items()
                  if name.startswith('data/')}
     if deployment:
@@ -4110,8 +3920,12 @@ def package(target: str, *, allow_wine: bool = False, deployment: bool = False) 
             for index, member in enumerate(sorted(members), 1):
                 if index == 1 or index % 100 == 0 or index == len(members):
                     say(f'Packaging {target}: {index}/{len(members)} files')
-                file = staging / member
-                rel = Path('CinterForgeCraftMaster') / member
+                from lifecycle.world_artifacts import safe_member
+                relative = safe_member(member)
+                file = staging.joinpath(*relative.parts)
+                if file.is_symlink() or not file.is_file() or file.resolve() != staging.resolve().joinpath(*relative.parts):
+                    raise RuntimeError('Missing or unsafe staged package member: ' + member)
+                rel = Path('CinterForgeCraftMaster') / relative
                 # Preserve executable permissions in mac/linux ZIPs.
                 item = __import__('zipfile').ZipInfo(rel.as_posix())
                 item.create_system = 3
@@ -4309,7 +4123,6 @@ def run_platform_lifecycle(target: str, actions: tuple[str, ...], world_name: st
                 elif action == 'stage':
                     stage(target)
                 elif action == 'test':
-                    validate_staged(target)
                     root = acceptance_root(target)
                     root.mkdir(parents=True, exist_ok=True)
                     (root / 'acceptance.json').unlink(missing_ok=True)
@@ -4324,13 +4137,6 @@ def run_platform_lifecycle(target: str, actions: tuple[str, ...], world_name: st
                         python = cached_host_runtime(archive, 'win', arch='x64')
                     _guest_lifecycle(BUILDS, action, target, cross=cross, acceptance=root, test_python=python)
                     accepted_path = root / 'acceptance.json'
-                    # Independently recheck live source inventory, staged files
-                    # and build hashes after isolated execution, not just before.
-                    try:
-                        validate_staged(target)
-                    except Exception:
-                        accepted_path.unlink(missing_ok=True)
-                        raise
                     if not accepted_path.is_file():
                         raise RuntimeError('Guest conversion Test did not issue a receipt')
                     accepted = json.loads(accepted_path.read_text(encoding='utf-8'))
@@ -4372,7 +4178,7 @@ def dispatch(args: list[str]) -> None:
               '       ./Cinter diagnostics list | diagnostics get <case-id>\n'
               '       ./Cinter publish [craftmaster] [dryrun|internal|beta|release]\n'
               '       ./Cinter setup|test <configured deployment>\n'
-              '       ./Cinter build content | publish content local|<configured deployment>\n'
+              '       ./Cinter build content | setup|publish content local|beta|release|<configured deployment>\n'
               '       ./Cinter publish <configured deployment> <admin_pass>\n'
               '       ./Cinter setup worlds <configured deployment> "<worldname>"\n'
               '       ./Cinter publish world|atlas \"<worldname>\" <configured deployment>\n'
@@ -4383,13 +4189,22 @@ def dispatch(args: list[str]) -> None:
     action = args[0]
     if args == ['build','content']:
         return build_content()
+    if len(args)==3 and args[:2]==['setup','content']:
+        if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
+            raise RuntimeError('Content installation requires a native host')
+        from lifecycle import deployment
+        destination=args[2]; url=None
+        if destination not in ('local','beta','release'):
+            url=os.environ.get('CINTER_CRAFTMASTER_INTERSERVER_URL') or 'https://'+deployment.target(destination)['publicHost']
+        return minecraft_data.installed_content_setup(ROOT/'Stage'/native_target()/'data',BUILDS,destination,interserver_url=url)
     if len(args)==3 and args[:2]==['publish','content']:
         if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT') or os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS')=='1':
             raise RuntimeError('Content publication requires the native authoring host')
         from lifecycle import deployment
         if args[2]=='local':
-            artifact=build_content()
-            return deployment.activate_content(BUILDS,ROOT/'Stage'/native_target()/'data',artifact,sha(artifact))
+            build_content()
+            return minecraft_data.installed_content_setup(ROOT/'Stage'/native_target()/'data',BUILDS,'local')
+        if args[2] in ('beta','release'): return publish_content_channel(args[2])
         return deployment.local(sys.modules[__name__], 'content', args[2])
     # A compiler guest is an offline software producer, not a Minecraft
     # installation. Do not run world commands (or selected-world acceptance)
@@ -4432,12 +4247,12 @@ def dispatch(args: list[str]) -> None:
         setup_mosaicary_structures()
         return setup_minecraft_data(native_target(), offline=os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1')
     if args[:2] == ['setup', 'status']:
-        # Host-side, read-only dirty gate for Terminal's per-target Setup.
-        # Do not attempt to resolve guest-specific compiler paths on the host.
+        # Host-side status reads completed Setup receipts; no resource scan.
         selected = tuple(args[2:])
         if not selected or any(target not in TARGETS for target in selected):
             raise ValueError('Usage: ./Cinter setup status mac|linux|win [more targets]')
-        validate_setup_data_receipts(selected)
+        for target in selected:
+            read_setup_receipt(target)
         return
     if args == ['build', 'data']:
         return minecraft_data.build_data(BUILDS, REPO / 'data', say)

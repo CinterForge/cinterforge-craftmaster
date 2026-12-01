@@ -409,6 +409,41 @@ def test_published_linux_download_verified(tmp_path,monkeypatch):
     with pytest.raises(RuntimeError,match='checksum'):dep._published_build({'dataRoot':str(tmp_path),'sourceChannel':'beta'})
 
 
+def test_content_channel_publisher_commits_after_package_verification(tmp_path,monkeypatch):
+    """Transport ordering with an isolated R2/CDN fixture, not live CDN acceptance."""
+    import io
+    from lifecycle import minecraft_data as cm, r2_transport as r2
+    archive=tmp_path/'Content.zip'
+    with ZipFile(archive,'w') as package: package.writestr('Content.json','{}')
+    record=cm.content_receipt(archive); store={}; events=[]
+    monkeypatch.setattr(driver,'ROOT',tmp_path)
+    (tmp_path/'Intermediates').mkdir()
+    monkeypatch.setattr(driver,'build_content',lambda:archive)
+    monkeypatch.setattr(driver,'cloudflare_config',lambda bucket:{'bucket':bucket})
+    monkeypatch.setattr(r2,'_cache_purge_settings',lambda cfg:None)
+    monkeypatch.setattr(r2,'purge_bucket_cache',lambda cfg:events.append('purge'))
+    monkeypatch.setattr(r2,'_list_remote',lambda cfg,prefix:{k[len(prefix)+1:]:{} for k in store if k.startswith(prefix+'/')})
+    def put(cfg,key,path):
+        assert cfg['bucket']=='cinterforge'; events.append(('put',key)); store[key]=path.read_bytes()
+    def get(cfg,key,path,expected_size):
+        assert len(store[key])==expected_size; events.append(('get',key)); path.write_bytes(store[key])
+    def cdn(req,timeout):
+        key=req.full_url.removeprefix(cm.content_artifacts().PUBLIC_WORLD_ORIGIN)
+        events.append(('cdn',key)); return io.BytesIO(store[key])
+    monkeypatch.setattr(r2,'_put_file',put); monkeypatch.setattr(r2,'_get_file',get)
+    monkeypatch.setattr(driver.urllib.request,'urlopen',cdn)
+    for channel in ('beta','release'):
+        driver.publish_content_channel(channel)
+        prefix=cm.content_prefix(channel); package=prefix+'/'+record['sha256']+'.zip'; catalog=prefix+'/catalog.json'
+        assert json.loads(store[catalog])==record
+        assert events.index(('put',package))<events.index(('get',package))<events.index(('cdn',package))<events.index(('put',catalog))<events.index(('cdn',catalog))
+    prior=dict(store)
+    def corrupt(req,timeout): return io.BytesIO(b'corrupt')
+    monkeypatch.setattr(driver.urllib.request,'urlopen',corrupt)
+    with pytest.raises(RuntimeError,match='checksum mismatch'): driver.publish_content_channel('beta')
+    assert store==prior
+
+
 def test_public_management_bind_and_same_origin(tmp_path,monkeypatch):
     management=Mock()
     preview=Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=management)
@@ -767,6 +802,11 @@ def test_admin_http_login_and_public_boundary(tmp_path,monkeypatch):
     management=Mock(); management.rows={}; management.inventory.return_value={}
     view=Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=management)
     view.admin_verifier=dep.admin_verifier('fixture-password')
+    from lifecycle import minecraft_data as cm
+    builds=tmp_path/'Builds'; monkeypatch.setenv('CINTER_BUILDS_ROOT',str(builds))
+    archive=tmp_path/'published.zip'; archive.write_bytes(b'published content test bytes')
+    receipt=cm.store_content_distribution(cm.content_root(builds)/'Distribution',archive,cm.digest(archive))
+    content='/api/craftmaster/content/'
     with view:
         def request(method,path,headers=None,body=None):
             conn=http.client.HTTPConnection('127.0.0.1',view.server.server_port,timeout=5)
@@ -777,6 +817,8 @@ def test_admin_http_login_and_public_boundary(tmp_path,monkeypatch):
         assert request('GET','/api/bedrock/report',plain)[0]==403
         assert request('GET','/api/craftmaster/resources',plain)[0]==403
         assert request('GET','/server-log/',plain)[0]==403
+        assert request('GET',content+'catalog.json',proxy)[0]==403
+        assert request('GET',content+receipt['sha256']+'.zip',proxy)[0]==403
         assert request('GET','/atlas/'+'a'*24+'/Worlds/Private/Private.htm',plain)[0]==403
         assert b'type="password"' not in request('GET','/admin/',plain)[1]
         assert b'type="password"' in request('GET','/admin/',proxy)[1]
@@ -788,6 +830,9 @@ def test_admin_http_login_and_public_boundary(tmp_path,monkeypatch):
         assert code==303 and all(x in cookie for x in ('Secure','HttpOnly','SameSite=Strict'))
         session={**proxy,'Cookie':cookie.split(';')[0]}
         assert request('GET','/api/bedrock/report',session)[0]==200
+        assert json.loads(request('GET',content+'catalog.json',session)[1])==receipt
+        assert request('GET',content+receipt['sha256']+'.zip',session)[:2]==(200,archive.read_bytes())
+        assert request('GET',content+'0'*64+'.zip',session)[0]==404
         assert request('GET','/api/bedrock/report',{**plain,'Cookie':session['Cookie']})[0]==403
         assert request('POST','/api/craftmaster/manage/hosting-profiles',{**session,'Content-Type':'application/json'},'{}')[0]==403
         assert request('POST','/api/craftmaster/manage/refresh',{**session,'Origin':'https://wrong.org','Content-Type':'application/json'},'{}')[0]==403

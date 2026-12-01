@@ -877,6 +877,24 @@ class Players:
         row=c.rows.get(c.bedrock_key)
         if row: self.reconcile_pending(row,live=True)
 
+    def atlas_cached_profile(self, uuid):
+        """Read already verified Java profile information, without fetching or writing.
+
+        The Atlas HTTP caller separately verifies that the UUID belongs to its world.
+        """
+        if identity('java',uuid)!=uuid: raise ValueError('Invalid Atlas player UUID')
+        saved=self.persisted().get('java:'+uuid,{})
+        folder=self.root/'PlayerProfiles'/'java'
+        record=read_json(folder/(uuid+'.json'),{})
+        if not isinstance(record,dict): raise ValueError('Invalid cached profile')
+        name=record.get('name') or saved.get('name')
+        png=safe(folder/(uuid+'.png'))
+        skin=None
+        if record.get('skin') and png.is_file() and 33<=png.stat().st_size<=512*1024:
+            raw=png.read_bytes()
+            if raw[:8]==b'\x89PNG\r\n\x1a\n' and raw[12:16]==b'IHDR': skin=raw
+        return (name if valid_name('java',name) else None),skin
+
     def profile(self, token, refresh=False):
         if not isinstance(token,str): raise ValueError('Player key required')
         records=self.persisted();p=records.get(token)

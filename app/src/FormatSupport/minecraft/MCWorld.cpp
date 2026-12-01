@@ -1051,10 +1051,42 @@ bool MCWorld::GenerateDepthAndBlockIDs(MCDimension dim)
     return true;
 }
 
+// The back of an authored sign carries a stable marker and inclusive absolute
+// X/Z bounds. Human-facing text remains on the front. Do not infer places from
+// ordinary signs or merge authored buildings into nearby bell villages.
+static void ApplyAuthoredPlaces(std::vector<MCVillageInfo*>& villages,const std::vector<MCSign*>& signs)
+{
+    std::vector<std::unique_ptr<MCVillageInfo>> places, campuses;
+    for(const auto* sign:signs) {
+        const std::string kind=ExtractTextComponentString(sign->backText[0]);
+        if(kind!="[Place]" && kind!="[Campus]") continue;
+        auto p=std::make_unique<MCVillageInfo>();
+        p->nameForSorting=ExtractTextComponentString(sign->backText[1]);
+        if(p->nameForSorting.empty()||p->nameForSorting.size()>256) continue;
+        auto coords=[](const std::string& text,int& x,int& z){std::istringstream in(text);std::string extra;return bool(in>>x>>z)&&!(in>>extra)&&std::abs(int64_t(x))<=30000000&&std::abs(int64_t(z))<=30000000;};
+        if(!coords(ExtractTextComponentString(sign->backText[2]),p->minX,p->minZ)||!coords(ExtractTextComponentString(sign->backText[3]),p->maxX,p->maxZ)||p->minX>p->maxX||p->minZ>p->maxZ) continue;
+        if(int64_t(p->maxX)-p->minX>4096||int64_t(p->maxZ)-p->minZ>4096) continue;
+        if(sign->x<p->minX-2||sign->x>p->maxX+2||sign->z<p->minZ-2||sign->z>p->maxZ+2) continue;
+        p->bellX=p->minX+(p->maxX-p->minX)/2; p->bellZ=p->minZ+(p->maxZ-p->minZ)/2; p->bellY=sign->y;
+        p->authoredPlace=true;
+        auto& dest=kind=="[Campus]"?campuses:places;
+        if(std::none_of(dest.begin(),dest.end(),[&](const auto& q){return q->bellX==p->bellX&&q->bellZ==p->bellZ;})) dest.push_back(std::move(p));
+    }
+    auto covered=[&](const MCVillageInfo* v){
+        for(const auto& p:campuses) if(p->Contains2D(v->bellX,v->bellZ)) return true;
+        for(const auto& p:places) if(p->Contains2D(v->bellX,v->bellZ)) return true;
+        return false;
+    };
+    villages.erase(std::remove_if(villages.begin(),villages.end(),[&](MCVillageInfo* v){if(v->authoredPlace||covered(v)){delete v;return true;}return false;}),villages.end());
+    for(auto& p:places) villages.push_back(p.release());
+}
+
 void MCWorld::AssignVillageEntitiesToVillages(std::vector<MCVillageInfo *> &villages,
                                               std::vector<MCVillageEntityPoint> &villagerPoints,
                                               std::vector<MCVillageEntityPoint> &ironGolemPoints)
 {
+    ApplyAuthoredPlaces(villages,fSigns);
+    fIndexedVillagers=villagerPoints;
     const int villageAttachDistance = 96;
     const int villageAttachDistanceSq = villageAttachDistance * villageAttachDistance;
 
@@ -1072,6 +1104,8 @@ void MCWorld::AssignVillageEntitiesToVillages(std::vector<MCVillageInfo *> &vill
         v->totalChestItems = 0;
         v->villagersByProfession.clear();
 
+        // Authored place bounds are exact, not bell-radius estimates.
+        if(v->authoredPlace) continue;
         // Re-seed the bounds from the bell.
         v->minX = v->bellX - 32;
         v->maxX = v->bellX + 32;
@@ -1088,22 +1122,20 @@ void MCWorld::AssignVillageEntitiesToVillages(std::vector<MCVillageInfo *> &vill
     for (size_t i = 0; i < villagerPoints.size(); i++)
     {
         int bestIndex = -1;
-        int bestDistSq = villageAttachDistanceSq + 1;
-
+        int64_t bestDistSq = villageAttachDistanceSq + 1;
+        bool authored=false;
         for (size_t j = 0; j < villages.size(); j++)
         {
-            int dx = villages[j]->bellX - villagerPoints[i].x;
-            int dz = villages[j]->bellZ - villagerPoints[i].z;
-            int distSq = dx * dx + dz * dz;
-
-            if (distSq < bestDistSq)
-            {
-                bestDistSq = distSq;
-                bestIndex = (int)j;
-            }
+            const auto* v=villages[j];
+            const int64_t dx=int64_t(v->bellX)-villagerPoints[i].x, dz=int64_t(v->bellZ)-villagerPoints[i].z;
+            const int64_t distSq=dx*dx+dz*dz;
+            if(v->authoredPlace) {
+                if(!v->Contains2D(villagerPoints[i].x,villagerPoints[i].z)) continue;
+                if(!authored||distSq<bestDistSq) {authored=true;bestDistSq=distSq;bestIndex=int(j);}
+            } else if(!authored&&distSq<bestDistSq) {bestDistSq=distSq;bestIndex=int(j);}
         }
 
-        if (bestIndex >= 0 && bestDistSq <= villageAttachDistanceSq)
+        if (bestIndex >= 0 && (authored || bestDistSq <= villageAttachDistanceSq))
         {
             MCVillageInfo *v = villages[bestIndex];
             v->AddVillager(villagerPoints[i].extra);
@@ -1122,22 +1154,20 @@ void MCWorld::AssignVillageEntitiesToVillages(std::vector<MCVillageInfo *> &vill
     for (size_t i = 0; i < ironGolemPoints.size(); i++)
     {
         int bestIndex = -1;
-        int bestDistSq = villageAttachDistanceSq + 1;
-
+        int64_t bestDistSq = villageAttachDistanceSq + 1;
+        bool authored=false;
         for (size_t j = 0; j < villages.size(); j++)
         {
-            int dx = villages[j]->bellX - ironGolemPoints[i].x;
-            int dz = villages[j]->bellZ - ironGolemPoints[i].z;
-            int distSq = dx * dx + dz * dz;
-
-            if (distSq < bestDistSq)
-            {
-                bestDistSq = distSq;
-                bestIndex = (int)j;
-            }
+            const auto* v=villages[j];
+            const int64_t dx=int64_t(v->bellX)-ironGolemPoints[i].x, dz=int64_t(v->bellZ)-ironGolemPoints[i].z;
+            const int64_t distSq=dx*dx+dz*dz;
+            if(v->authoredPlace) {
+                if(!v->Contains2D(ironGolemPoints[i].x,ironGolemPoints[i].z)) continue;
+                if(!authored||distSq<bestDistSq) {authored=true;bestDistSq=distSq;bestIndex=int(j);}
+            } else if(!authored&&distSq<bestDistSq) {bestDistSq=distSq;bestIndex=int(j);}
         }
 
-        if (bestIndex >= 0 && bestDistSq <= villageAttachDistanceSq)
+        if (bestIndex >= 0 && (authored || bestDistSq <= villageAttachDistanceSq))
         {
             MCVillageInfo *v = villages[bestIndex];
             v->ironGolemCount++;
@@ -1160,6 +1190,7 @@ void MCWorld::AssignVillageEntitiesToVillages(std::vector<MCVillageInfo *> &vill
         if (!v)
             continue;
 
+        if(v->authoredPlace) continue;
         const int finalPOIPadding = 24;
         v->minX -= finalPOIPadding;
         v->minZ -= finalPOIPadding;
@@ -2506,9 +2537,19 @@ bool MCWorld::WritePOIsJSON(std::string partialPath)
         }
 
         const auto found=firstSeen.find({village->bellX,village->bellZ});
-        fprintf(f, "},\"firstSeen\":\"%s\"}",JSONEscape(found==firstSeen.end()?today:found->second).c_str());
+        fprintf(f, "},\"firstSeen\":\"%s\",\"authoredPlace\":%s}",JSONEscape(found==firstSeen.end()?today:found->second).c_str(),village->authoredPlace?"true":"false");
     }
     fprintf(f, "\n  ]");
+
+    fprintf(f, ",\n  \"villagers\": [");
+    bool firstVillager=true;
+    for(const auto& p:fIndexedVillagers) {
+        const auto split=p.extra.find('|'), end=p.extra.rfind('|');
+        const std::string profession=split!=std::string::npos&&end>split?p.extra.substr(split+1,end-split-1):"none";
+        fprintf(f,"%s{\"x\":%d,\"y\":%d,\"z\":%d,\"name\":\"%s\",\"uuid\":\"%s\",\"profession\":\"%s\"}",firstVillager?"":" ,",p.x,p.y,p.z,JSONEscape(p.name).c_str(),JSONEscape(p.uuid).c_str(),JSONEscape(profession).c_str());
+        firstVillager=false;
+    }
+    fprintf(f,"]");
 
     /****************************************
      * SIGNS
@@ -3391,6 +3432,7 @@ void MCWorld::ResetPOICollections()
     for (size_t i = 0; i < fVillages.size(); i++)
         delete fVillages[i];
     fVillages.clear();
+    fIndexedVillagers.clear();
 }
 
 void MCWorld::AccumulatePOIsFromChunk(
@@ -3431,13 +3473,14 @@ std::string MCWorld::EncodeRegionPOIs(MCRegion& region,const std::string& finger
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::setprecision(std::numeric_limits<float>::max_digits10);
-    out << "CraftMasterPOI/4 " << fingerprint << '\n';
+    out << "CraftMasterPOI/5 " << fingerprint << '\n';
     auto pos=[&](char kind,const MCTileEntity* p) {
         out << kind << ' ' << p->x << ' ' << p->y << ' ' << p->z;
     };
     for (const auto* p : raw.fSigns) {
         pos('S',p);
         for (const auto& line:p->text) out << ' ' << std::quoted(line);
+        for (const auto& line:p->backText) out << ' ' << std::quoted(line);
         out << '\n';
     }
     for (const auto* p : raw.fChests) {
@@ -3467,7 +3510,7 @@ std::string MCWorld::EncodeRegionPOIs(MCRegion& region,const std::string& finger
             << ' ' << p->minX << ' ' << p->minZ << ' ' << p->maxX << ' ' << p->maxZ
             << ' ' << p->bellCount << ' ' << std::quoted(p->nameForSorting) << '\n';
     auto points=[&](char kind,const std::vector<MCVillageEntityPoint>& list) {
-        for (const auto& p:list) out << kind << ' ' << p.x << ' ' << p.z << ' ' << std::quoted(p.extra) << '\n';
+        for (const auto& p:list) out << kind << ' ' << p.x << ' ' << p.z << ' ' << p.y << ' ' << std::quoted(p.extra) << ' ' << std::quoted(p.name) << ' ' << std::quoted(p.uuid) << '\n';
     };
     points('V',villagers); points('G',golems);
     out << "END\n";
@@ -3485,7 +3528,7 @@ bool MCWorld::AppendRegionPOIs(const std::string& encoded,const std::string& fin
     std::istringstream in(encoded);
     in.imbue(std::locale::classic());
     std::string header,kind;
-    if (!std::getline(in,header) || header!="CraftMasterPOI/4 "+fingerprint) return false;
+    if (!std::getline(in,header) || header!="CraftMasterPOI/5 "+fingerprint) return false;
     auto pos=[&](MCTileEntity* p) { return bool(in >> p->x >> p->y >> p->z); };
     size_t records=0;
     while (in >> kind) {
@@ -3505,6 +3548,7 @@ bool MCWorld::AppendRegionPOIs(const std::string& encoded,const std::string& fin
             auto p=std::make_unique<MCSign>();
             if (!pos(p.get())) return false;
             for (auto& line:p->text) if (!(in >> std::quoted(line))) return false;
+            for (auto& line:p->backText) if (!(in >> std::quoted(line))) return false;
             raw.fSigns.push_back(p.release());
         } else if (kind=="C") {
             auto p=std::make_unique<MCChest>();
@@ -3541,7 +3585,7 @@ bool MCWorld::AppendRegionPOIs(const std::string& encoded,const std::string& fin
             raw.fVillages.push_back(p.release());
         } else if (kind=="V" || kind=="G") {
             MCVillageEntityPoint p;
-            if (!(in >> p.x >> p.z >> std::quoted(p.extra))) return false;
+            if (!(in >> p.x >> p.z >> p.y >> std::quoted(p.extra) >> std::quoted(p.name) >> std::quoted(p.uuid))) return false;
             (kind=="V"?localVillagers:localGolems).push_back(p);
         } else return false;
     }
