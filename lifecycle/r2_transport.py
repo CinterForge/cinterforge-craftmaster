@@ -653,6 +653,19 @@ def _multipart_complete(cfg: dict, key: str, upload_id: str, parts: list[tuple[i
     )
 
 
+def upload_etag(path: Path) -> str:
+    """Calculate the ETag for the exact upload strategy used by _put_file."""
+    if path.stat().st_size < _MULTIPART_THRESHOLD_BYTES:
+        return _md5_file(path)
+    combined = hashlib.md5()
+    count = 0
+    with path.open('rb') as stream:
+        for part in iter(lambda: stream.read(_MULTIPART_PART_BYTES), b''):
+            combined.update(hashlib.md5(part).digest())
+            count += 1
+    return f'{combined.hexdigest()}-{count}'
+
+
 def _put_file(
     cfg: dict,
     key: str,

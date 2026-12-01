@@ -38,7 +38,7 @@ TARGETS = ('mac', 'linux', 'win')
 VERSION = '0.2.0'
 SCHEMA = 'cinterforge.craftmaster.distribution.v1'
 DATA = ('Resources.json', 'Contours.json', 'MCTemplate.mcworld',
-        'world-template.htm', 'zoomify-viewer.min.js', 'CinterForgeAtlas.js', 'TownNames.json', 'preview.py',
+        'world-template.htm', 'zoomify-viewer.min.js', 'CinterForgeAtlas.js', 'CinterForgeAtlasEditor.js', 'TownNames.json', 'preview.py', 'portfolio.py', 'portfolio.html', 'world_authoring.py', 'world_commands.py', 'WorldCommands.json', 'BedrockUpdate.json',
         'BedrockReport/views/BedrockReport.html', 'BedrockReport/client/minecraft/CinterForgeBedrockReport.js',
         'BedrockReport/css/card-frames.css', 'BedrockReport/cards/WorldCard.png',
         'java_server.py', 'craftu_construct.py', 'JavaGenerate.mcfunction', 'CinterForgeJava.py',
@@ -167,7 +167,7 @@ def asset_check(root: Path, *, authored=False) -> None:
     preview = root / 'preview.py'
     # Validate with the actual lifecycle interpreter, including Python 3.11.
     compile(preview.read_bytes(), str(preview), 'exec')
-    for name in ('java_server.py', 'craftu_construct.py', 'CinterForgeJava.py', 'CinterForgeBedrockAccess.py', 'CinterForgeBedrockProperties.py', 'CinterForgeLifecycleBedrock.py'):
+    for name in ('java_server.py', 'craftu_construct.py', 'portfolio.py', 'world_authoring.py', 'world_commands.py', 'CinterForgeJava.py', 'CinterForgeBedrockAccess.py', 'CinterForgeBedrockProperties.py', 'CinterForgeLifecycleBedrock.py'):
         source = root / name
         compile(source.read_bytes(), str(source), 'exec')
     for name in DATA[:2]:
@@ -278,7 +278,8 @@ def command_output(command: list[str]) -> str:
 
 
 def run_command(command: list[str], *, stage: str | None = None, cwd: Path | None = None,
-                shutdown_timeout: float = 5, env: dict[str, str] | None = None) -> None:
+                shutdown_timeout: float = 5, env: dict[str, str] | None = None,
+                monitor=None, prioritize=None) -> None:
     """Mirror each child stdout/stderr byte stream into console + lifecycle log.
 
     Never use subprocess.run(capture_output=True) for long-running native work.
@@ -311,9 +312,16 @@ def run_command(command: list[str], *, stage: str | None = None, cwd: Path | Non
     decoder = codecs.getincrementaldecoder('utf-8')('replace')
     next_heartbeat = started + 15
     try:
+        if prioritize is not None:
+            prioritize(proc)
         while True:
+            if monitor is not None:
+                monitor(proc)
+            timeout = max(0.05, next_heartbeat - time.monotonic())
+            if monitor is not None:
+                timeout = min(timeout, .5)
             try:
-                item = chunks.get(timeout=max(0.05, next_heartbeat - time.monotonic()))
+                item = chunks.get(timeout=timeout)
             except queue.Empty:
                 item = b''
             if item is None:
@@ -339,6 +347,11 @@ def run_command(command: list[str], *, stage: str | None = None, cwd: Path | Non
         return_code = proc.wait()
     except BaseException:
         if proc.poll() is None:
+            # A paused converter must be resumed before graceful termination.
+            if monitor is not None and os.name == 'posix':
+                import signal
+                try: proc.send_signal(signal.SIGCONT)
+                except ProcessLookupError: pass
             proc.terminate()
             try:
                 proc.wait(timeout=shutdown_timeout)
@@ -844,9 +857,9 @@ def setup_mosaicary_structures():
     if (models/'Models').is_dir():
         project = craftu_project(REPO, BUILDS)
         if project is None:
-            say('CraftU Campus.json absent at '+str(BUILDS/'InteractiveFiction/Projects/STORY-CraftMaster-University/Data/Campus.json')+'; preparing base models only, CraftU construction requires its current authored project')
+            say('No world project configured; preparing base models only')
         else:
-            say('Mosaicary CraftU placement plan: '+str(project/'Data/Campus.json'))
+            say('Mosaicary CraftU placement plan: '+str(project/'Data/layout.json'))
         return prepare_structures(models, project, BUILDS, say)
     elif os.environ.get('CINTER_CRAFTU_MODELS'):
         raise RuntimeError('Configured Mosaicary Models directory missing: '+str(models))
@@ -963,7 +976,7 @@ def acceptance_root(target: str) -> Path:
 
 
 def verify_converted_world(maps_root: Path, worlds_root: Path, world_name: str,
-                           export_name: str, expected_dimensions: list[str], *, data: Path | None = None) -> dict:
+                           export_name: str, expected_dimensions: list[str], *, data: Path | None = None, map_only=False) -> dict:
     """Accept the completed Zoomify pyramid and Bedrock archive, never a giant PNG.
 
     Maps are tiled working data. Only the small world-icon thumbnail is a PNG
@@ -992,6 +1005,10 @@ def verify_converted_world(maps_root: Path, worlds_root: Path, world_name: str,
                 raise RuntimeError('Missing or invalid dimension thumbnail: ' + dimension)
         maps[dimension] = str(tiles)
     world_output = worlds_root / export_name
+    if map_only:
+        viewer = world_output/(export_name + '.htm')
+        if not viewer.is_file(): raise RuntimeError('Missing completed Atlas viewer')
+        return {'viewer':str(viewer), 'maps':maps, 'pff':str(world_output/(export_name+'.pff'))}
     deliverables = validated_worlds(worlds_root, only=export_name,
         template_path=data / 'world-template.htm' if data is not None else None)[export_name]
     archive = world_output / (export_name + '.mcworld')
@@ -1163,17 +1180,18 @@ def build(target: str) -> None:
 
 def verify_stage_inventory(staging: Path, declared: dict, target: str) -> set[str]:
     """Verify the package closure; unlisted regular Finder sidecars are not payload."""
-    members = set(declared) | {'manifest.json'}
+    from lifecycle.world_artifacts import is_filesystem_metadata
+    members = {name for name in declared if not is_filesystem_metadata(name)} | {'manifest.json'}
     observed = set()
     if staging.is_symlink() or not staging.is_dir():
         raise RuntimeError('Missing or linked CraftMaster Stage: ' + str(staging))
     for path in staging.rglob('*'):
+        if is_filesystem_metadata(path.relative_to(staging)):
+            continue
         if path.is_symlink() or not (path.is_file() or path.is_dir()):
             raise RuntimeError('Unsafe CraftMaster Stage entry: ' + str(path))
         if path.is_file():
             name = path.relative_to(staging).as_posix()
-            if name not in members and path.name == '.DS_Store':
-                continue
             observed.add(name)
     if observed != members:
         raise RuntimeError('CraftMaster Stage inventory differs from its receipt for ' + target +
@@ -1188,8 +1206,9 @@ def accepted_stage_resources(accepted: dict, expected: dict) -> bool:
     resources = accepted.get('resources')
     if not isinstance(resources, dict):
         return False
-    return {name: digest for name, digest in resources.items()
-            if name in expected or PurePosixPath(name).name != '.DS_Store'} == expected
+    from lifecycle.world_artifacts import is_filesystem_metadata
+    return {name: digest for name, digest in resources.items() if not is_filesystem_metadata(name)} == {
+        name: digest for name, digest in expected.items() if not is_filesystem_metadata(name)}
 
 
 def stage_craftu_site(data: Path, destination: Path) -> None:
@@ -1198,11 +1217,17 @@ def stage_craftu_site(data: Path, destination: Path) -> None:
     if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
         raise RuntimeError('Unsafe CraftU site destination: ' + str(destination))
     with tempfile.TemporaryDirectory(prefix='CraftU-', dir=destination.parent) as temp:
+        from lifecycle.world_artifacts import is_filesystem_metadata
+        from data.portfolio import LIBRARY_PATH
+        mutable_library = data / Path(LIBRARY_PATH).relative_to('Data')
+        def ignore_metadata(folder, names):
+            return [name for name in names if is_filesystem_metadata(name)
+                    or Path(folder) / name == mutable_library]
         pending = Path(temp) / 'craftu'
-        shutil.copytree(data / 'craftu', pending)
+        shutil.copytree(data / 'craftu', pending, ignore=ignore_metadata)
         (pending/'offline-assets.js').write_text(minecraft_data.craftu_offline_assets(data), encoding='utf-8')
         for pack in ('java_object_resources', 'java_object_datapack', 'bedrock_craftu_resources'):
-            shutil.copytree(data / pack, pending / pack)
+            shutil.copytree(data / pack, pending / pack, ignore=ignore_metadata)
         # The authored site has sibling packs. The exported site contains those
         # packs instead, so only the external pack path loses one parent step.
         for page in pending.rglob('*.html'):
@@ -1308,6 +1333,12 @@ def validate_staged(target: str) -> tuple[Path, Path]:
     return binary, staging / 'data'
 
 
+def staged_paths(target: str) -> tuple[Path, Path]:
+    """Runtime paths only: Stage and Test own validation."""
+    staging = ROOT / 'Stage' / target
+    return staging / 'bin' / target_exe(target), staging / 'data'
+
+
 def java_smoke_name(name: str) -> bool:
     """The fixed smoke identity and its non-overwriting numbered saves."""
     return name == JAVA_SMOKE_NAME or re.fullmatch(
@@ -1330,7 +1361,7 @@ def next_java_smoke_world(binary: Path) -> Path:
 
 def test_java_server(target: str, binary: Path, data: Path) -> dict:
     """Explicit native smoke: generate only if absent; otherwise host and convert the canonical save."""
-    from lifecycle.world_artifacts import inspect_pff, java_content_hashes, require_closed_java_save
+    from lifecycle.world_artifacts import inspect_pff, java_content_hashes, require_closed_java_save, is_filesystem_metadata
     if target != 'mac' or native_target() != 'mac':
         raise RuntimeError('Java smoke requires native macOS')
     minecraft_data.require_java_eula(ROOT / 'Server' / 'Java', interactive=False)
@@ -1369,8 +1400,9 @@ def test_java_server(target: str, binary: Path, data: Path) -> dict:
                    'pff': result['pff'], 'pff_sha256': sha(Path(result['pff'])), 'viewer': result['viewer'],
                    'binary_sha256': sha(binary), 'java_version': minecraft_data.JAVA_VERSION,
                    'java_files': java_content_hashes(world),
-                   'output_files': {p.name: sha(p) for p in output.iterdir() if p.is_file()},
-                   'resources': {p.relative_to(data).as_posix(): sha(p) for p in data.rglob('*') if p.is_file()}}
+                   'output_files': {p.name: sha(p) for p in output.iterdir() if p.is_file() and not is_filesystem_metadata(p.name)},
+                   'resources': {p.relative_to(data).as_posix(): sha(p) for p in data.rglob('*')
+                                 if p.is_file() and not is_filesystem_metadata(p.relative_to(data))}}
         write_json(test_root / 'JavaSmoke.json', receipt)
         write_json(acceptance_root(target) / 'JavaSmoke.json', receipt)
         return receipt
@@ -1629,40 +1661,30 @@ def install_converted_bedrock_world(archive: Path, name: str, *,
 
 
 def convert_selected_world(binary: Path, data: Path, world: Path,
-                           dimensions: list[str], export_name: str, *, source_locked=False) -> dict:
-    root = world / 'CinterForge'
+                           dimensions: list[str], export_name: str, *, source_locked=False,
+                           map_only=False) -> dict:
+    from lifecycle.world_artifacts import require_closed_java_save, java_source_inventory, java_region_inventory
+    root = world/'CinterForge'
     if root.is_symlink():
         raise RuntimeError('Refusing linked world output: ' + str(root))
-    from lifecycle.world_artifacts import require_closed_java_save
-    if not source_locked: require_closed_java_save(world)
-    def inventory():
-        files = {}
-        for base, dirs, names in os.walk(world, followlinks=False):
-            parent = Path(base)
-            if parent == world:
-                dirs[:] = [n for n in dirs if n != 'CinterForge']
-            for name in names:
-                path = parent / name
-                if path.is_symlink():
-                    raise RuntimeError('Linked Java save member: ' + str(path))
-                rel = path.relative_to(world).as_posix()
-                if rel == 'session.lock' or name == '.DS_Store' or name.startswith('._'):
-                    continue
-                st = path.stat()
-                files[rel] = {'size': st.st_size, 'mtime_ns': st.st_mtime_ns}
-        return files
-    before = inventory()
-    run_command([str(binary), 'convert', '--world', str(world), '--output-root', str(root),
-                 '--dimensions', 'all', '--data-dir', str(data), '--no-open'],
-                stage='Java world conversion: ' + world.name)
-    result = verify_converted_world(root / 'Maps', root / 'Worlds', world.name,
-                                    export_name, dimensions, data=data)
-    if before != inventory():
-        raise RuntimeError('Java save changed during conversion')
-    write_json(root / 'JavaSourceFiles.json', {'schema':'cinterforge.craftmaster.java-source-files.v1',
-        'source':str(world.resolve()), 'archive':export_name+'.mcworld', 'files':before})
-    # Terminal imports the local verified archive when it is selected for hosting.
-    say('World conversion PASS ' + world.name + ' -> ' + result['mcworld'])
+    if not source_locked:
+        require_closed_java_save(world)
+    inventory = java_region_inventory if map_only else java_source_inventory
+    before = inventory(world)
+    command = [str(binary), 'convert', '--world', str(world), '--output-root', str(root),
+               '--dimensions', 'all', '--data-dir', str(data), '--no-open']
+    if map_only: command.append('--map-only')
+    run_command(command, stage=('Atlas scan: ' if map_only else 'Java world conversion: ') + world.name)
+    result = verify_converted_world(root/'Maps',root/'Worlds',world.name,export_name,dimensions,data=data,map_only=map_only)
+    if before != inventory(world):
+        raise RuntimeError('Java save changed during scan')
+    receipt = {'schema':'cinterforge.craftmaster.java-source-files.v1',
+               'source':str(world.resolve()), 'files':before}
+    if not map_only:
+        receipt['archive'] = export_name+'.mcworld'
+        write_json(root/'JavaSourceFiles.json', receipt)
+    write_json(root/'JavaMapSourceFiles.json', receipt)
+    say(('Atlas scan PASS ' if map_only else 'World conversion PASS ') + world.name)
     return result
 
 
@@ -2677,6 +2699,7 @@ class CraftMasterManagement:
         import threading
         self.target, self.binary, self.data, self.manager = target, binary, data, manager
         self.lock = threading.RLock()
+        self.discord_lock = threading.RLock()
         self.java = None; self.java_log = None; self.java_key = None
         self.service_log = None
         self.bedrock_key = None; self.bedrock_offset = 0; self.bedrock_started = 0
@@ -2685,6 +2708,7 @@ class CraftMasterManagement:
         self.comms_last = None
         self.rows = {}; self.selected = manager._world_settings().get('management_selected')
         self.preview = None; self.closing = False
+        self.background_update = None
         from lifecycle.host_resources import HostResources
         self.resources = HostResources(java_saves_root, self.resource_pids)
         from lifecycle.admin_players import Players
@@ -2852,6 +2876,7 @@ class CraftMasterManagement:
                 'current_pack': pack, 'pack_error': pack_error, 'java_status': java, 'bedrock_status': bedrock,
                 'direct_bedrock': direct_bedrock_host(),
                 'world_push_guard': True, 'java_world_id': self.java_key, 'bedrock_world_id': self.bedrock_key,
+                'bedrock_update': self.background_update.state() if self.background_update else None,
                 'server_ports': ports,
                 'server_addresses': {'java': os.environ['CINTER_DEPLOY_PUBLIC_HOST']+':25565',
                                      'bedrock': os.environ['CINTER_DEPLOY_PUBLIC_HOST']+':19132'}
@@ -2871,6 +2896,45 @@ class CraftMasterManagement:
             raise ValueError('Select an available world first')
         return row
 
+    def world_discord(self, key=None, settings=None):
+        """Read or update public Discord connection metadata, not credentials.
+
+        Stored with the canonical world so world save/push/pull preserves it.
+        This operation does not modify Minecraft data or stop either server.
+        """
+        row = self.world(key)
+        folder = Path(row['path']) / 'CinterForge'
+        path = folder / 'Discord.json'
+        fields = ('server', 'text_channel', 'voice_channel', 'invite_url')
+        empty = dict.fromkeys(fields, '')
+        defaults = {'server': 'CinterForge Internal', 'text_channel': 'minecraft-comms',
+                    'voice_channel': 'minecraft-voice', 'invite_url': ''}
+
+        def normalize(values):
+            if not isinstance(values, dict) or set(values) - set(fields):
+                raise ValueError('Specify Discord server, text channel, voice channel and invite URL')
+            result = dict(empty)
+            for field in fields:
+                value = values.get(field, '')
+                if not isinstance(value, str):
+                    raise ValueError('Discord values must be strings')
+                result[field] = value
+            return result
+
+        with self.discord_lock:
+            if folder.is_symlink() or path.is_symlink():
+                raise ValueError('Unsafe Discord settings path')
+            if settings is not None:
+                values = normalize(settings)
+                write_json(path, values)
+            elif path.is_file():
+                values = normalize(json.loads(path.read_text('utf-8')))
+            else:
+                values = defaults
+        if settings is None:
+            return {'current_world': row['name'], **values}
+        return values
+
     def start_java(self, row):
         if row['edition'] != 'java': raise ValueError('Java requires a Java world')
         if self.java_status() in ('running','starting'): return
@@ -2878,8 +2942,8 @@ class CraftMasterManagement:
         from lifecycle.world_artifacts import require_closed_java_save
         require_closed_java_save(world)
         root = ROOT / 'Server/Java'; _, arch = java_runtime.native_target()
-        prepared = java_runtime.ensure_runtime(root, minecraft_data, target=self.target, arch=arch,
-            offline=True, execute=True, setup_mac_builds=BUILDS if self.target == 'mac' else None)
+        prepared = java_runtime.launch_runtime(root, minecraft_data, target=self.target, arch=arch,
+            setup_mac_builds=BUILDS if self.target == 'mac' else None)
         command = java_runtime.controller_command(self.binary, self.data, root, world, 'serve',
             prepared=prepared, extra=('--memory-mib',os.environ.get('CINTER_DEPLOY_JAVA_MEMORY_MIB','2048'),'--managed-console'))
         self.players.apply(row,'java')
@@ -2954,14 +3018,73 @@ class CraftMasterManagement:
         self.bedrock_key = None
         self.converted_terminals_pending = []
 
-    def convert(self, row, *, replace_gameplay=False):
-        self.require_stopped()
-        if row['edition'] != 'java' or not row['export']: raise ValueError('Select a Java world to convert')
-        world = Path(row['path']); export = row['export']
-        # Keep the old conversion recoverable only until its replacement is installed.
+    def scan_running_java(self, row, *, map_only=False, update=None):
+        """The managed Java owner flushes, disables saving, scans, then restores saving.
+
+        Background load spikes cancel the native pass rather than suspending it
+        while autosaving is disabled. The controller confirms restoration before
+        management releases its world-transfer lock.
+        """
+        if self.java_status() != 'running' or self.java_key != row['id']:
+            raise RuntimeError('Java must finish starting before scanning')
+        request = uuid.uuid4().hex
+        mode = 'map' if map_only else 'bedrock'
+        offset = self.java_log.stat().st_size
+        self.java.stdin.write(f'cinter:scan {request} {mode}\n'.encode('ascii'))
+        self.java.stdin.flush()
+        marker = '[CraftMaster Java] CINTER_JAVA_SCAN ' + request + ' '
+        cancel_sent = False
+        next_sample = 0.0
+        while self.java.poll() is None:
+            with self.java_log.open('rb') as stream:
+                stream.seek(offset)
+                # Read only complete lines; do not re-read an enormous log every poll.
+                while True:
+                    line = stream.readline()
+                    if not line or not line.endswith(b'\n'):
+                        break
+                    offset = stream.tell()
+                    text = line.decode('utf-8', errors='replace').rstrip('\r\n')
+                    if text.startswith(marker):
+                        result = text[len(marker):]
+                        if result == 'OK': return
+                        raise RuntimeError(result.removeprefix('ERROR '))
+            if update is not None and not cancel_sent:
+                now = time.monotonic()
+                cancelled = update.cancel.is_set()
+                if not update.force.is_set() and now >= next_sample:
+                    next_sample = now + update.policy['sample_interval_seconds']
+                    if not update.capacity(starting=False):
+                        cancelled = True
+                        update.set_phase('waiting', 'Load increased; yielding and restoring Java autosaving')
+                if cancelled:
+                    self.java.stdin.write(f'cinter:scan_cancel {request}\n'.encode('ascii'))
+                    self.java.stdin.flush()
+                    cancel_sent = True
+            time.sleep(.25)
+        raise RuntimeError('Java exited before confirming scan and autosave restoration')
+
+    def convert_archive(self, row, *, map_only=False, update=None):
+        if row['edition'] != 'java' or not row['export']:
+            raise ValueError('Select a Java world to convert')
+        world = Path(row['path'])
+        if self.java_key is not None and self.java_key == row.get('id'):
+            self.scan_running_java(row, map_only=map_only, update=update)
+            return verify_converted_world(world/'CinterForge/Maps',world/'CinterForge/Worlds',
+                world.name,row['export'],row['dimensions'],data=self.data,map_only=map_only)
+        # A different Java world may be running; leave that server untouched.
         from data.preview import locked_java_save
         with locked_java_save(world):
-            result = convert_selected_world(self.binary, self.data, world, row['dimensions'], export, source_locked=True)
+            return convert_selected_world(self.binary,self.data,world,row['dimensions'],row['export'],
+                                          source_locked=True,map_only=map_only)
+
+    def convert(self, row, *, replace_gameplay=False):
+        """Closed-world/direct callers retain the existing deployment contract."""
+        result = self.convert_archive(row)
+        return self.deploy_conversion(row, result, replace_gameplay=replace_gameplay)
+
+    def deploy_conversion(self, row, result, *, replace_gameplay=False):
+        world = Path(row['path']); export = row['export']
         cache = world / 'CinterForge/Bedrock' / export
         if direct_bedrock_host():
             archive = Path(result['mcworld'])
@@ -3028,68 +3151,131 @@ class CraftMasterManagement:
                 return 'Conversion updated and Bedrock gameplay replaced from Java; previous Bedrock save removed.'
         return 'Conversion updated; existing Bedrock gameplay save preserved (not merged or replaced).'
 
-    def convert_and_resume(self, row, *, replace_gameplay=False):
-        """Serialize Update for Bedrock with clean saves and prior session recovery.
-
-        Called under the existing management lock. Never stop external sessions,
-        start an originally stopped server, or change the selected world.
-        """
+    def convert_and_resume(self, row, *, replace_gameplay=False, automatic=False, reuse_archive=False, map_only=False):
+        """Convert without disconnecting Java; stop only a Bedrock save being replaced."""
         if row['edition'] != 'java' or not row['export']:
             raise ValueError('Select a Java world to convert')
-        java, bedrock = self.java_status(), self.bedrock_status()
-        if java == 'failed' or bedrock in ('failed', 'external'):
-            raise RuntimeError('Resolve failed or externally managed servers before conversion')
-        previous = []
-        for edition, status, key in (('java', java, self.java_key), ('bedrock', bedrock, self.bedrock_key)):
-            if status in ('running', 'starting'):
-                if not key:
-                    raise RuntimeError('Cannot restore unknown '+edition+' session')
-                previous.append((edition, self.world(key)))
-        stopped = []
+        update = self.background_update if automatic else None
         live = None
+        stopped_bedrock = False
         failure = None
         message = ''
         try:
-            for edition, previous_row in previous:
-                say('Update for Bedrock: gracefully stopping '+edition+' ('+previous_row['name']+')')
-                getattr(self, 'stop_'+edition)()
-                stopped.append((edition, previous_row))
-            self.require_stopped()
-            live = self.preview.begin_live_conversion(row)
-            message = self.convert(row, replace_gameplay=replace_gameplay)
+            if not reuse_archive:
+                live = self.preview.begin_live_conversion(row)
+                result = self.convert_archive(row, map_only=map_only, update=update)
+            else:
+                world = Path(row['path'])
+                result = verify_converted_world(world/'CinterForge/Maps', world/'CinterForge/Worlds',
+                                                world.name, row['export'], row['dimensions'], data=self.data)
+            # Automatic conversion never alters a playable Bedrock save.
+            # Even a manual preview update must not touch a running save.
+            if map_only:
+                message = 'Atlas updated; Bedrock archive and gameplay untouched.'
+            elif automatic:
+                message = 'Bedrock archive and Atlas updated; playable Bedrock gameplay preserved.'
+            else:
+                bedrock = self.bedrock_status()
+                if replace_gameplay and bedrock in ('failed', 'external'):
+                    raise RuntimeError('Resolve failed or externally managed Bedrock before deploying gameplay')
+                if replace_gameplay and bedrock in ('running', 'starting') and self.bedrock_key == row['id']:
+                    say('Deploying updated Bedrock gameplay: stopping only the affected Bedrock server')
+                    self.stop_bedrock()
+                    stopped_bedrock = True
+                    bedrock = 'stopped'
+                if bedrock == 'stopped':
+                    message = self.deploy_conversion(row, result, replace_gameplay=replace_gameplay)
+                elif replace_gameplay:
+                    raise RuntimeError('Stop the other Bedrock world before deploying this conversion')
+                else:
+                    message = 'Bedrock archive and Atlas updated; running Bedrock gameplay preserved.'
             self.refresh()
-            if not live.completed_atlas(): raise RuntimeError('Completed Atlas unavailable')
-            live.phase = 'complete'
+            if live is not None:
+                if not live.completed_atlas():
+                    raise RuntimeError('Completed Atlas unavailable')
+                live.phase = 'complete'
         except Exception as exc:
             if live is not None: live.phase = 'failed'
             failure = exc
-        # If conversion or a later graceful stop failed, restore only sessions
-        # that actually stopped. Existing start methods revalidate their saves.
-        # Report every restart failure independently rather than hiding it.
-        restarted, errors = [], []
-        for edition, previous_row in stopped:
+        if stopped_bedrock:
             try:
-                say('Update for Bedrock: restoring '+edition+' ('+previous_row['name']+')')
-                restored = self.world(previous_row['id'])
-                if restored['path'] != previous_row['path'] or restored['edition'] != previous_row['edition']:
+                restored = self.world(row['id'])
+                if restored['path'] != row['path'] or restored['edition'] != row['edition']:
                     raise RuntimeError('World identity changed; refusing to restart another save')
-                getattr(self, 'start_'+edition)(restored)
-                restarted.append(edition.title())
+                self.start_bedrock(restored)
+                message += ' Bedrock restart requested.'
             except Exception as exc:
-                errors.append(edition.title()+': '+str(exc))
-        suffix = (' Restart requested: '+', '.join(restarted)+'.') if restarted else ''
-        if errors: suffix += ' Restart failed: '+'; '.join(errors)+'.'
+                if failure is not None:
+                    raise RuntimeError(str(failure) + '; Bedrock restart failed: ' + str(exc)) from failure
+                raise RuntimeError(message + ' Bedrock restart failed: ' + str(exc)) from exc
         if failure is not None:
-            raise RuntimeError(str(failure)+suffix) from failure
-        if errors: raise RuntimeError(message+suffix)
-        return message+suffix
+            raise RuntimeError(str(failure)) from failure
+        return message
+
+    def setup_background_update(self):
+        from lifecycle.bedrock_update import BedrockUpdate
+        self.background_update = BedrockUpdate(self.data/'BedrockUpdate.json', self.resources,
+            self.manager._world_settings().get('auto_bedrock_update'), say,
+            map_enabled=self.manager._world_settings().get('auto_map_update'))
+
+    def maybe_background_update(self):
+        """Schedule one dirty Java world, using the existing native converter."""
+        import threading
+        from lifecycle.world_artifacts import java_regions_changed
+        update = self.background_update
+        if update is None or not update.supported or not (update.enabled or update.map_enabled) or self.closing:
+            return
+        if update.worker is not None and update.worker.is_alive():
+            return
+        now = time.monotonic()
+        if now < update.next_check:
+            return
+        update.next_check = now + update.policy['check_interval_seconds']
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            if self.java_status() != 'running' or not self.java_key:
+                update.set_phase('idle', 'Waiting for a managed Java world')
+                return
+            row = self.world(self.java_key)
+            if not row.get('export'):
+                return
+            map_dirty = update.map_enabled and java_regions_changed(Path(row['path']), row['export'], map_only=True)
+            bedrock_dirty = update.enabled and java_regions_changed(Path(row['path']), row['export'])
+            if not map_dirty and not bedrock_dirty:
+                update.set_phase('idle', 'No saved region changes')
+                return
+            if not update.capacity(starting=True):
+                update.set_phase('waiting', 'Saved changes pending; waiting for spare capacity')
+                return
+            # Prefer the map, but do not starve Bedrock during continuous edits.
+            map_only = map_dirty and (not bedrock_dirty or not update.map_only)
+            update.begin(row['id'], map_only=map_only)
+            def work():
+                try:
+                    with self.lock, bedrock_host_lock('WorldTransfer'):
+                        if self.closing or update.cancel.is_set() or self.java_key != row['id']:
+                            raise RuntimeError('Background scan cancelled before starting')
+                        self.convert_and_resume(row, automatic=True, map_only=map_only)
+                    update.set_phase('complete', 'Atlas updated; Bedrock unchanged' if map_only else 'Bedrock archive and Atlas updated to the scanned save')
+                except Exception as exc:
+                    phase = 'waiting' if update.phase == 'waiting' else ('idle' if update.cancel.is_set() else 'failed')
+                    update.set_phase(phase, str(exc))
+                finally:
+                    update.next_check = time.monotonic() + update.policy['check_interval_seconds']
+            update.worker = threading.Thread(target=work, name='CraftMaster Bedrock update', daemon=True)
+            update.worker.start()
+        except (OSError, RuntimeError, ValueError) as exc:
+            update.set_phase('failed', str(exc))
+        finally:
+            self.lock.release()
 
     def property_editor(self, edition):
         from lifecycle.admin_properties import Editor
         return Editor(edition, world=self.world(), java_root=ROOT/'Server/Java',
                       manager=self.manager, deployed=bool(os.environ.get('CINTER_DEPLOY_PUBLIC_HOST')), players=self.players)
 
-    def server_command(self, edition, command):
+    def server_command(self, edition, command, language="native"):
         if not isinstance(command, str): raise ValueError('Minecraft command must be text')
         command=command.strip()
         if command.startswith('/'): command=command[1:].lstrip()
@@ -3097,6 +3283,11 @@ class CraftMasterManagement:
             raise ValueError('Enter one Minecraft command (maximum 2048 bytes, no control characters)')
         if command.split(None,1)[0].casefold().rsplit(':',1)[-1] in ('stop','quit'):
             raise ValueError('Use the server Stop button for graceful shutdown')
+        if language == 'java':
+            from data.world_commands import translate_java
+            command = translate_java(command, edition)
+        elif language != 'native':
+            raise ValueError('Unknown command language')
         if edition=='java':
             if self.java_status()!='running' or self.java_key!=self.selected:
                 raise RuntimeError('Start the selected Java world first')
@@ -3109,6 +3300,24 @@ class CraftMasterManagement:
         return {'message':'Command submitted to '+edition.title()+'; check the live log for its response.'}
 
     def action(self, action, payload):
+        if not isinstance(payload, dict):
+            raise ValueError('Invalid management request')
+        if action == 'discord-update':
+            if not isinstance(payload.get('world'), str) or not isinstance(payload.get('settings'), dict):
+                raise ValueError('Specify the world and Discord settings')
+            return self.world_discord(payload['world'], payload['settings'])
+        update = self.background_update
+        reuse_archive = False
+        if update and update.worker and update.worker.is_alive():
+            if action == 'convert' and payload.get('id') == update.world_id:
+                update.force.set()
+                reuse_archive = not update.map_only
+            elif action in ('players-list', 'players-profile', 'properties-load', 'packs', 'refresh', 'hosting-list', 'hosting-profiles'):
+                raise RuntimeError('Background conversion active; retry shortly or press Update for Bedrock')
+            else:
+                # Administration and explicit updates must not wait indefinitely
+                # behind a background scan. Cancel only automatic work.
+                update.cancel.set()
         with self.lock, bedrock_host_lock('WorldTransfer'):
             if self.closing: raise RuntimeError('Management service is shutting down')
             if not isinstance(payload, dict): raise ValueError('Invalid management request')
@@ -3179,8 +3388,21 @@ class CraftMasterManagement:
                 return editor.update(payload.get('changes'),payload.get('revision'))
             if action=='command':
                 if payload.get('world')!=self.selected: raise RuntimeError('Selected world changed; refresh the console first')
-                return self.server_command(payload.get('edition'),payload.get('command'))
-            if action == 'refresh': self.refresh()
+                return self.server_command(payload.get('edition'), payload.get('command'), payload.get('language', 'native'))
+            if action in ('auto-bedrock-update','auto-map-update'):
+                if update is None or type(payload.get('enabled')) is not bool:
+                    raise ValueError('Specify whether automatic Bedrock updates are enabled')
+                if payload['enabled'] and not update.supported:
+                    raise RuntimeError('Load-aware automatic conversion is not supported on this host')
+                if action == 'auto-map-update':
+                    update.map_enabled = payload['enabled']
+                else:
+                    update.enabled = payload['enabled']
+                self.manager._save_world_settings({**self.manager._world_settings(), 'auto_bedrock_update':update.enabled,
+                                                   'auto_map_update':update.map_enabled})
+                update.set_phase('idle', 'Automatic updates: Atlas '+('on' if update.map_enabled else 'off')+
+                                 ', Bedrock '+('on' if update.enabled else 'off'))
+            elif action == 'refresh': self.refresh()
             elif action == 'select':
                 if not isinstance(payload.get('id'), str): raise ValueError('World ID required')
                 self.require_stopped(); row = self.world(payload['id']); self.selected = row['id']
@@ -3244,10 +3466,12 @@ class CraftMasterManagement:
                     finally: self.stop_bedrock()
                 elif edition == 'java': self.stop_java()
                 else: self.stop_bedrock()
-            elif action == 'convert':
+            elif action in ('convert','scan-map'):
                 if not isinstance(payload.get('id'), str): raise ValueError('World ID required')
                 row = self.world(payload['id'])
-                result['message'] = self.convert_and_resume(row, replace_gameplay=payload.get('replace_gameplay') is True)
+                result['message'] = self.convert_and_resume(row, replace_gameplay=payload.get('replace_gameplay') is True,
+                    reuse_archive=bool(reuse_archive and update.phase == 'complete' and update.world_id == row['id']),
+                    map_only=action=='scan-map')
             elif action == 'comms':
                 self.test_comms()
                 result['message'] = 'Essentials communications round trip verified.'
@@ -3281,18 +3505,60 @@ class CraftMasterManagement:
             return {**result, **self.inventory()}
 
     def atlas_edit(self, key, kind, edit):
-        from data.preview import map_annotations, edit_map_player
+        from data.preview import map_annotations
+        if self.background_update and self.background_update.worker and self.background_update.worker.is_alive():
+            self.background_update.cancel.set()
         with self.lock, bedrock_host_lock('WorldTransfer'):
             if self.closing: raise RuntimeError('Management service is shutting down')
             row = self.world(key); world = Path(row['path'])
             maps = world / 'CinterForge/Maps' / world.name
             if row['edition'] != 'java': raise ValueError('Java Atlas required')
-            if kind == 'MapAnnotations.json': return map_annotations(maps, edit)
-            self.require_stopped(); return edit_map_player(world, maps, self.binary, edit)
+            if kind == 'MapAnnotations.json':
+                return map_annotations(maps, edit)
+            if kind == 'WorldDesign.json':
+                from data.craftu_construct import craftu_project
+                from data.world_authoring import edit_design
+                return edit_design(craftu_project(REPO, BUILDS), world, BUILDS, edit)
+            if kind == 'WorldObject.json':
+                return self.edit_live_object(key, edit)
+            if kind == 'MapPlayers.json':
+                raise ValueError('Direct player-save editing is disabled. Use live Minecraft commands.')
+            raise ValueError('Unknown Atlas edit operation')
+
+    def edit_live_object(self, key, edit):
+        """Send one typed request and wait for the managed Java controller's receipt."""
+        import base64
+        from data.world_authoring import live_edit_command
+        live_edit_command(edit)  # Validate before forwarding; controller validates again.
+        if self.java_status() != 'running' or self.java_key != key:
+            raise RuntimeError('Start this Java world before editing live objects')
+        request = uuid.uuid4().hex
+        payload = base64.urlsafe_b64encode(json.dumps(edit, ensure_ascii=True).encode()).decode()
+        offset = self.java_log.stat().st_size
+        self.java.stdin.write(('cinter:atlas_edit ' + request + ' ' + payload + '\n').encode('ascii'))
+        self.java.stdin.flush()
+        marker = 'CINTER_ATLAS_EDIT ' + request + ' '
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            if self.java.poll() is not None:
+                raise RuntimeError('Java stopped before confirming the edit')
+            with self.java_log.open('rb') as stream:
+                stream.seek(offset)
+                lines = stream.read().decode('utf-8', errors='replace').splitlines()
+            for line in lines:
+                if marker in line:
+                    result = line.split(marker, 1)[1]
+                    if result == 'OK':
+                        return {'message': 'Java confirmed and saved the live edit. Refresh the Atlas index to see it.'}
+                    raise RuntimeError(result.removeprefix('ERROR '))
+            time.sleep(.15)
+        raise RuntimeError('Java did not confirm the edit. Check the Java log before retrying.')
 
     def close(self):
+        self.closing = True
+        if self.background_update:
+            self.background_update.cancel.set()
         with self.lock:
-            self.closing = True
             try: self.stop_java()
             finally: self.stop_bedrock()
 
@@ -3307,7 +3573,7 @@ def _start_craftmaster(*, installed=None, bind_address=None, service_log=None):
     import importlib.util
     import signal
     import threading
-    target = native_target(); binary, data = installed if installed is not None else validate_staged(target)
+    target = native_target(); binary, data = installed if installed is not None else staged_paths(target)
     manager = standalone_manager(target)
     with bedrock_host_lock(), bedrock_host_lock('Java'):
         if manager.status()['running']: raise RuntimeError('Stop existing Bedrock hosting before starting CraftMaster')
@@ -3337,7 +3603,7 @@ def _start_craftmaster(*, installed=None, bind_address=None, service_log=None):
                 hosted=True, port=20330, management=control)
             if bind_address is not None: preview.bind_address = bind_address
             preview.admin_verifier=globals().get('ADMIN_VERIFIER')
-            control.preview = preview; control.refresh()
+            control.preview = preview; control.refresh(); control.setup_background_update()
             stop = threading.Event()
             def terminate(signum, frame): stop.set()
             previous = signal.signal(signal.SIGTERM, terminate)
@@ -3347,6 +3613,7 @@ def _start_craftmaster(*, installed=None, bind_address=None, service_log=None):
                     try:
                         next_players=0
                         while not stop.wait(.5):
+                            control.maybe_background_update()
                             if time.monotonic()>=next_players and control.bedrock_key:
                                 next_players=time.monotonic()+2
                                 if control.lock.acquire(blocking=False):
@@ -3356,18 +3623,24 @@ def _start_craftmaster(*, installed=None, bind_address=None, service_log=None):
                                         say('Bedrock player reconciliation deferred: '+str(exc))
                                     finally: control.lock.release()
                             if control.display and control.display.process is not None and control.display.process.poll() is not None:
-                                with control.lock:
+                                if not control.lock.acquire(blocking=False):
+                                    continue
+                                try:
                                     if control.display and control.display.process is not None and control.display.process.poll() is not None:
                                         say('Host display worker exited; inspect ' + str(control.display.log))
                                         control.display.close(); control.display = None
+                                finally: control.lock.release()
                             if control.bedrock_key and control.bedrock_status() == 'starting' and time.monotonic() - control.bedrock_started > 180:
-                                with control.lock:
+                                if not control.lock.acquire(blocking=False):
+                                    continue
+                                try:
                                     if control.bedrock_key and control.bedrock_status() == 'starting':
                                         say('Bedrock display startup timed out; stopping owned instance')
                                         try: control.stop_bedrock()
                                         except (OSError, RuntimeError) as exc:
                                             say('Bedrock stop failed; management remains active: ' + str(exc))
                                             control.bedrock_started = time.monotonic()
+                                finally: control.lock.release()
                     finally: control.close()
             finally: signal.signal(signal.SIGTERM, previous)
 
@@ -3403,7 +3676,7 @@ def start_world(arguments: list[str]) -> None:
     if args.memory_mib < 1024:
         raise ValueError('Java memory must be at least 1024 MiB')
     target = native_target()
-    binary, data = validate_staged(target)
+    binary, data = validate_staged(target) if args.check else staged_paths(target)
     world, _, _ = select_java_world(binary, args.world)
     from lifecycle.world_artifacts import require_closed_java_save
     require_closed_java_save(world)
@@ -3411,9 +3684,12 @@ def start_world(arguments: list[str]) -> None:
     # The native runtime must already be provisioned. No PATH Java fallback,
     # network access or EULA acceptance during start.
     _, arch = java_runtime.native_target()
-    prepared = java_runtime.ensure_runtime(root, minecraft_data, target=target,
-        arch=arch, offline=True, execute=True,
-        setup_mac_builds=BUILDS if target == 'mac' else None)
+    if args.check:
+        prepared = java_runtime.ensure_runtime(root, minecraft_data, target=target, arch=arch,
+            offline=True, execute=True, setup_mac_builds=BUILDS if target == 'mac' else None)
+    else:
+        prepared = java_runtime.launch_runtime(root, minecraft_data, target=target, arch=arch,
+            setup_mac_builds=BUILDS if target == 'mac' else None)
     command = java_runtime.controller_command(binary, data, root, world, 'serve',
         prepared=prepared, extra=('--memory-mib', str(args.memory_mib)))
     if args.check:
@@ -3491,7 +3767,8 @@ def verified_java_smoke_world() -> tuple[Path, dict]:
     binary, data = validate_staged('mac')
     if (receipt.get('status') != 'PASS' or
             receipt.get('binary_sha256') != sha(binary) or
-            receipt.get('resources') != {p.relative_to(data).as_posix(): sha(p) for p in data.rglob('*') if p.is_file()}):
+            not accepted_stage_resources(receipt, {p.relative_to(data).as_posix(): sha(p) for p in data.rglob('*')
+                                                   if p.is_file() and not minecraft_data.content_artifacts().is_filesystem_metadata(p.relative_to(data))})):
         raise RuntimeError('Java smoke acceptance is stale; rerun Test mac')
     source = Path(receipt['world'])
     if source != java_saves_root() / JAVA_SMOKE_NAME:
@@ -3606,13 +3883,13 @@ def publish_world(name: str | None, channel: str | None, *, atlas_only: bool = F
                 if (output / (export_name + '.pff')).is_file() and not atlas_only:
                     verify_files.append(export_name + '.pff')
                 if atlas_only:
-                    verify_files.extend(('CinterForgeAtlas.js', 'Sounds/Tracks.json'))
+                    verify_files.extend(('CinterForgeAtlas.js', 'CinterForgeAtlasEditor.js', 'Sounds/Tracks.json'))
                 if atlas_only:
                     verify_files.extend('Sounds/' + n for n in ('Atlas.mp3', 'Updating.mp3') if (output / 'Sounds' / n).is_file())
                 for relative in verify_files:
                     asset = output / relative
                     url = share_urls.get(relative, host + quote(web_prefix + '/' + relative, safe='/'))
-                    if relative == 'CinterForgeAtlas.js':
+                    if relative in ('CinterForgeAtlas.js', 'CinterForgeAtlasEditor.js'):
                         url += '?v=' + sha(asset)
                     h = hashlib.sha256()
                     say('Verifying public Atlas asset: ' + url)
@@ -3834,7 +4111,6 @@ def build_content() -> Path:
     with tempfile.TemporaryDirectory(prefix='CraftUContent-',dir=scratch_root) as temp:
         scratch = Path(temp)
         manifest = {'schema':minecraft_data.CONTENT_SCHEMA,
-                    'engine':{name:sha(authored/name) for name in ('craftu_construct.py','java_server.py')},
                     'files':{name:sha(path) for name,path in files.items()}}
         receipt = scratch/'Content.json'; write_json(receipt,manifest)
         archive = scratch/'Content.zip'
@@ -3855,12 +4131,83 @@ def build_content() -> Path:
         return result
 
 
+def publish_projects(channel, cfg, scratch):
+    """Publish directly browsable files with a receipt for the bytes sent.
+
+    Capture one file at a time. Edits made after capture belong to the next
+    publication, not to a final audit of an already completed transfer.
+    """
+    from lifecycle import r2_transport as r2
+    from lifecycle import world_artifacts as artifacts
+    prefix = minecraft_data.projects_prefix(channel)
+    root = BUILDS / 'InteractiveFiction' / 'Projects'
+    files = minecraft_data.project_files(root)
+    remote = r2._list_remote(cfg, prefix + '/Projects')
+    manifest = {'schema': minecraft_data.PROJECTS_SCHEMA, 'files': {}}
+    manifest_path = scratch / 'Projects.json'
+    changed = 0
+    deferred = []
+    # A single temporary file also protects multipart uploads from concurrent
+    # edits. Retain the original extension for the transport's MIME detection.
+    with tempfile.TemporaryDirectory(prefix='ProjectFile-', dir=scratch) as temp:
+        for index, (name, path) in enumerate(files.items(), 1):
+            captured = Path(temp) / path.name
+            try:
+                receipt = None
+                for attempt in range(3):
+                    try:
+                        if path.is_symlink() or path.resolve() != path.absolute():
+                            raise RuntimeError('Linked project file: ' + name)
+                        with path.open('rb') as source, captured.open('wb') as output:
+                            before = os.fstat(source.fileno())
+                            shutil.copyfileobj(source, output, length=1024 * 1024)
+                            after = os.fstat(source.fileno())
+                        current = path.stat()
+                    except FileNotFoundError:
+                        break
+                    def identity(info):
+                        return (info.st_dev, info.st_ino, info.st_size,
+                                info.st_mtime_ns, info.st_ctime_ns)
+                    if identity(before) == identity(after) == identity(current):
+                        receipt = {'sha256': sha(captured), 'bytes': captured.stat().st_size}
+                        break
+                if receipt is None:
+                    deferred.append(name)
+                    say('Project changed or disappeared while reading; deferred: ' + name)
+                    continue
+                existing = remote.get(name, {})
+                if (existing.get('size') != receipt['bytes']
+                        or existing.get('etag', '').lower() != r2.upload_etag(captured)):
+                    say(f'Publishing Projects {index}/{len(files)}: {name}')
+                    r2._put_file(cfg, prefix + '/Projects/' + name, captured)
+                    changed += 1
+                manifest['files'][name] = receipt
+            finally:
+                captured.unlink(missing_ok=True)
+    if not manifest['files']:
+        raise RuntimeError('No stable project files available for publication')
+    minecraft_data.json_write(manifest_path, manifest)
+    r2._put_file(cfg, prefix + '/Projects.json', manifest_path)
+    r2.purge_bucket_cache(cfg)
+    base = artifacts.PUBLIC_WORLD_ORIGIN + prefix
+    with urllib.request.urlopen(artifacts.public_request(base + '/Projects.json'), timeout=90) as response:
+        if json.load(response) != manifest:
+            raise RuntimeError('Public Projects manifest verification failed')
+    say(f'Published InteractiveFiction Projects: {changed}/{len(files)} files uploaded; '
+        f'{len(manifest["files"])-changed} unchanged; {len(deferred)} deferred')
+    if deferred:
+        say('Deferred files will be picked up by the next content publication.')
+    say('Projects: ' + base + '/Projects/')
+
+
 def publish_content_channel(channel):
     from lifecycle import r2_transport as r2
     m=minecraft_data
     prefix=m.content_prefix(channel)
     cfg=cloudflare_config(CHANNELS[channel][0])
     r2._cache_purge_settings(cfg)
+    # Check the source tree before changing the public content channel.
+    m.project_files(BUILDS/'InteractiveFiction'/'Projects')
     archive=build_content(); record=m.content_receipt(archive)
     key=prefix+'/'+record['sha256']+'.zip'
     with tempfile.TemporaryDirectory(prefix='ContentPublish-',dir=ROOT/'Intermediates') as tmp:
@@ -3876,6 +4223,7 @@ def publish_content_channel(channel):
         r2._put_file(cfg,prefix+'/catalog.json',catalog)
         r2.purge_bucket_cache(cfg)
         if m.download_content_catalog(open_url,base)!=record: raise RuntimeError('Public content catalog verification failed')
+        publish_projects(channel, cfg, scratch)
     say('Published CraftU content '+channel+': '+record['sha256'])
 
 
@@ -3887,11 +4235,13 @@ def package(target: str, *, allow_wine: bool = False, deployment: bool = False) 
     manifest_bytes = (staging / 'manifest.json').read_bytes()
     stage_manifest = json.loads(manifest_bytes)
     members = set(stage_manifest['files']) | {'manifest.json'}
-    if deployment and 'data/craftu_construction/Project/Data/Campus.json' not in members:
-        raise RuntimeError('Missing craftu_construction directory in staged deployment')
     resources = {name.removeprefix('data/'): digest for name, digest in stage_manifest['files'].items()
                  if name.startswith('data/')}
     if deployment:
+        # Same resource contract as remote installation, before any network I/O.
+        # Normal runtime launch does not call this path.
+        verify_stage_inventory(staging, stage_manifest['files'], target)
+        asset_check(data)
         scope = 'deployment-unverified'  # No fabricated Test receipt. Never used for R2 release.
     else:
         acceptance_file = acceptance_root(target) / 'acceptance.json'
@@ -4240,7 +4590,9 @@ def dispatch(args: list[str]) -> None:
         if candidate and candidate not in deployment.RESERVED and candidate in deployment.targets():
             if operation in ('all','publish'):
                 if not admin_password or len(admin_password.encode('utf-8'))>1024 or any(ord(c)<32 for c in admin_password): raise ValueError('Supply a valid administrator password on every deployment')
-                if operation=='all': deployment.local(sys.modules[__name__], 'setup', candidate)
+                if operation == 'all':
+                    run_platform_lifecycle('linux', ('setup', 'build', 'stage', 'test'))
+                    deployment.local(sys.modules[__name__], 'setup', candidate)
                 return deployment.local(sys.modules[__name__], 'publish', candidate, admin_password=admin_password)
             return deployment.local(sys.modules[__name__], operation, candidate, world)
     if args == ['setup', 'data']:

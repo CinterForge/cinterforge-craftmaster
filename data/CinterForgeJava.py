@@ -71,7 +71,7 @@ def provider(data: Path, *, staged=True):
     spec = importlib.util.spec_from_file_location('_cinter_java_data', data / 'minecraft_data.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    if module.MAC_JDK_VERSION != VERSION:
+    if staged and module.MAC_JDK_VERSION != VERSION:
         raise RuntimeError('CraftMaster Java version pins differ; rebuild the owner')
     return module
 
@@ -307,9 +307,20 @@ def install(root,data,*,staged=True,cached=None):
     return ensure_runtime(root,cm,target=target,arch=arch,execute=True,cached=cached)
 
 
+def launch_runtime(root, cm, *, target, arch, setup_mac_builds=None):
+    """Resolve installed executable paths; do not hash or probe at launch."""
+    if setup_mac_builds is not None:
+        directory, _, _ = cm.mac_jdk_paths(setup_mac_builds)
+    else:
+        directory = _root(root, target, arch)
+    receipt = cm.json_read(directory/'Runtime.json')
+    java = directory/'Runtime'/receipt['java']
+    jar = Path(root)/f'minecraft_server_{cm.JAVA_VERSION}.jar'
+    return java, jar
+
+
 def controller_command(binary,data,root,world,action,*,prepared,extra=()):
-    # The worker just verified/acquired both dependencies. No second installer,
-    # no duplicate version probe; CraftMaster still verifies the JAR at launch.
+    # Runtime paths are supplied by Setup or resolved for launch.
     java,jar=prepared
     return [sys.executable,'-B',str(data/'java_server.py'),action,'--world',str(world),'--data-dir',str(data),'--server-root',str(root),'--java',str(java),'--server-jar',str(jar),'--native-cli',str(binary),*extra]
 
@@ -327,8 +338,12 @@ def main(argv=None):
     args=parser.parse_args(argv)
     try:
         if args.action!='install' and args.world is None: raise ValueError('World path required')
-        prepared=install(args.root,args.data,cached=args.cached_jar)
-        if args.action=='install': return 0
+        if args.action == 'install':
+            install(args.root, args.data, cached=args.cached_jar)
+            return 0
+        cm = provider(args.data, staged=False)
+        target, arch = native_target()
+        prepared = launch_runtime(args.root, cm, target=target, arch=arch)
         command=controller_command(args.binary,args.data,args.root,args.world,args.action,prepared=prepared,extra=('--size',str(args.size),'--seed',args.seed) if args.action=='generate' else ())
         if os.name != 'nt':
             os.execv(sys.executable,command)

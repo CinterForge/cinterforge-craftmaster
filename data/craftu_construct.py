@@ -29,55 +29,54 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def builds_root(runtime_root, builds=None):
+    """Resolve one configured shared Builds root, without probing the disk."""
+    configured = builds or os.environ.get('CINTER_BUILDS_ROOT')
+    if configured:
+        return Path(configured).resolve()
+    root = Path(runtime_root).resolve()
+    # A staged runtime is inside Builds; a repository is its sibling.
+    if root.name == 'Builds':
+        return root
+    for parent in root.parents:
+        if parent.name == 'Builds':
+            return parent
+    return Path(__file__).resolve().parents[2] / 'Builds'
+
+
 def mosaicary_roots(runtime_root):
-    """Find the canonical Assets/Mosaicary tree from a source or staged host."""
-    builds = os.environ.get('CINTER_BUILDS_ROOT')
-    if builds:
-        yield Path(builds).resolve()/'Assets'/'Mosaicary'
-        return
-    seen = set()
-    for start in (Path(runtime_root).resolve(), Path(__file__).resolve(), Path.cwd().resolve()):
-        for parent in (start, *start.parents):
-            candidate = (parent if parent.name == 'Builds' else parent/'Builds')/'Assets'/'Mosaicary'
-            if candidate not in seen:
-                seen.add(candidate)
-                yield candidate
+    """The fixed asset library root (one result for existing callers)."""
+    yield builds_root(runtime_root) / 'Assets' / 'Mosaicary'
 
 
 def craftu_project(runtime_root, builds=None):
-    """Resolve the Server-owned IF project identically in Setup and live hosting."""
-    override = os.environ.get('CINTER_CRAFTU_PROJECT')
+    """Select an explicitly configured project, or the sole authored project."""
+    override = os.environ.get('CINTER_WORLD_PROJECT') or os.environ.get('CINTER_CRAFTU_PROJECT')
     if override:
-        path = Path(override).resolve()
-        if not (path/'Data/Campus.json').is_file():
-            raise ValueError('Configured CraftU project missing Data/Campus.json: '+str(path))
-        return path
-    roots = (Path(builds).resolve(),) if builds is not None else (
-        root.parent.parent for root in mosaicary_roots(runtime_root))
-    for root in roots:
-        path = root/'InteractiveFiction'/'Projects'/'STORY-CraftMaster-University'
-        if (path/'Data/Campus.json').is_file():
-            return path
-    return None
+        project = Path(override).resolve()
+        if not (project / 'Data/layout.json').is_file():
+            raise ValueError('Configured CraftU project missing Data/layout.json: ' + str(project))
+        return project
+    projects = builds_root(runtime_root, builds) / 'InteractiveFiction' / 'Projects'
+    candidates = sorted(project for project in projects.glob('*') if (project / 'Data/layout.json').is_file())
+    if len(candidates) > 1:
+        raise ValueError('Multiple world projects: set CINTER_WORLD_PROJECT to the selected project')
+    return candidates[0] if candidates else None
 
 
 def project_content_data(runtime_root, builds=None):
-    """Canonical authoring root; never fall back to repository pack copies."""
     project = craftu_project(runtime_root, builds)
     if project is None:
-        raise RuntimeError('CraftU project required under Builds/InteractiveFiction/Projects/STORY-CraftMaster-University (or CINTER_CRAFTU_PROJECT)')
+        raise RuntimeError('Configure a world project under Builds/InteractiveFiction/Projects or set CINTER_WORLD_PROJECT')
     return project / 'Data'
 
 
 def inputs(runtime_root):
-    """Find local authoring inputs, never download or silently use an older plan."""
-    models = os.environ.get('CINTER_CRAFTU_MODELS')
     story = craftu_project(runtime_root)
-    candidates = [Path(models).resolve()] if models else mosaicary_roots(runtime_root)
-    model_root = next((p for p in candidates if (p/'Models').is_dir()), None)
-    if story is None or model_root is None:
-        raise ValueError('Builds/InteractiveFiction/Projects/STORY-CraftMaster-University/Data/Campus.json and Builds/Assets/Mosaicary/Models required; set CINTER_CRAFTU_PROJECT or CINTER_CRAFTU_MODELS to override the respective source root')
-    return story, model_root
+    models = Path(os.environ.get('CINTER_CRAFTU_MODELS') or builds_root(runtime_root) / 'Assets/Mosaicary').resolve()
+    if story is None or not (models / 'Models').is_dir():
+        raise ValueError('A world project and Builds/Assets/Mosaicary/Models are required')
+    return story, models
 
 
 class NBT:
@@ -270,37 +269,58 @@ def structure_root(models, builds=None):
                 Path(__file__).resolve().parents[2]/'Builds'/'Assets'/'Mosaicary'/'Structures')
 
 
+def read_layout(project, *, resolved=True):
+    """Read authoring data or the separately generated runtime geometry manifest."""
+    generated = project / 'ResolvedLayout.json'
+    if resolved and generated.is_file():
+        return json.loads(generated.read_text(encoding='utf-8'))
+    layout = json.loads((project / 'Data/layout.json').read_text(encoding='utf-8'))
+    return normalize_layout(layout)
+
+
+def normalize_layout(layout):
+    """Translate compact authored records to internal construction fields."""
+    for placement in layout['placements']:
+        relative = Path(placement['path'])
+        if not relative.parts or relative.parts[0] != 'Assets' or relative.is_absolute() or '..' in relative.parts:
+            raise ValueError('Schematic path must be relative to Builds/Assets')
+        placement['source_path'] = Path(*relative.parts[1:]).as_posix()
+        x, y, z = int_vector(placement['anchor'], 3, 'Structure anchor')
+        placement['center_xz'] = [x, z]
+        placement['elevation'] = y
+    for regions in layout.get('construction', {}).get('regions', {}).values():
+        for region in regions:
+            for field in ('from', 'to'):
+                if field in region:
+                    region[field + '_xyz'] = region.pop(field)
+            if ':' not in region['block']:
+                region['block'] = 'minecraft:' + region['block']
+    return layout
+
+
 def resolve_campus(project, models, assets):
     """Resolve designer inputs without rewriting authored files or requiring hashes.
 
     Return the runtime manifest, exact source paths and their generated metadata.
     External model aliases are stable across content edits and independent of host paths.
     """
-    campus=json.loads((project/'Data/Campus.json').read_text(encoding='utf-8'))
+    campus=read_layout(project, resolved=False)
     assets=Path(assets).resolve(); model_dir=(models/'Models').resolve()
     paths={}; metadata={}; geometry={}; placements=[]
     for authored in campus['placements']:
         p=dict(authored); label=p['id']
-        if p.get('source_path'):
-            relative=Path(p['source_path'])
-            if relative.is_absolute() or '..' in relative.parts or '\\' in str(relative):
-                raise ValueError('Unsafe asset-relative schematic path: '+str(relative))
-            path=(assets/relative).resolve()
-            if not path.is_relative_to(assets) or not path.is_file():
-                raise ValueError('Missing or unsafe schematic asset: '+str(relative))
-            # An exact reference to an existing Mosaicary model shares its variant.
-            if path.is_relative_to(model_dir) and path.name=='Asset.schem' and (path.parent/'Metadata.json').is_file():
-                source=path.parent.relative_to(model_dir).as_posix()
-            else:
-                stem=re.sub(r'[^a-z0-9_-]+','_',path.stem.lower()).strip('_') or 'model'
-                source='_external/'+stem+'-'+hashlib.sha256(relative.as_posix().encode()).hexdigest()[:16]
+        relative=Path(p['source_path'])
+        if relative.is_absolute() or '..' in relative.parts or '\\' in str(relative):
+            raise ValueError('Unsafe asset-relative schematic path: '+str(relative))
+        path=(assets/relative).resolve()
+        if not path.is_relative_to(assets) or not path.is_file():
+            raise ValueError('Missing or unsafe schematic asset: '+str(relative))
+        # An exact reference to an existing Mosaicary model shares its variant.
+        if path.is_relative_to(model_dir) and path.name=='Asset.schem' and (path.parent/'Metadata.json').is_file():
+            source=path.parent.relative_to(model_dir).as_posix()
         else:
-            source=p['source_name']; relative=Path(source)
-            if relative.is_absolute() or '..' in relative.parts or '\\' in source or source.startswith('_external/'):
-                raise ValueError('Unsafe Mosaicary model name: '+source)
-            path=(model_dir/relative/'Asset.schem').resolve()
-            if not path.is_relative_to(model_dir) or not path.is_file():
-                raise ValueError('Missing or unsafe Mosaicary model: '+source)
+            stem=re.sub(r'[^a-z0-9_-]+','_',path.stem.lower()).strip('_') or 'model'
+            source='_external/'+stem+'-'+hashlib.sha256(relative.as_posix().encode()).hexdigest()[:16]
         if source in paths and paths[source]!=path:
             raise ValueError('Conflicting schematic identity: '+source)
         if source not in geometry:
@@ -347,7 +367,7 @@ def resolve_campus(project, models, assets):
 
 
 # Built-in phases retain their original numeric IDs for existing plans and logs.
-CAMPUS_PHASES = {'cleanup':0, 'foundation':1, 'terrain':4, 'water':5,
+CAMPUS_PHASES = {'cleanup':0,
                  'buildings':6, 'furnishings':7, 'labels':11, 'workstations':8, 'faculty':9,
                  'final_cleanup':10}
 DIRECTIONS = {'north':(0,-1),'east':(1,0),'south':(0,1),'west':(-1,0)}
@@ -650,8 +670,12 @@ def utility_templates(directory, models, placements=(), *, paths=None):
                           ((0,2,z),'minecraft:stone_bricks',None),((1,2,z),'minecraft:stone_bricks',None),
                           ((1,1,z),'minecraft:lantern[hanging=true,waterlogged=false]',None)])
         add(f'path_{count}',cells,(2,3,10*(count-1)+1))
-    dorm=models/'Models'/'Soviet high-rise'/'Asset.schem'
-    if dorm.is_file():
+    dorm_sources = {p['source_name'] for p in placements if p.get('dorm_beds', False)}
+    if len(dorm_sources) > 1:
+        raise ValueError('Dorm floor templates currently require one shared source')
+    if dorm_sources:
+        source = next(iter(dorm_sources))
+        dorm = (paths or {}).get(source, models / 'Models' / source / 'Asset.schem')
         root,dimensions,values=schematic(dorm)
         floors,cells=dorm_floor_layout(dimensions,values)
         add('dorm_floor',cells,(dimensions[0],1,dimensions[2]))
@@ -662,7 +686,7 @@ def utility_templates(directory, models, placements=(), *, paths=None):
         root,dimensions,values=schematic(source_path)
         lights,coverage=interior_lighting(dimensions,values,scale,grade)
         stem=re.sub(r'[^a-z0-9_]+','_',source.lower()).strip('_')+'_'+'x'.join(map(str,scale))+'_'+str(grade)
-        roof=roof_lighting(dimensions,values,scale,grade,monument=source=='Soviet obelisk')
+        roof=roof_lighting(dimensions,values,scale,grade,monument=any(p.get('roof_lighting') == 'monument' and p['source_name'] == source for p in placements))
         if lights.keys() & roof.keys(): raise ValueError('Interior and roof lights overlap: '+source)
         for category,fixtures in (('interior',lights),('roof',roof)):
             groups=defaultdict(list)
@@ -686,7 +710,7 @@ def prepare_structures(models,project,builds,log=print,*,pack_meta=None):
     if not sources: raise ValueError('Mosaicary Models has no schematics: '+str(models_dir))
     scales={relative:{(1,1,1)} for relative in sources}
     campus_placements=[]
-    if project is not None and (project/'Data/Campus.json').is_file():
+    if project is not None and (project/'Data/layout.json').is_file():
         campus,paths,_=resolve_campus(project,models,Path(builds)/'Assets')
         campus_placements=campus['placements']
         for p in campus_placements:
@@ -741,7 +765,7 @@ def prepare_structures(models,project,builds,log=print,*,pack_meta=None):
                 raise ValueError('Mosaicary source changed during Setup: '+relative)
             variants[key]=entry
     light_placements=[p for p in campus_placements if p.get('lighting',True)]
-    if project is not None and (project/'Data/Campus.json').is_file():
+    if project is not None and (project/'Data/layout.json').is_file():
         config=campus.get('construction',{})
         if not config.get('building_lighting',True) or 'furnishings' not in config.get('steps',list(CAMPUS_PHASES)):
             light_placements=[]
@@ -870,11 +894,11 @@ def construction_plan(campus, data, origin):
     ox,gy,oz=origin; outer,_=campus_bounds(campus)
     config=campus.get('construction',{})
     if not isinstance(config,dict): raise ValueError('construction must be an object')
-    unknown=set(config)-{'steps','regions','terrain','faculty','fixtures','outdoor_lighting','building_lighting','dorm_beds','bell_xyz','camera_xyz','sign_xyz','department_furnishings','map_labels'}
+    unknown=set(config)-{'steps','regions','terrain','faculty','fixtures','outdoor_lighting','building_lighting','dorm_beds','bell_xyz','camera_xyz','sign_xyz','department_furnishings','map_labels','room_placements','open_floor_places','standins','demonstrations','welcome_sign'}
     if unknown: raise ValueError('Unknown construction options: '+', '.join(sorted(unknown)))
     for key in ('outdoor_lighting','building_lighting','dorm_beds','map_labels'):
         if key in config and type(config[key]) is not bool: raise ValueError(key+' must be boolean')
-    for key in ('terrain','faculty','fixtures','department_furnishings'):
+    for key in ('terrain','faculty','fixtures','department_furnishings','room_placements','welcome_sign'):
         if key in config and not isinstance(config[key],dict): raise ValueError(key+' must be an object')
     for key in ('faculty','fixtures'):
         for name,override in config.get(key,{}).items():
@@ -890,7 +914,7 @@ def construction_plan(campus, data, origin):
                 raise ValueError(key+' outside campus/world')
     regions=config.get('regions',{})
     if not isinstance(regions,dict): raise ValueError('construction.regions must be an object')
-    steps=config.get('steps',list(CAMPUS_PHASES))
+    steps=config.get('steps')
     if not isinstance(steps,list) or not steps: raise ValueError('construction.steps must be a nonempty list')
     plan=Plan([])
     for i,step in enumerate(steps):
@@ -968,51 +992,58 @@ def campus_entity_cleanup(plan, x0, z0, x1, z1, low_y):
             plan.command(10,0,a,b,f'kill @e[type={kind},{box}]')
 
 
-def entities(project,kind):
-    result={}
-    root=project/'Data'/kind
-    if not root.is_dir() or root.is_symlink():
-        raise ValueError('Missing or unsafe entity directory: '+str(root))
-    for path in sorted(root.glob('*/data.json')):
-        if path.is_symlink() or path.parent.is_symlink():
-            raise ValueError('Linked entity record: '+str(path))
-        data=json.loads(path.read_text(encoding='utf-8'))
-        key=data['id']
-        if not isinstance(key,str) or not re.fullmatch(r'[a-z0-9][a-z0-9_-]*',key) or key!=path.parent.name:
-            raise ValueError('Entity ID does not match record folder: '+str(path))
-        if data.get('category')!=kind:
-            raise ValueError('Entity category mismatch: '+str(path))
-        if key in result: raise ValueError('Duplicate entity '+key)
-        result[key]=data
+ENTITY_FILES = {'Locations': 'places', 'Characters': 'people', 'Items': 'things'}
+
+
+def entities(project, kind, layout=None, records=None):
+    """Load flat authored records; derive legacy coordinate aliases in memory only.
+
+    Coordinates in layout are Minecraft X/Y/Z. The existing room placement
+    algorithm still consumes Inform-style east/north/up hints.
+    """
+    group = ENTITY_FILES[kind]
+    path = project / 'Data' / (group + '.json')
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('Missing or unsafe entity file: ' + str(path))
+    records = json.loads(path.read_text(encoding='utf-8')) if records is None else records[group]
+    if not isinstance(records, list):
+        raise ValueError('Expected a list of records: ' + str(path))
+    if layout is None:
+        layout = read_layout(project)
+    positions = layout.get('positions', {}).get(group, {})
+    result = {}
+    for record in records:
+        key = record['id']
+        if not isinstance(key, str) or not re.fullmatch(r'[a-z0-9][a-z0-9_-]*', key) or key in result:
+            raise ValueError('Invalid or duplicate entity ID: ' + str(key))
+        row = dict(record)
+        position = positions.get(key)
+        if position:
+            x, y, z = int_vector(position['anchor'], 3, key + ' anchor')
+            names = {'people': ('placement-x', 'placement-y', 'placement-z'),
+                     'places': ('x-position', 'y-position', 'z-position'),
+                     'things': ('fixture-x', 'fixture-y', 'fixture-z')}[group]
+            row.update(zip(names, (x, -z, y)))
+            if 'facing' in position:
+                row['fixture-facing'] = position['facing']
+        result[key] = row
+    if set(positions) - set(result):
+        raise ValueError('Unknown layout identities in ' + group)
     return result
 
 
-def validate_project_records(project,world,campus):
-    """Check authored inventories and links; never generate or modify story data.
-
-    World.json entities are the explicit expected inventory, not a fixed count.
-    Its historical source digest is provenance, not evidence of semantic parity.
-    The content archive independently hashes every packaged file.
-    """
-    source=Path(world['source'])
-    if (source.is_absolute() or '..' in source.parts or not source.parts or source.parts[0]!='Source'
+def validate_project_records(project, world, campus, records=None):
+    """Validate existing references without duplicating an entity inventory."""
+    source = Path(world['source'])
+    if (source.is_absolute() or '..' in source.parts or not source.parts or source.parts[0] != 'Source'
             or not (project/source).is_file() or (project/source).is_symlink()
             or not (project/source).resolve().is_relative_to(project.resolve())):
-        raise ValueError('Missing or unsafe Inform source: '+str(source))
-    groups={kind:entities(project,kind) for kind in ('Locations','Characters','Items')}
-    for kind,records in groups.items():
-        declared={}
-        for row in world['entities'][kind]:
-            key=row['id']
-            if key in declared or row.get('path')!=f'{kind}/{key}/data.json':
-                raise ValueError('Invalid World.json entity entry: '+kind+'/'+str(key))
-            declared[key]=row
-        if set(declared)!=set(records):
-            raise ValueError('World.json '+kind+' inventory mismatch: missing records='+str(sorted(set(declared)-set(records)))+'; unlisted records='+str(sorted(set(records)-set(declared))))
+        raise ValueError('Missing or unsafe Inform source: ' + str(source))
+    groups = {kind: entities(project, kind, campus, records) for kind in ENTITY_FILES}
     def ref(owner,field,key,kind):
         if not isinstance(key,str) or key not in groups[kind]:
             raise ValueError(f'{owner}: {field} references missing {kind} record {key!r}')
-    ref('World.json','start_location_id',world['start_location_id'],'Locations')
+    ref('world.json','start_location_id',world['start_location_id'],'Locations')
     for kind,records in groups.items():
         for key,row in records.items():
             for field,target in (('initial_location_id','Locations'),('assigned_worker_id','Characters'),('seller_id','Characters'),('list_owner_id','Characters'),('workstation_id','Items'),('merchandise_list_id','Items')):
@@ -1048,20 +1079,15 @@ def give_components(path):
 
 def sale_stack(record,art,data):
     """Native stack or existing Essentials identity, never an invented item ID."""
-    mid=record['minecraft_id']; key=record['id']; props=record['properties']
+    mid=record['minecraft_id']; key=record['id']; props=record
     if art['minecraft_id']!=mid: raise ValueError('Stale CraftU artwork mapping: '+key)
     funcs=data/'java_object_datapack/data/cinterforge/function'
     suffix=mid.split(':',1)[1]; components={}; base=mid
     if mid.startswith('cinter:'):
-        sizes={'1x1':'1','2x1':'sm','2x2':'2','3x2':'med','3x3':'3','4x3':'lg','4x4':'4','5x4':'xl'}
-        existing={'arcade':'cinterforge','card':'card','binder':'binder','collection':'collection','magazine_rack':'magazine_rack','graphic_novel':'graphic_novel','photograph':'card','portfolio':'graphic_novel'}
-        if art.get('java_standin'):
-            path=funcs/'standin/give'/f'{suffix}.mcfunction'
-        elif suffix in existing:
-            path=funcs/'give'/f'{existing[suffix]}.mcfunction'
-        elif suffix.startswith('terminal_'):
-            path=funcs/'give'/f"terminal_{sizes[suffix.removeprefix('terminal_')]}.mcfunction"
-        else: path=None
+        function = art.get('java_give_function')
+        path = funcs / function if function else None
+        if path is not None and not path.resolve().is_relative_to(funcs.resolve()):
+            raise ValueError('Unsafe Java give function: ' + key)
         if path is not None:
             base,components=give_components(path)
         else:
@@ -1070,7 +1096,7 @@ def sale_stack(record,art,data):
             base='minecraft:paper'
             components={'minecraft:item_model':quote(art['java_model']),
                         'minecraft:custom_data':'{cinterforge:{kind:"craftu_item",id:'+quote(suffix)+'}}'}
-        if suffix in ('photograph','portfolio'):
+        if art.get('override_java_model'):
             components['minecraft:item_model']=quote(art['java_model'])
         components['minecraft:custom_name']=quote({'text':record['name'],'italic':False})
         model=json.loads(components['minecraft:item_model'])
@@ -1090,7 +1116,10 @@ def sale_stack(record,art,data):
             raise ValueError('Unexpected Essentials item identity: '+key)
         components['minecraft:custom_data']=components['minecraft:custom_data'].replace('cinterforge:{','cinterforge:{'+metadata+',',1)
     else: components['minecraft:custom_data']='{cinterforge:{'+metadata+'}}'
-    return item_stack(base,components)
+    quantity = record.get('quantity', 1)
+    if type(quantity) is not int or not 1 <= quantity <= 64:
+        raise ValueError('Invalid sale quantity: ' + key)
+    return item_stack(base,components,count=quantity)
 
 
 def item_stack(base,components=None,count=1):
@@ -1108,12 +1137,12 @@ def faculty_offers(people,items,art,data):
         recipes=[]
         for item_id in person['merchandise_ids']:
             if item_id in seen or item_id not in expected: raise ValueError('Duplicate/unknown merchandise: '+item_id)
-            seen.add(item_id); record=items[item_id]; props=record['properties']
-            if record['seller_id']!=key or props['seller']!=person['name']:
+            seen.add(item_id); record=items[item_id]; props=record
+            if record['seller_id']!=key:
                 raise ValueError('Merchandise seller mismatch: '+item_id)
             price=props['emerald-price']
             if type(price) is not int or not 1<=price<=64: raise ValueError('Invalid emerald price: '+item_id)
-            if record['minecraft_id'].startswith('cinter:whiteboard_'):
+            if record.get('deferred', False):
                 deferred.append(item_id); continue
             stack=sale_stack(record,art[item_id],data)
             recipes.append('{buy:'+item_stack('minecraft:emerald',count=price)+',sell:'+stack+',maxUses:2147483647,uses:0,xp:0,rewardExp:0b,priceMultiplier:0f,demand:0,specialPrice:0}')
@@ -1175,7 +1204,7 @@ def authored_furnishings(plan,project,physical,locations,items,art,data,origin,o
     """Furnish rooms, not a catalog showroom. Keep all building cells intact."""
     ox,gy,oz=origin
     if placements is None:
-        placements=json.loads((project/'Data/Campus.json').read_text())['placements']
+        placements=read_layout(project)['placements']
     bounds={p['id']:p['bounds_xz'] for p in placements}
     building_elevations={p['id']:elevation_for(p) for p in placements}
     config=config or {}; overrides=config.get('fixtures',{}); used=set()
@@ -1186,12 +1215,12 @@ def authored_furnishings(plan,project,physical,locations,items,art,data,origin,o
         match=[p['id'] for p in placements if p.get('location_id')==loc]
         if len(match)==1: return match[0]
         # IF upper-floor IDs are associated with their physical base building.
-        if loc in ('union-second-floor','union-third-floor'): return 'student-union'
+        if loc in config.get('room_placements', {}): return config['room_placements'][loc]
         parent=re.sub(r'-floor-\d+$','',loc)
         if parent in physical: return parent
         raise ValueError('No physical building for authored room: '+loc)
     def spot(key,loc,props=None,wall=False):
-        props=props or {}; lp=locations[loc]['properties']
+        props=props or {}; lp=locations[loc]
         override=overrides.get(key)
         parent=override['placement_id'] if override and 'placement_id' in override else room(loc)
         local=physical[parent]
@@ -1201,7 +1230,7 @@ def authored_furnishings(plan,project,physical,locations,items,art,data,origin,o
         def sheltered(x,y,z):
             cache_key=(parent,x,y,z)
             if cache_key not in shelter_cache:
-                shelter_cache[cache_key]=sheltered_floor(local,x,y,z,(lx,lz,hx,hz),parent in ('university-store','university-store-floor-2'))
+                shelter_cache[cache_key]=sheltered_floor(local,x,y,z,(lx,lz,hx,hz),parent in config.get('open_floor_places', []))
             return shelter_cache[cache_key]
         if override is not None:
             x,y,z=int_vector(override['position_xyz'],3,'Fixture position '+key)
@@ -1254,7 +1283,7 @@ def authored_furnishings(plan,project,physical,locations,items,art,data,origin,o
     # a named local sample, not a fabricated linked PDF or UCI.
     for key,record in items.items():
         if record['kind']!='equipment chest':continue
-        loc=record['initial_location_id']; props=record['properties']; inventory=[]
+        loc=record['initial_location_id']; props=record; inventory=[]
         reserve=props.get('emerald-reserve',0)
         if reserve:
             if not 0<reserve<=27*64: raise ValueError('Invalid emerald reserve: '+key)
@@ -1277,51 +1306,36 @@ def authored_furnishings(plan,project,physical,locations,items,art,data,origin,o
         payload=payload.replace('$(yaw)',str(yaw))
         plan.command(7,201,x,z,f'execute positioned {x+.5} {y+.5} {z+.5} unless entity @e[type=minecraft:item_display,tag=craftu.standin.{variant},distance=..0.2] run summon minecraft:item_display ~ ~ ~ '+payload)
         if 'craftu.standin.solid' in payload:plan.command(7,200,x,z,f'setblock {x} {y} {z} minecraft:barrier')
-    for variant in ('element_constructor','compound_creator','lab_table','material_reducer'):
-        record=next(v for v in items.values() if v.get('minecraft_id')=='cinter:'+variant)
-        if record['initial_location_id']!='chemistry-building' or not art[record['id']].get('java_standin'):raise ValueError('Chemistry workstation mapping mismatch: '+variant)
-        standin('fixture-'+variant,'chemistry-building',variant)
-    # A modest set of useful native furnishings from the department's catalog.
-    # This is a placement decision, not a new inventory or sale list.
-    selected={
-        'chemistry-building':('brewing_stand','furnace','cauldron'),
-        'medicine-and-witchcraft-building':('brewing_stand','cauldron'),
-        'electrical-engineering-building':('redstone_lamp','observer'),
-        'mechanical-engineering-building':('piston','sticky_piston','dropper','dispenser','hopper'),
-        'computer-science-and-ai-building':('note_block','target'),
-        'communications-building':('jukebox','note_block'),
-        'literature-building':('bookshelf','lectern'),
-        'fine-arts-building':('decorated_pot',),
-        'education-building':('bookshelf',),
-        'geography-and-environmental-studies-building':('cartography_table',),
-        'architecture-building':('crafting_table',),
-        'central-library':('bookshelf',),
-        'student-union':('crafting_table','barrel'),
-    }
-    selected=config.get('department_furnishings',selected)
+    for fixture in config.get('standins', []):
+        record = items[fixture['item_id']]
+        variant = record['minecraft_id'].split(':', 1)[1]
+        if not art[record['id']].get('java_standin'):
+            raise ValueError('Missing stand-in mapping: ' + record['id'])
+        standin(fixture['id'], record['initial_location_id'], variant)
+    selected = config.get('department_furnishings', {})
     for loc,blocks in selected.items():
-        if loc not in locations or not isinstance(blocks,list if 'department_furnishings' in config else (list,tuple)) or len(set(blocks))!=len(blocks): raise ValueError('Invalid department furnishing list: '+loc)
+        if loc not in locations or not isinstance(blocks,list) or len(set(blocks))!=len(blocks): raise ValueError('Invalid department furnishing list: '+loc)
         for block in blocks:
             if not isinstance(block,str) or not re.fullmatch(r'[a-z0-9_]+',block): raise ValueError('Invalid department furnishing block')
             place('fixture-'+loc+'-'+block,loc,'minecraft:'+block)
     # The explicitly authored demonstration objects use existing object
     # identities and display functions. A Binder is portable, stored in a chest.
-    binder=items['university-demonstration-binder']; sample=items['university-sample-card']
+    binder=items[config['demonstrations']['binder']]; sample=items[config['demonstrations']['sample_card']]
     if binder['contents_ids']!=[sample['id']]:raise ValueError('Unexpected demonstration Binder contents')
     base,components=give_components(funcs/'give/binder.mcfunction')
     components['minecraft:custom_name']=quote({'text':binder['name'],'italic':False})
     components['minecraft:bundle_contents']='['+demo_stack(sample,'card')+']'
     place(binder['id'],binder['initial_location_id'],'minecraft:chest[facing={facing},type=single]', '{CustomName:'+quote({'text':binder['name']})+',Items:['+slotted(item_stack(base,components),0)+']}')
     contents.add(sample['id'])
-    collection=items['university-demonstration-collection-box']
+    collection=items[config['demonstrations']['collection']]
     x,y,z,_=place(collection['id'],collection['initial_location_id'],'minecraft:shulker_box[facing=up]', '{components:{"minecraft:custom_data":{cinterforge:{kind:"collection"}}},CustomName:'+quote({'text':collection['name']})+'}')
     plan.command(7,201,x,z,f'execute positioned {x+.5} {y+.5} {z+.5} run function cinterforge:visual/attach_collection')
-    rack=items['university-demonstration-rack']; novel=items['university-sample-graphic-novel']
+    rack=items[config['demonstrations']['rack']]; novel=items[config['demonstrations']['sample_novel']]
     if rack['contents_ids']!=[novel['id']]:raise ValueError('Unexpected demonstration rack contents')
     x,y,z,_=place(rack['id'],rack['initial_location_id'],'minecraft:chiseled_bookshelf[facing={facing},slot_0_occupied=true]', '{components:{"minecraft:custom_data":{cinterforge:{kind:"magazine_rack"}}},Items:['+slotted(demo_stack(novel,'graphic_novel'),0)+']}')
     plan.command(7,201,x,z,f'execute positioned {x+.5} {y+.5} {z+.5} run function cinterforge:visual/attach_magazine_rack')
     contents.add(novel['id'])
-    terminal=items['university-demonstration-terminal']
+    terminal=items[config['demonstrations']['terminal']]
     x,y,z,facing=spot(terminal['id'],terminal['initial_location_id'],wall=True)
     dx,dz={'north':(0,-1),'east':(1,0),'south':(0,1),'west':(-1,0)}[facing]
     # Native Terminal mount faces the viewer with its backing behind it.
@@ -1330,16 +1344,16 @@ def authored_furnishings(plan,project,physical,locations,items,art,data,origin,o
     tx,tz=x+.5-dx*.5,z+.5-dz*.5
     plan.command(7,201,x,z,f'execute positioned {tx} {y+.5} {tz} unless entity @e[type=minecraft:item_display,tag=cinterforge.terminal,distance=..0.2] run summon minecraft:item_display ~ ~ ~ '+payload)
     # Central quad has a monument at its center; choose an adjacent open path.
-    camera=items['university-demonstration-camera']; cx,cy,cz=relative_position(config.get('camera_xyz',[4,1,34]),origin,'camera_xyz')
+    camera=items[config['demonstrations']['camera']]; cx,cy,cz=relative_position(config['camera_xyz'],origin,'camera_xyz')
     if any(x0<=cx-ox<=x1 and z0<=cz-oz<=z1 for x0,z0,x1,z1 in bounds.values()):raise ValueError('Camera overlaps campus building')
     standin(camera['id'],camera['initial_location_id'],'education_camera',(cx,cy,cz,'north'))
-    sign=items['university-sign']; sx,sy,sz=relative_position(config.get('sign_xyz',[2,1,209]),origin,'sign_xyz')
+    sign=items[config['demonstrations']['sign']]; sx,sy,sz=relative_position(config['sign_xyz'],origin,'sign_xyz')
     fixtures[sign['id']]=(sign['initial_location_id'],(sx,sy,sz))
     if not plan.enabled(11) or not config.get('map_labels',True):
-        outer,_=campus_bounds(json.loads((project/'Data/Campus.json').read_text(encoding='utf-8')))
+        outer,_=campus_bounds(read_layout(project))
         world_bounds=[ox+outer[0],oz+outer[1],ox+outer[2],oz+outer[3]]
-        back=map_sign_back('[Campus]','CraftMaster University',world_bounds) if config.get('map_labels',True) else None
-        plan.command(7,200,sx,sz,map_sign_command((sx,sy,sz),['CraftMaster','University','Welcome',''],back,8))
+        back=map_sign_back('[Campus]',config['welcome_sign']['name'],world_bounds) if config.get('map_labels',True) else None
+        plan.command(7,200,sx,sz,map_sign_command((sx,sy,sz),config['welcome_sign']['lines'],back,8))
     if set(overrides)!=used: raise ValueError('Unknown or unused fixture overrides: '+str(sorted(set(overrides)-used)))
     expected={key for key,record in items.items() if record['kind'] not in ('sale item','sale container','workstation','merchandise list')}
     if expected!=(set(fixtures)|contents)&expected:raise ValueError('Unaccounted authored furnishings: '+str(sorted(expected-set(fixtures)-contents)))
@@ -1420,19 +1434,19 @@ def section_position(p, dimensions, section, origin):
 def create(project,models,origin,output,log=print,*,structures=None,data=None,authoring=False):
     ox,gy,oz=origin
     if authoring:
-        assets=Path(os.environ['CINTER_BUILDS_ROOT'])/'Assets' if os.environ.get('CINTER_BUILDS_ROOT') else next((p.parent for p in mosaicary_roots(project) if p.is_dir()),models.parent)
+        assets=Path(os.environ['CINTER_BUILDS_ROOT'])/'Assets' if os.environ.get('CINTER_BUILDS_ROOT') else models.parent
         campus,paths,metadata=resolve_campus(project,models,assets)
     else:
-        campus=json.loads((project/'Data/Campus.json').read_text(encoding='utf-8'))
+        campus=read_layout(project)
         paths={}; metadata={}
-    world=json.loads((project/'Data/World.json').read_text(encoding='utf-8'))
+    world=json.loads((project/'Data/world.json').read_text(encoding='utf-8'))
     outer,land=campus_bounds(campus)
     x0,z0,x1,z1=ox+outer[0],oz+outer[1],ox+outer[2],oz+outer[3]
     if max(abs(x0),abs(x1),abs(z0),abs(z1))>29_999_000:
         raise ValueError('Campus outside Java coordinate limit')
     locations,people,items=validate_project_records(project,world,campus)
-    if world.get('source_sha256')!=sha(project/world['source']):
-        log('CraftU Inform source differs from historical World.json provenance; verify story/Data consistency separately')
+    if world.get('source_sha256') and world['source_sha256']!=sha(project/world['source']):
+        log('CraftU Inform source differs from historical world.json provenance; verify story/Data consistency separately')
     if data is None:
         runtime = Path(__file__).resolve().parent
         data = runtime if project.resolve() == (runtime/'craftu_construction/Project').resolve() else project/'Data'
@@ -1468,46 +1482,6 @@ def create(project,models,origin,output,log=print,*,structures=None,data=None,au
         return value
     surface_block=material('surface_block','minecraft:grass_block')
     moat_bottom=min(gy,plan.region_min_y) if plan.region_min_y is not None else gy
-    # Compatibility for older authored projects. New projects describe all
-    # terrain as block regions and never invoke these legacy recipes.
-    if any(plan.enabled(phase) for phase in (1,4,5)):
-        depth=terrain.get('moat_depth',4)
-        if type(depth) is not int or depth<2: raise ValueError('moat_depth must be an integer >= 2')
-        moat_bottom=gy-depth
-        foundation_block=material('foundation_block','minecraft:dirt')
-        wall_block=material('wall_block','minecraft:stone_bricks'); path_block=material('path_block','minecraft:stone_bricks'); water_block=material('water_block','minecraft:water[level=0]')
-        if min(land[0]-outer[0],land[1]-outer[1],outer[2]-land[2],outer[3]-land[3])<2:
-            raise ValueError('Legacy terrain stages require a moat margin; use project regions instead')
-        clear_top=terrain.get('clear_top_y',319)
-        if type(clear_top) is not int or not gy<clear_top<=319: raise ValueError('clear_top_y must be above grade and within world height')
-        if not -64<=moat_bottom or gy>=319:
-            raise ValueError('Choose a grade with room for the shallow moat and buildings')
-        a,b,c,d=ox+land[0],oz+land[1],ox+land[2],oz+land[3]
-        perimeter=((a,b,a,d),(c,b,c,d),(a+1,b,c-1,b),(a+1,d,c-1,d))
-        moat=((x0+1,z0+1,x1-1,b-1),(x0+1,d+1,x1-1,z1-1),(x0+1,b,a-1,d),(c+1,b,x1-1,d))
-        # A shallow, three-water-block-deep moat has its own sealed floor and walls.
-        for xx,zz,xx1,zz1 in moat:
-            F(1,0,xx,moat_bottom,zz,xx1,moat_bottom,zz1,wall_block)
-        F(1,1,a,moat_bottom,b,c,gy-1,d,foundation_block)
-        F(4,0,x0,gy+1,z0,x1,clear_top,z1,'minecraft:air')
-        F(4,1,a,gy,b,c,gy,d,surface_block)
-        for xx,zz,xx1,zz1 in ((x0,z0,x1,z0),(x0,z1,x1,z1),(x0,z0+1,x0,z1-1),(x1,z0+1,x1,z1-1),*perimeter):
-            F(4,2,xx,moat_bottom,zz,xx1,gy,zz1,wall_block)
-        for xx,zz,xx1,zz1 in moat:
-            F(4,3,xx,moat_bottom+1,zz,xx1,gy,zz1,'minecraft:air')
-        defaults=((a+1,b+1,c-1,b+4),(a+1,d-4,c-1,d-1),(a+1,b+5,a+4,d-5),(c-4,b+5,c-1,d-5),(ox-3,b+5,ox+3,d-5),(a+5,oz-3,c-5,oz+3))
-        if 'paths_xz' in terrain:
-            if not isinstance(terrain['paths_xz'],list): raise ValueError('paths_xz must be a list')
-            for rect in terrain['paths_xz']:
-                xx,zz,xx1,zz1=int_vector(rect,4,'paths_xz')
-                if not (outer[0]<=xx<=xx1<=outer[2] and outer[1]<=zz<=zz1<=outer[3]): raise ValueError('Path outside campus')
-                F(4,5,ox+xx,gy,oz+zz,ox+xx1,gy,oz+zz1,path_block)
-        else:
-            for xx,zz,xx1,zz1 in defaults:
-                F(4,5,xx,gy,zz,xx1,gy,zz1,path_block)
-            F(4,6,ox-3,gy,d-1,ox+3,gy,z1,path_block)
-        for xx,zz,xx1,zz1 in moat:
-            F(5,0,xx,moat_bottom+1,zz,xx1,gy-1,zz1,water_block)
     if plan.region_min_y is not None: moat_bottom=min(moat_bottom,plan.region_min_y)
     index=load_structure_index(structures if structures is not None else structure_root(models))
     utilities=index['utilities']
@@ -1568,12 +1542,12 @@ def create(project,models,origin,output,log=print,*,structures=None,data=None,au
     footprints=[(ox+p['bounds_xz'][0],oz+p['bounds_xz'][1],ox+p['bounds_xz'][2],oz+p['bounds_xz'][3]) for p in campus['placements']]
     def inside(x,z): return any(a<=x<=c and b<=z<=d for a,b,c,d in footprints)
     lamp_count=lamp_templates=0
-    bell_pos=relative_position(config.get('bell_xyz',[4,1,31]),origin,'bell_xyz')
-    camera_pos=relative_position(config.get('camera_xyz',[4,1,34]),origin,'camera_xyz')
+    bell_pos=relative_position(config['bell_xyz'],origin,'bell_xyz')
+    camera_pos=relative_position(config['camera_xyz'],origin,'camera_xyz')
     if plan.enabled(7):
-        for name,pos in [('bell',bell_pos),('camera',camera_pos),('sign',relative_position(config.get('sign_xyz',[2,1,209]),origin,'sign_xyz'))]:
+        for name,pos in [('bell',bell_pos),('camera',camera_pos),('sign',relative_position(config['sign_xyz'],origin,'sign_xyz'))]:
             if not (x0<=pos[0]<=x1 and z0<=pos[2]<=z1): raise ValueError(name+' outside campus; set construction.'+name+'_xyz')
-    entrance_sign=relative_position(config.get('sign_xyz',[2,1,209]),origin,'sign_xyz')
+    entrance_sign=relative_position(config['sign_xyz'],origin,'sign_xyz')
     reserved=[(p[0],p[2]) for p in (bell_pos,camera_pos,entrance_sign)]
     label_phase=11 if plan.enabled(11) else 7
     labels=campus_map_signs(campus,locations,origin,reserved) if config.get('map_labels',True) and plan.enabled(label_phase) else []
@@ -1582,7 +1556,7 @@ def create(project,models,origin,output,log=print,*,structures=None,data=None,au
     if plan.enabled(11) and config.get('map_labels',True):
         x,y,z=entrance_sign
         if not (x0<=x<=x1 and z0<=z<=z1) or inside(x,z): raise ValueError('Campus welcome sign overlaps building or lies outside campus')
-        plan.command(11,200,x,z,map_sign_command(entrance_sign,['CraftMaster','University','Welcome',''],map_sign_back('[Campus]','CraftMaster University',(x0,z0,x1,z1)),8))
+        plan.command(11,200,x,z,map_sign_command(entrance_sign,config['welcome_sign']['lines'],map_sign_back('[Campus]',config['welcome_sign']['name'],(x0,z0,x1,z1)),8))
     for x,z,count in (outdoor_lamp_runs(ox,oz,footprints,land,reserved) if config.get('outdoor_lighting',True) and plan.enabled(7) else ()):
         section=utilities[f'path_{count}']
         plan.command(7,0,x,z,placement_command(section,(x,gy+1,z)))
@@ -1590,13 +1564,13 @@ def create(project,models,origin,output,log=print,*,structures=None,data=None,au
     log(f'CraftU outdoor lighting: {lamp_count} hanging lantern posts in {lamp_templates} sparse template placements')
     # Furnish the dormitories after their original structure templates are placed.
     # The template is sparse: only eight bed halves, no air or wall replacement.
-    dorms=[p for p in campus['placements'] if p.get('dorm_beds',p['source_name']=='Soviet high-rise') and config.get('dorm_beds',True) and plan.enabled(7)]
-    if any(p['source_name']!='Soviet high-rise' or p['scale_xyz']!=[1,1,1] for p in dorms):
+    dorms=[p for p in campus['placements'] if p.get('dorm_beds', False) and config.get('dorm_beds',True) and plan.enabled(7)]
+    if any(p['source_name']!=dorms[0]['source_name'] or p['scale_xyz']!=[1,1,1] for p in dorms):
         raise ValueError('Unexpected authored dormitory placements; review floor template')
     floor_y=[]
     if dorms:
         dorm_section=utilities.get('dorm_floor')
-        _,dimensions,values=cache['Soviet high-rise']
+        _,dimensions,values=cache[dorms[0]['source_name']]
         floor_y,bed_cells=dorm_floor_layout(dimensions,values)
         if (not dorm_section or dorm_section['floor_y']!=floor_y or dorm_section['beds']!=4
                 or any(p['source_sha256']!=dorm_section['source_sha256'] for p in dorms)):
@@ -1639,12 +1613,12 @@ def create(project,models,origin,output,log=print,*,structures=None,data=None,au
         linked=[p['id'] for p in campus['placements'] if p.get('location_id')==logical]
         loc=override.get('placement_id',logical) if override else logical
         if loc not in physical and loc==logical and len(linked)==1:loc=linked[0]
-        if loc not in physical: raise ValueError('No physical building for faculty '+key+': '+loc+'; set Campus.json faculty placement_id')
+        if loc not in physical: raise ValueError('No physical building for faculty '+key+': '+loc+'; set layout.json faculty placement_id')
         local=physical[loc]
         station=items[person['workstation_id']]
         if station['assigned_worker_id']!=key or station['initial_location_id']!=logical:
             raise ValueError('Faculty/workstation binding mismatch: '+key)
-        p=person['properties']; ax,ay,az=ox+p['placement-x'],gy+p['placement-z']+1,oz-p['placement-y']
+        p=person; ax,ay,az=ox+p['placement-x'],gy+p['placement-z']+1,oz-p['placement-y']
         building=next(p for p in campus['placements'] if p['id']==loc)
         footprint=building['bounds_xz']; ay+=elevation_for(building)
         lx,lz,hx,hz=ox+footprint[0],oz+footprint[1],ox+footprint[2],oz+footprint[3]
@@ -1652,7 +1626,7 @@ def create(project,models,origin,output,log=print,*,structures=None,data=None,au
         def sheltered(x,y,z):
             cache_key=(loc,x,y,z)
             if cache_key not in faculty_shelter:
-                faculty_shelter[cache_key]=sheltered_floor(local,x,y,z,(lx,lz,hx,hz),loc in ('university-store','university-store-floor-2'))
+                faculty_shelter[cache_key]=sheltered_floor(local,x,y,z,(lx,lz,hx,hz),loc in config.get('open_floor_places', []))
             return faculty_shelter[cache_key]
         if override is not None:
             x,y,z=relative_position(override['position_xyz'],origin,'Faculty position '+key)

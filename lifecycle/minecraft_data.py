@@ -276,7 +276,7 @@ MAC_JDK_PINS = {
 }
 
 
-def java_command(explicit=None) -> str:
+def java_command(explicit=None, *, verify=True) -> str:
     java_home = os.environ.get('JAVA_HOME')
     java = explicit or os.environ.get('CINTER_CRAFTMASTER_JAVA')
     if not java:
@@ -284,6 +284,8 @@ def java_command(explicit=None) -> str:
                 if java_home else shutil.which('java') or '')
     if not java:
         raise RuntimeError('Java 25 JDK required; run ./Cinter setup mac or select JAVA_HOME')
+    if not verify:
+        return str(java)
     output = subprocess.check_output([str(java), '-version'], stderr=subprocess.STDOUT, text=True, timeout=20)
     match = re.search(r'version\s+"(\d+)', output)
     if not match or int(match.group(1)) < 25:
@@ -761,7 +763,7 @@ def craftu_offline_assets(data: Path) -> str:
     pack = data / 'java_object_resources'
     payload = {'catalog': json_read(data / 'craftu/item-artwork.json'), 'models': {}, 'textures': {}}
     for asset in sorted((pack / 'assets').rglob('*')):
-        if not asset.is_file():
+        if not asset.is_file() or content_artifacts().is_filesystem_metadata(asset.relative_to(pack)):
             continue
         name = asset.relative_to(pack).as_posix()
         parts = name.split('/')
@@ -782,6 +784,8 @@ def project_content_data(authored: Path):
 
 def project_pack_sources(root: Path):
     """Exact project-owned files, using unchanged runtime-relative names."""
+    from data.portfolio import LIBRARY_PATH
+    mutable_library = Path(LIBRARY_PATH).relative_to('Data')
     sources = {}
     for pack in PROJECT_PACKS:
         folder = root / pack
@@ -789,9 +793,15 @@ def project_pack_sources(root: Path):
             raise RuntimeError('Missing or linked CraftU project content: '+str(folder))
         for path in sorted(folder.rglob('*')):
             relative = path.relative_to(root)
+            # Mutable photographs belong to the project, not the installed game packs.
+            if relative.is_relative_to(mutable_library):
+                continue
+            if content_artifacts().is_filesystem_metadata(relative):
+                continue
             if path.is_symlink():
                 raise RuntimeError('Linked CraftU content member: '+str(path))
-            if path.is_file() and not any(part.startswith('.') or part == '__pycache__' for part in relative.parts):
+            if (path.is_file()
+                    and not any(part.startswith('.') or part == '__pycache__' for part in relative.parts)):
                 sources[relative.as_posix()] = path
     # Stage the independent Bedrock atlas from the canonical Java artwork.
     atlas_name = 'bedrock_craftu_resources/textures/item_texture.json'
@@ -813,13 +823,32 @@ def project_pack_sources(root: Path):
 
 def authored_runtime_sources(authored: Path, names):
     """Compose application and project sources; only Build materializes runtime copies."""
-    sources = {name: authored / name for name in names}
-    # Enumerate owned pack members only when actually assembling authored content.
-    for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds'):
-        for path in sorted((authored / pack).rglob('*')):
+    # data/ is the runtime resource root. Only the mapping authoring workspace
+    # is excluded; adding a module, page, or pack member needs no allowlist edit.
+    sources = {}
+    metadata = content_artifacts().is_filesystem_metadata
+    def excluded(relative):
+        return (relative.parts[0] == 'mappings' or metadata(relative)
+                or any(part.startswith('.') or part == '__pycache__' for part in relative.parts))
+    for directory, folders, filenames in os.walk(authored):
+        folder = Path(directory)
+        folders[:] = sorted(name for name in folders if not excluded((folder / name).relative_to(authored)))
+        for name in folders:
+            if (folder / name).is_symlink():
+                raise RuntimeError('Linked application resource: ' + str(folder / name))
+        for filename in sorted(filenames):
+            path = folder / filename
             relative = path.relative_to(authored)
-            if path.is_file() and not any(part.startswith('.') or part == '__pycache__' for part in relative.parts):
-                sources[relative.as_posix()] = path
+            if excluded(relative):
+                continue
+            if path.is_symlink() or not path.is_file():
+                raise RuntimeError('Unsafe application resource: ' + str(path))
+            sources[relative.as_posix()] = path
+    # The existing list is now only a minimum entrypoint contract, not an
+    # exhaustive file inventory. Build generates the actual package inventory.
+    for name in names:
+        if name not in sources:
+            raise RuntimeError('Missing application entrypoint: ' + name)
     sources.update({'world_artifacts.py': authored.parent / 'lifecycle/world_artifacts.py',
                     'minecraft_data.py': authored.parent / 'lifecycle/minecraft_data.py'})
     sources.update(project_pack_sources(project_content_data(authored)))
@@ -866,19 +895,18 @@ def _craftu_construction_sources(project: Path, models: Path, structures: Path, 
         if not path.is_file() or path.read_bytes()!=payload:
             atomic_bytes(path,payload)
         return path
-    original = json_read(project/'Data/Campus.json')
-    campus, paths, metadata = resolved if resolved is not None else (original,{}, {})
-    world = json_read(project/'Data/World.json')
-    for name in ('Data/World.json',world['source']):
-        add('Project',project,name)
-    if campus==original:
-        add('Project',project,'Data/Campus.json')
+    world = json_read(project/'Data/world.json')
+    for name in ('layout', 'world', 'people', 'places', 'things', 'walkthrough', 'map'):
+        add('Project', project, 'Data/' + name + '.json')
+    add('Project', project, world['source'])
+    if resolved is None:
+        campus = json_read(project/'ResolvedLayout.json')
+        paths, metadata = {}, {}
+        add('Project', project, 'ResolvedLayout.json')
     else:
-        sources['craftu_construction/Project/Data/Campus.json']=generated_json(campus)
-    records = validate_project_records(project, world, campus)
-    for kind, rows in zip(('Locations','Characters','Items'), records):
-        for key in sorted(rows):
-            add('Project',project,Path('Data')/kind/key/'data.json')
+        campus, paths, metadata = resolved
+        sources['craftu_construction/Project/ResolvedLayout.json'] = generated_json(campus)
+    validate_project_records(project, world, campus)
     for placement in campus['placements']:
         relative = Path('Models')/placement['source_name']/'Asset.schem'
         if resolved is not None:
@@ -904,7 +932,7 @@ def _craftu_construction_sources(project: Path, models: Path, structures: Path, 
 
 
 def verify_craftu_deployment_sources(data: Path, declared: dict):
-    """Named application deployments must carry a closed, self-contained campus."""
+    """Explicit content installation verifies a closed, self-contained campus."""
     root = data/'craftu_construction'
     try:
         if not root.is_dir() or root.is_symlink():
@@ -918,8 +946,8 @@ def verify_craftu_deployment_sources(data: Path, declared: dict):
                                '; changed='+repr(sorted(n for n in expected.keys() & observed.keys() if expected[n]!=observed[n])))
         return expected
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-        raise RuntimeError('Incomplete CraftU deployment payload at '+str(root)+': '+str(exc)+
-                           '; run ./Cinter setup linux && ./Cinter build linux && ./Cinter stage linux on the authoring machine') from exc
+        raise RuntimeError('Incomplete CraftU content payload at '+str(root)+': '+str(exc)+
+                           '; run ./Cinter publish content on the authoring machine') from exc
 
 
 CONTENT_SCHEMA = 'cinterforge.craftmaster.content.v1'
@@ -937,22 +965,39 @@ def content_members(data: Path):
 
 
 def verify_content(directory: Path, engine: Path):
-    """Validate an immutable content revision against the installed engine."""
+    """Validate content during explicit build or installation, never at launch."""
     if directory.is_symlink() or (directory/'Content.json').is_symlink():
         raise RuntimeError('Linked content manifest')
     manifest = json_read(directory/'Content.json')
-    if manifest.get('schema') != CONTENT_SCHEMA or manifest.get('engine') != {
-            name: digest(engine/name) for name in ('craftu_construct.py','java_server.py')}:
-        raise RuntimeError('Content requires a matching CraftMaster application deployment')
+    if manifest.get('schema') != CONTENT_SCHEMA:
+        raise RuntimeError('Invalid content manifest schema')
     data = directory/'data'
     files = manifest['files']
-    if not isinstance(files, dict): raise RuntimeError('Invalid content manifest')
+    if not isinstance(files, dict):
+        raise RuntimeError('Invalid content manifest')
+    artifacts = content_artifacts()
+    # Old manifests may include Finder metadata. It is not content, even if
+    # Finder creates, modifies or removes it after the revision is activated.
+    for name in files:
+        artifacts.safe_member(name)
+    files = {name: checksum for name, checksum in files.items()
+             if not artifacts.is_filesystem_metadata(name)}
     actual = {}
     for path in directory.rglob('*'):
-        if path.is_symlink(): raise RuntimeError('Linked content member: '+str(path))
-        if path.is_file() and path != directory/'Content.json':
-            actual[path.relative_to(directory).as_posix()] = digest(path)
-    if files != actual: raise RuntimeError('Content inventory or checksum mismatch')
+        relative = path.relative_to(directory)
+        if artifacts.is_filesystem_metadata(relative):
+            continue
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise RuntimeError('Unsafe or linked content member: ' + str(path))
+        if path.is_file() and relative.as_posix() != 'Content.json':
+            actual[relative.as_posix()] = digest(path)
+    if files != actual:
+        missing = sorted(files.keys() - actual.keys())
+        extra = sorted(actual.keys() - files.keys())
+        modified = sorted(name for name in files.keys() & actual.keys()
+                          if files[name] != actual[name])
+        raise RuntimeError('Content inventory or checksum mismatch: missing=' + repr(missing)
+                           + '; extra=' + repr(extra) + '; modified=' + repr(modified))
     closure = verify_craftu_deployment_sources(data, files)
     expected = set(closure) | set(content_members(data))
     if expected != set(files): raise RuntimeError('Unexpected content file inventory')
@@ -977,7 +1022,9 @@ def active_content(builds: Path, fallback: Path):
     directory = root/revision
     if directory.is_symlink() or directory.resolve() != directory:
         raise RuntimeError('Unsafe content revision path')
-    return verify_content(directory, fallback)
+    # Selection is path resolution, not an integrity check. Content may be
+    # edited by its owner after installation; Setup/Publish validate packages.
+    return directory/'data'
 
 
 def stage_build_resources(builds: Path, authored: Path, destination: Path, names):
@@ -1059,7 +1106,7 @@ def install_content(builds, engine, archive, revision, report=print):
     if content_receipt(archive)['sha256']!=revision: raise RuntimeError('Content archive checksum mismatch')
     with tempfile.TemporaryDirectory(prefix='Content-',dir=root) as temp:
         pending=Path(temp)/'Revision'; pending.mkdir()
-        content_artifacts().extract_regular_zip(archive,pending,report,limit=CONTENT_LIMIT)
+        content_artifacts().extract_regular_zip(archive, pending, report, limit=CONTENT_LIMIT, ignore_metadata=True)
         verify_content(pending,engine)
         if digest(archive)!=revision: raise RuntimeError('Content archive changed during verification')
         destination=root/revision
@@ -1079,6 +1126,125 @@ def content_prefix(channel):
     if channel not in ('beta','release'): raise ValueError('Content channel must be beta or release')
     return 'CinterForgeCraftMaster/Content'+('/beta' if channel=='beta' else '')
 
+
+
+# The editable project tree is a separate distribution from generated runtime
+# content. Publish individual objects so browser pages retain relative URLs.
+PROJECTS_SCHEMA = 'cinterforge.interactivefiction.projects.v1'
+
+
+def projects_prefix(channel):
+    if channel not in ('beta', 'release'):
+        raise ValueError('Projects channel must be beta or release')
+    return 'InteractiveFiction' + ('/beta' if channel == 'beta' else '')
+
+
+def project_files(root):
+    artifacts = content_artifacts()
+    if not root.is_dir() or root.is_symlink():
+        raise RuntimeError('Missing InteractiveFiction Projects directory: ' + str(root))
+    files = {}
+    for path in sorted(root.rglob('*')):
+        relative = path.relative_to(root)
+        if artifacts.is_filesystem_metadata(relative):
+            continue
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise RuntimeError('Unsafe project member: ' + str(path))
+        if path.is_file():
+            files[relative.as_posix()] = path
+    artifacts.check_portable_paths(files)
+    if not files:
+        raise RuntimeError('No project files to publish: ' + str(root))
+    return files
+
+
+def project_manifest(files):
+    return {'schema': PROJECTS_SCHEMA, 'files': {
+        name: {'sha256': digest(path), 'bytes': path.stat().st_size}
+        for name, path in files.items()}}
+
+
+def validate_project_manifest(manifest):
+    artifacts = content_artifacts()
+    if not isinstance(manifest, dict) or manifest.get('schema') != PROJECTS_SCHEMA:
+        raise RuntimeError('Invalid InteractiveFiction Projects manifest')
+    files = manifest.get('files')
+    if not isinstance(files, dict) or not files:
+        raise RuntimeError('Missing InteractiveFiction Projects inventory')
+    files = {name: entry for name, entry in files.items()
+             if not artifacts.is_filesystem_metadata(name)}
+    artifacts.check_portable_paths(files)
+    for name, entry in files.items():
+        if (not isinstance(entry, dict) or set(entry) != {'sha256', 'bytes'}
+                or not isinstance(entry['sha256'], str)
+                or not re.fullmatch(r'[a-f0-9]{64}', entry['sha256'])
+                or type(entry['bytes']) is not int or entry['bytes'] < 0):
+            raise RuntimeError('Invalid project file receipt: ' + name)
+    return files
+
+
+def restore_projects(builds, channel, open_url, origin, report=print):
+    """Restore published files, preserving unrelated local-only project files.
+
+    Explicit Setup may replace a changed published file. It never deletes a
+    local-only project or touches the live Minecraft save.
+    """
+    from urllib.parse import quote
+    base = origin.rstrip('/') + '/' + projects_prefix(channel)
+    with open_url(base + '/Projects.json') as response:
+        files = validate_project_manifest(json.load(response))
+    root = builds / 'InteractiveFiction' / 'Projects'
+    root.mkdir(parents=True, exist_ok=True)
+    if root.resolve() != root.absolute():
+        raise RuntimeError('Linked Projects directory')
+    from data.portfolio import LIBRARY_PATH, gallery
+    # A published project is a snapshot. Never replace a populated local user
+    # library with an older snapshot; a new or empty project can be restored.
+    library_parts = Path(LIBRARY_PATH).parts
+    preserve_libraries = set()
+    for project in root.iterdir():
+        if content_artifacts().is_filesystem_metadata(project.name) or not project.is_dir() or project.is_symlink():
+            continue
+        manifest = gallery(project)
+        if manifest.get('photos') or manifest.get('users'):
+            preserve_libraries.add(project.name)
+    downloaded = 0
+    for index, (name, entry) in enumerate(sorted(files.items()), 1):
+        relative = content_artifacts().safe_member(name)
+        if relative.parts[0] in preserve_libraries and relative.parts[1:1+len(library_parts)] == library_parts:
+            continue
+        target = root.joinpath(*relative.parts)
+        if target.resolve() != target.absolute():
+            raise RuntimeError('Linked project file: ' + name)
+        if (target.is_file() and target.stat().st_size == entry['bytes']
+                and digest(target) == entry['sha256']):
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        report(f'Restoring Projects {index}/{len(files)}: {name}')
+        pending = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix='Project-', delete=False) as output:
+                pending = Path(output.name)
+                with open_url(base + '/Projects/' + quote(name, safe='/')) as response:
+                    received = 0
+                    checksum = hashlib.sha256()
+                    for chunk in iter(lambda: response.read(1024 * 1024), b''):
+                        received += len(chunk)
+                        if received > entry['bytes']:
+                            raise RuntimeError('Project file exceeds published size: ' + name)
+                        checksum.update(chunk)
+                        output.write(chunk)
+                if received != entry['bytes'] or checksum.hexdigest() != entry['sha256']:
+                    raise RuntimeError('Project file checksum mismatch: ' + name)
+            os.replace(pending, target)
+            downloaded += 1
+        finally:
+            if pending is not None:
+                pending.unlink(missing_ok=True)
+    for name in sorted(preserve_libraries):
+        report(f'Preserved local user photo library: {name}')
+    report(f'InteractiveFiction Projects restored: {downloaded}/{len(files)} files downloaded')
+    return root
 
 def download_content_catalog(open_url, base):
     with open_url(base+'/catalog.json') as response:
@@ -1162,7 +1328,10 @@ def setup_content(builds, engine, target, *, local_directory=None, interserver_u
             archive=Path(temp)/'Content.zip'
             record=download_content_catalog(open_url,base)
             download_content_archive(open_url,base,record,archive,report)
-            return install_content(builds,engine,archive,record['sha256'],report)
+            installed = install_content(builds,engine,archive,record['sha256'],report)
+            if target in ('beta', 'release'):
+                restore_projects(builds, target, open_url, artifacts.PUBLIC_WORLD_ORIGIN, report)
+            return installed
     finally:
         if logout is not None:
             try: logout()

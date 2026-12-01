@@ -2577,13 +2577,17 @@ bool MCWorld::WritePOIsJSON(std::string partialPath)
             villageName = "None";
 
         fprintf(f,
-                "    {\"x\": %d, \"y\": %d, \"z\": %d, \"text\": \"%s\", \"village\": \"%s\", \"lines\": [\"%s\",\"%s\",\"%s\",\"%s\"]}",
+                "    {\"x\": %d, \"y\": %d, \"z\": %d, \"text\": \"%s\", \"village\": \"%s\", \"lines\": [\"%s\",\"%s\",\"%s\",\"%s\"], \"backLines\": [\"%s\",\"%s\",\"%s\",\"%s\"]}",
                 sign->x,
                 sign->y,
                 sign->z,
                 JSONEscape(signText).c_str(),
                 JSONEscape(villageName).c_str(), JSONEscape(text1).c_str(), JSONEscape(text2).c_str(),
-                JSONEscape(text3).c_str(), JSONEscape(text4).c_str());
+                JSONEscape(text3).c_str(), JSONEscape(text4).c_str(),
+                JSONEscape(ExtractTextComponentString(sign->backText[0])).c_str(),
+                JSONEscape(ExtractTextComponentString(sign->backText[1])).c_str(),
+                JSONEscape(ExtractTextComponentString(sign->backText[2])).c_str(),
+                JSONEscape(ExtractTextComponentString(sign->backText[3])).c_str());
     }
     fprintf(f, "\n  ]");
 
@@ -2625,10 +2629,11 @@ bool MCWorld::WritePOIsJSON(std::string partialPath)
             const MCSlot &slot = chest->contents[j];
 
             fprintf(f,
-                    "{\"slot\": %d, \"count\": %d, \"item\": \"%s\"}",
+                    "{\"slot\": %d, \"count\": %d, \"item\": \"%s\", \"nativeItem\": \"%s\"}",
                     slot.fSlot,
                     slot.fCount,
-                    JSONEscape(MCObjectItemIdentifier(slot)).c_str());
+                    JSONEscape(MCObjectItemIdentifier(slot)).c_str(),
+                    JSONEscape(slot.fBlockName).c_str());
         }
 
         fprintf(f, "]}");
@@ -2645,7 +2650,9 @@ bool MCWorld::WritePOIsJSON(std::string partialPath)
             auto emit=[&](const std::string& kind,const std::string& size,const std::string& path,int count,const MCSlot* slot){
                 if(!first) fprintf(f,",\n"); first=false;
                 std::string title=slot?slot->bookTitle:std::string();
-                fprintf(f,"    {\"x\":%d,\"y\":%d,\"z\":%d,\"dx\":%d,\"dz\":%d,\"kind\":\"%s\",\"size\":\"%s\",\"path\":\"%s\",\"slot\":%d,\"count\":%d,\"placed\":%s,\"title\":\"%s\",\"author\":\"%s\",\"pages\":[",chest->x,chest->y,chest->z,chest->objectDX,chest->objectDZ,JSONEscape(kind).c_str(),JSONEscape(size).c_str(),JSONEscape(path).c_str(),slot?slot->fSlot:-1,count,slot?"false":"true",JSONEscape(title).c_str(),JSONEscape(slot?slot->bookAuthor:std::string()).c_str());
+                fprintf(f,"    {\"x\":%d,\"y\":%d,\"z\":%d,\"dx\":%d,\"dz\":%d,\"kind\":\"%s\",\"size\":\"%s\",\"path\":\"%s\",\"slot\":%d,\"count\":%d,\"placed\":%s,\"title\":\"%s\",\"author\":\"%s\",\"item\":\"%s\",\"target\":\"%s\",\"pages\":[",chest->x,chest->y,chest->z,chest->objectDX,chest->objectDZ,JSONEscape(kind).c_str(),JSONEscape(size).c_str(),JSONEscape(path).c_str(),slot?slot->fSlot:-1,count,slot?"false":"true",JSONEscape(title).c_str(),JSONEscape(slot?slot->bookAuthor:std::string()).c_str(),
+                    JSONEscape(slot ? slot->fBlockName : std::string()).c_str(),
+                    (chest->entityID == "minecraft:lectern" || chest->entityID == "Lectern") ? "lectern" : "container");
                 if(slot) for(size_t i=0;i<slot->bookPages.size();++i) fprintf(f,"%s\"%s\"",i?",":"",JSONEscape(ExtractTextComponentString(slot->bookPages[i])).c_str());
                 fprintf(f,"]}");
             };

@@ -165,7 +165,7 @@
     <div class="workspace-content console-panel management-only" id="bedrock-workspace" role="tabpanel" hidden>
       <div class="console-top"><span id="bedrock-console-status" role="status">Waiting for server log…</span><label><input type="checkbox" id="bedrock-follow" checked> Follow</label></div>
       <pre class="console-log" id="bedrock-console-log" tabindex="0" aria-label="Bedrock live server log"></pre>
-      <form class="console-command" id="bedrock-command-form"><span aria-hidden="true">&gt;</span><input id="bedrock-command" aria-label="Bedrock Minecraft command" placeholder="Enter Minecraft command" autocomplete="off" spellcheck="false" maxlength="2048" disabled><button type="submit" id="bedrock-send" disabled>Send</button></form>
+      <form class="console-command" id="bedrock-command-form"><select id="bedrock-command-language" aria-label="Command language"><option value="java">Java (compatibility)</option><option value="native">Bedrock (native)</option></select><span aria-hidden="true">&gt;</span><input id="bedrock-command" aria-label="Bedrock Minecraft command" placeholder="Enter Minecraft command" autocomplete="off" spellcheck="false" maxlength="2048" disabled><button type="submit" id="bedrock-send" disabled>Send</button></form>
     </div>
     <div class="workspace-content console-panel management-only" id="java-workspace" role="tabpanel" hidden>
       <div class="console-top"><span id="java-console-status" role="status">Waiting for server log…</span><label><input type="checkbox" id="java-follow" checked> Follow</label></div>
@@ -228,7 +228,7 @@
     <!-- management-log -->
   </aside>
   <aside class="property-panel management-only" aria-label="Server properties">
-    <section id="world-management" aria-label="Selected world controls"><h3 id="selected-world-name">World actions</h3><button id="set-current" type="button">Set Current</button><button id="world-update" type="button">Update for Bedrock</button><button id="save-world" type="button">Save World</button><button id="world-download" type="button">Download</button><button id="world-pull" type="button">Pull</button><button id="world-push" type="button">Push</button><p id="world-save-status" class="property-note"></p></section><button type="button" id="mobile-properties-toggle" class="mobile-properties-toggle" aria-expanded="false" aria-controls="property-list">Server properties ▾</button><h2>Server properties</h2>
+    <section id="world-management" aria-label="Selected world controls"><h3 id="selected-world-name">World actions</h3><button id="set-current" type="button">Set Current</button><button id="world-discord" type="button">Discord</button><button id="world-scan" type="button">Update Map</button><button id="world-update" type="button">Update for Bedrock</button><button id="save-world" type="button">Save World</button><button id="world-download" type="button">Download</button><button id="world-pull" type="button">Pull</button><button id="world-push" type="button">Push</button><label style="grid-column:1/-1"><input id="auto-map-update" type="checkbox"> Auto-update Atlas when load is low</label><label style="grid-column:1/-1"><input id="auto-bedrock-update" type="checkbox"> Auto-update Bedrock when load is low</label><p id="bedrock-update-status" class="property-note" role="status"></p><p id="world-save-status" class="property-note"></p></section><button type="button" id="mobile-properties-toggle" class="mobile-properties-toggle" aria-expanded="false" aria-controls="property-list">Server properties ▾</button><h2>Server properties</h2>
     <nav class="admin-tabs" role="tablist" aria-label="Properties edition">
       <button type="button" role="tab" data-properties="bedrock" aria-selected="true">Bedrock</button>
       <button type="button" role="tab" data-properties="java" aria-selected="false">Java</button>
@@ -239,6 +239,19 @@
     <div class="property-list" id="property-list" role="tabpanel" aria-label="Editable server properties"></div>
   </aside>
 </div>
+<dialog id="discord-dialog" aria-labelledby="discord-title" style="width:min(90vw,440px);background:#172639;color:#edf4fb;border:1px solid #46617a;border-radius:8px;padding:18px">
+  <h2 id="discord-title">World Discord</h2>
+  <p id="discord-world"></p>
+  <p class="property-note">These connection details are public for the current world. Enter the server and channel names. Do not enter tokens or passwords.</p>
+  <form id="discord-form" class="hosting-form" style="grid-template-columns:1fr">
+    <label>Server<input id="discord-server" type="text" autocomplete="off"></label>
+    <label>Text channel<input id="discord-text-channel" type="text" autocomplete="off"></label>
+    <label>Voice channel<input id="discord-voice-channel" type="text" autocomplete="off"></label>
+    <label>Invite URL (optional)<input id="discord-invite-url" type="url" placeholder="https://discord.gg/…"></label>
+    <p id="discord-status" class="property-note" role="status"></p>
+    <div class="hosting-actions"><button type="button" id="discord-cancel">Cancel</button><button type="submit" id="discord-save">Save</button></div>
+  </form>
+</dialog>
 <footer class="status-bar" aria-label="Server status">
   <span id="manage-status"></span><span id="comms-status"></span>
   <div id="notice" role="status" aria-live="polite"></div><span id="inventory-status"></span>

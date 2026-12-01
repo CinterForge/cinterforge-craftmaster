@@ -201,8 +201,18 @@ def main() -> int:
         os.utime(changed, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns+2_000_000_000))
         updated_inputs = {str(path.relative_to(world)):sha(path) for path in world.rglob('*')
                           if path.is_file() and not path.is_relative_to(local)}
+        # A map-only scan must commit terrain without opening/repackaging the
+        # Bedrock database or advancing its independent source receipt.
+        bedrock_receipt = local/'Maps/atest/Working/BedrockState.txt'
+        original_receipt = digest(bedrock_receipt)
+        original_archive = digest(output)
+        map_scan = run_native(a.cli, world, local, a.data_dir, 'map-only', map_only=True)
+        require('STREAM base tiles: dirty=1 clean=1' in map_scan,
+                'Map-only update did not render exactly one changed region')
+        require(digest(output) == original_archive and digest(bedrock_receipt) == original_receipt,
+                'Map-only update modified the Bedrock archive or its source receipt')
         dirty = run_native(a.cli, world, local, a.data_dir, 'changed-region')
-        require('STREAM base tiles: dirty=1 clean=1' in dirty and
+        require('STREAM base tiles: dirty=0 clean=2' in dirty and
                 'Bedrock replaced=1 Bedrock reused=1' in dirty and 'uniqueCoords=515' in dirty,
                 'Incremental conversion did not replace only the changed region')
         require(digest(unchanged) == unchanged_tile, 'Unchanged map tile was rewritten')
@@ -211,7 +221,7 @@ def main() -> int:
         require(updated_inputs == {str(path.relative_to(world)):sha(path) for path in world.rglob('*')
                                   if path.is_file() and not path.is_relative_to(local)},
                 'Incremental converter modified Java source inputs')
-        incremental = {'status':'PASS','fixture':'atest','scenarios':['one real changed region'],
+        incremental = {'status':'PASS','fixture':'atest','scenarios':['one real changed region','independent map-only scan'],
                        'remaining_bedrock_chunk_count':515}
         result = {'status':'PASS','world':'atest','dimensions':dims,'players':len(players),
                   'mcworld_sha256':sha(output),'thumbnail':str(thumbnail),

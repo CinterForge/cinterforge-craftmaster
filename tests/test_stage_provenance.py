@@ -435,6 +435,33 @@ class StageProvenanceTest(unittest.TestCase):
                     mode = package.getinfo('CinterForgeCraftMaster/bin/CinterForgeCraftMaster').external_attr >> 16
                     self.assertTrue(mode & stat.S_IXUSR)
 
+    def test_named_deployment_without_construction_content(self):
+        from lifecycle import deployment
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage = root/'Stage/linux'
+            binary = stage/'bin/CinterForgeCraftMaster'
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b'\x7fELF'+b'fixture'*300)
+            binary.chmod(0o755)
+            data = stage/'data'
+            data.mkdir()
+            (data/'fixture.json').write_text('{}')
+            files = {p.relative_to(stage).as_posix():driver.sha(p) for p in stage.rglob('*') if p.is_file()}
+            driver.write_json(stage/'manifest.json', {'schema':'cinterforge.craftmaster.stage.v1',
+                'platform':'linux','version':driver.VERSION,'files':files,'build_sha256':driver.sha(binary)})
+            with patch.object(driver,'ROOT',root), patch.object(driver,'validate_staged',return_value=(binary,data)), \
+                    patch.object(driver,'asset_check'), patch.object(driver,'verify_magic'), \
+                    patch.object(driver,'verify_stage_inventory'):
+                result = driver.package('linux',deployment=True)
+                remote = root/'Remote'; remote.mkdir()
+                deployment.extract(root/'Distribution'/result['filename'],remote,lambda _:None)
+                _, installed = deployment._stage(remote)
+                self.assertFalse((installed/'craftu_construction').exists())
+                (installed/'fixture.json').write_text('corrupted')
+                with self.assertRaisesRegex(RuntimeError,'Deployed Stage checksum mismatch'):
+                    deployment._stage(remote)
+
     def test_routine_test_runs_fixture_without_source_or_user_world_audit(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -490,39 +517,35 @@ class HostingDispatchTest(unittest.TestCase):
             convert.assert_called_once_with(binary, data, world, ['overworld'], 'Candlewood')
             self.assertEqual(staged.call_count, 2)
 
-    def test_java_start_requires_verified_jar_and_uses_existing_controller(self):
+    def test_java_start_launches_without_runtime_hash_checks(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             world = root / 'saves' / 'Candlewood'; world.mkdir(parents=True)
-            binary = root / 'bin'; data = root / 'data'; java = root / 'java'; java.touch()
+            binary = root / 'bin'; data = root / 'data'
             server = root / 'Server/Java'; server.mkdir(parents=True)
             jar = server / f'minecraft_server_{driver.minecraft_data.JAVA_VERSION}.jar'
-            jar.write_bytes(b'fixture')
+            jar.write_bytes(b'edited local jar')
+            runtime = driver.java_runtime._root(server, 'linux', 'x64')
+            java = runtime/'Runtime/jdk/bin/java'
+            java.parent.mkdir(parents=True); java.write_bytes(b'edited local java')
+            driver.minecraft_data.json_write(runtime/'Runtime.json', {'java':'jdk/bin/java','java_sha256':'0'*64})
             with (patch.object(driver, 'ROOT', root), patch.object(driver, 'native_target', return_value='linux'),
-                  patch.object(driver, 'validate_staged', return_value=(binary, data)),
+                  patch.object(driver, 'staged_paths', return_value=(binary, data)),
+                  patch.object(driver, 'validate_staged', side_effect=AssertionError('no stage verification at launch')),
                   patch.object(driver, 'select_java_world', return_value=(world, ['overworld'], 'Candlewood')),
                   patch.object(driver.java_runtime, 'native_target', return_value=('linux', 'x64')),
-                  patch.object(driver.java_runtime, 'verify_jdk', return_value=java) as verify,
+                  patch.object(driver.java_runtime, 'verify_jdk', side_effect=AssertionError('no JDK verification at launch')),
+                  patch.object(driver.minecraft_data, 'digest', side_effect=AssertionError('no runtime hashing')),
                   patch.object(driver.java_runtime, 'provision_jdk') as acquire,
                   patch.object(driver.minecraft_data, '_download') as download,
-                  patch.object(driver.minecraft_data, 'SERVER_SHA1', driver.minecraft_data.digest(jar, 'sha1')),
                   patch.object(driver, 'run_command') as launch):
-                with self.assertRaisesRegex(RuntimeError, 'EULA acceptance is required'):
-                    driver.dispatch(['start', 'java', 'Candlewood'])
-                launch.assert_not_called(); verify.assert_not_called()
-                driver.minecraft_data.require_java_eula(server, interactive=True, input_fn=lambda _: 'accept')
-                driver.dispatch(['start', 'java', 'Candlewood', '--check'])
+                driver.dispatch(['start', 'java', 'Candlewood'])
                 command = launch.call_args.args[0]
                 self.assertEqual(command[2:4], [str(data / 'java_server.py'), 'serve'])
                 self.assertEqual(command[command.index('--world')+1], str(world))
                 self.assertEqual(command[command.index('--java')+1], str(java))
-                self.assertEqual(command[command.index('--memory-mib')+1], '2048')
-                self.assertIn('--check', command)
-                launch.reset_mock()
-                jar.write_bytes(b'wrong')
-                with self.assertRaisesRegex(RuntimeError, 'server dependency missing or incompatible'):
-                    driver.dispatch(['start', 'java', 'Candlewood'])
-                launch.assert_not_called()
+                self.assertEqual(command[command.index('--server-jar')+1], str(jar))
+                self.assertNotIn('--check', command)
                 acquire.assert_not_called(); download.assert_not_called()
 
     def test_native_java_setup_uses_owner_and_reuses_reference_jar(self):
@@ -1064,58 +1087,64 @@ def test_hosting_tree_only_exempts_unlisted_regular_finder_sidecars(tmp_path):
 
 
 class CraftMasterManagementTest(unittest.TestCase):
-    def test_update_bedrock_restores_exact_running_sessions(self):
+    def test_update_bedrock_leaves_both_servers_running_for_preview(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as temp:
-            root=Path(temp); manager=Mock(); manager._world_settings.return_value={}
-            control=driver.CraftMasterManagement('linux',root/'binary',root,manager)
-            rows={}
-            for key,edition,name in [('a','java','Java'),('b','bedrock','Bedrock'),('c','java','Target')]:
-                world=root/name; world.mkdir(); (world/'level.dat').touch()
-                rows[key]={'id':key,'name':name,'edition':edition,'path':str(world),'export':name}
-            control.rows=rows; control.selected='c'; control.java_key='a'; control.bedrock_key='b'
-            control.preview=Mock(); live=control.preview.begin_live_conversion.return_value
-            live.completed_atlas.return_value=True
-            events=[]
-            with (patch.object(control,'java_status',return_value='running'),
-                  patch.object(control,'bedrock_status',return_value='starting'),
-                  patch.object(control,'require_stopped',side_effect=lambda: events.append('verified stopped')),
-                  patch.object(control,'stop_java',side_effect=lambda: events.append('stop Java')),
-                  patch.object(control,'stop_bedrock',side_effect=lambda: events.append('stop Bedrock')),
-                  patch.object(control,'convert',side_effect=lambda row,**kw: events.append(('convert',row['id'],kw['replace_gameplay'])) or 'Updated'),
-                  patch.object(control,'refresh',side_effect=lambda: events.append('refresh')),
-                  patch.object(control,'start_java',side_effect=lambda row:events.append(('start Java',row['id']))),
-                  patch.object(control,'start_bedrock',side_effect=lambda row:events.append(('start Bedrock',row['id'])))):
-                message=control.convert_and_resume(rows['c'],replace_gameplay=True)
-            self.assertEqual(events,['stop Java','stop Bedrock','verified stopped',('convert','c',True),'refresh',('start Java','a'),('start Bedrock','b')])
-            self.assertEqual(control.selected,'c'); self.assertEqual(live.phase,'complete')
-            self.assertIn('Restart requested: Java, Bedrock',message)
+            root = Path(temp); manager = Mock(); manager._world_settings.return_value = {}
+            control = driver.CraftMasterManagement('linux', root/'binary', root, manager)
+            world = root/'Java'; world.mkdir(); (world/'level.dat').touch()
+            row = {'id':'a','name':'Java','edition':'java','path':str(world),'export':'Java'}
+            control.rows = {'a':row}; control.selected = 'a'; control.java_key = control.bedrock_key = 'a'
+            control.preview = Mock(); live = control.preview.begin_live_conversion.return_value
+            live.completed_atlas.return_value = True
+            with (patch.object(control, 'bedrock_status', return_value='running'),
+                  patch.object(control, 'convert_archive', return_value={'mcworld':'archive'}) as convert,
+                  patch.object(control, 'deploy_conversion') as deploy,
+                  patch.object(control, 'stop_java') as stop_java,
+                  patch.object(control, 'stop_bedrock') as stop_bedrock,
+                  patch.object(control, 'refresh')):
+                message = control.convert_and_resume(row)
+            convert.assert_called_once_with(row,map_only=False,update=None)
+            deploy.assert_not_called(); stop_java.assert_not_called(); stop_bedrock.assert_not_called()
+            self.assertEqual(live.phase, 'complete')
+            self.assertIn('gameplay preserved', message)
 
-    def test_update_bedrock_restores_stopped_services_on_failure_and_blocks_external(self):
+    def test_update_bedrock_only_restarts_affected_bedrock_after_conversion(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as temp:
-            root=Path(temp); manager=Mock(); manager._world_settings.return_value={}
-            control=driver.CraftMasterManagement('linux',root/'binary',root,manager)
-            world=root/'Java'; world.mkdir(); (world/'level.dat').touch()
-            row={'id':'a','name':'Java','edition':'java','path':str(world),'export':'Java'}
-            control.rows={'a':row}; control.selected='a'; control.java_key='a'
-            control.preview=Mock(); live=control.preview.begin_live_conversion.return_value
-            with (patch.object(control,'java_status',return_value='running'),
-                  patch.object(control,'bedrock_status',return_value='stopped') as bedrock,
-                  patch.object(control,'require_stopped'),
-                  patch.object(control,'stop_java') as stop,
-                  patch.object(control,'stop_bedrock') as stop_bedrock,
-                  patch.object(control,'convert',side_effect=RuntimeError('conversion failed')) as convert,
-                  patch.object(control,'start_java') as restart,
-                  patch.object(control,'start_bedrock') as restart_bedrock):
-                with self.assertRaisesRegex(RuntimeError,'conversion failed.*Restart requested: Java'):
-                    control.convert_and_resume(row)
-                self.assertEqual(live.phase,'failed'); restart.assert_called_once_with(row)
-                stop.assert_called_once(); stop_bedrock.assert_not_called(); restart_bedrock.assert_not_called()
-                bedrock.return_value='external'; stop.reset_mock(); convert.reset_mock()
-                with self.assertRaisesRegex(RuntimeError,'externally managed'):
-                    control.convert_and_resume(row)
-                stop.assert_not_called(); convert.assert_not_called()
+            root = Path(temp); manager = Mock(); manager._world_settings.return_value = {}
+            control = driver.CraftMasterManagement('linux', root/'binary', root, manager)
+            world = root/'Java'; world.mkdir(); (world/'level.dat').touch()
+            row = {'id':'a','name':'Java','edition':'java','path':str(world),'export':'Java'}
+            control.rows = {'a':row}; control.selected = 'a'; control.java_key = control.bedrock_key = 'a'
+            control.preview = Mock(); live = control.preview.begin_live_conversion.return_value
+            live.completed_atlas.return_value = True
+            events = []
+            with (patch.object(control, 'bedrock_status', return_value='running'),
+                  patch.object(control, 'convert_archive', side_effect=lambda row,**kwargs: events.append('convert') or {'mcworld':'archive'}),
+                  patch.object(control, 'deploy_conversion', side_effect=lambda *a, **kw: events.append('deploy') or 'Updated'),
+                  patch.object(control, 'stop_java') as stop_java,
+                  patch.object(control, 'stop_bedrock', side_effect=lambda: events.append('stop Bedrock')),
+                  patch.object(control, 'start_bedrock', side_effect=lambda row: events.append('start Bedrock')),
+                  patch.object(control, 'refresh', side_effect=lambda: events.append('refresh'))):
+                message = control.convert_and_resume(row, replace_gameplay=True)
+            self.assertEqual(events, ['convert','stop Bedrock','deploy','refresh','start Bedrock'])
+            stop_java.assert_not_called(); self.assertIn('Bedrock restart requested', message)
+
+    def test_update_conversion_failure_never_stops_servers(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); manager = Mock(); manager._world_settings.return_value = {}
+            control = driver.CraftMasterManagement('linux', root/'binary', root, manager)
+            row = {'id':'a','name':'Java','edition':'java','path':str(root),'export':'Java'}
+            control.preview = Mock(); live = control.preview.begin_live_conversion.return_value
+            with (patch.object(control, 'convert_archive', side_effect=RuntimeError('conversion failed')),
+                  patch.object(control, 'stop_java') as stop_java,
+                  patch.object(control, 'stop_bedrock') as stop_bedrock):
+                with self.assertRaisesRegex(RuntimeError, 'conversion failed'):
+                    control.convert_and_resume(row, replace_gameplay=True)
+            self.assertEqual(live.phase, 'failed')
+            stop_java.assert_not_called(); stop_bedrock.assert_not_called()
 
     def test_conversion_replacement_discards_only_successful_rollback_saves(self):
         import hashlib
@@ -1380,7 +1409,9 @@ class CraftMasterManagementTest(unittest.TestCase):
                 (final/'Candlewood.htm').write_text(viewer_html('Candlewood')); (final/'Candlewood.pff').write_bytes(b'fixture')
                 for name in viewer_assets:
                     (final/name).write_bytes(b'old exported viewer')
-                with patch.object(driver,'hosted_world_catalog',return_value=catalog),patch.object(control,'convert',return_value='Updated'):
+                with (patch.object(driver,'hosted_world_catalog',return_value=catalog),
+                      patch.object(control,'convert_archive',return_value={'mcworld':'archive'}),
+                      patch.object(control,'deploy_conversion',return_value='Updated')):
                     control.action('convert',{'id':key})
                 state=json.loads(get(prefix+'test-state')[1]); self.assertEqual(state['phase'],'complete')
                 self.assertEqual(state['url'],'/atlas/'+key+'/Worlds/Candlewood/Candlewood.htm'); self.assertEqual(get(state['url'])[0],200)

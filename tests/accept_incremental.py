@@ -57,9 +57,11 @@ def png_alpha(path: Path) -> tuple[int, int, bytes]:
 
 
 def run_native(cli: Path, world: Path, output: Path, data: Path, stage: str,
-               *, trace_export: bool = False) -> str:
+               *, trace_export: bool = False, map_only: bool = False) -> str:
     command = [str(cli), 'convert', '--world', str(world), '--data-dir', str(data),
                '--output-root', str(output), '--dimensions', 'all', '--no-open']
+    if map_only:
+        command.append('--map-only')
     print('[INCREMENTAL] START ' + stage + ': ' + ' '.join(command), flush=True)
     log_file = output / 'Test' / ('incremental-' + stage + '.log')
     log_file.parent.mkdir(parents=True, exist_ok=True)

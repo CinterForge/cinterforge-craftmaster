@@ -22,9 +22,96 @@ from zipfile import ZipFile, ZipInfo
 
 REQUIRED_SUFFIXES = ('.mcworld', '.pff', '.png', '.htm')
 VIEWER = 'zoomify-viewer.min.js'
-ATLAS_ASSETS = ('CinterForgeAtlas.js', 'TownNames.json')
+ATLAS_ASSETS = ('CinterForgeAtlas.js', 'CinterForgeAtlasEditor.js', 'TownNames.json')
 PFF_HEADER = 1064
 TILE_SIZE = 512
+
+
+def is_filesystem_metadata(relative_path) -> bool:
+    """Finder and AppleDouble sidecars are never part of authored content.
+
+    Match at every depth. Callers must still reject unsafe paths and links;
+    this is a payload exclusion, not an exception to filesystem security.
+    """
+    # Finder's custom folder icon has a literal carriage return in its
+    # filename. Exclude it before checking portable payload filenames.
+    return any(part in ('.DS_Store', '__MACOSX', 'Icon\r') or part.startswith('._')
+               for part in PurePosixPath(relative_path).parts)
+
+
+
+def java_source_inventory(world: Path) -> dict:
+    """Inventory actual Java save files, never generated output or Finder debris."""
+    files = {}
+    def fail(error):
+        raise error
+    for base, directories, names in os.walk(world, followlinks=False, onerror=fail):
+        parent = Path(base)
+        for name in list(directories):
+            path = parent / name
+            relative = path.relative_to(world)
+            if is_filesystem_metadata(relative) or relative.parts[0] == 'CinterForge':
+                directories.remove(name)
+            elif path.is_symlink():
+                raise RuntimeError('Linked Java save directory: ' + str(path))
+        for name in names:
+            path = parent / name
+            relative = path.relative_to(world)
+            if is_filesystem_metadata(relative) or relative.as_posix() == 'session.lock':
+                continue
+            if path.is_symlink() or not path.is_file():
+                raise RuntimeError('Non-regular Java save member: ' + str(path))
+            info = path.stat()
+            files[relative.as_posix()] = {'size': info.st_size, 'mtime_ns': info.st_mtime_ns}
+    return files
+
+
+def java_region_inventory(world: Path) -> dict:
+    """Fast dirty check: stat region files only, never read or copy their bytes."""
+    files = {}
+    dimension_roots = (world, world/'DIM-1', world/'DIM1',
+                       world/'dimensions/minecraft/overworld',
+                       world/'dimensions/minecraft/the_nether',
+                       world/'dimensions/minecraft/the_end')
+    for dimension in dimension_roots:
+        for folder in (dimension/'region', dimension/'entities'):
+            if not folder.is_dir():
+                continue
+            if any(part.is_symlink() for part in (folder, *folder.parents)):
+                raise RuntimeError('Linked Java region directory: ' + str(folder))
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if is_filesystem_metadata(entry.name) or not re.fullmatch(r'(?:r\.-?\d+\.-?\d+\.mca|c\.-?\d+\.-?\d+\.mcc)', entry.name):
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        raise RuntimeError('Non-regular Java region: ' + entry.path)
+                    info = entry.stat(follow_symlinks=False)
+                    name = (folder/entry.name).relative_to(world).as_posix()
+                    files[name] = {'size': info.st_size, 'mtime_ns': info.st_mtime_ns}
+    return files
+
+
+def java_regions_changed(world: Path, export: str, *, map_only=False) -> bool:
+    """Map and Bedrock have independent progress receipts."""
+    root = world/'CinterForge'
+    receipt_path = root/('JavaMapSourceFiles.json' if map_only else 'JavaSourceFiles.json')
+    output = root/'Worlds'/export/(export + ('.pff' if map_only else '.mcworld'))
+    try:
+        receipt = json.loads(receipt_path.read_text('utf-8'))
+        if receipt.get('source') != str(world.resolve()) or not output.is_file():
+            return True
+        if not map_only and receipt.get('archive') != export + '.mcworld':
+            return True
+        previous = receipt['files']
+        if not isinstance(previous, dict):
+            return True
+    except (OSError, ValueError, TypeError, KeyError):
+        return True
+    current = java_region_inventory(world)
+    previous_regions = {name: record for name, record in previous.items()
+                        if Path(name).parent.name in ('region', 'entities') and
+                        Path(name).suffix in ('.mca', '.mcc') and not is_filesystem_metadata(name)}
+    return previous_regions != current
 
 
 def viewer_html(name: str, dimensions=("Overworld",), folder=None, *, template_path: Path | None = None) -> str:
@@ -96,7 +183,7 @@ def validated_worlds(worlds_root: Path, *, only: str | None = None,
         if folder.is_symlink():
             raise RuntimeError(f'Symlink not allowed under Worlds: {folder}')
         # Finder metadata is not a CraftMaster deliverable. Ignore, never upload.
-        if folder.is_file() and (folder.name == '.DS_Store' or folder.name.startswith('._')):
+        if is_filesystem_metadata(folder.name):
             continue
         if folder.is_file() and folder.suffix.lower() in ('.mcworld', '.png', '.pff'):
             # Historical flat outputs are not publishable; do not break migration
@@ -116,8 +203,7 @@ def validated_worlds(worlds_root: Path, *, only: str | None = None,
                 expected |= pair
                 dimensions.append(dim)
         contents = [p for p in folder.iterdir()
-                    if not (p.is_file() and not p.is_symlink() and
-                            (p.name == '.DS_Store' or p.name.startswith('._')))]
+                    if not (not p.is_symlink() and is_filesystem_metadata(p.name))]
         if {p.name for p in contents} != expected or any(not p.is_file() or p.is_symlink() for p in contents):
             raise RuntimeError(f'World deliverables incomplete or contain unexpected entries: {folder}; expected {sorted(expected)}')
         if any(p.stat().st_size == 0 for p in contents):
@@ -210,7 +296,7 @@ def prepare_web_output(source: Path, name: str, scratch: Path, *, public_name: s
     # A CDN purge cannot invalidate a browser's cached script URL. Change the
     # public HTML reference whenever the actual viewer bytes change, without
     # adding another copy of the script to the world or R2.
-    for script in (VIEWER, 'CinterForgeAtlas.js'):
+    for script in (VIEWER, 'CinterForgeAtlas.js', 'CinterForgeAtlasEditor.js'):
         original = f'src="{script}"'
         if html.count(original) != 1:
             raise RuntimeError('Unexpected public Atlas script reference: ' + script)
@@ -396,8 +482,8 @@ def package_java_world(source: Path, export: str, archive: Path, *, conversion_n
                 rel = path.relative_to(source).as_posix()
                 if (rel in ('session.lock', manifest_name, 'CinterForge/JavaSourceFiles.json',
                             'CinterForge/InstalledPublication.json', 'CinterForge/Worlds.json',
-                            'CinterForge/Players.json', 'CinterForge/DeploymentSync.json') or name == '.DS_Store' or
-                        name.startswith('._') or (rel.startswith('CinterForge/') and
+                            'CinterForge/Players.json', 'CinterForge/DeploymentSync.json') or is_filesystem_metadata(rel) or
+                        (rel.startswith('CinterForge/') and
                         name.endswith(' Map State.txt'))):
                     continue
                 st = path.stat()
@@ -698,7 +784,7 @@ def java_content_hashes(source: Path) -> dict:
         for name in names:
             path = root / name
             rel = path.relative_to(source).as_posix()
-            if rel == 'session.lock' or name == '.DS_Store' or name.startswith('._'):
+            if rel == 'session.lock' or is_filesystem_metadata(rel):
                 continue
             if not path.is_file():
                 raise RuntimeError('Nonregular Java world member: ' + rel)
@@ -949,11 +1035,24 @@ def require_closed_java_save(source: Path) -> None:
             raise RuntimeError('Quit Minecraft before updating ' + source.name) from error
 
 
-def extract_regular_zip(archive, dest, report, *, limit=64*1024**3):
+def extract_regular_zip(archive, dest, report, *, limit=64*1024**3, ignore_metadata=False):
     def progress(label, done, total):
         return f"{label}: {done:,}/{total:,} bytes ({100*done/max(total,1):.1f}%)"
     with ZipFile(archive) as package:
-        infos=package.infolist(); names=[i.filename for i in infos]
+        infos = package.infolist()
+        if ignore_metadata:
+            payload = []
+            for info in infos:
+                name = info.filename.rstrip('/') if info.is_dir() else info.filename
+                safe_member(name)
+                kind = stat.S_IFMT(info.external_attr >> 16)
+                if is_filesystem_metadata(name):
+                    if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
+                        raise RuntimeError('Unsafe deployment ZIP member')
+                    continue
+                payload.append(info)
+            infos = payload
+        names = [info.filename for info in infos]
         check_portable_paths(names)
         if len({n.casefold() for n in names}) != len(names): raise RuntimeError('Duplicate deployment members')
         total=sum(i.file_size for i in infos)

@@ -378,15 +378,23 @@ def test_deployed_world_registry_and_owned_dns(monkeypatch):
     reg.unpublish(d,auto_cfg,'second',None,settings);assert records=={'foreign':foreign}
 
 
-def test_deployment_all_is_setup_publish_without_build_or_test(monkeypatch):
+def test_deployment_all_builds_and_stages_before_remote_publish(monkeypatch):
     monkeypatch.setattr(dep,'targets',lambda:{'interserver':{}})
     actions=[]
+    monkeypatch.setattr(driver, 'run_platform_lifecycle', lambda target, phases: actions.append(('local', target, phases)))
     monkeypatch.setattr(dep,'local',lambda driver,action,name,world=None,**kwargs:actions.append((action,name,world,kwargs)))
     with pytest.raises(ValueError,match='password'): driver.dispatch(['all','linux','publish','interserver'])
     with pytest.raises(ValueError,match='password'): driver.dispatch(['publish','interserver'])
     assert not actions
     driver.dispatch(['all','linux','publish','interserver','fixture-password'])
-    assert actions==[('setup','interserver',None,{}),('publish','interserver',None,{'admin_password':'fixture-password'})]
+    assert actions==[('local','linux',('setup','build','stage','test')),('setup','interserver',None,{}),('publish','interserver',None,{'admin_password':'fixture-password'})]
+    actions.clear()
+    def fail_build(target, phases):
+        raise RuntimeError('fixture build failed')
+    monkeypatch.setattr(driver, 'run_platform_lifecycle', fail_build)
+    with pytest.raises(RuntimeError, match='fixture build failed'):
+        driver.dispatch(['all','linux','publish','interserver','fixture-password'])
+    assert not actions
     actions.clear();driver.dispatch(['unpublish','world','Candlewood','interserver'])
     assert actions==[('unpublish','interserver','Candlewood',{})]
 
@@ -883,6 +891,23 @@ def test_current_atlas_is_entry_for_local_and_remote(tmp_path,monkeypatch):
         assert status==200 and body.count(b'id="atlas-admin"')==1 and b'href="/admin/">Admin' in body
         assert page.read_text()==html
         assert request('/admin/')[0]==200 and b'id="current-world-thumb"' in request('/admin/')[1]
+        assert request('/admin')[2]=='/admin/'
+        assert request('/atlas')[2]==private
+        assert request('/atlas/')[2]==private
+        assert request('/portfolio')[0] == 200
+        assert request('/portfolio/?utm_source=chatgpt.com', proxy)[0] == 200
+        assert request('/portfolio', proxy, 'HEAD')[0] == 200
+        missing = json.loads(request('/portfolio/photos.json', proxy)[1])
+        assert missing['world_name'] == 'Candlewood' and missing['world_photo_count'] == 0
+        assert b'href="/portfolio">Portfolio</a>' in request('/', proxy)[1]
+
+        assert request('/editor')[2]==private+'?edit=1'
+        assert request('/editor/')[2]=='/editor'
+        assert request('/atlas',proxy,'HEAD')[2]==private
+        assert request('/admin',proxy)[2]=='/admin/'
+        assert request('/atlas',proxy)[2]==private
+        assert request('/editor',{'Host':'example.org:20330'})[2]=='https://example.org/editor'
+        assert b'name="next" value="/editor"' in request('/editor',proxy)[1]
         # Current Atlas is public even with stopped games and no HostedAtlas.
         management.inventory.return_value.update(java_status='stopped',bedrock_status='stopped')
         assert request('/',proxy)[0]==200 and private.encode() in request('/',proxy)[1]
@@ -935,7 +960,13 @@ def test_current_atlas_is_entry_for_local_and_remote(tmp_path,monkeypatch):
         assert request(edit,edit_session)[2]==private+'?edit=1'
         assert request('/atlas/'+key+'/Maps/Candlewood/MapCapabilities.json',edit_session)[1]==b'{"editable":true}'
         assert request('/admin/edit/'+'c'*24,edit_session)[0]==404
+        assert request('/editor',edit_session)[2]==private+'?edit=1'
         assert request('/admin/logout',edit_session,'POST')[2]=='/'
+        assert request('/editor',edit_session)[2] is None
+        code,_,destination,shortcut_cookie=request('/admin/login',form,'POST',urlencode({'password':'fixture-password','next':'/editor'}))
+        assert code==303 and destination=='/editor'
+        shortcut_session={**proxy,'Cookie':shortcut_cookie.split(';')[0]}
+        assert request('/editor',shortcut_session)[2]==private+'?edit=1'
         assert request(edit,edit_session)[2] is None
         assert request('/api/bedrock/report',proxy)[0]==403
         assert request('/cards/WorldCard.png',proxy)[0]==200
@@ -973,11 +1004,21 @@ def test_current_atlas_is_entry_for_local_and_remote(tmp_path,monkeypatch):
         other_url='/atlas/'+other_row['id']+'/Worlds/Other/Other.htm'
         assert request('/',proxy)[0]==200 and other_url.encode() in request('/',proxy)[1] and request(other_url,proxy)[0]==200
         assert request(private,proxy)[0]==403
+        assert request('/atlas',proxy)[2]==other_url
+        assert request('/portfolio', proxy)[0] == 200
+        assert json.loads(request('/portfolio/photos.json', proxy)[1])['world_name'] == 'Other'
+        assert b'href="/portfolio"' in request('/', proxy)[1]
+
+        assert request('/editor',shortcut_session)[2]==other_url+'?edit=1'
         management.selected=key
         page.unlink()
         assert request('/')[2]=='/admin/'
         management.selected=None
         assert request('/')[2]=='/admin/' and request('/',proxy)[2]=='/admin/'
+        assert request('/atlas',proxy)[0]==404
+        assert request('/portfolio',proxy)[0]==404
+        assert request('/editor',shortcut_session)[0]==404
+        assert request('/admin',proxy)[2]=='/admin/'
 
 
 def test_admin_password_redaction(tmp_path,monkeypatch):
@@ -1093,12 +1134,27 @@ def test_local_timestamped_saves_and_download(tmp_path,monkeypatch):
     source=extract_fixture(driver.REPO/'tests/fixtures/atest.zip',saves/'Extracted').rename(saves/'atest')
     monkeypatch.setattr(driver,'java_saves_root',lambda:saves)
     monkeypatch.setattr(dep,'_assert_no_legacy_played',lambda *a:None)
+    from data import portfolio
+    from test_portfolio import PNG
+    alice = portfolio.import_world_photo(source, 'Alice', PNG, 'Alice caption')['photo']
+    bob = portfolio.import_world_photo(source, 'Bob', PNG, 'Bob caption')['photo']
+    library = source / portfolio.WORLD_LIBRARY_PATH
+    (library / '.DS_Store').touch()
+    (library / 'Icon\r').touch()
+    (library / '__MACOSX').mkdir(); (library / '__MACOSX' / 'ignored').touch()
+    (library / '._photos.json').touch()
     first=dep.save_hosted_world(source,lambda _:None);archive1,_=dep.saved_hosted_world(source)
     (source/'edited.txt').write_text('new local revision')
     second=dep.save_hosted_world(source,lambda _:None);archive2,_=dep.saved_hosted_world(source)
     assert archive1.exists() and archive1!=archive2 and archive1.name==first['archive'] and archive2.name==second['archive']
     assert archive2.name.startswith('World-') and archive2.name.endswith('.zip')
-    with ZipFile(archive2) as z:assert z.read('Java/edited.txt')==b'new local revision'
+    with ZipFile(archive2) as z:
+        assert z.read('Java/edited.txt') == b'new local revision'
+        for minecraft_id, photo in (('Alice', alice), ('Bob', bob)):
+            directory = 'Java/' + portfolio.WORLD_LIBRARY_PATH + '/' + portfolio.user_key(minecraft_id)
+            assert z.read(directory + '/images/' + photo['file']) == PNG
+            assert json.loads(z.read(directory + '/photos.json'))['photos'] == [photo]
+        assert not any(name.endswith(('.DS_Store', 'Icon\r', '._photos.json')) or '/__MACOSX/' in name for name in z.namelist())
     key='a'*24; m=Mock();m.selected=key
     row={'id':key,'edition':'java','path':str(source),'export':'atest','name':'atest','current':False}
     m.rows={key:row};m.inventory.return_value={'selected':key}

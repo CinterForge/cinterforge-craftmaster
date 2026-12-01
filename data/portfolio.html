@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111111" media="(prefers-color-scheme: dark)">
+<title>Portfolio | CinterForge</title>
+<style>
+:root { color-scheme:light dark; font:16px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; --background:#fff; --surface:#f2f2f7; --text:#171719; --muted:#686870; --line:#e5e5ea; --accent:#006ad8; --bar:rgba(255,255,255,.94); }
+@media(prefers-color-scheme:dark){:root{--background:#111;--surface:#262629;--text:#f5f5f7;--muted:#aaaab0;--line:#353538;--accent:#75b8ff;--bar:rgba(17,17,17,.94)}}
+*{box-sizing:border-box} [hidden]{display:none!important} body{margin:0;background:var(--background);color:var(--text)} button,input,select,textarea{font:inherit;color:inherit} button,a{-webkit-tap-highlight-color:transparent} button{cursor:pointer} button:disabled{opacity:.4;cursor:default} a{color:var(--accent);text-decoration:none} button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:3px} .shell{max-width:1260px;margin:auto} header{padding:calc(14px + env(safe-area-inset-top)) 20px 12px;display:flex;align-items:center;justify-content:space-between;gap:12px} .back{font-weight:500;min-height:44px;display:flex;align-items:center;gap:6px} .actions{display:flex;align-items:center;gap:8px} .icon-button{border:0;border-radius:50%;background:var(--surface);width:44px;height:44px;display:grid;place-items:center;font-size:24px;line-height:1} .primary{border:0;border-radius:24px;background:#0877e7;color:white;padding:12px 18px;font-weight:600;min-height:44px} .heading{padding:2px 20px 18px} h1{font-size:clamp(34px,5vw,48px);line-height:1.07;letter-spacing:-.045em;margin:2px 0 8px} .subtitle{color:var(--muted);font-size:14px;margin:0} .toolbar{display:flex;align-items:center;gap:8px;padding:0 20px 18px;flex-wrap:wrap} .search{background:var(--surface);border:0;border-radius:12px;min-width:150px;flex:1;padding:12px 14px;min-height:46px} select{background:var(--surface);border:0;border-radius:12px;padding:12px;max-width:42%;min-height:46px} .section-header{display:flex;align-items:baseline;justify-content:space-between;padding:0 20px 9px;gap:12px} h2{font-size:22px;letter-spacing:-.03em;margin:0} .day{margin:0 0 24px}.day .section-header h2{font-size:19px} .day .section-header span{font-size:13px;color:var(--muted)} .photo-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px} @media(min-width:600px){.photo-grid{grid-template-columns:repeat(5,minmax(0,1fr));gap:4px;padding:0 20px}.person-grid{padding:0 20px}} @media(min-width:1000px){.photo-grid{grid-template-columns:repeat(7,minmax(0,1fr))}} .tile{display:block;border:0;padding:0;aspect-ratio:1;background:var(--surface);overflow:hidden;position:relative} .tile img{display:block;width:100%;height:100%;object-fit:cover}.tile:active{opacity:.75} .person-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(135px,1fr));gap:20px 12px;padding:0 20px}.person{background:none;border:0;text-align:left;padding:0;min-width:0}.person img,.person .placeholder{width:100%;aspect-ratio:1;object-fit:cover;border-radius:18px;background:var(--surface);display:grid;place-items:center;font-size:42px}.person strong,.person small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.person strong{margin-top:8px}.person small{color:var(--muted)} .empty{padding:68px 28px;text-align:center;color:var(--muted)} .empty h2{color:var(--text);margin-bottom:8px}.empty .symbol{font-size:42px;margin:0 0 16px} .status{font-size:13px;color:var(--muted);padding:0 20px;overflow-wrap:anywhere;min-height:18px} main{padding-bottom:calc(108px + env(safe-area-inset-bottom))} nav{position:fixed;z-index:2;bottom:0;left:0;right:0;background:var(--bar);border-top:1px solid var(--line);backdrop-filter:blur(18px);padding:6px 16px calc(6px + env(safe-area-inset-bottom));display:flex;justify-content:center;gap:clamp(24px,10vw,90px)} nav button{background:none;border:0;color:var(--muted);min-width:68px;min-height:54px;display:grid;justify-items:center;align-content:center;gap:3px;font-size:12px} nav button[aria-current="page"]{color:var(--accent);font-weight:600} svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round} dialog{border:0;border-radius:22px;background:var(--background);color:var(--text);width:min(94vw,500px);max-height:90dvh;padding:20px} dialog::backdrop{background:#0009} .sheet-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px} .sheet label{display:block;margin:14px 0;font-weight:600;font-size:14px}.sheet input:not([type=file]),.sheet textarea{display:block;background:var(--surface);border:0;border-radius:12px;padding:12px;width:100%;margin-top:6px}.sheet input[type=file]{max-width:100%;margin:8px 0 20px}.sheet .primary{width:100%}.sheet p{color:var(--muted);font-size:14px}.sheet #upload-status{white-space:pre-wrap;overflow-wrap:anywhere}.viewer{position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;margin:0;border-radius:0;padding:0;background:#111;color:#fff;overflow:hidden}.viewer[open]{display:flex;flex-direction:column}.viewer .top{display:flex;justify-content:space-between;align-items:center;padding:calc(10px + env(safe-area-inset-top)) 16px 10px;gap:12px}.viewer .icon-button{background:#303033;color:#fff}.viewer #counter{color:#ddd;font-size:14px}.photo-stage{flex:1;min-height:0;display:grid;place-items:center;position:relative;touch-action:pan-y}.photo-stage img{display:block;width:100%;height:100%;min-height:0;max-height:100%;object-fit:contain}.viewer .arrow{position:absolute;top:50%;transform:translateY(-50%);background:#222b;border:0;color:white;border-radius:50%;width:44px;height:44px;font-size:25px}.viewer #previous{left:12px}.viewer #next{right:12px}.viewer-bottom{padding:12px 18px calc(18px + env(safe-area-inset-bottom));max-height:38%;overflow:auto}.viewer-bottom p{margin:0 0 6px;overflow-wrap:anywhere;white-space:pre-wrap}.viewer-bottom .meta{color:#c5c5c7;font-size:13px}.viewer-actions{display:flex;gap:14px;flex-wrap:wrap;margin-top:12px}.viewer-actions button,.viewer-actions a{background:#2c2c2e;color:white;border:0;border-radius:12px;padding:10px 14px;min-height:44px;display:inline-flex;align-items:center;justify-content:center;font-size:14px}.viewer-actions .delete{color:#ff9b94}.drop-active{outline:3px dashed var(--accent);outline-offset:-6px}
+</style>
+</head>
+<body>
+<div class="shell">
+<header><a class="back" href="/" id="home">‹ <span>World</span></a><div class="actions"><button class="icon-button" id="refresh" type="button" aria-label="Refresh photos">↻</button><button class="primary" id="add" type="button" hidden>+ Add Photos</button></div></header>
+<main>
+<div class="heading"><h1 id="title">Portfolio</h1><p class="subtitle" id="summary">Opening the world’s photo library…</p></div>
+<div class="toolbar"><input class="search" id="search" type="search" placeholder="Search photos" aria-label="Search photos"><select id="sort" aria-label="Photo order"><option value="new">Newest</option><option value="old">Oldest</option></select></div>
+<p class="status" id="status" role="status" aria-live="polite"></p>
+<section id="gallery" aria-label="Your photographs"></section>
+<section class="empty" id="empty" hidden><div class="symbol" aria-hidden="true">▧</div><h2 id="empty-title">No photos yet</h2><p id="empty-text">Your photographs will appear here.</p></section>
+</main>
+</div>
+<nav aria-label="Portfolio settings"><button id="settings" type="button">Settings</button></nav>
+<dialog class="sheet" id="settings-dialog"><div class="sheet-head"><h2>Settings</h2><button class="icon-button" id="close-settings" aria-label="Close settings">×</button></div><form id="settings-form"><label>Minecraft ID<input id="minecraft-id" maxlength="128" autocomplete="username" placeholder="Your Minecraft ID"></label><p>This selects your personal gallery. It is not a Minecraft account login.</p><button class="primary" type="submit">Save Settings</button></form></dialog>
+<dialog class="sheet" id="upload"><div class="sheet-head"><h2>Add photos</h2><button class="icon-button" id="close-upload" aria-label="Close upload">×</button></div><form id="upload-form"><p>Choose images from your camera roll or file browser. Minecraft Java saves F2 screenshots in its screenshots folder.</p><label>Caption (optional)<textarea id="caption" rows="2" maxlength="2000" placeholder="A moment from the world"></textarea></label><input id="files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple required><button class="primary" id="upload-button" type="submit">Add to Portfolio</button><p id="upload-status" role="status" aria-live="polite"></p></form></dialog>
+<dialog class="viewer" id="viewer" aria-label="Photo viewer"><div class="top"><button class="icon-button" id="close-viewer" aria-label="Close photo">×</button><span id="counter"></span><button class="icon-button" id="share" aria-label="Share photo">↑</button></div><div class="photo-stage" id="photo-stage"><img id="large" alt=""><button class="arrow" id="previous" aria-label="Previous photo">‹</button><button class="arrow" id="next" aria-label="Next photo">›</button></div><div class="viewer-bottom"><p id="large-caption"></p><p class="meta" id="large-meta"></p><div class="viewer-actions"><a id="download" download>Download</a><button id="edit-caption" hidden>Edit caption</button><button class="delete" id="delete-photo" hidden>Remove</button></div></div></dialog>
+<script>
+'use strict';
+const element = id => document.getElementById(id);
+const libraryURL = new URL('/portfolio/', location.origin);
+const settingsKey = 'craftmaster.minecraft_id';
+const state = {photos: [], world: '', worldName: '', worldPhotoCount: 0, minecraftId: '', visiblePhotos: [], viewerIndex: 0, editable: false, uploading: false, droppedFiles: null, refreshSequence: 0};
+try { state.minecraftId = localStorage.getItem(settingsKey) || ''; } catch (_) {}
+// Host apps can pass their existing Minecraft ID via a URL fragment (preferred)
+// or query parameter; the standalone browser has its own Settings fallback.
+const suppliedId = new URLSearchParams(location.hash.slice(1)).get('minecraft_id') ?? new URLSearchParams(location.search).get('minecraft_id');
+if (suppliedId !== null) { state.minecraftId = suppliedId.trim(); try { localStorage.setItem(settingsKey, state.minecraftId); } catch (_) {} history.replaceState(null, '', '/portfolio'); }
+const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle:'long'});
+const plural = (count, label) => `${count} ${label}${count === 1 ? '' : 's'}`;
+function status(message) { element('status').textContent = message; }
+function apiURL(path, world = state.world) { const url = new URL(path, libraryURL); if (state.minecraftId) url.searchParams.set('minecraft_id',state.minecraftId); if (world) url.searchParams.set('world',world); return url; }
+function photoURL(photo) { return apiURL('images/' + photo.file).href; }
+function formatDate(value) { const date = new Date(value); return Number.isNaN(date.getTime()) ? 'Unknown date' : dateFormat.format(date); }
+function photographerNames() { return [state.minecraftId]; }
+function setEditable(editable) { state.editable = editable; element('add').hidden = !editable; element('edit-caption').hidden = !editable; element('delete-photo').hidden = !editable; }
+element('home').textContent = '‹ CraftMaster';
+async function requestJSON(path, options = {}, world = state.world) {
+    const response = await fetch(apiURL(path, world), {cache:'no-store', ...options});
+    if (!response.ok) {
+        let message = `Request failed (${response.status})`;
+        try { message = (await response.json()).error || message; } catch (_) { /* Static hosting may return an HTML error. */ }
+        throw new Error(message);
+    }
+    return response.json();
+}
+function sortedPhotos(photos) {
+    const direction = element('sort').value === 'old' ? 1 : -1;
+    return [...photos].sort((first, second) => direction * String(first.added).localeCompare(String(second.added)));
+}
+function matches(photo, query) { return [photo.caption || '', ...photographerNames(photo), formatDate(photo.added)].join(' ').toLowerCase().includes(query); }
+function createTile(photo, index) {
+    const button = document.createElement('button'); button.className = 'tile'; button.type = 'button';
+    const image = document.createElement('img'); image.src = photoURL(photo); image.alt = photo.caption || `Photo by ${photographerNames(photo).join(', ')}`; image.loading = 'lazy'; image.decoding = 'async';
+    button.append(image); button.addEventListener('click', () => showPhoto(index)); return button;
+}
+function renderPhotos(photos, container) {
+    state.visiblePhotos = photos;
+    let previousDay = null;
+    let grid = null;
+    for (const [index, photo] of photos.entries()) {
+        const day = formatDate(photo.added);
+        if (day !== previousDay) {
+            const section = document.createElement('section'); section.className = 'day';
+            const heading = document.createElement('div'); heading.className = 'section-header';
+            const title = document.createElement('h2'); title.textContent = day;
+            heading.append(title); section.append(heading);
+            grid = document.createElement('div'); grid.className = 'photo-grid'; section.append(grid); container.append(section);
+            previousDay = day;
+        }
+        grid.append(createTile(photo, index));
+    }
+}
+function render() {
+    const query = element('search').value.trim().toLowerCase();
+    const gallery = element('gallery'); gallery.replaceChildren();
+    const photos = sortedPhotos(state.photos.filter(photo => matches(photo, query)));
+    renderPhotos(photos, gallery);
+    element('title').textContent = 'Portfolio';
+    element('summary').textContent = state.worldName + (state.minecraftId ? ` · ${state.minecraftId} · ${plural(photos.length,'photo')}` : '');
+    element('empty').hidden = photos.length !== 0;
+    element('empty-title').textContent = !state.minecraftId ? 'Minecraft ID required' : query ? 'No results' : 'No photos yet';
+    element('empty-text').textContent = !state.minecraftId ? `This world contains ${plural(state.worldPhotoCount,'photograph')}. Enter your Minecraft ID in Settings to access your personal Portfolio.` : query ? 'Try a different search.' : 'Your photographs will appear here as you add them.';
+    element('search').disabled = !state.minecraftId;
+}
+async function refreshGallery() {
+    if (state.uploading) return;
+    const sequence = ++state.refreshSequence;
+    state.photos = []; state.visiblePhotos = []; state.world = ''; setEditable(false);
+    if (element('viewer').open) element('viewer').close();
+    element('large').removeAttribute('src'); element('download').removeAttribute('href');
+    element('gallery').replaceChildren();
+    try {
+        const manifest = await requestJSON('photos.json', {}, '');
+        if (sequence !== state.refreshSequence) return;
+        state.world = manifest.world; state.worldName = manifest.world_name;
+        state.photos = manifest.photos || []; state.worldPhotoCount = manifest.world_photo_count || 0;
+        setEditable(manifest.editable === true && !!state.minecraftId);
+        render(); status('');
+    } catch (error) { if (sequence === state.refreshSequence) status(`Unable to load the photo library: ${error.message}`); }
+}
+function showPhoto(index) {
+    const photo = state.visiblePhotos[index]; if (!photo) return;
+    state.viewerIndex = index;
+    element('large').src = photoURL(photo); element('large').alt = photo.caption || 'World photograph';
+    element('counter').textContent = `${index + 1} of ${state.visiblePhotos.length}`;
+    element('large-caption').textContent = photo.caption || '';
+    element('large-meta').textContent = `${photographerNames(photo).join(', ')} · ${formatDate(photo.added)}`;
+    element('download').href = photoURL(photo); element('download').download = photo.file;
+    element('previous').disabled = index === 0; element('next').disabled = index === state.visiblePhotos.length - 1;
+    if (!element('viewer').open) element('viewer').showModal();
+}
+function currentPhoto() { return state.visiblePhotos[state.viewerIndex]; }
+async function sharePhoto() {
+    const photo = currentPhoto(); if (!photo) return;
+    try {
+        if (navigator.share) await navigator.share({title:photo.caption || 'World photograph', url:photoURL(photo)});
+        else if (navigator.clipboard) { await navigator.clipboard.writeText(photoURL(photo)); element('counter').textContent = 'Photo link copied'; }
+        else window.prompt('Copy the photograph link:', photoURL(photo));
+    } catch (error) { if (error.name !== 'AbortError') element('counter').textContent = error.message; }
+}
+async function editPhoto(action) {
+    const photo = currentPhoto(); if (!photo || !state.editable) return;
+    let caption;
+    if (action === 'caption') { caption = window.prompt('Photo caption', photo.caption || ''); if (caption === null) return; }
+    if (action === 'delete' && !window.confirm('Remove this photo from your Portfolio?')) return;
+    try { await requestJSON('edit', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id:photo.id,action,caption})}); element('viewer').close(); await refreshGallery(); }
+    catch (error) { element('counter').textContent = error.message; }
+}
+function openUpload(files = null) {
+    if (!state.editable || state.uploading) return;
+    state.droppedFiles = files; element('files').required = !files;
+    element('upload-status').textContent = files ? `${plural(files.length,'photo')} selected by drag and drop.` : '';
+    element('upload').showModal();
+}
+async function uploadPhotos(event) {
+    event.preventDefault(); if (state.uploading) return;
+    const files = state.droppedFiles || Array.from(element('files').files);
+    if (!state.minecraftId || !files.length) return;
+    const caption = element('caption').value.trim();
+    state.uploading = true; element('refresh').disabled = true; element('upload-button').disabled = true; element('close-upload').disabled = true;
+    let added = 0; let duplicates = 0; const failures = [];
+    for (const [index,file] of files.entries()) {
+        element('upload-status').textContent = `Uploading ${index + 1} of ${files.length}…`;
+        try { const query = new URLSearchParams({caption}); const result = await requestJSON('upload?' + query, {method:'POST',body:file}); if (result.duplicate) duplicates++; else added++; }
+        catch (error) { failures.push(`${file.name}: ${error.message}`); }
+    }
+    state.uploading = false; element('refresh').disabled = false; element('upload-button').disabled = false; element('close-upload').disabled = false; state.droppedFiles = null; element('files').value = ''; element('files').required = true;
+    await refreshGallery();
+    const result = `${plural(added,'photo')} added; ${duplicates} already in the library.`;
+    if (failures.length) element('upload-status').textContent = result + '\n' + failures.join('\n');
+    else { element('upload').close(); status(result); }
+}
+element('settings').onclick = () => { if (state.uploading) return; element('minecraft-id').value = state.minecraftId; element('settings-dialog').showModal(); };
+element('close-settings').onclick = () => element('settings-dialog').close();
+element('settings-form').onsubmit = event => { event.preventDefault(); state.minecraftId = element('minecraft-id').value.trim(); try { localStorage.setItem(settingsKey,state.minecraftId); } catch (_) {} element('settings-dialog').close(); refreshGallery(); };
+element('search').oninput = render; element('sort').onchange = render; element('refresh').onclick = refreshGallery;
+element('add').onclick = () => openUpload(); element('close-upload').onclick = () => element('upload').close(); element('upload-form').onsubmit = uploadPhotos;
+element('upload').addEventListener('cancel', event => { if (state.uploading) event.preventDefault(); });
+element('files').onchange = () => { state.droppedFiles = null; element('files').required = true; };
+element('close-viewer').onclick = () => element('viewer').close(); element('previous').onclick = () => showPhoto(state.viewerIndex - 1); element('next').onclick = () => showPhoto(state.viewerIndex + 1);
+element('share').onclick = sharePhoto; element('edit-caption').onclick = () => editPhoto('caption'); element('delete-photo').onclick = () => editPhoto('delete');
+document.addEventListener('keydown', event => { if (!element('viewer').open) return; if (event.key === 'ArrowLeft') showPhoto(state.viewerIndex - 1); if (event.key === 'ArrowRight') showPhoto(state.viewerIndex + 1); });
+let touchStart = null;
+element('photo-stage').addEventListener('touchstart', event => { touchStart = event.touches.length === 1 ? event.touches[0].clientX : null; }, {passive:true});
+element('photo-stage').addEventListener('touchend', event => { if (touchStart === null) return; const distance = event.changedTouches[0].clientX - touchStart; touchStart = null; if (Math.abs(distance) > 50) showPhoto(state.viewerIndex + (distance < 0 ? 1 : -1)); }, {passive:true});
+document.addEventListener('dragover', event => { if (!state.editable || !event.dataTransfer.types.includes('Files')) return; event.preventDefault(); document.body.classList.add('drop-active'); });
+document.addEventListener('dragleave', event => { if (!event.relatedTarget) document.body.classList.remove('drop-active'); });
+document.addEventListener('drop', event => { if (!state.editable) return; event.preventDefault(); document.body.classList.remove('drop-active'); const files = Array.from(event.dataTransfer.files); if (files.length) openUpload(files); });
+refreshGallery();
+</script>
+</body>
+</html>

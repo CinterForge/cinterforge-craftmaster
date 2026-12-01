@@ -25,10 +25,10 @@ Open either public Atlas in your browser to explore the saved world without laun
    craftmaster "My World"
    ```
 
-3. CraftMaster checks the beta catalog, selects the world and opens the management report. Try `craftmaster Candlewood` or `craftmaster testgrounds` to install a published world. Open **Map** for a completed Atlas, or **Update for Bedrock** to generate or refresh it. Watch the terrain appear as the map tiles are generated.
+3. CraftMaster checks the beta catalog, selects the world and opens the management report. Try `craftmaster Candlewood` or `craftmaster testgrounds` to install a published world. Open **Map** for a completed Atlas, or **Update Map** to generate or refresh it. Watch the terrain appear as the map tiles are generated.
 4. Explore! Select a village, zoom into a favorite build, or search for a missing item.
 
-Already have a map? Open it again and use **Update for Bedrock** in Terminal's world toolbar when you want to refresh its terrain and searchable world data. CraftMaster reuses existing map tiles where possible, updating changed regions rather than rebuilding everything on every visit.
+Already have a map? Open it again and use **Update Map** in the world toolbar when you want to refresh its terrain and searchable world data. CraftMaster reuses existing map tiles where possible, updating changed regions rather than rebuilding everything on every visit.
 
 The terrain, villages and searchable content are snapshots of saved Minecraft data. Save your changes in Minecraft before updating the terrain. Live player positions are a separate overlay on the managed Atlas; they do not regenerate the map.
 
@@ -201,7 +201,7 @@ Published Atlas maps are read-only: explore the terrain, villages and players, s
 | Read a discovered journal | Books → click the title. |
 | Explore the area around your village | Select it, then pan or zoom the main map. |
 | Hide a village from search and map annotations | Edit → Hide → Done. |
-| See changes made since your last map update | Save your world in Minecraft, then refresh with Update for Bedrock. |
+| See changes made since your last map update | Save your world in Minecraft, then refresh with Update Map. |
 | Locate a player in another dimension | Switch dimensions and select their name. |
 
 **Your world is full of discoveries. CraftMaster Atlas helps you find them again.**

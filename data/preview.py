@@ -47,8 +47,8 @@ source.onchange=()=>{out.textContent='Loading...';void refresh();};document.getE
 _WORLD_CARD_PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>CraftMaster | Current World</title>
 <style>
-:root{color-scheme:dark;background:#111c29;color:#eef5ff;font-family:system-ui,sans-serif}*{box-sizing:border-box}body{margin:0;height:100vh;height:100dvh;display:grid;grid-template-rows:minmax(0,1fr) auto;overflow:hidden}main{display:grid;place-items:center;min-height:0;container-type:size;padding:4px}.world-card{position:relative;width:min(100%,calc(100cqh * 219 / 340));aspect-ratio:219/340;container-type:inline-size;background:url('/cards/WorldCard.png') center/100% 100% no-repeat;isolation:isolate}.slot{position:absolute;display:flex;align-items:center;justify-content:center;text-align:center;min-width:0;overflow:hidden;line-height:1.1}.current{left:3%;top:3.2%;width:24%;height:11.2%;font-size:4.4cqw;font-weight:750;color:#d1f6dc;flex-direction:column}.action{color:#fff;text-decoration:none;cursor:pointer;border:1px solid #b8d3ff99;border-radius:7%;background:#18233ccb;font:700 5.5cqw/1.1 system-ui,sans-serif;box-shadow:inset 0 0 0 1px #ebf5ff33;transition:filter .15s}.action:not([aria-disabled=true]):not(:disabled){animation:invitation 4.8s ease-in-out infinite}.action:focus-visible{outline:2px solid white;outline-offset:-3px}.action:hover:not([aria-disabled=true]):not(:disabled){filter:brightness(1.18)}.action[aria-disabled=true],.action:disabled{opacity:.65;cursor:default;animation:none}.top-action{left:75%;top:4.1%;width:20%;height:9.5%;font-size:3.8cqw;clip-path:polygon(20% 0,80% 0,100% 25%,100% 75%,80% 100%,20% 100%,0 75%,0 25%);animation-delay:1s!important}.map{left:11%;top:14.8%;width:78%;height:51.4%;padding:0;background:#161d35c4;animation-delay:.5s!important}.map img{width:100%;height:100%;object-fit:contain;display:block}.map img[hidden]{display:none}.map-label{position:absolute;bottom:3%;left:50%;transform:translateX(-50%);border:1px solid #c3d7f6aa;border-radius:999px;padding:2% 8%;background:#122034e8;color:white;font-size:5.4cqw;white-space:nowrap}.details{left:9%;top:68.1%;width:82%;height:11%;flex-direction:column;color:#172139;gap:2%;padding:0 2%}.details strong{font-size:6.1cqw;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.details small{font-size:3.5cqw;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.java,.bedrock{top:81%;height:11.7%;width:43%;flex-direction:column;gap:5%;background:#24304ed9;font-size:6.1cqw}.java{left:6.4%;animation-delay:1.5s!important}.bedrock{right:6.4%;animation-delay:2s!important}.edition-state{font-size:3.4cqw;font-weight:600;color:#d4e0ef}.online .edition-state{color:#b4f8c5}.brand{left:12%;top:94%;width:76%;height:3.2%;font-size:2.7cqw;letter-spacing:.09em;background:#353753;color:#e2e9ff;font-weight:650}.status{min-height:3rem;max-height:28dvh;overflow:auto;padding:9px 16px max(9px,env(safe-area-inset-bottom));border-top:1px solid #40506c;background:#172433;color:#d9e5f5;text-align:center;font-size:clamp(12px,1.4vw,15px);line-height:1.35;overflow-wrap:anywhere}.status a{color:#d7ebff}@keyframes invitation{0%,72%,100%{box-shadow:inset 0 0 0 1px #edf4ff30}84%{box-shadow:inset 0 0 0 2px #d8e8ffb0,0 0 8px #9cbaff70}}@media(prefers-reduced-motion:reduce){.action{animation:none!important;transition:none}}@media(max-width:600px){main{padding:0}.status{font-size:12px;padding-inline:8px}}
-</style></head><body><main><article class="world-card" id="world-card" data-world="__WORLD_DATA__" aria-label="Current Minecraft world"><div class="slot current" aria-label="Current world">✓<span>Current</span></div><a class="slot action top-action" id="top-action" aria-disabled="true">Download</a><a class="slot action map" id="map" aria-label="Open world Atlas"><img id="thumbnail" alt="" hidden><span class="map-label">Map ↗</span></a><div class="slot details"><strong id="world-name"></strong><small id="world-state"></small></div><button class="slot action java" id="java" type="button">Java<span class="edition-state"></span></button><button class="slot action bedrock" id="bedrock" type="button">Bedrock<span class="edition-state"></span></button><div class="slot brand">CRAFTMASTER · CINTERFORGE</div></article></main><footer class="status" id="status" role="status" aria-live="polite">Select Java or Bedrock to copy the server address, or select the image to explore the map.</footer>
+:root{color-scheme:dark;background:#111c29;color:#eef5ff;font-family:system-ui,sans-serif}*{box-sizing:border-box}body{margin:0;height:100vh;height:100dvh;display:grid;grid-template-rows:minmax(0,1fr) auto;overflow:hidden}main{display:grid;place-items:center;min-height:0;container-type:size;padding:4px}.world-card{position:relative;width:min(100%,calc(100cqh * 219 / 340));aspect-ratio:219/340;container-type:inline-size;background:url('/cards/WorldCard.png') center/100% 100% no-repeat;isolation:isolate}.slot{position:absolute;display:flex;align-items:center;justify-content:center;text-align:center;min-width:0;overflow:hidden;line-height:1.1}.current{left:3%;top:3.2%;width:24%;height:11.2%;font-size:4.4cqw;font-weight:750;color:#d1f6dc;flex-direction:column}.action{color:#fff;text-decoration:none;cursor:pointer;border:1px solid #b8d3ff99;border-radius:7%;background:#18233ccb;font:700 5.5cqw/1.1 system-ui,sans-serif;box-shadow:inset 0 0 0 1px #ebf5ff33;transition:filter .15s}.action:not([aria-disabled=true]):not(:disabled){animation:invitation 4.8s ease-in-out infinite}.action:focus-visible{outline:2px solid white;outline-offset:-3px}.action:hover:not([aria-disabled=true]):not(:disabled){filter:brightness(1.18)}.action[aria-disabled=true],.action:disabled{opacity:.65;cursor:default;animation:none}.top-action{left:75%;top:4.1%;width:20%;height:9.5%;font-size:3.8cqw;clip-path:polygon(20% 0,80% 0,100% 25%,100% 75%,80% 100%,20% 100%,0 75%,0 25%);animation-delay:1s!important}.map{left:11%;top:14.8%;width:78%;height:51.4%;padding:0;background:#161d35c4;animation-delay:.5s!important}.map img{width:100%;height:100%;object-fit:contain;display:block}.map img[hidden]{display:none}.map-label{position:absolute;bottom:3%;left:50%;transform:translateX(-50%);border:1px solid #c3d7f6aa;border-radius:999px;padding:2% 8%;background:#122034e8;color:white;font-size:5.4cqw;white-space:nowrap}.details{left:9%;top:68.1%;width:82%;height:11%;flex-direction:column;color:#172139;gap:2%;padding:0 2%}.details strong{font-size:6.1cqw;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.details small{font-size:3.5cqw;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.java,.bedrock{top:81%;height:11.7%;width:43%;flex-direction:column;gap:5%;background:#24304ed9;font-size:6.1cqw}.java{left:6.4%;animation-delay:1.5s!important}.bedrock{right:6.4%;animation-delay:2s!important}.edition-state{font-size:3.4cqw;font-weight:600;color:#d4e0ef}.online .edition-state{color:#b4f8c5}.brand{left:12%;top:94%;width:76%;height:3.2%;font-size:2.7cqw;letter-spacing:.09em;background:#353753;color:#e2e9ff;font-weight:650}.status{min-height:3rem;max-height:28dvh;overflow:auto;padding:9px 16px max(9px,env(safe-area-inset-bottom));border-top:1px solid #40506c;background:#172433;color:#d9e5f5;text-align:center;font-size:clamp(12px,1.4vw,15px);line-height:1.35;overflow-wrap:anywhere}.status a,.portfolio-link{color:#d7ebff}.portfolio-link{display:block;text-align:center;padding:10px;background:#172433;font-weight:600}@keyframes invitation{0%,72%,100%{box-shadow:inset 0 0 0 1px #edf4ff30}84%{box-shadow:inset 0 0 0 2px #d8e8ffb0,0 0 8px #9cbaff70}}@media(prefers-reduced-motion:reduce){.action{animation:none!important;transition:none}}@media(max-width:600px){main{padding:0}.status{font-size:12px;padding-inline:8px}}
+</style></head><body><main><article class="world-card" id="world-card" data-world="__WORLD_DATA__" aria-label="Current Minecraft world"><div class="slot current" aria-label="Current world">✓<span>Current</span></div><a class="slot action top-action" id="top-action" aria-disabled="true">Download</a><a class="slot action map" id="map" aria-label="Open world Atlas"><img id="thumbnail" alt="" hidden><span class="map-label">Map ↗</span></a><div class="slot details"><strong id="world-name"></strong><small id="world-state"></small></div><button class="slot action java" id="java" type="button">Java<span class="edition-state"></span></button><button class="slot action bedrock" id="bedrock" type="button">Bedrock<span class="edition-state"></span></button><div class="slot brand">CRAFTMASTER · CINTERFORGE</div></article></main><footer>__PORTFOLIO_LINK__<div class="status" id="status" role="status" aria-live="polite">Select Java or Bedrock to copy the server address, or select the image to explore the map.</div></footer>
 <script>(()=>{'use strict';const $=id=>document.getElementById(id),world=JSON.parse($('world-card').dataset.world),status=$('status');const mobile=/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);$('world-name').textContent=world.name;$('world-state').textContent=(world.java.online||world.bedrock.online?'Server online':'Servers offline')+' · '+(world.download?'Save available':'Map available');$('map').href=world.map;$('map').onclick=()=>{status.textContent='Opening world Atlas…';};if(world.thumbnail){const img=$('thumbnail');img.hidden=false;img.src=world.thumbnail;img.onerror=()=>{img.hidden=true;};}const top=$('top-action');if(mobile&&world.bedrock.online&&world.bedrock.host){top.textContent='Play';top.href='minecraft://connect?serverUrl='+encodeURIComponent(world.bedrock.host)+'&serverPort='+world.bedrock.port;top.setAttribute('aria-disabled','false');top.onclick=()=>{status.textContent='Opening Minecraft Bedrock. If it does not open, add the server using the Bedrock button.';};}else if(world.download){top.textContent='Download';top.href=world.download;top.download='';top.setAttribute('aria-disabled','false');top.onclick=()=>{status.textContent='Downloading the last saved complete Java + Bedrock world ZIP…';};}else{top.textContent=mobile?'Play':'Download';top.title=mobile?'Bedrock is offline; no downloadable save is available':'No permitted last save is available';}
 async function copy(text){if(navigator.clipboard?.writeText){try{await navigator.clipboard.writeText(text);return true;}catch(_){}}const field=document.createElement('textarea');field.value=text;field.style.cssText='position:fixed;left:-9999px;top:0';document.body.append(field);field.select();try{return document.execCommand('copy');}catch(_){return false;}finally{field.remove();}}
 for(const edition of ['java','bedrock']){const node=$(edition),connection=world[edition];node.classList.toggle('online',connection.online);node.querySelector('.edition-state').textContent=(connection.online?'Online':'Offline')+' · Copy';node.disabled=!connection.host;node.setAttribute('aria-label','Copy '+edition+' server address');node.onclick=async()=>{const address=connection.host+':'+connection.port,ok=await copy(address);const instructions=edition==='java'?'Open Minecraft Java → Multiplayer → Add Server. Paste '+address+'.':'Open Minecraft Bedrock → Play → Servers → Add Server. Address: '+connection.host+' · Port: '+connection.port+'.';status.textContent=(ok?'Copied '+address+'. ':'Copy manually: '+address+'. ')+instructions+(connection.online?'':' The server is currently offline.');};}
@@ -246,96 +246,6 @@ def locked_java_save(source: Path):
         yield
 
 
-def edit_map_player(source: Path, folder: Path, binary: Path, edit: dict):
-    """Stage native NBT edits and commit only after every record is verified."""
-    if (not isinstance(edit, dict) or set(edit) != {'uuid', 'action'} or
-            not isinstance(edit['uuid'], str) or not _UUID.fullmatch(edit['uuid']) or
-            edit['action'] not in ('delete', 'reset-spawn')):
-        raise ValueError('Invalid player operation')
-    uuid, action = edit['uuid'], edit['action']
-    if folder != source / 'CinterForge' / 'Maps' / source.name:
-        raise ValueError('Invalid map source')
-    level = source / 'level.dat'
-    if (any(p.is_symlink() for p in (level, source, *source.parents, folder, *folder.parents)) or
-            not level.is_file() or (source / 'db').is_dir()):
-        raise ValueError('Local Java save required')
-    with _annotation_lock, locked_java_save(source):
-        inventory = map_players(folder)
-        if uuid not in {p['uuid'] for p in inventory['players']}:
-            raise ValueError('Player not found in map inventory')
-        files = []
-        for name in ('playerdata','players','players/data','stats','advancements','players/stats','players/advancements'):
-            directory = source / name
-            if any(p.is_symlink() for p in (directory,directory.parent)):
-                raise ValueError('Unsafe player directory')
-            if not directory.is_dir():
-                continue
-            data = name in ('playerdata','players','players/data')
-            if action == 'reset-spawn' and not data:
-                continue
-            # Mirror the existing native scanner, including compact legacy UUIDs.
-            for file in directory.iterdir():
-                if file.stem.lower().replace('-','') != uuid.replace('-',''):
-                    continue
-                if file.suffix not in (('.dat','.dat_old') if data else ('.json',)):
-                    continue
-                if file.is_symlink() or not file.is_file():
-                    raise ValueError('Unsafe player record')
-                # A .dat_old is removed on deletion; on reset keep its original
-                # backup without treating it as an active player record.
-                if action == 'reset-spawn' and file.suffix != '.dat':
-                    continue
-                files.append(file)
-        diagnostics = source / 'CinterForge' / 'Diagnostics'
-        if diagnostics.is_symlink(): raise ValueError('Unsafe player backup folder')
-        diagnostics.mkdir(exist_ok=True)
-        backup = Path(tempfile.mkdtemp(prefix='PlayerEdit-',dir=diagnostics))
-        originals = backup / 'Originals'; originals.mkdir()
-        staged = backup / 'Staged'; staged.mkdir()
-        plan = []
-        def stage(file, embedded=False):
-            relative=file.relative_to(source)
-            destination=staged/relative
-            destination.parent.mkdir(parents=True,exist_ok=True)
-            if action=='delete' and not embedded:
-                plan.append((file,None));return
-            if file.stat().st_size>16*1024*1024:
-                raise ValueError('Player NBT exceeds size limit')
-            result=subprocess.run([str(binary),'stage-player-edit',str(level),str(file),str(destination),uuid,action],capture_output=True,text=True,timeout=60)
-            if embedded and result.returncode==3: return
-            if result.returncode or not destination.is_file():
-                raise RuntimeError(result.stderr.strip()[-400:] or 'Native player edit failed')
-            plan.append((file,destination))
-        committed=[]
-        map_file=folder/'MapPlayers.json'
-        try:
-            for file in files: stage(file)
-            stage(level,True)
-            if not plan: raise ValueError('No matching active player record')
-            for file,_ in plan:
-                dest=originals/file.relative_to(source);dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(file,dest)
-            shutil.copy2(map_file,backup/'MapPlayers.json')
-            for file,replacement in plan:
-                if replacement is None: file.unlink()
-                else: os.replace(replacement,file)
-                committed.append(file)
-            result=subprocess.run([str(binary),'refresh-map-players',str(source),str(map_file)],capture_output=True,text=True,timeout=60)
-            if result.returncode: raise RuntimeError('Could not refresh native player inventory')
-            players=map_players(folder)
-            if action=='delete' and any(p['uuid']==uuid for p in players['players']):
-                raise RuntimeError('Player still present after deletion')
-            return players
-        except Exception:
-            # Restore all changed files, including the inventory, from the
-            # transaction's recoverable copies. Never remove the backup.
-            for file in reversed(committed):
-                saved=originals/file.relative_to(source)
-                temp=staged/file.relative_to(source);temp.parent.mkdir(parents=True,exist_ok=True)
-                shutil.copy2(saved,temp);os.replace(temp,file)
-            if (backup/'MapPlayers.json').is_file():
-                temp=staged/'MapPlayers.json';shutil.copy2(backup/'MapPlayers.json',temp);os.replace(temp,map_file)
-            raise
-
 def _profile_directory(folder: Path, uuid: str, *, create=True) -> Path:
     if not _UUID.fullmatch(uuid) or any(p.is_symlink() for p in (folder,*folder.parents)) or not folder.is_dir():
         raise ValueError('Invalid player profile path')
@@ -480,7 +390,7 @@ class TestPreview:
                 allowed = True
             elif len(tail) >= 2 and tail[0] in ('Overworld', 'Nether', 'End'):
                 asset = tail[1:]
-                allowed = ((len(asset) == 1 and asset[0] in ('Live Map.htm', 'LiveMap.status', 'LiveMap POIs.json', 'zoomify-viewer.min.js', 'CinterForgeAtlas.js', 'TownNames.json', self.world + ' POIs.json')) or
+                allowed = ((len(asset) == 1 and asset[0] in ('Live Map.htm', 'LiveMap.status', 'LiveMap POIs.json', 'zoomify-viewer.min.js', 'CinterForgeAtlas.js', 'CinterForgeAtlasEditor.js', 'TownNames.json', self.world + ' POIs.json')) or
                            asset == [self.world + ' Zoomify', 'ImageProperties.xml'] or
                            (len(asset) == 4 and asset[:3] == [self.world + ' Zoomify', 'Layers', 'DepthY'] and
                             re.fullmatch(r'r\.-?\d+\.-?\d+\.bin', asset[3])) or
@@ -490,7 +400,7 @@ class TestPreview:
                 allowed = False
         elif parts[:2] == ['Worlds', self.export] and len(parts) == 3:
             allowed = self.phase == 'complete' and parts[2] in (
-                {'zoomify-viewer.min.js', 'CinterForgeAtlas.js', 'TownNames.json', self.export + '.htm', self.export + '.mcworld'} |
+                {'zoomify-viewer.min.js', 'CinterForgeAtlas.js', 'CinterForgeAtlasEditor.js', 'TownNames.json', self.export + '.htm', self.export + '.mcworld'} |
                 {self.export + suffix + ext for suffix in ('', ' Nether', ' End') for ext in ('.pff', '.png')})
         else:
             allowed = False
@@ -649,8 +559,10 @@ class TestPreview:
 
     @staticmethod
     def admin_destination(value):
-        # A login can resume only the Admin workspace or a world-scoped Edit route.
-        return isinstance(value, str) and (value == "/admin/" or re.fullmatch(r"/admin/edit/[0-9a-f]{24}", value))
+        # A login can resume only Admin or an Atlas editor entry point.
+        return isinstance(value, str) and (
+            value in ("/admin/", "/editor") or re.fullmatch(r"/admin/edit/[0-9a-f]{24}", value)
+        )
 
     def login_page(self, handler, destination="/admin/"):
         if self.admin_https(handler) and self.admin_verifier:
@@ -730,7 +642,9 @@ class TestPreview:
                 port = default
             card[edition] = {'host': host, 'port': port,
                              'online': inventory.get(edition + '_status') == 'running' and inventory.get(edition + '_world_id') == key}
-        return _WORLD_CARD_PAGE.replace('__WORLD_DATA__', escape(json.dumps(card), quote=True)).encode('utf-8')
+        portfolio_link = '<a class="portfolio-link" href="/portfolio">Portfolio</a>' if self.world_portfolio_url(row) else ''
+        return (_WORLD_CARD_PAGE.replace('__PORTFOLIO_LINK__', portfolio_link)
+                .replace('__WORLD_DATA__', escape(json.dumps(card), quote=True)).encode('utf-8'))
 
     def public_current_asset(self, path):
         """Anonymous GET/HEAD is limited to the selected completed Atlas.
@@ -781,8 +695,30 @@ class TestPreview:
             return None
         return 'https://' + host + path
 
+    def world_portfolio_url(self, row):
+        # A Java save is the canonical owner even before its first photograph.
+        if row.get('edition') == 'java' and row.get('path') and Path(row['path']).is_dir():
+            return '/portfolio'
+        return None
+
+    def portfolio_world(self, query):
+        key = self.management.selected
+        row = self.management.rows.get(key, {})
+        if not self.world_portfolio_url(row):
+            raise ValueError('No current Java world')
+        if query.get('world', [key]) != [key]:
+            raise ValueError('Current world changed; refresh Portfolio')
+        return key, row, Path(row['path']).resolve()
+
+    def atlas_portfolio_link(self, html, row):
+        url = self.world_portfolio_url(row)
+        return html.replace('</header>', '<a href="' + url + '">Portfolio</a></header>', 1) if url else html
+
     @staticmethod
     def atlas_admin_link(html, edit_key=None):
+        # Old generated maps can use the current editor without reconversion.
+        if 'CinterForgeAtlasEditor.js' not in html:
+            html = html.replace('<script src="CinterForgeAtlas.js"', '<script src="CinterForgeAtlasEditor.js" defer></script><script src="CinterForgeAtlas.js"', 1)
         # Only management-served HTML is decorated; static exports remain portable.
         if 'id="atlas-admin"' not in html:
             html = html.replace('</header>', '<a id="atlas-admin" href="/admin/">Admin</a></header>', 1)
@@ -855,6 +791,38 @@ class TestPreview:
                 if owner.hosted:
                     if not owner.management:
                         self.send_error(405, 'Hosted Atlas is read-only'); return
+                    from data import portfolio
+                    portfolio_request = re.fullmatch(r'/portfolio/(upload|edit)', urlsplit(self.path).path)
+                    if portfolio_request:
+                        if not owner.management_authorized(self, write=True):
+                            self.send_error(403, 'Portfolio editing requires authorized same-origin access'); return
+                        try:
+                            fields = parse_qs(urlsplit(self.path).query, max_num_fields=8)
+                            if not fields.get('world'):
+                                raise ValueError('Missing current world; refresh Portfolio')
+                            _, _, world = owner.portfolio_world(fields)
+                            minecraft_id = fields.get('minecraft_id', [''])[0]
+                            length = int(self.headers.get('Content-Length', '0'))
+                            if portfolio_request.group(1) == 'upload':
+                                if not 1 <= length <= portfolio.MAX_IMAGE_BYTES:
+                                    raise ValueError('Photograph exceeds upload limit')
+                                content = self.rfile.read(length)
+                                if len(content) != length:
+                                    raise ValueError('Incomplete photograph upload')
+                                result = portfolio.import_world_photo(world, minecraft_id, content,
+                                    fields.get('caption', [''])[0])
+                            else:
+                                if not 1 <= length <= 16384 or self.headers.get_content_type() != 'application/json':
+                                    raise ValueError('Invalid photograph edit')
+                                result = portfolio.edit_world_photo(world, minecraft_id, json.loads(self.rfile.read(length)))
+                            status = 200
+                        except (ValueError, OSError, TypeError, KeyError, AttributeError) as exc:
+                            result = {'error': str(exc)}; status = 400
+                        body = json.dumps(result).encode('utf-8')
+                        self.send_response(status); self.send_header('Content-Type', 'application/json')
+                        self.send_header('Cache-Control', 'no-store')
+                        self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+                        return
                     if self.path in ('/admin/login','/admin/logout'):
                         if not owner.admin_https(self) or not owner.same_origin(self,https=True):
                             self.send_error(403); return
@@ -884,7 +852,7 @@ class TestPreview:
                             raise ValueError('Invalid management request length or type')
                         payload = json.loads(self.rfile.read(n))
                         match = re.fullmatch(r'/api/craftmaster/manage/([a-z]+(?:-[a-z]+)*)', self.path)
-                        atlas = re.fullmatch(r'/atlas/([0-9a-f]{24})/Maps/([^/]+)/(MapAnnotations.json|MapPlayers.json)', self.path)
+                        atlas = re.fullmatch(r'/atlas/([0-9a-f]{24})/Maps/([^/]+)/(MapAnnotations.json|MapPlayers.json|WorldDesign.json|WorldObject.json)', self.path)
                         if match:
                             if (match.group(1) in ('pull-publish',) or match.group(1).startswith('hosting-')) and not owner.owner_loopback(self):
                                 self.send_error(403,'Use the trusted local owner console (SSH tunnel for hosted worlds)');return
@@ -898,7 +866,7 @@ class TestPreview:
                         else:
                             self.send_error(404); return
                         body = json.dumps(result).encode('utf-8'); status = 200
-                    except (ValueError, OSError, RuntimeError, TypeError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
+                    except (ValueError, OSError, RuntimeError, TypeError, KeyError, IndexError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
                         print('[CRAFTMASTER] Management request failed: ' + str(exc), flush=True)
                         body = json.dumps({'error': str(exc)}).encode('utf-8'); status = 409
                     self.send_response(status); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
@@ -922,6 +890,48 @@ class TestPreview:
                 path = urlsplit(self.path).path
                 if not owner.private_host_allowed(self):
                     self.send_error(403, 'Private deployment management requires a loopback Host'); return None
+                if owner.management and (path == '/portfolio' or path.startswith('/portfolio/')):
+                    from data import portfolio
+                    try:
+                        fields = parse_qs(urlsplit(self.path).query, max_num_fields=8)
+                        key, row, world = owner.portfolio_world(fields)
+                        minecraft_id = portfolio.text_field(fields.get('minecraft_id', [''])[0], 128)
+                        if path in ('/portfolio', '/portfolio/'):
+                            body = Path(__file__).with_name('portfolio.html').read_bytes()
+                            content_type = 'text/html; charset=utf-8'
+                        elif path == '/portfolio/photos.json':
+                            result = {'world': key, 'world_name': row.get('name', world.name),
+                                      'editable': bool(minecraft_id and owner.management_authorized(self)),
+                                      'minecraft_id': minecraft_id, 'photos': []}
+                            if minecraft_id:
+                                result['photos'] = portfolio.world_gallery(world, minecraft_id)['photos']
+                            else:
+                                result['world_photo_count'] = portfolio.world_photo_count(world)
+                            body = json.dumps(result).encode('utf-8')
+                            content_type = 'application/json'
+                        elif path.startswith('/portfolio/images/') and minecraft_id and fields.get('world'):
+                            file = portfolio.world_photo_file(world, minecraft_id, path.rsplit('/', 1)[-1])
+                            if path != '/portfolio/images/' + file.name or not file.is_file():
+                                raise ValueError('Photograph not found')
+                            self.send_response(200); self.send_header('Content-Type', self.guess_type(str(file)))
+                            self.send_header('Cache-Control', 'no-store'); self.send_header('X-Content-Type-Options', 'nosniff')
+                            self.send_header('Content-Length', str(file.stat().st_size)); self.end_headers()
+                            return file.open('rb')
+                        else:
+                            raise ValueError('Portfolio file not found')
+                    except (ValueError, OSError, TypeError, KeyError):
+                        self.send_error(404, 'No current world or Portfolio file available'); return None
+                    self.send_response(200); self.send_header('Content-Type', content_type)
+                    self.send_header('Cache-Control', 'no-store'); self.send_header('X-Content-Type-Options', 'nosniff')
+                    self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
+                if owner.management and path.startswith('/projects/'):
+                    # Old page bookmarks open the current world's personal library.
+                    from data import portfolio
+                    if re.fullmatch(r'/projects/(' + portfolio.PROJECT_NAME + r')/(?:portfolio\.html|' + re.escape(portfolio.PAGE_PATH) + r')', path):
+                        self.send_response(302); self.send_header('Location', '/portfolio')
+                        self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Length', '0'); self.end_headers()
+                        return None
+                    self.send_error(404); return None
                 content = re.fullmatch(r'/api/craftmaster/content/(catalog\.json|[a-f0-9]{64}\.zip)',path)
                 if owner.management and content:
                     if not owner.management_authorized(self):
@@ -956,6 +966,27 @@ class TestPreview:
                     self.send_response(200); self.send_header('Content-Type','application/json')
                     self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(body)))
                     self.end_headers(); return io.BytesIO(body)
+                if owner.management and path == '/api/craftmaster/world/discord':
+                    # Connection metadata for the current public world; admins
+                    # may inspect another world. No private Discord credentials.
+                    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    world_ids = query.get('id')
+                    if world_ids is not None and (len(world_ids) != 1 or not re.fullmatch(r'[0-9a-f]{24}', world_ids[0])):
+                        self.send_error(400, 'Invalid world ID'); return None
+                    key = world_ids[0] if world_ids is not None else owner.management.selected
+                    if key != owner.management.selected and not owner.management_authorized(self):
+                        self.send_error(403); return None
+                    if not key:
+                        self.send_error(404, 'No current world'); return None
+                    try:
+                        body = json.dumps(owner.management.world_discord(key)).encode('utf-8')
+                    except (OSError, ValueError, TypeError, RuntimeError):
+                        self.send_error(404, 'Discord settings unavailable'); return None
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers(); return io.BytesIO(body)
                 if owner.management and path == '/':
                     body = owner.current_world_card(self)
                     if body is None:
@@ -964,15 +995,34 @@ class TestPreview:
                     self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8')
                     self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Length', str(len(body)))
                     self.end_headers(); return io.BytesIO(body)
-                if owner.management and (path in ('/admin/', '/bedrock-report/index.html', '/admin/login') or
+                # Stable shortcuts resolve the current selection on every visit.
+                # Redirect to the existing world-scoped URLs so relative Atlas
+                # assets and all existing authorization rules continue to work.
+                if owner.management and path in ('/admin', '/atlas', '/atlas/', '/editor/'):
+                    if path == '/admin':
+                        destination = '/admin/'
+                    elif path == '/editor/':
+                        destination = '/editor'
+                    else:
+                        destination = owner.current_atlas_url(self)
+                        if not destination:
+                            self.send_error(404, 'No current world with an available Atlas'); return None
+                    self.send_response(302)
+                    self.send_header('Location', destination)
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return None
+                if owner.management and (path in ('/admin/', '/bedrock-report/index.html', '/admin/login', '/editor') or
                                          re.fullmatch(r'/admin/edit/[0-9a-f]{24}', path)):
                     secure = owner.https_admin_url(self, path if owner.admin_destination(path) else '/admin/')
                     if secure:
                         self.send_response(302); self.send_header('Location', secure)
                         self.send_header('Content-Length', '0'); self.end_headers(); return None
-                if owner.management and re.fullmatch(r'/admin/edit/[0-9a-f]{24}', path):
+                if owner.management and (path == '/editor' or re.fullmatch(r'/admin/edit/[0-9a-f]{24}', path)):
                     if owner.management_authorized(self):
-                        url=owner.editable_atlas_url(path.rsplit('/',1)[-1])
+                        key = owner.management.selected if path == '/editor' else path.rsplit('/', 1)[-1]
+                        url = owner.editable_atlas_url(key)
                         if not url:
                             self.send_error(404, 'Editable Atlas unavailable'); return None
                         self.send_response(302); self.send_header('Location',url+'?edit=1')
@@ -1072,6 +1122,7 @@ class TestPreview:
                                 html = html.replace('</header>', '<a href="last-save.zip" download>Download Minecraft world</a></header>', 1)
                         except (OSError, ValueError, RuntimeError, TypeError):
                             pass
+                        html = owner.atlas_portfolio_link(html, rows[0])
                         body = owner.atlas_admin_link(html, rows[0].get('id')).encode('utf-8')
                         self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8')
                         self.send_header('Cache-Control', 'no-store')
@@ -1204,6 +1255,7 @@ class TestPreview:
                                         if current_public else '/api/craftmaster/world/save/' + scoped_key)
                             html = re.sub(r'href="[^"<>]*\.mcworld"(?=\s+download)',
                                           lambda _: 'href="' + download + '"', html, count=1)
+                        html = listener.atlas_portfolio_link(html, listener.management.rows.get(scoped_key, {}))
                         body = listener.atlas_admin_link(html, scoped_key if current_public else None).encode('utf-8')
                     except (OSError, UnicodeError):
                         self.send_error(404); return None
@@ -1213,7 +1265,7 @@ class TestPreview:
                 # Use the current authored UI/renderer pair with existing maps,
                 # without requiring a conversion just to update their interface.
                 viewer_asset = path.rsplit('/', 1)[-1]
-                if viewer_asset in ('CinterForgeAtlas.js', 'zoomify-viewer.min.js') and owner.allowed(path):
+                if viewer_asset in ('CinterForgeAtlas.js', 'CinterForgeAtlasEditor.js', 'zoomify-viewer.min.js') and owner.allowed(path):
                     body = (Path(__file__).resolve().parent / viewer_asset).read_bytes()
                     self.send_response(200); self.send_header('Content-Type', 'text/javascript; charset=utf-8')
                     self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
@@ -1389,7 +1441,7 @@ def serve(folder: Path, *, browser: bool = True,
                     self.send_error(404)
                     return None
                 viewer_asset = urlsplit(self.path).path.rsplit('/', 1)[-1]
-                if viewer_asset in ('CinterForgeAtlas.js', 'zoomify-viewer.min.js'):
+                if viewer_asset in ('CinterForgeAtlas.js', 'CinterForgeAtlasEditor.js', 'zoomify-viewer.min.js'):
                     body = (Path(__file__).resolve().parent / viewer_asset).read_bytes()
                     self.send_response(200); self.send_header('Content-Type', 'text/javascript; charset=utf-8')
                     self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)

@@ -7,7 +7,7 @@ import argparse
 import hashlib
 import io
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import tempfile
 import zipfile
@@ -26,7 +26,8 @@ import time
 import uuid
 
 import minecraft_data
-from world_artifacts import require_closed_java_save
+from world_artifacts import (is_filesystem_metadata, require_closed_java_save,
+                             java_region_inventory)
 try:
     from CinterForgeJava import hosting_directory, hosting_properties_defaults
 except ModuleNotFoundError:
@@ -39,10 +40,12 @@ def log(text):
 
 def runtime(args):
     jar = (args.server_jar or (minecraft_data.java_root(None) /
-           f'minecraft_server_{minecraft_data.JAVA_VERSION}.jar')).resolve(strict=True)
-    if minecraft_data.digest(jar, 'sha1') != minecraft_data.SERVER_SHA1:
-        raise RuntimeError(f'Java server JAR does not match the official {minecraft_data.JAVA_VERSION} pin')
-    return minecraft_data.java_command(args.java), jar
+           f'minecraft_server_{minecraft_data.JAVA_VERSION}.jar'))
+    if args.command == 'generate' or args.check:
+        if minecraft_data.digest(jar, 'sha1') != minecraft_data.SERVER_SHA1:
+            raise RuntimeError(f'Java server JAR does not match the official {minecraft_data.JAVA_VERSION} pin')
+        return minecraft_data.java_command(args.java), jar
+    return minecraft_data.java_command(args.java, verify=False), jar
 
 
 def check_world(path):
@@ -98,10 +101,13 @@ def addon_archive(data, name, subtree, *, revision=None):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
         for path in members:
+            relative = path.relative_to(root)
+            if is_filesystem_metadata(relative):
+                continue
             if path.is_symlink():
                 raise RuntimeError('Linked Java pack member: ' + str(path))
             if path.is_file():
-                info = zipfile.ZipInfo(path.relative_to(root).as_posix(), (1980, 1, 1, 0, 0, 0))
+                info = zipfile.ZipInfo(relative.as_posix(), (1980, 1, 1, 0, 0, 0))
                 info.compress_type = zipfile.ZIP_DEFLATED
                 archive.writestr(info, path.read_bytes())
         if revision is not None:
@@ -238,9 +244,10 @@ def prepare(args, *, generating):
         require_closed_java_save(world)
         if (world / 'level.dat').is_symlink():
             raise RuntimeError('Linked Java level.dat')
-        with (world / 'level.dat').open('rb') as file:
-            if file.read(2) != b'\x1f\x8b':
-                raise RuntimeError('Not a Java save (level.dat is not gzip NBT)')
+        if args.check:
+            with (world / 'level.dat').open('rb') as file:
+                if file.read(2) != b'\x1f\x8b':
+                    raise RuntimeError('Not a Java save (level.dat is not gzip NBT)')
     # Server binaries' extracted libraries, logs and config are not world
     # artifacts and must never leak into the published Java save ZIP.
     server_root = args.server_root.absolute()
@@ -261,7 +268,12 @@ def prepare(args, *, generating):
     # it from the explicit installation receipt, never from a smoke flag.
     (root / 'eula.txt').write_text('eula=true\n', encoding='utf-8')
     java_properties(root, args, generating=generating)
-    install_addon_data(world, getattr(args, "content_data", args.data_dir))
+    try:
+        install_addon_data(world, getattr(args, "content_data", args.data_dir))
+    except (OSError, ValueError, RuntimeError, KeyError, zipfile.BadZipFile) as error:
+        if generating or args.check:
+            raise
+        log('Datapack preparation failed; starting Java anyway: ' + str(error))
     command = [java, '-Xmx' + str(args.memory_mib) + 'M', '-jar', str(jar),
                '--universe', str(world.parent), '--world', world.name, 'nogui']
     return world, root, command
@@ -807,7 +819,7 @@ def craftu_groups(commands):
 MOSAICARY_PACK = 'MosaicaryStructures.zip'
 
 
-def mosaicary_cache(root, data_dir=None):
+def mosaicary_cache(root, data_dir=None, *, verify=True):
     try:
         from craftu_construct import mosaicary_roots, load_structure_index
     except ModuleNotFoundError:
@@ -816,19 +828,19 @@ def mosaicary_cache(root, data_dir=None):
     candidates = (staged,) if staged is not None and staged.parent.exists() else mosaicary_roots(root)
     for models in candidates:
         directory=models/'Structures'
-        if (models/'Models').is_dir() or (directory/'Index.json').is_file():
-            index=load_structure_index(directory)
+        if (models/'Models').is_dir() or (directory/'Index.json').is_file() or (not verify and (models/MOSAICARY_PACK).is_file()):
+            index=load_structure_index(directory) if verify else {}
             pack=directory.parent/MOSAICARY_PACK
-            if not pack.is_file() or minecraft_data.digest(pack,'sha256')!=index['pack_sha256']:
+            if verify and (not pack.is_file() or minecraft_data.digest(pack,'sha256')!=index['pack_sha256']):
                 raise RuntimeError('Mosaicary datapack missing or changed; rerun CraftMaster Setup')
             return pack,index
     raise RuntimeError('No Mosaicary structure cache; staged data='+str(data_dir)+'; run CraftMaster Setup with Builds/Assets/Mosaicary/Models or deploy the complete CraftU payload')
 
 
-def install_mosaicary_pack(world, root, data_dir=None):
+def install_mosaicary_pack(world, root, data_dir=None, *, verify=True):
     """Install a Setup-produced pack before starting Java, without building terrain."""
     try:
-        pack,index=mosaicary_cache(root,data_dir)
+        pack,index=mosaicary_cache(root,data_dir,verify=verify)
     except (RuntimeError,ValueError,OSError) as e:
         log('Optional Mosaicary pack not installed: '+str(e)); return
     directory=world/'datapacks'; target=directory/MOSAICARY_PACK
@@ -836,7 +848,8 @@ def install_mosaicary_pack(world, root, data_dir=None):
         raise RuntimeError('Linked Mosaicary datapack installation path')
     directory.mkdir(exist_ok=True)
     if target.exists():
-        if minecraft_data.digest(target,'sha256')==index['pack_sha256']:
+        if (minecraft_data.digest(target,'sha256')==index['pack_sha256'] if verify
+                else target.read_bytes()==pack.read_bytes()):
             log('Verified existing Mosaicary structure pack: '+str(target)+' (source: '+str(pack)+')'); return
         try:
             with zipfile.ZipFile(target) as z:
@@ -867,7 +880,11 @@ def selected_content(root, fallback):
     if not builds:
         builds=next((p for p in Path(root).resolve().parents if p.name=='Builds'),None)
     if builds is None: return fallback
-    return minecraft_data.active_content(Path(builds).resolve(),fallback)
+    try:
+        return minecraft_data.active_content(Path(builds).resolve(), fallback)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+        log('Cannot resolve selected content; starting with bundled data: ' + str(error))
+        return fallback
 
 
 def reload_content(server, root, world, data, startup_data):
@@ -1047,6 +1064,12 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
                     commands.append(line.strip())
             if bounds is not None: window(bounds,commands,phase)
         craftu_batch(server,['save-all flush']+experience('CraftU construction commands complete','anvil.use'),300)
+        try:
+            from world_authoring import bind_design
+        except ModuleNotFoundError:
+            from data.world_authoring import bind_design
+        authored_world = json.loads((project / 'Data/world.json').read_text(encoding='utf-8'))
+        bind_design(world, authored_world['story_id'], list(origin))
         log(f'CraftU command stream completed: {done:,}/{total:,}; native gameplay and merchandise acceptance still required')
     except BaseException:
         if server.proc.poll() is None:
@@ -1061,6 +1084,43 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
             craftu_batch(server,['save-all flush'],300)
 
 
+def apply_atlas_edit(server, text):
+    """Run an authenticated controller request against the live Java world.
+
+    The HTTP service waits for this receipt, not merely a flushed stdin pipe.
+    Java's execute-store success result verifies the guarded mutation.
+    """
+    import base64
+    try:
+        from world_authoring import live_edit_command
+    except ModuleNotFoundError:
+        from data.world_authoring import live_edit_command
+    fields = text.split()
+    if len(fields) != 3 or not re.fullmatch(r'[a-f0-9]{32}', fields[1]):
+        log('Invalid Atlas edit request')
+        return
+    request = fields[1]
+    receipt = 'CINTER_ATLAS_EDIT ' + request + ' '
+    try:
+        if len(fields[2]) > 350000:
+            raise ValueError('Atlas request too large')
+        edit = json.loads(base64.urlsafe_b64decode(fields[2]))
+        command = live_edit_command(edit)
+        path = 'result_' + request
+        storage = 'cinterforge:atlas'
+        commands = [f'data modify storage {storage} {path} set value 0b',
+                    f'execute store success storage {storage} {path} byte 1 run {command}',
+                    f'data get storage {storage} {path}']
+        lines = craftu_batch(server, commands, timeout=20)
+        success = any(re.search(r'has the following.*:\s*1b\s*$', line) for line in lines)
+        craftu_batch(server, [f'data remove storage {storage} {path}', 'save-all flush'], timeout=20)
+        if not success:
+            raise RuntimeError('Target is unloaded, changed, unsupported, or already has this value. No change was confirmed.')
+        log(receipt + 'OK')
+    except Exception as error:
+        log(receipt + 'ERROR ' + str(error).replace('\n', ' ')[:1000])
+
+
 # Public host commands are not vanilla Brigadier commands: they are consumed
 # by the managed server controller before forwarding ordinary Minecraft input.
 PUBLIC_CONSOLE_COMMANDS = {
@@ -1070,6 +1130,92 @@ PUBLIC_CONSOLE_COMMANDS = {
     'cinter:construct_testgrounds x y z': 'Construct the fixture area',
     'cinter:cancel': 'Cancel active construction',
 }
+
+
+
+def scan_live_world(server, world, request, scan):
+    """Keep the Java save stable only while a native read pass owns it.
+
+    The Java controller owns restoration, including on cancellation. No source
+    files are copied and no native scanner is suspended with saving disabled.
+    """
+    marker = 'CINTER_JAVA_SCAN ' + request + ' '
+    error = None
+    def confirmed(command, *messages):
+        server.send(command)
+        server.wait(lambda line: any(re.fullmatch(
+            r'\[\d{2}:\d{2}:\d{2}\] \[Server thread/INFO\]: (?:System chat: )?' + re.escape(message), line)
+            for message in messages), 300)
+    try:
+        confirmed('save-all flush', 'Saved the game')
+        confirmed('save-off', 'Automatic saving is now disabled', 'Saving is already turned off')
+        # Flush again after disabling saves to close the gap between commands.
+        confirmed('save-all flush', 'Saved the game')
+        scan()
+    except BaseException as exc:
+        error = str(exc) or type(exc).__name__
+        if not isinstance(exc, Exception):
+            raise
+    finally:
+        try:
+            confirmed('save-on', 'Automatic saving is now enabled', 'Saving is already turned on')
+            confirmed('save-all flush', 'Saved the game')
+        except Exception as exc:
+            error = (error + '; ' if error else '') + 'WARNING: autosave restoration/final flush not confirmed: ' + str(exc)
+        log(marker + ('ERROR ' + error if error else 'OK'))
+
+
+def native_world_scan(binary, data, world, map_only, cancelled):
+    """Read the original save, retaining only existing derived map/Bedrock data."""
+    if cancelled():
+        raise RuntimeError('Scan yielded to server load or cancellation')
+    before = java_region_inventory(world)
+    level = (world/'level.dat').stat()
+    command = [str(binary), 'convert', '--world', str(world), '--data-dir', str(data),
+               '--dimensions', 'all', '--no-open']
+    if map_only:
+        command.append('--map-only')
+    process = subprocess.Popen(command)
+    try:
+        if hasattr(os, 'setpriority'):
+            try:
+                policy=json.loads((data/'BedrockUpdate.json').read_text('utf-8'))
+                os.setpriority(os.PRIO_PROCESS, process.pid, int(policy['converter_nice']))
+            except OSError: pass
+        while process.poll() is None:
+            if cancelled():
+                raise RuntimeError('Scan yielded to server load or cancellation')
+            time.sleep(.2)
+        if process.returncode:
+            raise RuntimeError('Native scan failed: exit ' + str(process.returncode))
+        if before != java_region_inventory(world):
+            raise RuntimeError('Java regions changed during scan; retry')
+        # The controller writes the actual source generation before save-on,
+        # not the newer generation that may exist after the final flush.
+        output = world/'CinterForge'
+        receipt = output/('JavaMapSourceFiles.json' if map_only else 'JavaSourceFiles.json')
+        if not map_only:
+            before['level.dat'] = {'size':level.st_size, 'mtime_ns':level.st_mtime_ns}
+        record = {'schema':'cinterforge.craftmaster.java-source-files.v1',
+                  'source':str(world.resolve()), 'files':before}
+        if not map_only:
+            # The native export filename is authoritative (world names may be sanitized).
+            export = subprocess.check_output([str(binary), 'export-name', '--world-folder', world.name], text=True, timeout=20).strip()
+            record['archive'] = export + '.mcworld'
+        pending = receipt.with_name(receipt.name + '.part')
+        pending.write_text(json.dumps(record,sort_keys=True), encoding='utf-8')
+        os.replace(pending, receipt)
+        if not map_only:
+            map_receipt = output/'JavaMapSourceFiles.json'
+            pending = map_receipt.with_name(map_receipt.name + '.part')
+            pending.write_text(json.dumps(record,sort_keys=True), encoding='utf-8')
+            os.replace(pending, map_receipt)
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try: process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill(); process.wait()
 
 
 def essentials_help():
@@ -1092,19 +1238,23 @@ def public_give_command(text, data):
     return 'execute as @p run function cinter:give '+json.dumps({'item': name},separators=(',', ':'))
 
 
-def host_foreground(command,root,name,*,managed_console=False,data_dir=None,world=None,startup_data=None):
+def host_foreground(command,root,name,*,managed_console=False,data_dir=None,world=None,startup_data=None,native_cli=None):
     """One consumer of Console responses; the player can watch a live build."""
     startup_data=startup_data or data_dir
     applied_data=startup_data
-    install_mosaicary_pack(world,root,startup_data)
+    try:
+        install_mosaicary_pack(world,root,startup_data,verify=False)
+    except (OSError, ValueError, RuntimeError, KeyError, zipfile.BadZipFile) as error:
+        log('Mosaicary pack preparation failed; starting Java anyway: ' + str(error))
     server=Console(command,root)
     stopped=threading.Event(); cancelled=threading.Event(); closing=threading.Event()
     jobs=queue.Queue(); announcer=None
     constructing=threading.Event(); submission_lock=threading.Lock()
+    active_scan=None; scan_cancelled=threading.Event()
     try:
         startup=server.wait(lambda line: 'Done (' in line and 'For help' in line,600)
         if any(any(f'Failed to {action} function {namespace}:' in line for action in ('load','parse') for namespace in ('cinterforge','cinter')) for line in startup):
-            raise RuntimeError('CinterForge Essentials function loading failed')
+            log('CinterForge Essentials function loading failed; Java remains running')
         for line in startup:
             match=re.search(r'Starting Minecraft server on (.+):(\d+)\s*$',line)
             if match and 1<=int(match.group(2))<=65535:
@@ -1112,17 +1262,33 @@ def host_foreground(command,root,name,*,managed_console=False,data_dir=None,worl
                 announcer.start(); break
         # Discard requests saved by an earlier host session. No construction is
         # replayed on startup. Only operator functions can append new requests.
-        bridge_ready = craftu_batch(server,[f'data modify storage {CONSTRUCTION_STORAGE} requests set value []',
-                                           f'data get storage {CONSTRUCTION_STORAGE} requests'])
-        if not any(construction_requests(line) == [] for line in bridge_ready):
-            raise RuntimeError('Java in-game construction request storage could not be verified')
+        server.send(f'data modify storage {CONSTRUCTION_STORAGE} requests set value []')
         def submit(text):
+            nonlocal active_scan
             with submission_lock:
+                fields = text.split()
+                if text.startswith('cinter:scan_cancel '):
+                    if len(fields) == 2 and fields[1] == active_scan:
+                        scan_cancelled.set()
+                    return
+                if text.startswith('cinter:scan '):
+                    if not managed_console or len(fields) != 3 or not re.fullmatch(r'[a-f0-9]{32}', fields[1]) or fields[2] not in ('map','bedrock'):
+                        return
+                    if constructing.is_set() or active_scan is not None:
+                        log('CINTER_JAVA_SCAN ' + fields[1] + ' ERROR Java controller busy; retry')
+                        return
+                    active_scan=fields[1]; scan_cancelled.clear()
+                    jobs.put(text); return
                 if text == 'cinter:cancel':
                     cancelled.set()
                     return
                 if not text or closing.is_set(): return
                 if constructing.is_set():
+                    if text.startswith('cinter:atlas_edit '):
+                        fields = text.split()
+                        if len(fields) == 3 and re.fullmatch(r'[a-f0-9]{32}', fields[1]):
+                            log('CINTER_ATLAS_EDIT ' + fields[1] + ' ERROR Construction active; retry after completion')
+                        return
                     log('Construction active; use cinter:cancel or Stop before submitting another console command.')
                     return
                 command_name=text.split()[0]
@@ -1184,6 +1350,16 @@ def host_foreground(command,root,name,*,managed_console=False,data_dir=None,worl
             elif text.split()[0] == 'cinter:give':
                 try: server.send(public_give_command(text, applied_data))
                 except ValueError as error: log(str(error))
+            elif text.startswith('cinter:atlas_edit '):
+                apply_atlas_edit(server, text)
+            elif text.startswith('cinter:scan '):
+                _, request, mode = text.split()
+                try:
+                    scan_live_world(server, world, request,
+                        lambda: native_world_scan(native_cli, data_dir, world, mode=='map',
+                                                  lambda: scan_cancelled.is_set() or closing.is_set()))
+                finally:
+                    with submission_lock: active_scan=None
             elif text.startswith('cinter:'):
                 log('Unknown public Java Essentials command. Enter cinter:help for the list.')
             else:
@@ -1244,7 +1420,13 @@ def main(argv=None):
         else:
             args.content_data = args.data_dir if args.check else selected_content(args.server_root,args.data_dir)
             world,root,command=prepare(args,generating=False)
-            with java_resource_pack(root, args.content_data, isolated=args.check):
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(java_resource_pack(root, args.content_data, isolated=args.check))
+                except (OSError, ValueError, RuntimeError, KeyError, zipfile.BadZipFile) as error:
+                    if args.check:
+                        raise
+                    log('Resource pack preparation failed; starting Java anyway: ' + str(error))
                 if args.verify_generated_spawn:
                     y = int((root.parent/'Generation'/'spawn-height.txt').read_text(encoding='ascii'))
                     if not -60 <= y <= 317:
@@ -1277,7 +1459,8 @@ def main(argv=None):
                     # Use the actual foreground console, including commands and
                     # live server output, rather than a second control service.
                     return host_foreground(command, root, world.name, managed_console=args.managed_console,
-                                           data_dir=args.data_dir, world=world,startup_data=args.content_data)
+                                           data_dir=args.data_dir, world=world,startup_data=args.content_data,
+                                           native_cli=args.native_cli)
     except KeyboardInterrupt:
         log('Cancelled')
         return 130

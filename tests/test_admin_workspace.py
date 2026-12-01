@@ -521,3 +521,73 @@ def test_atlas_presence_independent_of_gps_replies(tmp_path,monkeypatch,edition)
     log.write_text('log truncated\n')
     assert poll()=={'players':[],'unavailable':[edition],'position_unavailable':[edition]}
     assert not c.players.registry.exists()
+
+
+def test_world_discord_settings_http(tmp_path, monkeypatch):
+    from urllib.parse import urlencode
+    from lifecycle.deployment import admin_verifier
+
+    control, manager, world = owner(tmp_path, monkeypatch)
+    first_id = control.selected
+    other_id = 'b' * 24
+    other = tmp_path / 'Other'
+    other.mkdir()
+    (other / 'level.dat').touch()
+    control.rows[other_id] = {'id': other_id, 'name': 'Other', 'edition': 'java', 'path': str(other)}
+    monkeypatch.setenv('CINTER_DEPLOY_PUBLIC_HOST', 'example.org')
+    monkeypatch.setenv('CINTER_DEPLOY_ADMIN_HTTPS_PROXY', '1')
+    view = Preview(tmp_path, 'NoAtlas', 'NoAtlas', browser=False, hosted=True, management=control)
+    view.admin_verifier = admin_verifier('fixture-password')
+    route = '/api/craftmaster/world/discord'
+    save_route = '/api/craftmaster/manage/discord-update'
+    settings = {'server': 'CinterForge', 'text_channel': 'candlewood-chat',
+                'voice_channel': 'Candlewood Voice', 'invite_url': 'https://discord.gg/example'}
+    empty = dict.fromkeys(settings, '')
+    defaults = {'server': 'CinterForge Internal', 'text_channel': 'minecraft-comms',
+                'voice_channel': 'minecraft-voice', 'invite_url': ''}
+    proxy = {'Host': 'example.org', 'X-Forwarded-Proto': 'https', 'Origin': 'https://example.org'}
+    with view:
+        def request(method, path, body=None, headers=None):
+            conn = http.client.HTTPConnection('127.0.0.1', view.server.server_port, timeout=5)
+            conn.request(method, path, body=body, headers={**proxy, **(headers or {})})
+            response = conn.getresponse()
+            result = (response.status, response.read(), response.getheader('Set-Cookie'))
+            conn.close()
+            return result
+
+        assert json.loads(request('GET', route)[1]) == {'current_world': 'Candlewood', **defaults}
+        code, response, _ = request('GET', route + '?utm_source=chatgpt.com')
+        assert code == 200 and json.loads(response) == {'current_world': 'Candlewood', **defaults}
+        assert not (world / 'CinterForge/Discord.json').exists()
+        assert request('GET', route + '?id=' + other_id)[0] == 403
+        assert request('GET', route + '?id=' + other_id + '&utm_source=chatgpt.com')[0] == 403
+        assert request('GET', route + '?id=&utm_source=chatgpt.com')[0] == 400
+        assert request('GET', route + '?id=' + first_id + '&id=' + other_id)[0] == 400
+        body = json.dumps({'world': first_id, 'settings': settings})
+        assert request('POST', save_route, body, {'Content-Type': 'application/json'})[0] == 403
+        code, _, cookie = request('POST', '/admin/login', urlencode({'password': 'fixture-password'}),
+                                 {'Content-Type': 'application/x-www-form-urlencoded'})
+        assert code == 303
+        session = {'Cookie': cookie.split(';')[0], 'Content-Type': 'application/json'}
+        assert request('POST', save_route, body, {**session, 'Origin': 'https://wrong.org'})[0] == 403
+        assert request('POST', save_route, body, session)[0] == 200
+        assert json.loads(request('GET', route)[1]) == {'current_world': 'Candlewood', **settings}
+        assert json.loads((world / 'CinterForge/Discord.json').read_text()) == settings
+        assert json.loads(request('GET', route + '?id=' + other_id, headers=session)[1]) == {'current_world': 'Other', **defaults}
+        invalid = json.dumps({'world': first_id, 'settings': {**settings, 'server': 123}})
+        assert request('POST', save_route, invalid, session)[0] == 409
+        assert json.loads((world / 'CinterForge/Discord.json').read_text()) == settings
+        invalid = json.dumps({'world': first_id, 'settings': {**settings, 'server_id': '123'}})
+        assert request('POST', save_route, invalid, session)[0] == 409
+        control.selected = other_id
+        assert json.loads(request('GET', route)[1]) == {'current_world': 'Other', **defaults}
+        assert request('GET', route + '?id=' + first_id)[0] == 403
+        control.selected = first_id
+        assert json.loads(request('GET', route)[1]) == {'current_world': 'Candlewood', **settings}
+        control.rows[first_id]['name'] = 'Renamed Candlewood'
+        assert json.loads(request('GET', route)[1]) == {'current_world': 'Renamed Candlewood', **settings}
+        assert json.loads((world / 'CinterForge/Discord.json').read_text()) == settings
+        control.rows[first_id]['name'] = 'Candlewood'
+        assert request('POST', save_route, json.dumps({'world': first_id, 'settings': {}}), session)[0] == 200
+        assert json.loads(request('GET', route)[1]) == {'current_world': 'Candlewood', **empty}
+        manager.console_command.assert_not_called()

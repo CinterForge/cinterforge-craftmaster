@@ -557,6 +557,10 @@ def local(driver, action, name, world=None, *, saved=False, host_locked=False, a
     verifier=admin_verifier(admin_password) if action=='publish' else None
     if os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS')=='1': raise RuntimeError('Deployment disabled on this machine')
     cfg=target(name)
+    # Package locally before contacting the deployment host.
+    if action == 'publish':
+        with heartbeat('package Linux Stage', driver.say):
+            artifact = driver.package('linux', deployment=True)
     from lifecycle import deployment_registry as registry
     registration=registry.settings(config_path(),driver) if config_path().is_file() and action in ('domain','unpublish') else None
     if action in ('domain','unpublish'):
@@ -581,8 +585,6 @@ def local(driver, action, name, world=None, *, saved=False, host_locked=False, a
             auth=scratch/'Administrator.json'
             fd=os.open(auth,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
             with os.fdopen(fd,'w') as stream: json.dump(verifier,stream)
-            with heartbeat('package verified Linux Stage',driver.say):
-                artifact=driver.package('linux', deployment=True)
             remote,sha=ssh.upload(driver.ROOT/'Distribution'/artifact['filename'])
             auth_remote,auth_sha=ssh.upload(auth)
             ssh.operation(controller,'publish',remote,sha,auth_remote,auth_sha)
@@ -709,12 +711,14 @@ def _sync_name(name):
 
 
 def _sync_files(root):
-    from lifecycle.world_artifacts import check_portable_paths
+    from lifecycle.world_artifacts import check_portable_paths, is_filesystem_metadata
     if not root.is_dir() or root.is_symlink() or any(p.is_symlink() for p in root.parents):
         raise RuntimeError('Unsafe world root: '+str(root))
     files = {}
     for parent, dirs, names in os.walk(root, followlinks=False):
         base = Path(parent)
+        dirs[:] = [name for name in dirs if not is_filesystem_metadata((base/name).relative_to(root))]
+        names = [name for name in names if not is_filesystem_metadata((base/name).relative_to(root))]
         for name in dirs + names:
             p = base/name
             if p.is_symlink(): raise RuntimeError('Linked world member: '+str(p))
@@ -723,7 +727,7 @@ def _sync_files(root):
                 raise RuntimeError('World publication still in progress; retry after completion')
         for name in names:
             path = base/name; rel = path.relative_to(root).as_posix()
-            if name == '.DS_Store' or name.startswith('._') or rel in SYNC_OMIT: continue
+            if rel in SYNC_OMIT: continue
             if not stat.S_ISREG(path.stat().st_mode): raise RuntimeError('Nonregular world member: '+rel)
             files[rel] = path
     check_portable_paths(files)
@@ -1336,11 +1340,11 @@ def _as_service(cfg,action,*args):
          action,json.dumps(cfg,separators=(',',':')),*args)
 
 
-def _stage(release, *, require_craftu=False):
-    return validate_deployment_stage(release/'CinterForgeCraftMaster', executable=True, require_craftu=require_craftu)
+def _stage(release):
+    return validate_deployment_stage(release/'CinterForgeCraftMaster', executable=True)
 
 
-def validate_deployment_stage(stage, *, executable=False, require_craftu=False):
+def validate_deployment_stage(stage, *, executable=False):
     from lifecycle import driver
     from lifecycle.world_artifacts import safe_member
     manifest=json.loads((stage/'manifest.json').read_text('utf-8'))
@@ -1356,9 +1360,6 @@ def validate_deployment_stage(stage, *, executable=False, require_craftu=False):
     driver.verify_magic(binary,'linux')
     if digest(binary)!=manifest.get('build_sha256') or (executable and not os.access(binary,os.X_OK)): raise RuntimeError('Invalid deployed executable')
     driver.asset_check(data)
-    if require_craftu:
-        construction = driver.minecraft_data.verify_craftu_deployment_sources(data, files)
-        _say(f'CraftU deployment payload verified: {len(construction)} files in {data / "craftu_construction"}')
     return binary,data
 
 
@@ -1607,7 +1608,7 @@ def _publish(cfg, archive, expected, verifier):
         scratch=Path(tmp)
         pending=scratch/'Release';pending.mkdir()
         extract(archive,pending,_say,limit=2*1024**3)
-        _stage(pending, require_craftu=True);pending.chmod(0o755)
+        _stage(pending);pending.chmod(0o755)
         pending_controller=scratch/'Controller'
         shutil.copytree(controller,pending_controller)
         pending_controller.chmod(0o755)
@@ -1620,7 +1621,7 @@ def _publish(cfg, archive, expected, verifier):
                                          (service_controller,pending_controller,scratch/'PreviousController')):
                 if dest.exists(): dest.rename(previous);moved.append((dest,previous))
                 source.rename(dest);installed.append(dest)
-            binary,data=_stage(release, require_craftu=True)
+            binary,data=_stage(release)
             _run('runuser','-u',ACCOUNT,'--',binary,'export-name','--world-folder','CinterForge TestGrounds')
             _write_atomic(service_config,json.dumps({**cfg,'release':str(release),'adminVerifier':verifier},sort_keys=True),service_private=True)
             body=f'''[Unit]
@@ -1819,7 +1820,9 @@ def remote(action,cfg,args):
             from lifecycle import driver
             # Read the root-owned service configuration at launch; never pass it to child games.
             driver.ADMIN_VERIFIER=cfg.get('adminVerifier')
-            binary,data=_stage(Path(cfg['release']))
+            # Publication validates the deployed Stage. Runtime only resolves paths.
+            stage=Path(cfg['release'])/'CinterForgeCraftMaster'
+            binary,data=stage/'bin'/driver.target_exe('linux'),stage/'data'
             return driver.start_craftmaster(installed=(binary,data),bind_address='0.0.0.0')
         raise ValueError('Unknown internal deployment operation')
     if os.geteuid()!=0: raise RuntimeError('Remote deployment operations require administrator SSH or passwordless sudo')

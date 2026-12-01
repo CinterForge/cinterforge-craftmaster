@@ -1,0 +1,11 @@
+{
+  "enabled": true,
+  "check_interval_seconds": 30,
+  "sample_interval_seconds": 5,
+  "start_cpu_percent": 45,
+  "pause_cpu_percent": 75,
+  "minimum_available_memory_mib": 512,
+  "minimum_free_storage_mib": 1024,
+  "converter_nice": 10,
+  "map_enabled": true
+}

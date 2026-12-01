@@ -93,6 +93,8 @@ static bool MCCollectRegionSourceStatesLocal(const std::string& worldName,
     size_t emptyPlaceholders = 0;
     for (const std::string& name : names)
     {
+        // Finder and AppleDouble metadata are never world data.
+        if (name == ".DS_Store" || name == "__MACOSX" || name.rfind("._", 0) == 0) continue;
         // The legacy filename scanner accepted .mca.backup and silently
         // ignored small/truncated files. Never let either turn a corrupt
         // input into a successful incremental update or a deleted region.
@@ -1276,7 +1278,7 @@ static bool MCStreamPrepareLiveViewer(const std::string& zoomifyRoot,
     const char* data=std::getenv("CINTER_CRAFTMASTER_DATA_DIR");
     if (!data) return false;
     bool changed=false;
-    for (const char* asset : {"zoomify-viewer.min.js", "CinterForgeAtlas.js", "TownNames.json"}) {
+    for (const char* asset : {"zoomify-viewer.min.js", "CinterForgeAtlas.js", "CinterForgeAtlasEditor.js", "TownNames.json"}) {
         std::vector<unsigned char> bytes;
         if (!MCReadFileBytesLocal(MCPathJoinLocal(data,asset),bytes) || bytes.empty() ||
             !MCWriteBytesAtomicLocal(MCPathJoinLocal(folder,asset),bytes.data(),bytes.size(),changed)) return false;
@@ -1305,7 +1307,7 @@ static bool MCStreamPrepareLiveViewer(const std::string& zoomifyRoot,
          << "<canvas id=\"map\" data-zfy=\"" << urlName
          << "\" data-status=\"LiveMap.status\" data-pois=\"LiveMap%20POIs.json\" data-map-base=\"./\" data-dimensions=\"../LiveMap.json\" aria-label=\"Live Zoomify map\"></canvas>"
          << "<div id=\"status\" role=\"status\">Preparing tiles…</div></main>"
-         << "<script src=\"zoomify-viewer.min.js\" defer></script><script src=\"CinterForgeAtlas.js\" defer></script></body></html>";
+         << "<script src=\"zoomify-viewer.min.js\" defer></script><script src=\"CinterForgeAtlasEditor.js\" defer></script><script src=\"CinterForgeAtlas.js\" defer></script></body></html>";
     if (!MCWriteTextAtomicLocal(MCPathJoinLocal(folder,"Live Map.htm"),html.str(),changed))
         return false;
     return MCStreamWriteProperties(zoomifyRoot,levels,changed);
@@ -2180,9 +2182,11 @@ void MCMapRenderJob::WorkerMainStreaming()
     // The Bedrock writer still uses the existing production mapping code.
     // This replaces the old full-world resident task list with one region at
     // a time, without changing chunk conversion semantics.
+    const char* mode = std::getenv("CINTER_CRAFTMASTER_MAP_ONLY");
+    const bool mapOnly = mode && std::string(mode) == "1";
     MCBedrockWorld bedrock;
     const std::string templatePath = MCJoinPath(MCGetCraftMasterAssetVersionRoot("26.1"),"MCTemplate.mcworld");
-    if (!FileExists(templatePath)) { fail("Missing Bedrock template: " + templatePath); return; }
+    if (!mapOnly && !FileExists(templatePath)) { fail("Missing Bedrock template: " + templatePath); return; }
     std::string overworldPathPartial, overworldNamePart;
     GetMapPNGPath(fWorldFolderName, kDimensionOverworld, overworldPathPartial, overworldNamePart);
     const std::string bedrockWorking = MCMakeBedrockExportWorldPath(overworldPathPartial,fWorldFolderName,kDimensionOverworld);
@@ -2205,7 +2209,7 @@ void MCMapRenderJob::WorkerMainStreaming()
     { fail("Cannot fingerprint complete Java world for Bedrock incremental update."); return; }
     const fs::path snapshotPath = fs::path(dataRoot) / "Maps" / fWorldFolderName /
                                    "Working" / "BedrockState.txt";
-    const bool receiptFound = MCStreamReadBedrockSnapshot(snapshotPath,previousBedrock);
+    const bool receiptFound = !mapOnly && MCStreamReadBedrockSnapshot(snapshotPath,previousBedrock);
     const bool configMatches = receiptFound &&
         previousBedrock.signature==currentBedrock.signature &&
         previousBedrock.sourceID==currentBedrock.sourceID;
@@ -2227,8 +2231,8 @@ void MCMapRenderJob::WorkerMainStreaming()
         for (const auto& oldRegion : previousBedrock.regions)
             if (currentBedrock.regions.find(oldRegion.first)==currentBedrock.regions.end())
                 ++removedBedrockRegions;
-    const bool bedrockNeedsExport = !snapshotValid || changedBedrockRegions!=0 ||
-                                      removedBedrockRegions!=0;
+    const bool bedrockNeedsExport = !mapOnly && (!snapshotValid || changedBedrockRegions!=0 ||
+                                      removedBedrockRegions!=0);
     const char* firstDim = std::getenv("CINTER_CRAFTMASTER_FIRST_DIMENSION");
     const char* lastDim = std::getenv("CINTER_CRAFTMASTER_FINAL_DIMENSION");
     const bool first = firstDim ? std::atoi(firstDim)==fDimension :
@@ -2274,7 +2278,7 @@ void MCMapRenderJob::WorkerMainStreaming()
     if (!receiptFound) baseReason = "no completed Bedrock receipt";
     else if (!configMatches) baseReason = "source/configuration changed";
     else if (!archiveMatches) baseReason = "published .mcworld missing or mismatched";
-    MCLog("BEDROCK baseline=" + baseReason +
+    if (!mapOnly) MCLog("BEDROCK baseline=" + baseReason +
           " source_regions=" + std::to_string(currentBedrock.regions.size()) +
           " update_regions=" + std::to_string(changedBedrockRegions) +
           " delete_regions=" + std::to_string(removedBedrockRegions) +
@@ -2377,9 +2381,9 @@ void MCMapRenderJob::WorkerMainStreaming()
                  previous != expectedPrefix + MCHexStream(oldTileHash) + ":" + MCHexStream(oldDepthHash) + "\n" ||
                  !MCStreamImageHeaderValid(tilePath,512,512);
             const auto oldBedrockRegion=previousBedrock.regions.find(bedrockKey);
-            const bool bedrockDirty = !snapshotValid ||
+            const bool bedrockDirty = !mapOnly && (!snapshotValid ||
                 oldBedrockRegion==previousBedrock.regions.end() ||
-                oldBedrockRegion->second!=currentBedrockRegion->second;
+                oldBedrockRegion->second!=currentBedrockRegion->second);
             std::string entities;
             if (!entityHash(source.path,entities))
             { fail("Cannot fingerprint Java entity region for "+source.path); return; }
@@ -2752,7 +2756,7 @@ void MCMapRenderJob::WorkerMainStreaming()
         if (!MCStreamCurrentBedrockSnapshot(finalSource) || finalSource.regions!=currentBedrock.regions ||
             finalSource.levelHash!=currentBedrock.levelHash || finalSource.signature!=currentBedrock.signature)
         { fail("Java world changed during conversion; close Minecraft and retry."); return; }
-        if (snapshotValid)
+        if (!mapOnly && snapshotValid)
         {
             // Removed Java regions must delete their old LevelDB chunks,
             // including regions in dimensions no longer present in source.
@@ -2779,7 +2783,7 @@ void MCMapRenderJob::WorkerMainStreaming()
             if (!archiveHashOK || !MCStreamWriteBedrockSnapshot(snapshotPath,currentBedrock))
             { fail("Could not commit verified Bedrock archive cache manifest."); return; }
         }
-        else
+        else if (!mapOnly)
         {
             currentBedrock.archiveHash=previousBedrock.archiveHash;
             if (!MCStreamWriteBedrockSnapshot(snapshotPath,currentBedrock))

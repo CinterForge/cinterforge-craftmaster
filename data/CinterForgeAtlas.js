@@ -1,45 +1,48 @@
 /* CraftMaster atlas: Minecraft world metadata, POIs, controls and presentation. */
 (() => {
     'use strict';
-    const cv = document.querySelector('#map');
-    if (!cv)
+    const mapCanvas = document.querySelector('#map');
+    let atlasEditor = null;
+    if (!mapCanvas)
         return;
     if (!window.CinterForgeMap)
         throw Error('CinterForge map renderer missing');
-    const live = !!cv.dataset.zfy;
-    const standalone = cv.dataset.readOnly === "true";
-    const dim = new URLSearchParams(location.search).get('dimension') || 'overworld';
+    const live = !!mapCanvas.dataset.zfy;
+    const standalone = mapCanvas.dataset.readOnly === "true";
+    const requestedDimension = new URLSearchParams(location.search).get('dimension') || 'overworld';
     const links = [...document.querySelectorAll('[data-dimension]')];
-    const selected = links.find(link => link.dataset.dimension === dim) || links[0];
+    const selected = links.find(link => link.dataset.dimension === requestedDimension) || links[0];
     if (selected)
         selected.setAttribute('aria-current', 'page');
-    const p = selected?.dataset.pff || cv.dataset.pff;
-    if (!live && !p)
+    const packedMapURL = selected?.dataset.pff || mapCanvas.dataset.pff;
+    if (!live && !packedMapURL)
         return;
-    const mapBase = selected?.dataset.mapBase || cv.dataset.mapBase || (live ? "./" : ""), dimName = live ? decodeURIComponent(location.pathname.split("/").slice(-2, -1)[0] || "Overworld").toLowerCase() : dim;
-    const root = cv.dataset.zfy, s = document.querySelector('#status'), ctx = cv.getContext('2d');
-    let normalStatus = s?.textContent || '', tpStatusTimer = 0, gpsFollow = '', gpsText = '';
+    const mapBase = selected?.dataset.mapBase || mapCanvas.dataset.mapBase || (live ? "./" : ""), dimensionName = live ? decodeURIComponent(location.pathname.split("/").slice(-2, -1)[0] || "Overworld").toLowerCase() : requestedDimension;
+    const liveMapURL = mapCanvas.dataset.zfy, statusElement = document.querySelector('#status'), mapContext = mapCanvas.getContext('2d');
+    let normalStatus = statusElement?.textContent || '', tpStatusTimer = 0, gpsFollow = '', gpsText = '';
     const statusText = () => gpsFollow ? gpsText : normalStatus;
-    const msg = t => {
+    const showStatus = t => {
         normalStatus = t;
-        if (s && !s.dataset.tp)
-            s.textContent = statusText();
+        if (statusElement && !statusElement.dataset.tp)
+            statusElement.textContent = statusText();
     };
-    function tpStatus(text, duration = 0) {
+    function showTeleportStatus(text, duration = 0) {
         clearTimeout(tpStatusTimer);
-        if (!s) return;
-        if (text) { s.dataset.tp = 'true'; s.textContent = text; }
-        else { delete s.dataset.tp; s.textContent = statusText(); }
-        if (duration) tpStatusTimer = setTimeout(() => tpStatus(''), duration);
+        if (!statusElement) return;
+        if (text) { statusElement.dataset.tp = 'true'; statusElement.textContent = text; }
+        else { delete statusElement.dataset.tp; statusElement.textContent = statusText(); }
+        if (duration) tpStatusTimer = setTimeout(() => showTeleportStatus(''), duration);
     }
-    let poi = null, liveState = 'waiting', lastTiles = 0, refreshing = false;
-    const map = CinterForgeMap.create({ canvas: cv, pff: p, zfy: root, background: '#e8d6a9', onStatus: msg, onDraw: () => {
+    let worldPointsOfInterest = null, liveState = 'waiting', lastTiles = 0, refreshing = false;
+    const map = CinterForgeMap.create({
+        canvas: mapCanvas, pff: packedMapURL, zfy: liveMapURL, background: '#e8d6a9', onStatus: showStatus, onDraw: () => {
             drawWorldPOIs();
             drawActiveRegion();
             drawNavigator();
             drawVillagePreview();
             focusFromURL();
-        } });
+        }
+    });
     const draw = map.draw;
     // Shared masthead for existing and newly exported live/final maps.
     function dimensionThumb(link, label, src) {
@@ -64,7 +67,7 @@
         header.classList.add('atlas-header');
         const old = header.querySelector('h1,strong');
         const title = document.createElement('h1');
-        const world = live ? decodeURIComponent(root).replace(/ Zoomify$/, '') : old?.textContent || 'World map';
+        const world = live ? decodeURIComponent(liveMapURL).replace(/ Zoomify$/, '') : old?.textContent || 'World map';
         title.textContent = live ? (world.match(/\(([^()]*)\)\s*$/)?.[1] || world) : world;
         title.style.cssText = 'font:600 clamp(24px,3vw,38px)/1.1 Georgia,serif;letter-spacing:.025em;margin:0;color:#47321f';
         const brand = document.createElement('div');
@@ -112,7 +115,7 @@
                     pending = true;
                     download.setAttribute('aria-busy', 'true');
                     try {
-                        const response = await fetch('../../catalog.json', {cache: 'no-store'});
+                        const response = await fetch('../../catalog.json', { cache: 'no-store' });
                         if (!response.ok) throw new Error('World catalog unavailable (HTTP ' + response.status + ')');
                         const catalog = await response.json();
                         const entry = Object.prototype.hasOwnProperty.call(catalog.worlds || {}, publishedWorld) ? catalog.worlds[publishedWorld] : null;
@@ -145,34 +148,34 @@
         field.value = address; field.style.cssText = 'position:fixed;left:-9999px;top:0';
         document.body.append(field); field.select();
         let copied = false;
-        try { copied = document.execCommand('copy'); } catch (_) {} finally { field.remove(); }
-        if (!copied) window.prompt('Copy '+label+' server address', address);
+        try { copied = document.execCommand('copy'); } catch (_) { } finally { field.remove(); }
+        if (!copied) window.prompt('Copy ' + label + ' server address', address);
         return copied;
     }
     // Only the managed VPS Atlas advertises live game addresses, never public R2 snapshots.
     if (!standalone && /^\/atlas\//.test(location.pathname)) {
-        fetch('/api/bedrock/report', {cache:'no-store'}).then(r => r.ok ? r.json() : null).then(report => {
+        fetch('/api/bedrock/report', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(report => {
             const addresses = report?.server_addresses, header = document.querySelector('header');
             if (!addresses || !header) return;
             let anchor = header.querySelector('a[data-java-world],a[download]');
-            for (const edition of ['java','bedrock']) {
+            for (const edition of ['java', 'bedrock']) {
                 const configured = addresses[edition]; if (!configured) continue;
                 const address = location.hostname + (edition === 'java' ? ':25565' : ':19132');
                 const label = edition === 'java' ? 'Java' : 'Bedrock';
-                const button = document.createElement('button'); button.type='button';
-                button.title='Copy '+label+' server address: '+address; button.setAttribute('aria-label',button.title);
-                button.style.cssText='display:inline-flex;align-items:center;justify-content:center;gap:2px;padding:4px 6px;min-height:32px';
+                const button = document.createElement('button'); button.type = 'button';
+                button.title = 'Copy ' + label + ' server address: ' + address; button.setAttribute('aria-label', button.title);
+                button.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;gap:2px;padding:4px 6px;min-height:32px';
                 button.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>' + (edition === 'java' ? 'J' : 'B');
-                button.addEventListener('click', () => { if (copyServerAddress(address,label)) msg('Copied '+label+': '+address); });
-                if (anchor) anchor.after(button); else header.append(button); anchor=button;
+                button.addEventListener('click', () => { if (copyServerAddress(address, label)) showStatus('Copied ' + label + ': ' + address); });
+                if (anchor) anchor.after(button); else header.append(button); anchor = button;
             }
-        }).catch(() => {});
+        }).catch(() => { });
     }
     // World-local optional music. The same audio element is reused across
     // tracks (important for WebKit's per-element autoplay permission).
     function createSoundtrack() {
         const header = document.querySelector('header');
-        if (!header || location.protocol === 'file:') return { setLiveState() {} };
+        if (!header || location.protocol === 'file:') return { setLiveState() { } };
         const terminalMap = /^\/craftmaster-map\/[0-9a-f]{32}\//.test(location.pathname);
         const base = new URL((standalone ? './' : terminalMap ? '../' : live ? '../../../' : '../../') + 'Sounds/', location.href);
         const names = ['Atlas.mp3', 'Updating.mp3'];
@@ -188,7 +191,7 @@
         const freshExperience = standalone || navigationType === 'reload' ||
             (navigationType === undefined && window.performance?.navigation?.type === 1);
         let muted = false, position = 0, started = false, welcome = null;
-        try { muted = localStorage.getItem(preference) === 'true'; } catch (_) {}
+        try { muted = localStorage.getItem(preference) === 'true'; } catch (_) { }
         try {
             if (freshExperience) {
                 sessionStorage.setItem(positionKey, '0');
@@ -197,18 +200,18 @@
                 position = Number(sessionStorage.getItem(positionKey)) || 0;
                 started = sessionStorage.getItem(experienceKey) === 'true';
             }
-        } catch (_) {}
+        } catch (_) { }
         let tracks = [], current = '', updating = null, liveUpdating = false;
         let blocked = false, failed = '', generation = 0, pending = false, loading = false, leaving = false;
         function visible() {
             if (leaving || document.hidden) return false;
-            try { if (window.frameElement && !window.frameElement.getClientRects().length) return false; } catch (_) {}
+            try { if (window.frameElement && !window.frameElement.getClientRects().length) return false; } catch (_) { }
             return true;
         }
         function remember() {
             if (current === names[0] && audio.readyState >= 1 && Number.isFinite(audio.currentTime)) {
                 position = audio.currentTime;
-                try { sessionStorage.setItem(positionKey, String(position)); } catch (_) {}
+                try { sessionStorage.setItem(positionKey, String(position)); } catch (_) { }
             }
         }
         function label() {
@@ -226,8 +229,8 @@
         function startExperience(silent) {
             if (started) return;
             started = true; muted = silent; blocked = false; position = 0;
-            if (current === names[0]) try { audio.currentTime = 0; } catch (_) {}
-            try { localStorage.setItem(preference, String(muted)); sessionStorage.setItem(positionKey, '0'); sessionStorage.setItem(experienceKey, 'true'); } catch (_) {}
+            if (current === names[0]) try { audio.currentTime = 0; } catch (_) { }
+            try { localStorage.setItem(preference, String(muted)); sessionStorage.setItem(positionKey, '0'); sessionStorage.setItem(experienceKey, 'true'); } catch (_) { }
             // Do not await a network request before play(): WebKit requires
             // the actual media play call in the trusted button click handler.
             dismissWelcome(); sync();
@@ -290,7 +293,7 @@
         }
         audio.addEventListener('loadedmetadata', () => {
             if (current === names[0] && position > 0 && Number.isFinite(audio.duration)) {
-                try { audio.currentTime = position % audio.duration; } catch (_) {}
+                try { audio.currentTime = position % audio.duration; } catch (_) { }
             }
         });
         audio.addEventListener('error', () => { failed = current; pending = false; label(); });
@@ -301,7 +304,7 @@
                 muted = false; blocked = false;
             } else muted = !muted;
             if (muted) stopPlaceTour();
-            try { localStorage.setItem(preference, String(muted)); } catch (_) {}
+            try { localStorage.setItem(preference, String(muted)); } catch (_) { }
             sync();
         });
         header.append(button);
@@ -318,7 +321,7 @@
             if (loading) return;
             loading = true;
             try {
-                const response = await fetch(new URL('Tracks.json', base), {cache:'no-store'});
+                const response = await fetch(new URL('Tracks.json', base), { cache: 'no-store' });
                 if (!response.ok) throw Error('Soundtrack unavailable');
                 const data = await response.json();
                 tracks = names.filter(name => Array.isArray(data.tracks) && data.tracks.includes(name));
@@ -448,147 +451,153 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     const gpsScope = location.pathname.match(/^\/atlas\/[0-9a-f]{24}\//)?.[0];
     const livePeople = new Map(), connectedPeople = new Map();
     let gpsScale = 0, gpsBusy = false, gpsSeen = 0, gpsAnimation = 0, gpsReleased = -Infinity, presenceKnown = false;
-    const reducedMotion=()=>window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    let unavailableEditions=new Set();
-    const presence=p=>p.online||p.connected?'online':presenceKnown&&!unavailableEditions.has(p.edition||'java')?'offline':'unknown';
+    const reducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    let unavailableEditions = new Set();
+    const presence = p => p.online || p.connected ? 'online' : presenceKnown && !unavailableEditions.has(p.edition || 'java') ? 'offline' : 'unknown';
     const gpsPointers = new Set();
     if (managedAtlas && !live) {
         const params = new URLSearchParams(location.search);
         gpsFollow = params.get('gps') || ''; gpsScale = Number(params.get('gpsScale')) || 0;
         if (gpsFollow) gpsText = 'GPS — Finding player…';
     }
-    function playerLiveId(p) { return p.edition+':'+p.name.toLowerCase(); }
+    function playerLiveId(p) { return p.edition + ':' + p.name.toLowerCase(); }
     function displayedPeople() {
-        const result=people.map(p=>({...p}));
-        for (const [id,p] of livePeople) {
+        const result = people.map(p => ({ ...p }));
+        for (const [id, p] of livePeople) {
             // Match Java's existing saved name only if unique; Bedrock and Java
             // identities remain distinct. Never write synthetic IDs to save edits.
-            const matches=p.edition==='java'?result.filter(q=>!q.liveId&&q.playerName?.toLowerCase()===p.name.toLowerCase()):[];
-            const fields={liveId:id,online:p.online,hasPosition:true,dimension:p.dimension,posX:p.x,posY:p.y,posZ:p.z,yaw:p.yaw,edition:p.edition};
-            if(matches.length===1) Object.assign(matches[0],fields);
-            else result.push({uuid:'live:'+id,playerName:p.name,liveOnly:true,...fields});
+            const matches = p.edition === 'java' ? result.filter(q => !q.liveId && q.playerName?.toLowerCase() === p.name.toLowerCase()) : [];
+            const fields = { liveId: id, online: p.online, hasPosition: true, dimension: p.dimension, posX: p.x, posY: p.y, posZ: p.z, yaw: p.yaw, edition: p.edition };
+            if (matches.length === 1) Object.assign(matches[0], fields);
+            else result.push({ uuid: 'live:' + id, playerName: p.name, liveOnly: true, ...fields });
         }
-        for (const [id,p] of connectedPeople) {
-            const matches=result.filter(q=>q.liveId===id||(!q.liveId&&(q.edition||'java')===p.edition&&q.playerName?.toLowerCase()===p.name.toLowerCase()));
-            if(matches.length===1)Object.assign(matches[0],{connected:true});
-            else result.push({uuid:'live:'+id,playerName:p.name,edition:p.edition,liveId:id,liveOnly:true,connected:true,hasPosition:false});
+        for (const [id, p] of connectedPeople) {
+            const matches = result.filter(q => q.liveId === id || (!q.liveId && (q.edition || 'java') === p.edition && q.playerName?.toLowerCase() === p.name.toLowerCase()));
+            if (matches.length === 1) Object.assign(matches[0], { connected: true });
+            else result.push({ uuid: 'live:' + id, playerName: p.name, edition: p.edition, liveId: id, liveOnly: true, connected: true, hasPosition: false });
         }
         return result;
     }
-    function gpsMessage(text) { gpsText=text; if(s&&!s.dataset.tp)s.textContent=text; }
+    function gpsMessage(text) { gpsText = text; if (statusElement && !statusElement.dataset.tp) statusElement.textContent = text; }
     function syncGPSLayout() {
-        const main=body.closest('main');
+        const main = body.closest('main');
         if (!main) return;
-        if(gpsFollow){
+        if (gpsFollow) {
             setMobilePanel('');
-            overlayRow.dataset.mobileLayers='';
-            for(const [key,node] of mobileToggles)if(key==='layers')node.setAttribute('aria-expanded','false');
-            main.dataset.gps='active';
+            overlayRow.dataset.mobileLayers = '';
+            for (const [key, node] of mobileToggles) if (key === 'layers') node.setAttribute('aria-expanded', 'false');
+            main.dataset.gps = 'active';
         } else {
             delete main.dataset.gps;
-            navigatorCaption.textContent=navigatorDimension;
-            gpsOverviewState.textContent='';
+            navigatorCaption.textContent = navigatorDimension;
+            gpsOverviewState.textContent = '';
             navigatorCanvas.setAttribute('aria-label', `${navigatorDimension} map overview; click to navigate`);
         }
     }
     function releaseGPS() {
         if (!gpsFollow) return false;
-        const v=map.viewport(), center=v.scale>0?[(cv.clientWidth/2-v.px)/v.scale,(cv.clientHeight/2-v.py)/v.scale]:null;
-        gpsFollow='';gpsScale=0;gpsReleased=performance.now();cancelAnimationFrame(gpsAnimation);gpsAnimation=0;
+        const v = map.viewport(), center = v.scale > 0 ? [(mapCanvas.clientWidth / 2 - v.px) / v.scale, (mapCanvas.clientHeight / 2 - v.py) / v.scale] : null;
+        gpsFollow = ''; gpsScale = 0; gpsReleased = performance.now(); cancelAnimationFrame(gpsAnimation); gpsAnimation = 0;
         syncGPSLayout();
-        if(center&&center.every(Number.isFinite))map.center(...center,0);
-        const url=new URL(location.href);if(url.searchParams.has('gps')){url.searchParams.delete('gps');url.searchParams.delete('gpsScale');history.replaceState(history.state,'',url);}
-        metadataKey='';refreshLists();tpStatus('GPS off — released',2500);draw();return true;
+        if (center && center.every(Number.isFinite)) map.center(...center, 0);
+        const url = new URL(location.href); if (url.searchParams.has('gps')) { url.searchParams.delete('gps'); url.searchParams.delete('gpsScale'); history.replaceState(history.state, '', url); }
+        metadataKey = ''; refreshLists(); showTeleportStatus('GPS off — released', 2500); draw(); return true;
     }
     function centerGPS(p) {
-        if (!worldOrigin||!map.viewport().w||gpsPointers.size) return;
-        const view=map.viewport(), x=p.x-worldOrigin.x,z=p.z-worldOrigin.z;
-        if (gpsScale>0) {map.zoom(gpsScale/view.scale);gpsScale=0;}
-        const v=map.viewport(), sx=(cv.clientWidth/2-v.px)/v.scale, sz=(cv.clientHeight/2-v.py)/v.scale;
+        if (!worldOrigin || !map.viewport().w || gpsPointers.size) return;
+        const view = map.viewport(), x = p.x - worldOrigin.x, z = p.z - worldOrigin.z;
+        if (gpsScale > 0) { map.zoom(gpsScale / view.scale); gpsScale = 0; }
+        const v = map.viewport(), sx = (mapCanvas.clientWidth / 2 - v.px) / v.scale, sz = (mapCanvas.clientHeight / 2 - v.py) / v.scale;
         // Minecraft yaw 0 faces +Z (south). Rotate terrain so the facing vector
         // points up; choose the shortest turn across the ±180° boundary.
-        const a=v.rotation||0,target=Number.isFinite(p.yaw)?Math.PI-p.yaw*Math.PI/180:a;
-        const turn=Math.atan2(Math.sin(target-a),Math.cos(target-a));
+        const a = v.rotation || 0, target = Number.isFinite(p.yaw) ? Math.PI - p.yaw * Math.PI / 180 : a;
+        const turn = Math.atan2(Math.sin(target - a), Math.cos(target - a));
         cancelAnimationFrame(gpsAnimation);
-        if (Math.hypot(x-sx,z-sz)>64||reducedMotion()) {map.center(x,z,target);return;}
-        const start=performance.now(), id=gpsFollow;
-        const tick=now=>{if(gpsFollow!==id||gpsPointers.size)return;const t=Math.min(1,(now-start)/180);map.center(sx+(x-sx)*t,sz+(z-sz)*t,a+turn*t);if(t<1)gpsAnimation=requestAnimationFrame(tick);};
-        gpsAnimation=requestAnimationFrame(tick);
+        if (Math.hypot(x - sx, z - sz) > 64 || reducedMotion()) { map.center(x, z, target); return; }
+        const start = performance.now(), id = gpsFollow;
+        const tick = now => { if (gpsFollow !== id || gpsPointers.size) return; const t = Math.min(1, (now - start) / 180); map.center(sx + (x - sx) * t, sz + (z - sz) * t, a + turn * t); if (t < 1) gpsAnimation = requestAnimationFrame(tick); };
+        gpsAnimation = requestAnimationFrame(tick);
     }
     function updateGPS() {
         if (!gpsFollow) return;
-        const p=livePeople.get(gpsFollow);
-        if (!p?.online) {gpsMessage('GPS — '+(p?.name||gpsFollow.split(':').slice(1).join(':'))+' · waiting for live position');return;}
-        gpsMessage('GPS — Following '+p.name+' · '+[p.x,p.y,p.z].map(Math.floor).join(', ')+' · '+p.dimension);
-        if(p.dimension!==dimName) {
-            if(!links.some(link=>link.dataset.dimension===p.dimension&&link.dataset.pff)){gpsMessage('GPS — '+p.name+' · '+p.dimension+' map unavailable');return;}
-            const url=new URL(location.href);url.searchParams.set('dimension',p.dimension);url.searchParams.set('gps',gpsFollow);url.searchParams.set('gpsScale',String(map.viewport().scale));location.assign(url.href);return;
+        const p = livePeople.get(gpsFollow);
+        if (!p?.online) { gpsMessage('GPS — ' + (p?.name || gpsFollow.split(':').slice(1).join(':')) + ' · waiting for live position'); return; }
+        gpsMessage('GPS — Following ' + p.name + ' · ' + [p.x, p.y, p.z].map(Math.floor).join(', ') + ' · ' + p.dimension);
+        if (p.dimension !== dimensionName) {
+            if (!links.some(link => link.dataset.dimension === p.dimension && link.dataset.pff)) { gpsMessage('GPS — ' + p.name + ' · ' + p.dimension + ' map unavailable'); return; }
+            const url = new URL(location.href); url.searchParams.set('dimension', p.dimension); url.searchParams.set('gps', gpsFollow); url.searchParams.set('gpsScale', String(map.viewport().scale)); location.assign(url.href); return;
         }
         centerGPS(p);
     }
     function followPlayer(p) {
         setMobilePanel('');
-        if (!p.online||!p.liveId) {if(gpsFollow)releaseGPS();if(visiblePlayer(p))frame(p.posX-32,p.posZ-32,p.posX+32,p.posZ+32);if(p.connected)tpStatus('Online — live position unavailable',3500);return;}
-        stopPlaceTour();gpsFollow=p.liveId;gpsScale=0;tpStatus('');syncGPSLayout();metadataKey='';refreshLists();
-        updateGPS();draw();
+        if (!p.online || !p.liveId) { if (gpsFollow) releaseGPS(); if (visiblePlayer(p)) frame(p.posX - 32, p.posZ - 32, p.posX + 32, p.posZ + 32); if (p.connected) showTeleportStatus('Online — live position unavailable', 3500); return; }
+        stopPlaceTour(); gpsFollow = p.liveId; gpsScale = 0; showTeleportStatus(''); syncGPSLayout(); metadataKey = ''; refreshLists();
+        updateGPS(); draw();
     }
     async function refreshPositions() {
-        if (!gpsScope||live||gpsBusy||document.hidden) return;
-        gpsBusy=true;
+        if (!gpsScope || live || gpsBusy || document.hidden) return;
+        gpsBusy = true;
         try {
-            const response=await fetch(gpsScope+'positions',{cache:'no-store',signal:AbortSignal.timeout(4000)});
-            if(!response.ok)throw Error('Live positions unavailable');
-            const result=await response.json();
-            if(result.busy){if(performance.now()-gpsSeen<3500)return;throw Error('Live positions unavailable');}
-            if(!Array.isArray(result.players))throw Error('Invalid positions');
+            const response = await fetch(gpsScope + 'positions', { cache: 'no-store', signal: AbortSignal.timeout(4000) });
+            if (!response.ok) throw Error('Live positions unavailable');
+            const result = await response.json();
+            if (result.busy) { if (performance.now() - gpsSeen < 3500) return; throw Error('Live positions unavailable'); }
+            if (!Array.isArray(result.players)) throw Error('Invalid positions');
             connectedPeople.clear();
-            for(const p of Array.isArray(result.connected)?result.connected:[]){
-                if(['java','bedrock'].includes(p.edition)&&typeof p.name==='string'&&p.name.length>0&&p.name.length<=16)connectedPeople.set(playerLiveId(p),p);
+            for (const p of Array.isArray(result.connected) ? result.connected : []) {
+                if (['java', 'bedrock'].includes(p.edition) && typeof p.name === 'string' && p.name.length > 0 && p.name.length <= 16) connectedPeople.set(playerLiveId(p), p);
             }
-            for(const p of livePeople.values())p.online=false;
-            for(const p of result.players) {
-                if(!['java','bedrock'].includes(p.edition)||typeof p.name!=='string'||!['overworld','nether','end'].includes(p.dimension)||![p.x,p.y,p.z].every(Number.isFinite))continue;
-                livePeople.set(playerLiveId(p),{...p,online:true,seen:performance.now()});
+            for (const p of livePeople.values()) p.online = false;
+            for (const p of result.players) {
+                if (!['java', 'bedrock'].includes(p.edition) || typeof p.name !== 'string' || !['overworld', 'nether', 'end'].includes(p.dimension) || ![p.x, p.y, p.z].every(Number.isFinite)) continue;
+                livePeople.set(playerLiveId(p), { ...p, online: true, seen: performance.now() });
             }
-            gpsSeen=performance.now();presenceKnown=true;unavailableEditions=new Set(Array.isArray(result.unavailable)?result.unavailable:[]);
-            for(const [id,p] of livePeople)if(!p.online&&id!==gpsFollow&&gpsSeen-p.seen>900000)livePeople.delete(id);
-            if(livePeople.size>400)for(const [id,p] of livePeople){if(!p.online&&id!==gpsFollow)livePeople.delete(id);if(livePeople.size<=400)break;}
+            gpsSeen = performance.now(); presenceKnown = true; unavailableEditions = new Set(Array.isArray(result.unavailable) ? result.unavailable : []);
+            for (const [id, p] of livePeople) if (!p.online && id !== gpsFollow && gpsSeen - p.seen > 900000) livePeople.delete(id);
+            if (livePeople.size > 400) for (const [id, p] of livePeople) { if (!p.online && id !== gpsFollow) livePeople.delete(id); if (livePeople.size <= 400) break; }
         } catch (_) {
-            if(performance.now()-gpsSeen<3500)return;
-            presenceKnown=false;unavailableEditions.clear();connectedPeople.clear();for(const p of livePeople.values())p.online=false;
-        } finally {gpsBusy=false;}
-        refreshLists();updateGPS();draw();
+            if (performance.now() - gpsSeen < 3500) return;
+            presenceKnown = false; unavailableEditions.clear(); connectedPeople.clear(); for (const p of livePeople.values()) p.online = false;
+        } finally { gpsBusy = false; }
+        refreshLists(); updateGPS(); draw();
     }
-    const manageButton=document.createElement('button');manageButton.textContent='World Report';manageButton.hidden=true;
-    const managePanel=document.createElement('div');managePanel.hidden=true;managePanel.style.cssText='display:flex;flex-wrap:wrap;gap:5px;align-items:center';
-    const manageStatus=document.createElement('span');managePanel.append(manageStatus);
-    let managing=false;
-    async function manageAPI(action,payload){
-        const response=await fetch(action?'/api/craftmaster/manage/'+action:'/api/bedrock/report',{cache:'no-store',method:action?'POST':'GET',headers:action?{'Content-Type':'application/json'}:{},...(action?{body:JSON.stringify(payload)}:{})});
-        const result=await response.json().catch(()=>null);if(!response.ok||!result)throw Error(result?.error||'Management request failed (HTTP '+response.status+')');return result;
+    const manageButton = document.createElement('button'); manageButton.textContent = 'World Report'; manageButton.hidden = true;
+    const managePanel = document.createElement('div'); managePanel.hidden = true; managePanel.style.cssText = 'display:flex;flex-wrap:wrap;gap:5px;align-items:center';
+    const manageStatus = document.createElement('span'); managePanel.append(manageStatus);
+    let managing = false;
+    async function manageAPI(action, payload) {
+        const response = await fetch(action ? '/api/craftmaster/manage/' + action : '/api/bedrock/report', { cache: 'no-store', method: action ? 'POST' : 'GET', headers: action ? { 'Content-Type': 'application/json' } : {}, ...(action ? { body: JSON.stringify(payload) } : {}) });
+        const result = await response.json().catch(() => null); if (!response.ok || !result) throw Error(result?.error || 'Management request failed (HTTP ' + response.status + ')'); return result;
     }
-    async function renderManagement(){
-        if(!managedAtlas||!editable||!editing||managing)return;
-        try{
-            const result=await manageAPI();if(!result.authorized)return;
-            const id=location.pathname.split('/')[2], current=result.java_worlds.some(w=>w.id===id&&w.current);
-            managePanel.replaceChildren(manageStatus);manageStatus.textContent='Java: '+result.java_status+' · Bedrock: '+result.bedrock_status;
-            const add=(label,action,payload,disabled=false)=>{const b=document.createElement('button');b.textContent=label;b.disabled=disabled;b.onclick=async()=>{if(managing)return;managing=true;for(const node of managePanel.querySelectorAll('button'))node.disabled=true;try{const request=payload();if(request===null)return;const r=await manageAPI(action,request);msg(r.message||label+' completed');}catch(e){msg(e.message);}finally{managing=false;void renderManagement();}};managePanel.append(b);};
-            if(!current)add('Set Current','select',()=>({id}),result.running);
-            add('Update for Bedrock','convert',()=>{if(!confirm('Update this Java world for Bedrock? Running servers will save, stop, and restart after the update.'))return null;return {id,replace_gameplay:confirm(result.direct_bedrock?'Deploy this Java conversion to the single playable Bedrock save? The previous save is moved to Backups, not merged or copied. Cancel keeps the existing playable save.':'Replace the playable Bedrock save with this Java conversion? Cancel only updates the conversion.')};});
-            for(const edition of ['java','bedrock','both']){const running=edition==='both'?result.running:['running','starting','external'].includes(result[edition+'_status']);add((running?'Stop ':'Start ')+(edition==='both'?'Server':edition==='java'?'Java':'Bedrock'),running?'stop':'start',()=>({edition}),!running&&!current);}
-        }catch(e){manageStatus.textContent=e.message;}
+    async function renderManagement() {
+        if (!managedAtlas || !editable || !editing || managing) return;
+        try {
+            const result = await manageAPI(); if (!result.authorized) return;
+            const id = location.pathname.split('/')[2], current = result.java_worlds.some(w => w.id === id && w.current);
+            managePanel.replaceChildren(manageStatus); manageStatus.textContent = 'Java: ' + result.java_status + ' · Bedrock: ' + result.bedrock_status;
+            const add = (label, action, payload, disabled = false) => { const b = document.createElement('button'); b.textContent = label; b.disabled = disabled; b.onclick = async () => { if (managing) return; managing = true; for (const node of managePanel.querySelectorAll('button')) node.disabled = true; try { const request = payload(); if (request === null) return; const r = await manageAPI(action, request); showStatus(r.message || label + ' completed'); } catch (e) { showStatus(e.message); } finally { managing = false; void renderManagement(); } }; managePanel.append(b); };
+            if (!current) add('Set Current', 'select', () => ({ id }), result.running);
+            add('Update Map', 'scan-map', () => ({ id }));
+            add('Update for Bedrock', 'convert', () => { if (!confirm('Update this Java world for Bedrock now, regardless of server load? Java players remain connected. A running automatic update will bypass load limits.')) return null; return { id, replace_gameplay: confirm(result.direct_bedrock ? 'Also deploy to the playable Bedrock save? Only the affected Bedrock server will restart, if running. The previous save is moved to Backups, not merged or copied. Cancel keeps the existing playable save.' : 'Replace the playable Bedrock save with this Java conversion? Only the affected Bedrock server will restart, if running. Cancel only updates the conversion.') }; });
+            for (const edition of ['java', 'bedrock', 'both']) { const running = edition === 'both' ? result.running : ['running', 'starting', 'external'].includes(result[edition + '_status']); add((running ? 'Stop ' : 'Start ') + (edition === 'both' ? 'Server' : edition === 'java' ? 'Java' : 'Bedrock'), running ? 'stop' : 'start', () => ({ edition }), !running && !current); }
+        } catch (e) { manageStatus.textContent = e.message; }
     }
-    if(managedAtlas){document.querySelector('header')?.append(manageButton,managePanel);managePanel.style.display='none';}
-    manageButton.onclick=()=>location.assign('/admin/');
+    if (managedAtlas) { document.querySelector('header')?.append(manageButton, managePanel); managePanel.style.display = 'none'; }
+    manageButton.onclick = () => location.assign('/admin/');
     let enterEdit = managedAtlas && new URLSearchParams(location.search).get('edit') === '1';
     const editButton = document.createElement('button');
     editButton.textContent = 'Edit'; editButton.hidden = true;
     if (!standalone) document.querySelector('header')?.append(editButton);
     editButton.addEventListener('click', () => {
         if (!editable || activePlaceEditor || placeDrag || boundsDrag || orderSaving || annotationWrites) return;
-        editing = !editing; editButton.textContent = editing ? 'Done' : 'Edit';
-        manageButton.hidden=!(managedAtlas && editing);managePanel.style.display=managedAtlas&&editing?'flex':'none';managePanel.hidden=!(managedAtlas&&editing);if(editing)void renderManagement();
+        if (editing && atlasEditor && !atlasEditor.setActive(false)) return;
+        editing = !editing;
+        if (editing && managedAtlas) atlasEditor?.setActive(true);
+        if (!editing && searchTab.startsWith('design_')) searchTab = 'chests';
+        updateSearchControls();
+        editButton.textContent = editing ? 'Done' : 'Edit';
+        manageButton.hidden = !(managedAtlas && editing); managePanel.style.display = managedAtlas && editing ? 'flex' : 'none'; managePanel.hidden = !(managedAtlas && editing); if (editing) void renderManagement();
         metadataKey = ''; refreshLists(); refreshSearch(true); draw();
     });
     let activePlaceEditor = null, annotationRevision = 0;
@@ -596,64 +605,64 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     let annotationQueue = Promise.resolve();
     const sidebar = document.createElement('aside'), body = document.createElement('div'), coords = document.createElement('span');
     body.className = 'atlas-body';
-    sidebar.className='atlas-sidebar';sidebar.id='atlas-places';
+    sidebar.className = 'atlas-sidebar'; sidebar.id = 'atlas-places';
     sidebar.style.cssText = 'width:280px;max-width:38%;flex-shrink:0;overflow:auto;background:linear-gradient(115deg,#e9d7ac,#f4e7c6 48%,#e6d1a0);padding:12px;box-sizing:border-box;border-right:1px solid #b69b6a';
-    cv.parentNode.insertBefore(body, cv);
+    mapCanvas.parentNode.insertBefore(body, mapCanvas);
     const mapPane = document.createElement('div');
     mapPane.className = 'atlas-map-pane';
     body.append(sidebar, mapPane);
     const divider = document.createElement('div');
     divider.className = 'atlas-divider'; divider.tabIndex = 0;
-    divider.setAttribute('role','separator'); divider.setAttribute('aria-orientation','vertical');
-    divider.setAttribute('aria-label','Resize search panel');
+    divider.setAttribute('role', 'separator'); divider.setAttribute('aria-orientation', 'vertical');
+    divider.setAttribute('aria-label', 'Resize search panel');
     const right = document.createElement('aside'); right.className = 'atlas-right';
-    right.id = 'atlas-right'; divider.setAttribute('aria-controls',right.id);
-    body.append(divider,right);
+    right.id = 'atlas-right'; divider.setAttribute('aria-controls', right.id);
+    body.append(divider, right);
     let preferredRightWidth = 560, resizing = null;
     function rightWidthLimits() {
-        const available = Math.max(0,body.clientWidth-sidebar.getBoundingClientRect().width-divider.getBoundingClientRect().width);
-        const max = Math.max(0, Math.floor(available-Math.min(180,available*0.35)));
-        return {min:Math.min(340,max),max};
+        const available = Math.max(0, body.clientWidth - sidebar.getBoundingClientRect().width - divider.getBoundingClientRect().width);
+        const max = Math.max(0, Math.floor(available - Math.min(180, available * 0.35)));
+        return { min: Math.min(340, max), max };
     }
-    function sizeRightPanel(width=preferredRightWidth, remember=false) {
-        const {min,max}=rightWidthLimits(), actual=Math.round(Math.max(min,Math.min(max,width)));
-        if (remember) preferredRightWidth=actual;
-        right.style.width=actual+'px';
-        divider.setAttribute('aria-valuemin',String(min));divider.setAttribute('aria-valuemax',String(max));divider.setAttribute('aria-valuenow',String(actual));
+    function sizeRightPanel(width = preferredRightWidth, remember = false) {
+        const { min, max } = rightWidthLimits(), actual = Math.round(Math.max(min, Math.min(max, width)));
+        if (remember) preferredRightWidth = actual;
+        right.style.width = actual + 'px';
+        divider.setAttribute('aria-valuemin', String(min)); divider.setAttribute('aria-valuemax', String(max)); divider.setAttribute('aria-valuenow', String(actual));
     }
-    divider.addEventListener('pointerdown',e=>{
-        if(e.button!==0||resizing)return;
-        e.preventDefault();resizing={id:e.pointerId,x:e.clientX,width:right.getBoundingClientRect().width};
-        divider.setPointerCapture(e.pointerId);divider.classList.add('dragging');
+    divider.addEventListener('pointerdown', e => {
+        if (e.button !== 0 || resizing) return;
+        e.preventDefault(); resizing = { id: e.pointerId, x: e.clientX, width: right.getBoundingClientRect().width };
+        divider.setPointerCapture(e.pointerId); divider.classList.add('dragging');
     });
-    divider.addEventListener('pointermove',e=>{
-        if(resizing?.id===e.pointerId)sizeRightPanel(resizing.width+resizing.x-e.clientX,true);
+    divider.addEventListener('pointermove', e => {
+        if (resizing?.id === e.pointerId) sizeRightPanel(resizing.width + resizing.x - e.clientX, true);
     });
-    function endResize(e){if(resizing?.id!==e.pointerId)return;resizing=null;divider.classList.remove('dragging');if(divider.hasPointerCapture(e.pointerId))divider.releasePointerCapture(e.pointerId);}
-    for(const event of ['pointerup','pointercancel','lostpointercapture'])divider.addEventListener(event,endResize);
-    divider.addEventListener('keydown',e=>{
-        if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;
-        e.preventDefault();const {min,max}=rightWidthLimits(),step=e.shiftKey?50:10;
-        sizeRightPanel(e.key==='Home'?min:e.key==='End'?max:right.getBoundingClientRect().width+(e.key==='ArrowLeft'?step:-step),true);
+    function endResize(e) { if (resizing?.id !== e.pointerId) return; resizing = null; divider.classList.remove('dragging'); if (divider.hasPointerCapture(e.pointerId)) divider.releasePointerCapture(e.pointerId); }
+    for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) divider.addEventListener(event, endResize);
+    divider.addEventListener('keydown', e => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+        e.preventDefault(); const { min, max } = rightWidthLimits(), step = e.shiftKey ? 50 : 10;
+        sizeRightPanel(e.key === 'Home' ? min : e.key === 'End' ? max : right.getBoundingClientRect().width + (e.key === 'ArrowLeft' ? step : -step), true);
     });
-    new ResizeObserver(()=>sizeRightPanel()).observe(body);
+    new ResizeObserver(() => sizeRightPanel()).observe(body);
     sizeRightPanel();
-    mapPane.append(cv);
-    cv.style.minWidth = '0';
-    cv.style.height = '100%';
-    cv.style.minHeight = '0';
-    cv.style.flex = '1';
-    cv.style.webkitTouchCallout = 'none';
-    cv.style.userSelect = 'none';
-    cv.style.webkitUserSelect = 'none';
-    s?.setAttribute('aria-live', 'polite');
+    mapPane.append(mapCanvas);
+    mapCanvas.style.minWidth = '0';
+    mapCanvas.style.height = '100%';
+    mapCanvas.style.minHeight = '0';
+    mapCanvas.style.flex = '1';
+    mapCanvas.style.webkitTouchCallout = 'none';
+    mapCanvas.style.userSelect = 'none';
+    mapCanvas.style.webkitUserSelect = 'none';
+    statusElement?.setAttribute('aria-live', 'polite');
     coords.style.cssText = 'float:right;margin-left:12px';
-    s?.after(coords);
-    if (s?.parentNode) {
+    statusElement?.after(coords);
+    if (statusElement?.parentNode) {
         const footer = document.createElement('footer');
         footer.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:0 14px;color:#614a30;background:#e6d2a6;border-top:1px solid #b69b6a';
-        s.parentNode.insertBefore(footer, s);
-        footer.append(s, coords);
+        statusElement.parentNode.insertBefore(footer, statusElement);
+        footer.append(statusElement, coords);
     }
     function section(label) {
         const d = document.createElement('details'), title = document.createElement('summary'), list = document.createElement('div');
@@ -671,7 +680,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     placesSection.title.after(orderStatus);
     // Project world coordinates onto the generic renderer’s image-space viewport.
     function point(x, z) {
-        return map.imageToScreen(x-worldOrigin.x,z-worldOrigin.z);
+        return map.imageToScreen(x - worldOrigin.x, z - worldOrigin.z);
     }
     function frame(x0, z0, x1, z1) {
         if (worldOrigin)
@@ -679,20 +688,20 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     }
     function drawActiveRegion() {
         const { px, py, scale } = map.viewport();
-        if (!poi || liveState !== 'rendering')
+        if (!worldPointsOfInterest || liveState !== 'rendering')
             return;
-        for (const v of poi.volumes || []) {
-            if (![v.x, v.z, v.sizeX, v.sizeZ, poi.originX, poi.originZ].every(Number.isFinite))
+        for (const v of worldPointsOfInterest.volumes || []) {
+            if (![v.x, v.z, v.sizeX, v.sizeZ, worldPointsOfInterest.originX, worldPointsOfInterest.originZ].every(Number.isFinite))
                 continue;
-            const x = px + (v.x - poi.originX) * scale, y = py + (v.z - poi.originZ) * scale, a = v.sizeX * scale, b = v.sizeZ * scale;
-            ctx.save();
-            ctx.strokeStyle = '#fff';
-            ctx.lineWidth = 3;
-            ctx.strokeRect(x, y, a, b);
-            ctx.strokeStyle = '#ffb000';
-            ctx.lineWidth = 2;
-            ctx.strokeRect(x, y, a, b);
-            ctx.restore();
+            const x = px + (v.x - worldPointsOfInterest.originX) * scale, y = py + (v.z - worldPointsOfInterest.originZ) * scale, a = v.sizeX * scale, b = v.sizeZ * scale;
+            mapContext.save();
+            mapContext.strokeStyle = '#fff';
+            mapContext.lineWidth = 3;
+            mapContext.strokeRect(x, y, a, b);
+            mapContext.strokeStyle = '#ffb000';
+            mapContext.lineWidth = 2;
+            mapContext.strokeRect(x, y, a, b);
+            mapContext.restore();
         }
     }
     const navigatorBox = document.createElement('figure'), navigatorCanvas = document.createElement('canvas'), navigatorCaption = document.createElement('figcaption'), gpsOverviewState = document.createElement('div');
@@ -700,23 +709,23 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     navigatorBox.style.margin = '0';
     navigatorCanvas.width = 320;
     navigatorCanvas.height = 208;
-    const navigatorDimension = { overworld: 'Overworld', nether: 'Nether', end: 'The End' }[dimName] || dimName;
+    const navigatorDimension = { overworld: 'Overworld', nether: 'Nether', end: 'The End' }[dimensionName] || dimensionName;
     navigatorCanvas.setAttribute('aria-label', `${navigatorDimension} map overview; click to navigate`);
     navigatorCaption.textContent = navigatorDimension;
-    gpsOverviewState.className='atlas-gps-state';gpsOverviewState.setAttribute('role','status');
+    gpsOverviewState.className = 'atlas-gps-state'; gpsOverviewState.setAttribute('role', 'status');
     navigatorBox.append(navigatorCanvas, navigatorCaption, gpsOverviewState);
     mapPane.append(navigatorBox);
     const navCtx = navigatorCanvas.getContext('2d');
     let navGeometry = null;
     function drawNavigator() {
         const { w, h, px, py, scale } = map.viewport();
-        const followed=gpsFollow?livePeople.get(gpsFollow):null;
-        const here=followed?.online&&followed.dimension===dimName&&worldOrigin?followed:null;
-        if(gpsFollow){
-            const nearest=here?closestVillage(here,places.filter(v=>!hiddenPlace(v))):null;
-            navigatorCaption.textContent=nearest?townName(nearest):here?'No mapped village':'Locating village…';
-            gpsOverviewState.textContent=here?'GPS · You are here':followed?.online?'GPS · Map unavailable':'GPS · Waiting for player';
-            navigatorCanvas.setAttribute('aria-label',nearest?`GPS overview near ${townName(nearest)}`:'GPS map overview');
+        const followed = gpsFollow ? livePeople.get(gpsFollow) : null;
+        const here = followed?.online && followed.dimension === dimensionName && worldOrigin ? followed : null;
+        if (gpsFollow) {
+            const nearest = here ? closestVillage(here, places.filter(v => !hiddenPlace(v))) : null;
+            navigatorCaption.textContent = nearest ? townName(nearest) : here ? 'No mapped village' : 'Locating village…';
+            gpsOverviewState.textContent = here ? 'GPS · You are here' : followed?.online ? 'GPS · Map unavailable' : 'GPS · Waiting for player';
+            navigatorCanvas.setAttribute('aria-label', nearest ? `GPS overview near ${townName(nearest)}` : 'GPS map overview');
         }
         if (!w || !h || !navCtx)
             return;
@@ -732,28 +741,28 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         navCtx.rect(x, z, w * ratio, h * ratio);
         navCtx.clip();
         // Keep the overview north-up, with the rotated viewport footprint.
-        if(map.viewport().rotation){
-            const corners=[[0,0],[cv.clientWidth,0],[cv.clientWidth,cv.clientHeight],[0,cv.clientHeight]].map(([sx,sy])=>map.screenToImage(sx,sy)).map(([mx,mz])=>[x+mx*ratio,z+mz*ratio]);
-            navCtx.beginPath();corners.forEach(([nx,nz],i)=>i?navCtx.lineTo(nx,nz):navCtx.moveTo(nx,nz));navCtx.closePath();
-            navCtx.strokeStyle='#fff5d5';navCtx.lineWidth=5;navCtx.stroke();navCtx.strokeStyle='#805120';navCtx.lineWidth=2;navCtx.stroke();
-        }else{
-            const left=Math.max(x,x-px/scale*ratio),top=Math.max(z,z-py/scale*ratio),right=Math.min(x+w*ratio,x+(cv.clientWidth-px)/scale*ratio),bottom=Math.min(z+h*ratio,z+(cv.clientHeight-py)/scale*ratio);
-            if(right>left&&bottom>top){navCtx.strokeStyle='#fff5d5';navCtx.lineWidth=5;navCtx.strokeRect(left,top,right-left,bottom-top);navCtx.strokeStyle='#805120';navCtx.lineWidth=2;navCtx.strokeRect(left,top,right-left,bottom-top);}
+        if (map.viewport().rotation) {
+            const corners = [[0, 0], [mapCanvas.clientWidth, 0], [mapCanvas.clientWidth, mapCanvas.clientHeight], [0, mapCanvas.clientHeight]].map(([sx, sy]) => map.screenToImage(sx, sy)).map(([mx, mz]) => [x + mx * ratio, z + mz * ratio]);
+            navCtx.beginPath(); corners.forEach(([nx, nz], i) => i ? navCtx.lineTo(nx, nz) : navCtx.moveTo(nx, nz)); navCtx.closePath();
+            navCtx.strokeStyle = '#fff5d5'; navCtx.lineWidth = 5; navCtx.stroke(); navCtx.strokeStyle = '#805120'; navCtx.lineWidth = 2; navCtx.stroke();
+        } else {
+            const left = Math.max(x, x - px / scale * ratio), top = Math.max(z, z - py / scale * ratio), right = Math.min(x + w * ratio, x + (mapCanvas.clientWidth - px) / scale * ratio), bottom = Math.min(z + h * ratio, z + (mapCanvas.clientHeight - py) / scale * ratio);
+            if (right > left && bottom > top) { navCtx.strokeStyle = '#fff5d5'; navCtx.lineWidth = 5; navCtx.strokeRect(left, top, right - left, bottom - top); navCtx.strokeStyle = '#805120'; navCtx.lineWidth = 2; navCtx.strokeRect(left, top, right - left, bottom - top); }
         }
         navCtx.restore();
         // The PiP marker is the live coordinate, not the viewport center.
         // Draw outside the clip so the ring remains visible at a map edge.
-        if(here){
-            const mx=here.x-worldOrigin.x,mz=here.z-worldOrigin.z;
-            if(mx>=0&&mz>=0&&mx<w&&mz<h){
-                const nx=x+mx*ratio,nz=z+mz*ratio;
-                navCtx.save();navCtx.beginPath();navCtx.arc(nx,nz,12,0,2*Math.PI);
-                navCtx.fillStyle='#1684f5';navCtx.fill();navCtx.strokeStyle='#fff';navCtx.lineWidth=5;navCtx.stroke();navCtx.restore();
-            }else gpsOverviewState.textContent='GPS · Outside mapped area';
+        if (here) {
+            const mx = here.x - worldOrigin.x, mz = here.z - worldOrigin.z;
+            if (mx >= 0 && mz >= 0 && mx < w && mz < h) {
+                const nx = x + mx * ratio, nz = z + mz * ratio;
+                navCtx.save(); navCtx.beginPath(); navCtx.arc(nx, nz, 12, 0, 2 * Math.PI);
+                navCtx.fillStyle = '#1684f5'; navCtx.fill(); navCtx.strokeStyle = '#fff'; navCtx.lineWidth = 5; navCtx.stroke(); navCtx.restore();
+            } else gpsOverviewState.textContent = 'GPS · Outside mapped area';
         }
     }
     navigatorCanvas.addEventListener('pointerdown', e => {
-        if(gpsFollow)return;
+        if (gpsFollow) return;
         const { w, h } = map.viewport();
         if (!navGeometry || !w || !h)
             return;
@@ -762,27 +771,27 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         map.center(mx, mz);
     });
     function placeKey(v) {
-        return `village:${v.dimension || dimName}:${v.bellX}:${v.bellZ}`;
+        return `village:${v.dimension || dimensionName}:${v.bellX}:${v.bellZ}`;
     }
     const boundFields = [['North (Z)', 'minZ'], ['South (Z)', 'maxZ'], ['West (X)', 'minX'], ['East (X)', 'maxX']];
     function validBounds(b) {
-        return b && boundFields.every(([,k]) => Number.isInteger(b[k]) && Math.abs(b[k]) <= 30000000)
+        return b && boundFields.every(([, k]) => Number.isInteger(b[k]) && Math.abs(b[k]) <= 30000000)
             && b.minX <= b.maxX && b.minZ <= b.maxZ;
     }
     function effectiveVillage(v, dimension) {
-        const bounds = annotations[placeKey({...v,dimension})]?.bounds;
-        return {...v, dimension, ...(validBounds(bounds) ? Object.fromEntries(boundFields.map(([,k])=>[k,bounds[k]])) : {})};
+        const bounds = annotations[placeKey({ ...v, dimension })]?.bounds;
+        return { ...v, dimension, ...(validBounds(bounds) ? Object.fromEntries(boundFields.map(([, k]) => [k, bounds[k]])) : {}) };
     }
     function refreshEffectivePlaces() {
-        const record = worldPOIs.find(p => p.dimension === dimName)?.record;
-        places = (record?.villages || []).filter(v => [v.bellX,v.bellZ,v.minX,v.minZ,v.maxX,v.maxZ,v.villagerCount].every(Number.isFinite)).map(raw => {
-            const v = effectiveVillage(raw, dimName);
+        const record = worldPOIs.find(p => p.dimension === dimensionName)?.record;
+        places = (record?.villages || []).filter(v => [v.bellX, v.bellZ, v.minX, v.minZ, v.maxX, v.maxZ, v.villagerCount].every(Number.isFinite)).map(raw => {
+            const v = effectiveVillage(raw, dimensionName);
             const result = resolveTown(v, Array.isArray(record.signs) ? record.signs : [], worldFolder + ':' + placeKey(v));
-            return {...v, autoName:result.name, nameSource:result.source};
+            return { ...v, autoName: result.name, nameSource: result.source };
         });
     }
     function placeOrderKey() {
-        return `place-order:${dimName}`;
+        return `place-order:${dimensionName}`;
     }
     function savedPlaceOrder() {
         const order = annotations[placeOrderKey()]?.order;
@@ -834,7 +843,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         return name;
     }
     function resolveTown(v, signs, key) {
-        if(v.authoredPlace && typeof v.name==='string' && v.name.trim()) return {name:v.name.trim(),source:'Authored place sign'};
+        if (v.authoredPlace && typeof v.name === 'string' && v.name.trim()) return { name: v.name.trim(), source: 'Authored place sign' };
         const candidates = [];
         for (const sign of signs) {
             if (!sign || !inVillage(sign, v))
@@ -875,7 +884,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             .sort((a, b) => (ranks.get(playerKey(a.p)) ?? Infinity) - (ranks.get(playerKey(b.p)) ?? Infinity) || a.seed - b.seed);
     }
     function visiblePlayer(p) {
-        return p.hasPosition && p.dimension === dimName && [p.posX, p.posZ].every(Number.isFinite);
+        return p.hasPosition && p.dimension === dimensionName && [p.posX, p.posZ].every(Number.isFinite);
     }
     // Keep labels clear of numbered player markers and previously placed labels.
     // All coordinates here are CSS pixels, independent of canvas pixel density.
@@ -884,8 +893,8 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         const overlaps = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x &&
             a.y < b.y + b.h && a.y + a.h > b.y;
         const candidate = (left, top) => ({
-            x: Math.max(0, Math.min(left, cv.clientWidth - width)),
-            y: Math.max(0, Math.min(top, cv.clientHeight - height)),
+            x: Math.max(0, Math.min(left, mapCanvas.clientWidth - width)),
+            y: Math.max(0, Math.min(top, mapCanvas.clientHeight - height)),
             w: width, h: height
         });
         const preferred = candidate(x + 4, y - height - 1);
@@ -908,57 +917,58 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     function drawWorldPOIs() {
         if (!worldOrigin)
             return;
-        ctx.save();
-        ctx.font = '12px system-ui';
-        ctx.lineWidth = 2;
+        mapContext.save();
+        mapContext.font = '12px system-ui';
+        mapContext.lineWidth = 2;
         const labels = [], occupied = [];
         places.forEach((v, i) => {
             if (!shownPlace(v)) return;
-            const corners=[[v.minX,v.minZ],[v.maxX+1,v.minZ],[v.maxX+1,v.maxZ+1],[v.minX,v.maxZ+1]].map(([x,z])=>point(x,z));
-            const xs=corners.map(p=>p[0]),ys=corners.map(p=>p[1]),x=Math.min(...xs),y=Math.min(...ys),x1=Math.max(...xs),y1=Math.max(...ys),key=placeKey(v),name=townName(v);
+            const corners = [[v.minX, v.minZ], [v.maxX + 1, v.minZ], [v.maxX + 1, v.maxZ + 1], [v.minX, v.maxZ + 1]].map(([x, z]) => point(x, z));
+            const xs = corners.map(p => p[0]), ys = corners.map(p => p[1]), x = Math.min(...xs), y = Math.min(...ys), x1 = Math.max(...xs), y1 = Math.max(...ys), key = placeKey(v), name = townName(v);
             const color = colorFor(key, i);
-            ctx.strokeStyle=color;ctx.beginPath();corners.forEach(([sx,sy],i)=>i?ctx.lineTo(sx,sy):ctx.moveTo(sx,sy));ctx.closePath();ctx.stroke();
-            if (name && x1 >= 0 && y1 >= 0 && x <= cv.clientWidth && y <= cv.clientHeight)
+            mapContext.strokeStyle = color; mapContext.beginPath(); corners.forEach(([sx, sy], i) => i ? mapContext.lineTo(sx, sy) : mapContext.moveTo(sx, sy)); mapContext.closePath(); mapContext.stroke();
+            if (name && x1 >= 0 && y1 >= 0 && x <= mapCanvas.clientWidth && y <= mapCanvas.clientHeight)
                 labels.push({ x, y, right: x1, bottom: y1, name, color });
         });
-        drawContentMarkers(ctx, point, cv.clientWidth, cv.clientHeight, contentMarkers);
+        drawContentMarkers(mapContext, point, mapCanvas.clientWidth, mapCanvas.clientHeight, contentMarkers);
+        atlasEditor?.draw(mapContext);
         drawBoundsHandles();
         // Paint offline markers first so a live player at the same position wins.
-        const markers=orderedPeople().map((entry,i)=>({...entry,i})).sort((a,b)=>Number(!!a.p.online)-Number(!!b.p.online));
-        for(const {p,seed,i} of markers){
-            if(!visiblePlayer(p))continue;
-            const [x,y]=point(p.posX,p.posZ),color=colorFor(playerKey(p),seed-1),online=!!p.online;
-            if(x < -25 || x > cv.clientWidth+25 || y < -25 || y > cv.clientHeight+25)continue;
-            occupied.push({x:x-20,y:y-20,w:40,h:40});ctx.save();
-            if(online){
-                const pulse=reducedMotion()?0:(1+Math.sin(performance.now()/550))/2;
-                ctx.globalAlpha=.15+.10*(1-pulse);ctx.fillStyle=color;ctx.beginPath();ctx.arc(x,y,14+4*pulse,0,2*Math.PI);ctx.fill();ctx.globalAlpha=1;
+        const markers = orderedPeople().map((entry, i) => ({ ...entry, i })).sort((a, b) => Number(!!a.p.online) - Number(!!b.p.online));
+        for (const { p, seed, i } of markers) {
+            if (!visiblePlayer(p)) continue;
+            const [x, y] = point(p.posX, p.posZ), color = colorFor(playerKey(p), seed - 1), online = !!p.online;
+            if (x < -25 || x > mapCanvas.clientWidth + 25 || y < -25 || y > mapCanvas.clientHeight + 25) continue;
+            occupied.push({ x: x - 20, y: y - 20, w: 40, h: 40 }); mapContext.save();
+            if (online) {
+                const pulse = reducedMotion() ? 0 : (1 + Math.sin(performance.now() / 550)) / 2;
+                mapContext.globalAlpha = .15 + .10 * (1 - pulse); mapContext.fillStyle = color; mapContext.beginPath(); mapContext.arc(x, y, 14 + 4 * pulse, 0, 2 * Math.PI); mapContext.fill(); mapContext.globalAlpha = 1;
             }
-            ctx.beginPath();ctx.arc(x,y,10,0,2*Math.PI);
-            if(online){ctx.fillStyle=color;ctx.fill();ctx.strokeStyle='#fff';}
-            else{ctx.globalAlpha=.55;ctx.strokeStyle=color;}
-            ctx.lineWidth=2;ctx.stroke();
-            if(online&&Number.isFinite(p.yaw)){
-                const a=p.yaw*Math.PI/180+(map.viewport().rotation||0),dx=-Math.sin(a),dy=Math.cos(a);
-                ctx.fillStyle=color;ctx.beginPath();ctx.moveTo(x+dx*21,y+dy*21);ctx.lineTo(x+dx*11-dy*5,y+dy*11+dx*5);ctx.lineTo(x+dx*11+dy*5,y+dy*11-dx*5);ctx.closePath();ctx.fill();ctx.stroke();
+            mapContext.beginPath(); mapContext.arc(x, y, 10, 0, 2 * Math.PI);
+            if (online) { mapContext.fillStyle = color; mapContext.fill(); mapContext.strokeStyle = '#fff'; }
+            else { mapContext.globalAlpha = .55; mapContext.strokeStyle = color; }
+            mapContext.lineWidth = 2; mapContext.stroke();
+            if (online && Number.isFinite(p.yaw)) {
+                const a = p.yaw * Math.PI / 180 + (map.viewport().rotation || 0), dx = -Math.sin(a), dy = Math.cos(a);
+                mapContext.fillStyle = color; mapContext.beginPath(); mapContext.moveTo(x + dx * 21, y + dy * 21); mapContext.lineTo(x + dx * 11 - dy * 5, y + dy * 11 + dx * 5); mapContext.lineTo(x + dx * 11 + dy * 5, y + dy * 11 - dx * 5); mapContext.closePath(); mapContext.fill(); mapContext.stroke();
             }
-            ctx.fillStyle=online?'#101927':'#30271f';ctx.textAlign='center';ctx.textBaseline='middle';
-            if(!online){ctx.globalAlpha=.9;ctx.strokeStyle='#fff5dd';ctx.lineWidth=3;ctx.strokeText(String(i+1),x,y);}
-            ctx.fillText(String(i+1),x,y);ctx.restore();
+            mapContext.fillStyle = online ? '#101927' : '#30271f'; mapContext.textAlign = 'center'; mapContext.textBaseline = 'middle';
+            if (!online) { mapContext.globalAlpha = .9; mapContext.strokeStyle = '#fff5dd'; mapContext.lineWidth = 3; mapContext.strokeText(String(i + 1), x, y); }
+            mapContext.fillText(String(i + 1), x, y); mapContext.restore();
         }
         // Labels are painted last: a player indicator must never hide a town name.
-        ctx.font = 'bold 13px Georgia,serif';
-        ctx.strokeStyle = '#2f2319';
-        ctx.lineWidth = 3;
+        mapContext.font = 'bold 13px Georgia,serif';
+        mapContext.strokeStyle = '#2f2319';
+        mapContext.lineWidth = 3;
         for (const label of labels) {
-            const width = Math.ceil(ctx.measureText(label.name).width) + 6;
+            const width = Math.ceil(mapContext.measureText(label.name).width) + 6;
             const box = placeTownLabel(label.x, label.y, label.right, label.bottom, width, occupied);
             occupied.push(box);
-            ctx.fillStyle = label.color;
-            ctx.strokeText(label.name, box.x + 3, box.y + 13);
-            ctx.fillText(label.name, box.x + 3, box.y + 13);
+            mapContext.fillStyle = label.color;
+            mapContext.strokeText(label.name, box.x + 3, box.y + 13);
+            mapContext.fillText(label.name, box.x + 3, box.y + 13);
         }
-        ctx.restore();
+        mapContext.restore();
     }
     // Persist only user-owned overrides; generated POIs remain read-only.
     function saveAnnotation(key, change) {
@@ -967,12 +977,12 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             annotationWrites--;
             annotationRevision++;
         });
-        annotationQueue = job.catch(() => {});
+        annotationQueue = job.catch(() => { });
         return job;
     }
     async function writeAnnotation(key, change) {
         if (!mapRoot || !editable || !editing) {
-            msg('Map annotation service is not ready');
+            showStatus('Map annotation service is not ready');
             return false;
         }
         try {
@@ -1000,11 +1010,11 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             return true;
         }
         catch (e) {
-            msg(e.message);
+            showStatus(e.message);
             return false;
         }
     }
-    function colorSwatch(key,i) { const e = document.createElement("span"); e.style.cssText = `width:12px;height:12px;flex-shrink:0;border-radius:50%;background:${colorFor(key,i)}`; return e; }
+    function colorSwatch(key, i) { const e = document.createElement("span"); e.style.cssText = `width:12px;height:12px;flex-shrink:0;border-radius:50%;background:${colorFor(key, i)}`; return e; }
     function inputColor(key, i) {
         const e = document.createElement('input');
         e.type = 'color';
@@ -1089,7 +1099,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         input.select();
     }
     function visiblePlaceRows(kind = "place") {
-        return [...(kind === "player" ? peopleSection : placesSection).list.querySelectorAll(".place-row")].filter(r=>kind!=="player"||r.dataset.liveOnly!=="true");
+        return [...(kind === "player" ? peopleSection : placesSection).list.querySelectorAll(".place-row")].filter(r => kind !== "player" || r.dataset.liveOnly !== "true");
     }
     async function persistPlaceMove(key, destination, restoreFocus = false, kind = "place") {
         if (orderSaving || activePlaceEditor) return;
@@ -1181,25 +1191,9 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         });
         return handle;
     }
-    function playerAction(p, action) {
-        const dialog=document.createElement('dialog'), description=document.createElement('p');
-        description.textContent=action==='delete' ? `Delete ${p.playerName||p.uuid} from this Java world? Their inventory, stats and advancements will be removed. A backup will be kept.` : `Return ${p.playerName||p.uuid} to the initial world spawn and clear their personal respawn location? Their inventory and progress will be preserved.`;
-        const status=document.createElement('p'), cancel=smallButton('Cancel',()=>dialog.close()), confirm=smallButton(action==='delete'?'Delete':'Reset Spawn',async()=>{
-            confirm.disabled=cancel.disabled=true;status.textContent='Updating Java save…';annotationWrites++;
-            try {
-                const endpoint=new URL('MapPlayers.json',mapRoot),headers={'Content-Type':'application/json'};
-                const issued=endpoint.pathname.match(/^\/craftmaster-map\/([0-9a-f]{32})\/MapPlayers\.json$/);
-                if(issued)headers['X-Cinter-Map-Write']=issued[1];
-                const response=await fetch(endpoint,{method:'POST',mode:'same-origin',headers,body:JSON.stringify({uuid:p.uuid,action})});
-                const result=await response.json();if(!response.ok)throw Error(result.error||'Player update failed');
-                people=result.players.map(p=>({...p,...(profiles.get(p.uuid)||{})}));metadataKey='';refreshLists();draw();dialog.close();msg('Player updated in Java save. Update the world for Bedrock to apply the change there.');
-            }catch(e){status.textContent=e.message;confirm.disabled=cancel.disabled=false;}finally{annotationWrites--;annotationRevision++;}
-        });
-        dialog.append(description,status,cancel,confirm);dialog.addEventListener('close',()=>dialog.remove());dialog.addEventListener('cancel',event=>{if(confirm.disabled)event.preventDefault();});document.body.append(dialog);dialog.showModal();
-    }
     function refreshLists() {
-        const shownPeople=displayedPeople();
-        const key = JSON.stringify([presenceKnown,[...unavailableEditions], places, shownPeople.map(p=>p.liveId?{...p,posX:0,posY:0,posZ:0,yaw:0}:p), annotations, editing,gpsFollow]);
+        const shownPeople = displayedPeople();
+        const key = JSON.stringify([presenceKnown, [...unavailableEditions], places, shownPeople.map(p => p.liveId ? { ...p, posX: 0, posY: 0, posZ: 0, yaw: 0 } : p), annotations, editing, gpsFollow]);
         if (key === metadataKey)
             return;
         // Metadata polling must never replace an open editor or discard a draft.
@@ -1209,9 +1203,9 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         const scrollTop = sidebar.scrollTop;
         placesSection.list.replaceChildren();
         peopleSection.list.replaceChildren();
-        const ordered = orderedPlaces().filter(({v}) => shownPlace(v));
+        const ordered = orderedPlaces().filter(({ v }) => shownPlace(v));
         placesSection.title.textContent = `Places (${ordered.length})`;
-        peopleSection.title.textContent = `People (${shownPeople.length}${presenceKnown?` · ${shownPeople.filter(p=>presence(p)==='online').length} online${unavailableEditions.size?' · partial':''}`: ''})`;
+        peopleSection.title.textContent = `People (${shownPeople.length}${presenceKnown ? ` · ${shownPeople.filter(p => presence(p) === 'online').length} online${unavailableEditions.size ? ' · partial' : ''}` : ''})`;
         ordered.forEach(({ v, i }) => {
             const k = placeKey(v), r = row(placesSection.list), name = townName(v);
             r.classList.add('place-row');
@@ -1224,7 +1218,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             if (hiddenPlace(v)) r.style.opacity = ".65";
             if (!editing) return;
             const hide = document.createElement("button"); hide.type = "button"; hide.textContent = hiddenPlace(v) ? "Show" : "Hide";
-            hide.title = "Toggle visibility in View mode"; hide.onclick = () => saveAnnotation(k, {hidden: !hiddenPlace(v)}); r.append(hide);
+            hide.title = "Toggle visibility in View mode"; hide.onclick = () => saveAnnotation(k, { hidden: !hiddenPlace(v) }); r.append(hide);
             const edit = document.createElement('button');
             edit.type = 'button';
             edit.textContent = 'Edit';
@@ -1233,9 +1227,9 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         });
         orderedPeople().forEach(({ p, seed }, i) => {
             const k = playerKey(p), n = i + 1, r = row(peopleSection.list);
-            r.classList.add("place-row"); r.dataset.placeKey = k; if(p.liveOnly)r.dataset.liveOnly="true";
-            if (editing&&!p.liveOnly) r.append(placeDragHandle(p,r,"player"), inputColor(k, seed - 1));
-            else {const swatch=document.createElement('span');swatch.className='atlas-player-swatch';swatch.dataset.state=presence(p);swatch.style.setProperty('--player-color',colorFor(k,seed-1));swatch.setAttribute('aria-hidden','true');r.append(swatch);}
+            r.classList.add("place-row"); r.dataset.placeKey = k; if (p.liveOnly) r.dataset.liveOnly = "true";
+            if (editing && !p.liveOnly) r.append(placeDragHandle(p, r, "player"), inputColor(k, seed - 1));
+            else { const swatch = document.createElement('span'); swatch.className = 'atlas-player-swatch'; swatch.dataset.state = presence(p); swatch.style.setProperty('--player-color', colorFor(k, seed - 1)); swatch.setAttribute('aria-hidden', 'true'); r.append(swatch); }
             if (p.skin) {
                 const face = document.createElement('span'), im = document.createElement('img');
                 face.style.cssText = 'width:28px;height:28px;position:relative;overflow:hidden;flex-shrink:0';
@@ -1245,23 +1239,21 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
                 face.append(im);
                 r.append(face);
             } else {
-                const face=document.createElement('span');face.className='atlas-player-fallback';face.setAttribute('aria-hidden','true');face.textContent=p.playerName?String(p.playerName).slice(0,1).toUpperCase():'?';r.append(face);
+                const face = document.createElement('span'); face.className = 'atlas-player-fallback'; face.setAttribute('aria-hidden', 'true'); face.textContent = p.playerName ? String(p.playerName).slice(0, 1).toUpperCase() : '?'; r.append(face);
             }
-            const state=presence(p),stateLabel=state==='online'?'Online':state==='offline'?'Offline':managedAtlas&&!live?'Unknown':'Saved';
-            const b = labelButton(`${n}. ${p.playerName || p.uuid}${p.edition==='bedrock'?' (Bedrock)':''}`, () => {
-                const current=displayedPeople().find(q=>p.liveId?q.liveId===p.liveId:q.uuid===p.uuid);
-                if(current)followPlayer(current);
+            const state = presence(p), stateLabel = state === 'online' ? 'Online' : state === 'offline' ? 'Offline' : managedAtlas && !live ? 'Unknown' : 'Saved';
+            const b = labelButton(`${n}. ${p.playerName || p.uuid}${p.edition === 'bedrock' ? ' (Bedrock)' : ''}`, () => {
+                const current = displayedPeople().find(q => p.liveId ? q.liveId === p.liveId : q.uuid === p.uuid);
+                if (current) followPlayer(current);
             });
-            b.classList.add('atlas-player-name');b.dataset.state=state;
-            b.setAttribute('aria-label',`${b.textContent} · ${stateLabel}`);
+            b.classList.add('atlas-player-name'); b.dataset.state = state;
+            b.setAttribute('aria-label', `${b.textContent} · ${stateLabel}`);
             b.title = p.online ? 'Online — follow live position' : p.connected ? 'Online — live position unavailable' : p.hasPosition ? `${stateLabel} — ${p.dimension}: last known position` : `${stateLabel} — last position unavailable`;
-            b.disabled = !p.online&&!p.connected&&!visiblePlayer(p);
-            if(p.liveId&&p.liveId===gpsFollow){b.setAttribute('aria-pressed','true');b.style.background='#c9e2b0';b.style.fontWeight='bold';}
-            const badge=document.createElement('span');badge.className='atlas-player-presence';badge.dataset.state=state;badge.textContent=stateLabel;badge.setAttribute('aria-hidden','true');r.append(b,badge);
-            if (editing&&!p.liveOnly) {
-                const actions=row(peopleSection.list); actions.style.justifyContent="flex-end";
-                actions.append(smallButton("Reset Spawn",()=>playerAction(p,"reset-spawn")),smallButton("Delete",()=>playerAction(p,"delete")));
-            }
+            b.disabled = !p.online && !p.connected && !visiblePlayer(p);
+            if (p.liveId && p.liveId === gpsFollow) { b.setAttribute('aria-pressed', 'true'); b.style.background = '#c9e2b0'; b.style.fontWeight = 'bold'; }
+            const badge = document.createElement('span'); badge.className = 'atlas-player-presence'; badge.dataset.state = state; badge.textContent = stateLabel; badge.setAttribute('aria-hidden', 'true'); r.append(b, badge);
+            // Player save-file mutations are intentionally unavailable. Live
+            // player operations must go through the Minecraft command interface.
         });
         if (!ordered.length) {
             const e = document.createElement('p');
@@ -1282,39 +1274,39 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     async function refreshWorldStats() {
         const node = document.querySelector('.atlas-world-stats');
         if (!node || compactStats.matches || worldStatsBusy || live) return;
-        if (dimName === 'overworld') {
-            const {w,h} = map.viewport();
-            if (w>0 && h>0) overworldArea = w*h;
+        if (dimensionName === 'overworld') {
+            const { w, h } = map.viewport();
+            if (w > 0 && h > 0) overworldArea = w * h;
         } else if (overworldArea === null) {
-            const url = links.find(link=>link.dataset.dimension==='overworld')?.dataset.pff;
+            const url = links.find(link => link.dataset.dimension === 'overworld')?.dataset.pff;
             if (url && CinterForgeMap.pffDimensions) {
                 worldStatsBusy = true;
-                try { const {w,h} = await CinterForgeMap.pffDimensions(url); overworldArea = w*h; }
+                try { const { w, h } = await CinterForgeMap.pffDimensions(url); overworldArea = w * h; }
                 catch (_) { /* unavailable map geometry is not a zero area */ }
                 finally { worldStatsBusy = false; }
             }
         }
-        const records = worldPOIs.filter(({record}) => Array.isArray(record.villages));
+        const records = worldPOIs.filter(({ record }) => Array.isArray(record.villages));
         const villages = new Map();
-        for (const {record,dimension} of records) for (const v of record.villages) {
+        for (const { record, dimension } of records) for (const v of record.villages) {
             if (Number.isFinite(v.bellX) && Number.isFinite(v.bellZ))
-                villages.set(placeKey({...v,dimension}),v);
+                villages.set(placeKey({ ...v, dimension }), v);
         }
-        const population = records.reduce((total,{record})=>total+(Array.isArray(record.villagers)?record.villagers.length:(record.villages||[]).reduce((n,v)=>n+(Number.isFinite(v.villagerCount)?v.villagerCount:0),0)),0);
-        const dates = [...villages.values()].map(v=>v.firstSeen).filter(v=>typeof v==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(v)).sort();
+        const population = records.reduce((total, { record }) => total + (Array.isArray(record.villagers) ? record.villagers.length : (record.villages || []).reduce((n, v) => n + (Number.isFinite(v.villagerCount) ? v.villagerCount : 0), 0)), 0);
+        const dates = [...villages.values()].map(v => v.firstSeen).filter(v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)).sort();
         const populationText = document.createElement('span');
-        populationText.textContent = 'Population: '+(records.length?population.toLocaleString():'Unknown');
+        populationText.textContent = 'Population: ' + (records.length ? population.toLocaleString() : 'Unknown');
         populationText.title = 'Indexed villager population from the last map scan';
         const areaText = document.createElement('span');
-        areaText.textContent = 'Area: '+(overworldArea===null?'Unknown':overworldArea.toLocaleString()+' m²');
+        areaText.textContent = 'Area: ' + (overworldArea === null ? 'Unknown' : overworldArea.toLocaleString() + ' m²');
         areaText.title = 'Mapped Overworld bounding rectangle, including gaps';
         const dateText = document.createElement('div');
-        dateText.textContent = 'Discovered: '+(dates[0]||'Unknown');
+        dateText.textContent = 'Discovered: ' + (dates[0] || 'Unknown');
         dateText.title = 'Earliest recorded village discovery; not the world creation date';
-        node.replaceChildren(populationText,document.createTextNode(' · '),areaText,dateText);
+        node.replaceChildren(populationText, document.createTextNode(' · '), areaText, dateText);
         node.hidden = false;
     }
-    compactStats.addEventListener('change',()=>void refreshWorldStats());
+    compactStats.addEventListener('change', () => void refreshWorldStats());
     // Fetch the current dimension’s POIs, players and persisted annotation overrides.
     async function refreshMetadata() {
         if (metadataBusy || !mapBase)
@@ -1326,11 +1318,11 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
                 await loadTownNames();
             }
             catch (e) {
-                msg(e.message);
+                showStatus(e.message);
             }
             const base = new URL(mapBase, location.href);
             mapRoot = new URL('../', base).href;
-            const folder = live ? decodeURIComponent(root).replace(/ Zoomify$/, '') : decodeURIComponent(new URL(mapRoot).pathname.split('/').slice(-2, -1)[0]);
+            const folder = live ? decodeURIComponent(liveMapURL).replace(/ Zoomify$/, '') : decodeURIComponent(new URL(mapRoot).pathname.split('/').slice(-2, -1)[0]);
             const json = async (u) => {
                 try {
                     const r = await fetch(u, { cache: 'no-store' });
@@ -1342,22 +1334,22 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             };
             const [geometry, po, players, edits, capability] = await Promise.all([json(new URL('LiveMap%20POIs.json', base)), json(new URL(encodeURIComponent(folder + ' POIs.json'), base)), json(new URL('MapPlayers.json', mapRoot)), json(new URL('MapAnnotations.json', mapRoot)), standalone ? null : json(new URL('MapCapabilities.json', mapRoot))]);
             editable = !standalone && capability?.editable === true;
-            editButton.hidden = !editable;manageButton.hidden=!(managedAtlas&&editable&&editing);managePanel.style.display=managedAtlas&&editable&&editing?'flex':'none';managePanel.hidden=!(managedAtlas&&editable&&editing);if(editable&&editing)void renderManagement();
-            if (!editable && editing) { editing = false; editButton.textContent = 'Edit'; metadataKey = ''; }
-            const dimensions = ['Overworld','Nether','End'];
-            const records = await Promise.all(dimensions.map(name => name.toLowerCase() === dimName ? po : json(new URL(name + '/' + encodeURIComponent(folder + ' POIs.json'), mapRoot))));
-            worldPOIs = records.map((record,i)=>({record,dimension:dimensions[i].toLowerCase()})).filter(x=>x.record);
+            editButton.hidden = !editable; manageButton.hidden = !(managedAtlas && editable && editing); managePanel.style.display = managedAtlas && editable && editing ? 'flex' : 'none'; managePanel.hidden = !(managedAtlas && editable && editing); if (editable && editing) void renderManagement();
+            if (!editable && editing) { editing = false; atlasEditor?.revoke(); editButton.textContent = 'Edit'; metadataKey = ''; if (searchTab.startsWith('design_')) searchTab = 'chests'; updateSearchControls(); }
+            const dimensions = ['Overworld', 'Nether', 'End'];
+            const records = await Promise.all(dimensions.map(name => name.toLowerCase() === dimensionName ? po : json(new URL(name + '/' + encodeURIComponent(folder + ' POIs.json'), mapRoot))));
+            worldPOIs = records.map((record, i) => ({ record, dimension: dimensions[i].toLowerCase() })).filter(x => x.record);
             if (geometry && [geometry.originX, geometry.originZ].every(Number.isFinite))
                 worldOrigin = { x: geometry.originX, z: geometry.originZ };
             worldFolder = folder;
             if (!annotationWrites && revision === annotationRevision) people = (players?.players || []).filter(p => typeof p.uuid === 'string').map(p => ({ ...p, ...(profiles.get(p.uuid) || {}) }));
             for (const p of people) {
-                if (!profiles.get(p.uuid)?.skin && Date.now() >= (profileRetry.get(p.uuid)||0)) {
-                    profileRetry.set(p.uuid,Date.now()+60000);
+                if (!profiles.get(p.uuid)?.skin && Date.now() >= (profileRetry.get(p.uuid) || 0)) {
+                    profileRetry.set(p.uuid, Date.now() + 60000);
                     fetch(new URL('Profiles/' + p.uuid + '.json', mapRoot), { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(profile => {
                         if (!profile)
                             return;
-                        const actual = {...(profiles.get(p.uuid)||{})};
+                        const actual = { ...(profiles.get(p.uuid) || {}) };
                         if (profile.name)
                             actual.playerName = profile.name;
                         if (profile.skin)
@@ -1397,365 +1389,406 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     villageTitle.style.cssText = 'font-size:18px;margin:0 0 8px';
     villageCanvas.width = 640; villageCanvas.height = 340;
     villageCanvas.className = 'atlas-village-map';
-    villageCanvas.setAttribute('aria-label','Selected village map and bounds');
+    villageCanvas.setAttribute('aria-label', 'Selected village map and bounds');
     villageStats.style.cssText = 'line-height:1.6;margin:8px 0;border-bottom:1px solid #b69b6a;padding-bottom:8px';
-    right.append(villageTitle,villageCanvas,villageStats);
+    right.append(villageTitle, villageCanvas, villageStats);
     const scopeRow = row(right), tabRow = row(right), searchRow = row(right), filterRow = row(right);
-    for(const controls of [scopeRow,tabRow,searchRow,filterRow])controls.className='atlas-controls';
+    for (const controls of [scopeRow, tabRow, searchRow, filterRow]) controls.className = 'atlas-controls';
     const overlayRow = document.createElement('div');
-    overlayRow.className='atlas-overlay-bar';
-    overlayRow.setAttribute('role','group');
-    overlayRow.setAttribute('aria-label','Map navigation and content overlays');
-    const controller=document.createElement('div'), layerControls=document.createElement('div');
-    controller.className='atlas-map-controller';controller.setAttribute('role','group');controller.setAttribute('aria-label','Map navigation');
-    layerControls.className='atlas-layer-controls';layerControls.setAttribute('role','group');layerControls.setAttribute('aria-label','Map content overlays');
-    const mobileTools=document.createElement('div');mobileTools.className='mobile-atlas-tools';
-    const mobileToggles=[];
-    function setMobilePanel(name){body.dataset.mobilePanel=name;for(const [key,node] of mobileToggles)if(key!=='layers')node.setAttribute('aria-expanded',String(name===key));}
-    function mobilePanel(name){setMobilePanel(body.dataset.mobilePanel===name?'':name);}
-    for(const [name,label,controls] of [['places','People / Places','atlas-places'],['search','Search','atlas-right'],['layers','Layers','atlas-layers']]){
-        const button=document.createElement('button');button.type='button';button.textContent=label;button.setAttribute('aria-controls',controls);button.setAttribute('aria-expanded','false');
-        button.onclick=()=>{if(name==='layers'){const open=overlayRow.dataset.mobileLayers!=='open';overlayRow.dataset.mobileLayers=open?'open':'';button.setAttribute('aria-expanded',String(open));}else mobilePanel(name);};
-        mobileToggles.push([name,button]);mobileTools.append(button);
+    overlayRow.className = 'atlas-overlay-bar';
+    overlayRow.setAttribute('role', 'group');
+    overlayRow.setAttribute('aria-label', 'Map navigation and content overlays');
+    const controller = document.createElement('div'), layerControls = document.createElement('div');
+    controller.className = 'atlas-map-controller'; controller.setAttribute('role', 'group'); controller.setAttribute('aria-label', 'Map navigation');
+    layerControls.className = 'atlas-layer-controls'; layerControls.setAttribute('role', 'group'); layerControls.setAttribute('aria-label', 'Map content overlays');
+    const mobileTools = document.createElement('div'); mobileTools.className = 'mobile-atlas-tools';
+    const mobileToggles = [];
+    function setMobilePanel(name) { body.dataset.mobilePanel = name; for (const [key, node] of mobileToggles) if (key !== 'layers') node.setAttribute('aria-expanded', String(name === key)); }
+    function mobilePanel(name) { setMobilePanel(body.dataset.mobilePanel === name ? '' : name); }
+    for (const [name, label, controls] of [['places', 'People / Places', 'atlas-places'], ['search', 'Search', 'atlas-right'], ['layers', 'Layers', 'atlas-layers']]) {
+        const button = document.createElement('button'); button.type = 'button'; button.textContent = label; button.setAttribute('aria-controls', controls); button.setAttribute('aria-expanded', 'false');
+        button.onclick = () => { if (name === 'layers') { const open = overlayRow.dataset.mobileLayers !== 'open'; overlayRow.dataset.mobileLayers = open ? 'open' : ''; button.setAttribute('aria-expanded', String(open)); } else mobilePanel(name); };
+        mobileToggles.push([name, button]); mobileTools.append(button);
     }
-    layerControls.id='atlas-layers';
-    overlayRow.append(controller,mobileTools,layerControls);
+    layerControls.id = 'atlas-layers';
+    overlayRow.append(controller, mobileTools, layerControls);
     body.after(overlayRow);
     const resultPane = document.createElement('div'), pageRow = row(document.createElement('div'));
-    pageRow.className='atlas-pages';
-    resultPane.className = 'atlas-results'; right.append(resultPane,pageRow);
+    pageRow.className = 'atlas-pages';
+    resultPane.className = 'atlas-results'; right.append(resultPane, pageRow);
     pageRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:3px;margin-top:8px';
     let scope = 'world', searchTab = 'chests', contentMarkers = [];
     // Future portable objects join the existing dimension POI feed when their owners
     // implement indexing. Missing arrays mean no index, never invented locations.
-    const contentKinds = {villagers:{label:'Villagers',color:'#a8c96a'},chests:{label:'Chests',color:'#ffd24a'},signs:{label:'Signs',color:'#55e8ff'},books:{label:'Books',color:'#f78bd4'},terminals:{label:'Terminals',color:'#83f28e'},binders:{label:'Binders',color:'#ff9b51'},cards:{label:'Cards',color:'#bca4ff'},graphic_novels:{label:'Graphic Novels',color:'#ff8fa5'},collections:{label:'Collections',color:'#6ab0ef'},magazine_racks:{label:'Magazine Racks',color:'#c9ab78'},arcades:{label:'CinterForge Arcades',color:'#ff783b'}};
+    const contentKinds = { villagers: { label: 'Villagers', color: '#a8c96a' }, chests: { label: 'Chests', color: '#ffd24a' }, signs: { label: 'Signs', color: '#55e8ff' }, books: { label: 'Books', color: '#f78bd4' }, terminals: { label: 'Terminals', color: '#83f28e' }, binders: { label: 'Binders', color: '#ff9b51' }, cards: { label: 'Cards', color: '#bca4ff' }, graphic_novels: { label: 'Graphic Novels', color: '#ff8fa5' }, collections: { label: 'Collections', color: '#6ab0ef' }, magazine_racks: { label: 'Magazine Racks', color: '#c9ab78' }, arcades: { label: 'CinterForge Arcades', color: '#ff783b' } };
+    Object.assign(contentKinds, window.CinterForgeAtlasEditor?.layers || {});
     const enabledContentKinds = new Set(['villagers']);
-    const searchStates = Object.fromEntries(Object.keys(contentKinds).map(k=>[k,{query:'',page:0,dimension:'all',minCount:0,nonempty:false,author:''}]));
-    function smallButton(text, fn) { const b=document.createElement('button'); b.type='button'; b.textContent=text; b.onclick=fn; return b; }
-    function panMap(dx,dz) {
-        const {w,h,px,py,scale}=map.viewport();
-        if(!w||!h||!scale||!cv.clientWidth||!cv.clientHeight)return;
-        map.center((cv.clientWidth/2-px+dx*cv.clientWidth/4)/scale,(cv.clientHeight/2-py+dz*cv.clientHeight/4)/scale);
+    const searchStates = Object.fromEntries(Object.keys(contentKinds).map(k => [k, { query: '', page: 0, dimension: 'all', minCount: 0, nonempty: false, author: '' }]));
+    function smallButton(text, fn) { const b = document.createElement('button'); b.type = 'button'; b.textContent = text; b.onclick = fn; return b; }
+    function panMap(dx, dz) {
+        const { w, h, px, py, scale } = map.viewport();
+        if (!w || !h || !scale || !mapCanvas.clientWidth || !mapCanvas.clientHeight) return;
+        map.center((mapCanvas.clientWidth / 2 - px + dx * mapCanvas.clientWidth / 4) / scale, (mapCanvas.clientHeight / 2 - py + dz * mapCanvas.clientHeight / 4) / scale);
     }
-    for(const [text,label,action] of [
-        ['←','Pan west',()=>panMap(-1,0)],['↑','Pan north',()=>panMap(0,-1)],
-        ['↓','Pan south',()=>panMap(0,1)],['→','Pan east',()=>panMap(1,0)],
-        ['+','Zoom in',()=>map.zoom(1.3)],['−','Zoom out',()=>map.zoom(1/1.3)],
-        ['Home','Fit entire dimension',()=>map.fit()]
+    for (const [text, label, action] of [
+        ['←', 'Pan west', () => panMap(-1, 0)], ['↑', 'Pan north', () => panMap(0, -1)],
+        ['↓', 'Pan south', () => panMap(0, 1)], ['→', 'Pan east', () => panMap(1, 0)],
+        ['+', 'Zoom in', () => map.zoom(1.3)], ['−', 'Zoom out', () => map.zoom(1 / 1.3)],
+        ['Home', 'Fit entire dimension', () => map.fit()]
     ]) {
-        const b=smallButton(text,action);b.title=label;b.setAttribute('aria-label',label);controller.append(b);
+        const b = smallButton(text, action); b.title = label; b.setAttribute('aria-label', label); controller.append(b);
     }
     // GPS retains only these two map controls. Their events do not reach the canvas.
-    const gpsZoom=document.createElement('div');gpsZoom.className='atlas-gps-zoom';
-    gpsZoom.setAttribute('role','group');gpsZoom.setAttribute('aria-label','GPS zoom');
-    for(const [text,label,factor] of [['+','Zoom in',1.3],['−','Zoom out',1/1.3]]){
-        const b=smallButton(text,()=>{if(gpsFollow){map.zoom(factor);updateGPS();draw();}});
-        b.title=label;b.setAttribute('aria-label',label);gpsZoom.append(b);
+    const gpsZoom = document.createElement('div'); gpsZoom.className = 'atlas-gps-zoom';
+    gpsZoom.setAttribute('role', 'group'); gpsZoom.setAttribute('aria-label', 'GPS zoom');
+    for (const [text, label, factor] of [['+', 'Zoom in', 1.3], ['−', 'Zoom out', 1 / 1.3]]) {
+        const b = smallButton(text, () => { if (gpsFollow) { map.zoom(factor); updateGPS(); draw(); } });
+        b.title = label; b.setAttribute('aria-label', label); gpsZoom.append(b);
     }
     mapPane.append(gpsZoom);
+    function isDesignLayer(kind) { return kind.startsWith('design_'); }
+    function designLayersAvailable() { return managedAtlas && editing && !!atlasEditor?.isAvailable(); }
     function updateSearchControls() {
-        for (const [k,b] of scopeButtons) b.setAttribute('aria-pressed',String(scope===k));
-        for (const [k,b] of tabButtons) b.setAttribute('aria-pressed',String(searchTab===k));
-        searchInput.placeholder = {villagers:'Search villager names or professions…',chests:'Search item names…',signs:'Search sign text…',books:'Search book text…'}[searchTab]||`Search ${contentKinds[searchTab].label.toLowerCase()}…`; 
-        searchInput.value=searchStates[searchTab].query;
-        const state=searchStates[searchTab];dimensionFilter.value=state.dimension;
-        minCount.hidden=searchTab!=='chests';minCount.value=String(state.minCount||'');
-        signFilter.hidden=searchTab!=='signs';signFilter.value=state.nonempty?'nonempty':'all';
-        authorFilter.hidden=searchTab!=='books'&&searchTab!=='graphic_novels';authorFilter.value=state.author;
+        for (const [k, b] of scopeButtons) b.setAttribute('aria-pressed', String(scope === k));
+        for (const [kind, button] of tabButtons) {
+            button.setAttribute('aria-pressed', String(searchTab === kind));
+            button.hidden = isDesignLayer(kind) && !designLayersAvailable();
+        }
+        searchInput.placeholder = { villagers: 'Search villager names or professions…', chests: 'Search item names…', signs: 'Search sign text…', books: 'Search book text…' }[searchTab] || `Search ${contentKinds[searchTab].label.toLowerCase()}…`;
+        searchInput.value = searchStates[searchTab].query;
+        const state = searchStates[searchTab]; dimensionFilter.value = state.dimension;
+        minCount.hidden = searchTab !== 'chests'; minCount.value = String(state.minCount || '');
+        signFilter.hidden = searchTab !== 'signs'; signFilter.value = state.nonempty ? 'nonempty' : 'all';
+        authorFilter.hidden = searchTab !== 'books' && searchTab !== 'graphic_novels'; authorFilter.value = state.author;
     }
-    const scopeButtons = ['village','world'].map(k=>[k,smallButton(k==='village'?'Place':'World',()=>{scope=k;searchStates[searchTab].page=0;updateSearchControls();refreshSearch(true);draw();})]);
-    for (const [,b] of scopeButtons) {b.style.flex='1';scopeRow.append(b);}
-    const overlayButton = smallButton('Show all',()=>{
-        const all=enabledContentKinds.size===Object.keys(contentKinds).length;
+    const scopeButtons = ['village', 'world'].map(k => [k, smallButton(k === 'village' ? 'Place' : 'World', () => { scope = k; searchStates[searchTab].page = 0; updateSearchControls(); refreshSearch(true); draw(); })]);
+    for (const [, b] of scopeButtons) { b.style.flex = '1'; scopeRow.append(b); }
+    const overlayButton = smallButton('Show all', () => {
+        const availableKinds = Object.keys(contentKinds).filter(kind => !isDesignLayer(kind) || designLayersAvailable());
+        const all = availableKinds.every(kind => enabledContentKinds.has(kind));
         enabledContentKinds.clear();
-        if(!all)Object.keys(contentKinds).forEach(kind=>enabledContentKinds.add(kind));
-        updateOverlayControls();refreshContentMarkers();draw();
+        if (!all) {
+            for (const kind of availableKinds) enabledContentKinds.add(kind);
+        }
+        updateOverlayControls(); refreshContentMarkers(); draw();
     });
-    overlayButton.setAttribute('aria-label','Show all content overlays');
-    overlayButton.title='Toggle all content overlays at every height in the selected scope';
+    overlayButton.setAttribute('aria-label', 'Show all content overlays');
+    overlayButton.title = 'Toggle all content overlays at every height in the selected scope';
     layerControls.append(overlayButton);
-    const overlayButtons=Object.entries(contentKinds).map(([kind,{label,color}])=>{
-        const entry=smallButton(label,()=>{
-            if(enabledContentKinds.has(kind))enabledContentKinds.delete(kind);else enabledContentKinds.add(kind);
-            updateOverlayControls();refreshContentMarkers();draw();
+    const overlayButtons = Object.entries(contentKinds).map(([kind, { label, color }]) => {
+        const entry = smallButton(label, () => {
+            if (enabledContentKinds.has(kind)) enabledContentKinds.delete(kind); else enabledContentKinds.add(kind);
+            updateOverlayControls(); refreshContentMarkers(); draw();
         });
-        entry.setAttribute('aria-label',label+' overlay');
-        const dot=document.createElement('span');dot.style.cssText=`display:inline-block;width:7px;height:7px;background:${color};border:1px solid #352719;margin-right:3px`;entry.prepend(dot);layerControls.append(entry);return [kind,entry];
+        entry.setAttribute('aria-label', label + ' overlay');
+        const dot = document.createElement('span'); dot.style.cssText = `display:inline-block;width:7px;height:7px;background:${color};border:1px solid #352719;margin-right:3px`; entry.prepend(dot); layerControls.append(entry); return [kind, entry];
     });
-    function updateOverlayControls(){
-        const all=enabledContentKinds.size===Object.keys(contentKinds).length;
-        overlayButton.textContent=all?'Hide all':'Show all';
-        overlayButton.setAttribute('aria-label',all?'Hide all content overlays':'Show all content overlays');
-        overlayButton.setAttribute('aria-pressed',all?'true':enabledContentKinds.size?'mixed':'false');
-        const record=worldPOIs.find(p=>p.dimension===dimName)?.record;
-        for(const [kind,b] of overlayButtons){
-            const available=Array.isArray(record?.[kind]);
-            b.setAttribute('aria-pressed',String(enabledContentKinds.has(kind)));
-            b.title=available?`Toggle ${contentKinds[kind].label.toLowerCase()} locations`:`${contentKinds[kind].label} not indexed in this dimension yet`;
-            b.style.opacity=available?'1':'.65';
+    function updateOverlayControls() {
+        const availableKinds = Object.keys(contentKinds).filter(kind => !isDesignLayer(kind) || designLayersAvailable());
+        const all = availableKinds.every(kind => enabledContentKinds.has(kind));
+        overlayButton.textContent = all ? 'Hide all' : 'Show all';
+        overlayButton.setAttribute('aria-label', all ? 'Hide all content overlays' : 'Show all content overlays');
+        overlayButton.setAttribute('aria-pressed', all ? 'true' : enabledContentKinds.size ? 'mixed' : 'false');
+        const record = worldPOIs.find(p => p.dimension === dimensionName)?.record;
+        for (const [kind, b] of overlayButtons) {
+            b.hidden = isDesignLayer(kind) && !designLayersAvailable();
+            const available = isDesignLayer(kind) ? designLayersAvailable() : Array.isArray(record?.[kind]);
+            b.setAttribute('aria-pressed', String(enabledContentKinds.has(kind)));
+            b.title = available ? `Toggle ${contentKinds[kind].label.toLowerCase()} locations` : `${contentKinds[kind].label} not indexed in this dimension yet`;
+            b.style.opacity = available ? '1' : '.65';
         }
     }
     updateOverlayControls();
-    const tabButtons = Object.keys(contentKinds).map(k=>[k,smallButton(contentKinds[k].label,()=>{searchTab=k;updateSearchControls();refreshSearch(true);})]);
-    tabRow.style.flexWrap='wrap';
-    for (const [,b] of tabButtons) {b.style.flex='1 0 auto';tabRow.append(b);}
-    const searchInput = document.createElement('input'); searchInput.type='search'; searchInput.style.cssText='min-width:0;flex:1;padding:6px';
-    searchInput.addEventListener('input',()=>{const state=searchStates[searchTab];state.query=searchInput.value;state.page=0;refreshSearch(true);});
-    const filtersButton=smallButton('Filter',()=>{filterRow.hidden=!filterRow.hidden;filterRow.style.display=filterRow.hidden?'none':'flex';});
-    searchRow.append(searchInput,filtersButton);
-    filterRow.hidden=true;filterRow.style.display='none';
-    const dimensionFilter=document.createElement('select'); dimensionFilter.setAttribute('aria-label','Dimension filter');
-    for (const k of ['all','overworld','nether','end']) {const o=document.createElement('option');o.value=k;o.textContent=k==='all'?'All dimensions':k[0].toUpperCase()+k.slice(1);dimensionFilter.append(o);}
-    dimensionFilter.onchange=()=>{const state=searchStates[searchTab];state.dimension=dimensionFilter.value;state.page=0;refreshSearch(true);};filterRow.append(dimensionFilter);
-    const minCount=document.createElement('input');minCount.type='number';minCount.min='1';minCount.placeholder='Min count';minCount.title='Minimum item quantity per chest';minCount.style.cssText='min-width:0;width:90px';minCount.oninput=()=>{const state=searchStates.chests;state.minCount=Math.max(0,Number(minCount.value)||0);state.page=0;refreshSearch(true);};
-    const signFilter=document.createElement('select');signFilter.setAttribute('aria-label','Sign text filter');for(const [value,label] of [['all','All signs'],['nonempty','With text']]){const o=document.createElement('option');o.value=value;o.textContent=label;signFilter.append(o);}signFilter.onchange=()=>{searchStates.signs.nonempty=signFilter.value==='nonempty';searchStates.signs.page=0;refreshSearch(true);};
-    const authorFilter=document.createElement('input');authorFilter.placeholder='Author';authorFilter.setAttribute('aria-label','Book author filter');authorFilter.style.cssText='min-width:0;width:100px';authorFilter.oninput=()=>{searchStates.books.author=authorFilter.value;searchStates.books.page=0;refreshSearch(true);};filterRow.append(minCount,signFilter,authorFilter);
+    const tabButtons = Object.keys(contentKinds).map(k => [k, smallButton(contentKinds[k].label, () => { searchTab = k; updateSearchControls(); refreshSearch(true); })]);
+    tabRow.style.flexWrap = 'wrap';
+    for (const [, b] of tabButtons) { b.style.flex = '1 0 auto'; tabRow.append(b); }
+    const searchInput = document.createElement('input'); searchInput.type = 'search'; searchInput.style.cssText = 'min-width:0;flex:1;padding:6px';
+    searchInput.addEventListener('input', () => { const state = searchStates[searchTab]; state.query = searchInput.value; state.page = 0; refreshSearch(true); });
+    const filtersButton = smallButton('Filter', () => { filterRow.hidden = !filterRow.hidden; filterRow.style.display = filterRow.hidden ? 'none' : 'flex'; });
+    searchRow.append(searchInput, filtersButton);
+    filterRow.hidden = true; filterRow.style.display = 'none';
+    const dimensionFilter = document.createElement('select'); dimensionFilter.setAttribute('aria-label', 'Dimension filter');
+    for (const k of ['all', 'overworld', 'nether', 'end']) { const o = document.createElement('option'); o.value = k; o.textContent = k === 'all' ? 'All dimensions' : k[0].toUpperCase() + k.slice(1); dimensionFilter.append(o); }
+    dimensionFilter.onchange = () => { const state = searchStates[searchTab]; state.dimension = dimensionFilter.value; state.page = 0; refreshSearch(true); }; filterRow.append(dimensionFilter);
+    const minCount = document.createElement('input'); minCount.type = 'number'; minCount.min = '1'; minCount.placeholder = 'Min count'; minCount.title = 'Minimum item quantity per chest'; minCount.style.cssText = 'min-width:0;width:90px'; minCount.oninput = () => { const state = searchStates.chests; state.minCount = Math.max(0, Number(minCount.value) || 0); state.page = 0; refreshSearch(true); };
+    const signFilter = document.createElement('select'); signFilter.setAttribute('aria-label', 'Sign text filter'); for (const [value, label] of [['all', 'All signs'], ['nonempty', 'With text']]) { const o = document.createElement('option'); o.value = value; o.textContent = label; signFilter.append(o); } signFilter.onchange = () => { searchStates.signs.nonempty = signFilter.value === 'nonempty'; searchStates.signs.page = 0; refreshSearch(true); };
+    const authorFilter = document.createElement('input'); authorFilter.placeholder = 'Author'; authorFilter.setAttribute('aria-label', 'Book author filter'); authorFilter.style.cssText = 'min-width:0;width:100px'; authorFilter.oninput = () => { searchStates.books.author = authorFilter.value; searchStates.books.page = 0; refreshSearch(true); }; filterRow.append(minCount, signFilter, authorFilter);
     updateSearchControls();
     function activeVillage() {
-        const candidates=orderedPlaces().filter(({v})=>shownPlace(v));
-        let found=candidates.find(({v})=>placeKey(v)===selectedVillage);
-        if (!found) {found=candidates[0];selectedVillage=found?placeKey(found.v):'';}
+        const candidates = orderedPlaces().filter(({ v }) => shownPlace(v));
+        let found = candidates.find(({ v }) => placeKey(v) === selectedVillage);
+        if (!found) { found = candidates[0]; selectedVillage = found ? placeKey(found.v) : ''; }
         return found;
     }
     function drawVillagePreview() {
-        const v=activeVillage(), c=villageCanvas.getContext('2d');
-        if (!v || !worldOrigin || !map.viewport().w || !map.paintRegion) {c.fillStyle='#e8d6a9';c.fillRect(0,0,villageCanvas.width,villageCanvas.height);return;}
-        const p=map.paintRegion(c,villageCanvas.width,villageCanvas.height,v.v.minX-worldOrigin.x,v.v.minZ-worldOrigin.z,v.v.maxX+1-worldOrigin.x,v.v.maxZ+1-worldOrigin.z);
-        c.strokeStyle='#352719';c.lineWidth=7;c.strokeRect(p.x,p.y,p.w,p.h);c.strokeStyle=colorFor(placeKey(v.v),v.i);c.lineWidth=4;c.strokeRect(p.x,p.y,p.w,p.h);
-        const ratio=p.w/(v.v.maxX-v.v.minX+1);
-        drawContentMarkers(c,(x,z)=>[p.x+(x-v.v.minX)*ratio,p.y+(z-v.v.minZ)*ratio],villageCanvas.width,villageCanvas.height,contentMarkers.filter(m=>inVillage(m,v.v)),villageCanvas.width/Math.max(1,villageCanvas.clientWidth));
+        const v = activeVillage(), c = villageCanvas.getContext('2d');
+        if (!v || !worldOrigin || !map.viewport().w || !map.paintRegion) { c.fillStyle = '#e8d6a9'; c.fillRect(0, 0, villageCanvas.width, villageCanvas.height); return; }
+        const p = map.paintRegion(c, villageCanvas.width, villageCanvas.height, v.v.minX - worldOrigin.x, v.v.minZ - worldOrigin.z, v.v.maxX + 1 - worldOrigin.x, v.v.maxZ + 1 - worldOrigin.z);
+        c.strokeStyle = '#352719'; c.lineWidth = 7; c.strokeRect(p.x, p.y, p.w, p.h); c.strokeStyle = colorFor(placeKey(v.v), v.i); c.lineWidth = 4; c.strokeRect(p.x, p.y, p.w, p.h);
+        const ratio = p.w / (v.v.maxX - v.v.minX + 1);
+        drawContentMarkers(c, (x, z) => [p.x + (x - v.v.minX) * ratio, p.y + (z - v.v.minZ) * ratio], villageCanvas.width, villageCanvas.height, contentMarkers.filter(m => inVillage(m, v.v)), villageCanvas.width / Math.max(1, villageCanvas.clientWidth));
     }
     function itemName(id) {
-        const value=String(id||'');
-        const sizes={'1':'1 × 1','2':'2 × 2','3':'3 × 3','4':'4 × 4',sm:'2 × 1',med:'3 × 2',lg:'4 × 3',xl:'5 × 4'};
-        const terminal=value.match(/^cinter:terminal_(1|2|3|4|sm|med|lg|xl)$/);
-        if(terminal)return 'CinterForge Terminal '+sizes[terminal[1]];
-        const names={'cinter:card':'Card','cinter:binder':'Binder','cinter:graphic_novel':'Graphic Novel','cinter:collection':'Collection','cinter:magazine_rack':'Magazine Rack','cinter:cinterforge':'CinterForge Arcade','cinter:cinter_spawn_egg':'Cinter Spawn Egg'};
-        return names[value]||value.replace(/^minecraft:/,'').replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase());
+        const value = String(id || '');
+        const sizes = { '1': '1 × 1', '2': '2 × 2', '3': '3 × 3', '4': '4 × 4', sm: '2 × 1', med: '3 × 2', lg: '4 × 3', xl: '5 × 4' };
+        const terminal = value.match(/^cinter:terminal_(1|2|3|4|sm|med|lg|xl)$/);
+        if (terminal) return 'CinterForge Terminal ' + sizes[terminal[1]];
+        const names = { 'cinter:card': 'Card', 'cinter:binder': 'Binder', 'cinter:graphic_novel': 'Graphic Novel', 'cinter:collection': 'Collection', 'cinter:magazine_rack': 'Magazine Rack', 'cinter:cinterforge': 'CinterForge Arcade', 'cinter:cinter_spawn_egg': 'Cinter Spawn Egg' };
+        return names[value] || value.replace(/^minecraft:/, '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
     }
     // A village is an inclusive horizontal footprint through the entire dimension.
     // Never compare a POI's Y against the terrain height or a villager's elevation.
-    function inVillage(p,v) {return Number.isFinite(p.x)&&Number.isFinite(p.z)&&p.x>=v.minX&&p.x<=v.maxX&&p.z>=v.minZ&&p.z<=v.maxZ;}
-    function inContentScope(p,villages) {
-        if (!p || ![p.x,p.y,p.z].every(Number.isFinite)) return false;
-        if (!editing&&villages.some(v=>hiddenPlace(v)&&inVillage(p,v))) return false;
-        return scope==='world'||villages.some(v=>shownPlace(v)&&placeKey(v)===selectedVillage&&inVillage(p,v));
+    function inVillage(p, v) { return Number.isFinite(p.x) && Number.isFinite(p.z) && p.x >= v.minX && p.x <= v.maxX && p.z >= v.minZ && p.z <= v.maxZ; }
+    function inContentScope(p, villages) {
+        if (!p || ![p.x, p.y, p.z].every(Number.isFinite)) return false;
+        if (!editing && villages.some(v => hiddenPlace(v) && inVillage(p, v))) return false;
+        return scope === 'world' || villages.some(v => shownPlace(v) && placeKey(v) === selectedVillage && inVillage(p, v));
     }
     function refreshContentMarkers() {
-        contentMarkers=[];
+        contentMarkers = [];
         if (!enabledContentKinds.size) return;
-        const record=worldPOIs.find(p=>p.dimension===dimName)?.record;
+        const record = worldPOIs.find(p => p.dimension === dimensionName)?.record;
         if (!record) return;
         // All indexed locations, not the paginated or text-filtered search results.
         // A book and its chest may share a block; retain both types in one marker.
-        const positions=new Map();
-        for (const kind of enabledContentKinds) for (const p of Array.isArray(record[kind])?record[kind]:[]) {
-            if (!inContentScope(p,places)) continue;
-            const key=`${p.x}:${p.z}`;
-            if (!positions.has(key)) positions.set(key,{x:p.x,z:p.z,kinds:new Set(),names:[]});
-            const marker=positions.get(key);marker.kinds.add(kind);if(kind==='villagers'&&p.name)marker.names.push(p.name);
+        const positions = new Map();
+        for (const kind of enabledContentKinds) for (const p of Array.isArray(record[kind]) ? record[kind] : []) {
+            if (!inContentScope(p, places)) continue;
+            const key = `${p.x}:${p.z}`;
+            if (!positions.has(key)) positions.set(key, { x: p.x, z: p.z, kinds: new Set(), names: [] });
+            const marker = positions.get(key); marker.kinds.add(kind); if (kind === 'villagers' && p.name) marker.names.push(p.name);
         }
-        contentMarkers=[...positions.values()];
+        contentMarkers = [...positions.values()];
     }
-    function drawContentMarkers(c,project,width,height,markers,pixelScale=1) {
+    function drawContentMarkers(c, project, width, height, markers, pixelScale = 1) {
         if (!enabledContentKinds.size) return;
         c.save();
-        const size=4*pixelScale;
-        c.lineWidth=pixelScale;c.strokeStyle='#352719';
-        for (const {x,z,kinds,names} of markers) {
-            const [sx,sy]=project(x+.5,z+.5);
-            if (sx < -size*2 || sx > width+size*2 || sy < -size*2 || sy > height+size*2) continue;
-            let index=0;
+        const size = 4 * pixelScale;
+        c.lineWidth = pixelScale; c.strokeStyle = '#352719';
+        for (const { x, z, kinds, names } of markers) {
+            const [sx, sy] = project(x + .5, z + .5);
+            if (sx < -size * 2 || sx > width + size * 2 || sy < -size * 2 || sy > height + size * 2) continue;
+            let index = 0;
             for (const kind of kinds) {
                 // Tiny adjacent squares only when multiple categories share X/Z.
-                const left=sx+(index++-(kinds.size-1)/2)*(size+pixelScale)-size/2,top=sy-size/2;
-                if(kind==='villagers'){
-                    const r=5*pixelScale;c.fillStyle='#c7ac82';c.fillRect(left-r/2,top-r/2,r*2,r*2);c.strokeRect(left-r/2,top-r/2,r*2,r*2);
-                    c.fillStyle='#385839';c.fillRect(left,top,r/2,pixelScale);c.fillRect(left+r,top,r/2,pixelScale);c.fillStyle='#8b6747';c.fillRect(left+r/2,top+pixelScale,r/2,3*pixelScale);
-                    if(names?.length&&map.viewport().scale>=4&&pixelScale===1){c.font='11px system-ui';const label=names[0]+(names.length>1?` +${names.length-1}`:'');c.lineWidth=3;c.strokeStyle='#fff4d0';c.strokeText(label,sx+9,sy-6);c.fillStyle='#352719';c.fillText(label,sx+9,sy-6);c.lineWidth=pixelScale;c.strokeStyle='#352719';}
-                }else{c.fillStyle=contentKinds[kind].color;c.fillRect(left,top,size,size);c.strokeRect(left,top,size,size);}
+                const left = sx + (index++ - (kinds.size - 1) / 2) * (size + pixelScale) - size / 2, top = sy - size / 2;
+                if (kind === 'villagers') {
+                    const r = 5 * pixelScale; c.fillStyle = '#c7ac82'; c.fillRect(left - r / 2, top - r / 2, r * 2, r * 2); c.strokeRect(left - r / 2, top - r / 2, r * 2, r * 2);
+                    c.fillStyle = '#385839'; c.fillRect(left, top, r / 2, pixelScale); c.fillRect(left + r, top, r / 2, pixelScale); c.fillStyle = '#8b6747'; c.fillRect(left + r / 2, top + pixelScale, r / 2, 3 * pixelScale);
+                    if (names?.length && map.viewport().scale >= 4 && pixelScale === 1) { c.font = '11px system-ui'; const label = names[0] + (names.length > 1 ? ` +${names.length - 1}` : ''); c.lineWidth = 3; c.strokeStyle = '#fff4d0'; c.strokeText(label, sx + 9, sy - 6); c.fillStyle = '#352719'; c.fillText(label, sx + 9, sy - 6); c.lineWidth = pixelScale; c.strokeStyle = '#352719'; }
+                } else { c.fillStyle = contentKinds[kind].color; c.fillRect(left, top, size, size); c.strokeRect(left, top, size, size); }
             }
         }
         c.restore();
     }
-    function dimensionVillages(record,dimension) {
-        if (dimension===dimName) return places;
-        return (record.villages||[]).filter(v=>[v.bellX,v.bellZ,v.minX,v.minZ,v.maxX,v.maxZ].every(Number.isFinite)).map(raw=>{const v=effectiveVillage(raw,dimension);return {...v,autoName:resolveTown(v,record.signs||[],dimension+':'+placeKey(v)).name};});
+    function dimensionVillages(record, dimension) {
+        if (dimension === dimensionName) return places;
+        return (record.villages || []).filter(v => [v.bellX, v.bellZ, v.minX, v.minZ, v.maxX, v.maxZ].every(Number.isFinite)).map(raw => { const v = effectiveVillage(raw, dimension); return { ...v, autoName: resolveTown(v, record.signs || [], dimension + ':' + placeKey(v)).name }; });
     }
-    function closestVillage(p,villages) {let nearest=null,distance=Infinity;for(const v of villages){const d=(p.x-v.bellX)**2+(p.z-v.bellZ)**2;if(d<distance){distance=d;nearest=v;}}return nearest;}
+    function closestVillage(p, villages) { let nearest = null, distance = Infinity; for (const v of villages) { const d = (p.x - v.bellX) ** 2 + (p.z - v.bellZ) ** 2; if (d < distance) { distance = d; nearest = v; } } return nearest; }
     function searchResults() {
-        const state=searchStates[searchTab], query=state.query.trim().toLowerCase(), results=[];
-        for (const {record,dimension} of worldPOIs) {
-            if (state.dimension!=='all'&&state.dimension!==dimension) continue;
-            const villages=dimensionVillages(record,dimension);
-            const visible=villages.filter(shownPlace);
-            for (const p of record[searchTab]||[]) {
-                if (!inContentScope(p,villages)) continue;
-                const member=scope==='village'?visible.find(v=>placeKey(v)===selectedVillage):closestVillage(p,visible.filter(v=>inVillage(p,v)));
-                const nearest=member||closestVillage(p,visible), town=member?townName(member):nearest?'Near '+townName(nearest):'No place';
-                if (searchTab==='villagers') {
-                    if((String(p.name||'Unnamed villager')+' '+itemName(p.profession)).toLowerCase().includes(query)) results.push({...p,dimension,town});
-                } else if (searchTab==='chests') {
+        const state = searchStates[searchTab];
+        const query = state.query.trim().toLowerCase();
+        const results = [];
+        if (isDesignLayer(searchTab)) return atlasEditor?.searchable(searchTab, query) || [];
+        for (const { record, dimension } of worldPOIs) {
+            if (state.dimension !== 'all' && state.dimension !== dimension) continue;
+            const villages = dimensionVillages(record, dimension);
+            const visible = villages.filter(shownPlace);
+            for (const p of record[searchTab] || []) {
+                if (!inContentScope(p, villages)) continue;
+                const member = scope === 'village' ? visible.find(v => placeKey(v) === selectedVillage) : closestVillage(p, visible.filter(v => inVillage(p, v)));
+                const nearest = member || closestVillage(p, visible), town = member ? townName(member) : nearest ? 'Near ' + townName(nearest) : 'No place';
+                if (searchTab === 'villagers') {
+                    if ((String(p.name || 'Unnamed villager') + ' ' + itemName(p.profession)).toLowerCase().includes(query)) results.push({ ...p, dimension, town });
+                } else if (searchTab === 'chests') {
                     // Combine matching stacks in this chest, not across locations.
-                    const counts=new Map();for(const slot of p.contents||[]){if(typeof slot.item!=='string'||!Number.isFinite(slot.count))continue;counts.set(slot.item,(counts.get(slot.item)||0)+slot.count);}
-                    for (const [item,count] of counts) if (count>=state.minCount&&(itemName(item)+' '+item).toLowerCase().includes(query)) results.push({x:p.x,y:p.y,z:p.z,dimension,town,item,count});
-                } else if (searchTab==='signs') {
-                    const text=Array.isArray(p.lines)?p.lines.join('\n'):String(p.text||'');if((!state.nonempty||text.trim())&&text.toLowerCase().includes(query))results.push({...p,dimension,town});
-                } else if(searchTab==='books'||searchTab==='graphic_novels') {
-                    const text=(Array.isArray(p.pages)?p.pages.join('\n'):String(p.text||''));if((text+' '+(p.title||'')).toLowerCase().includes(query)&&String(p.author||'').toLowerCase().includes(state.author.trim().toLowerCase()))results.push({...p,dimension,town});
-                } else if(`${contentKinds[searchTab].label} ${p.size||''} ${p.title||''} ${p.placed?'placed':'stored'} ${p.path||''}`.toLowerCase().includes(query)) results.push({...p,dimension,town});
+                    // Editing needs the actual slot, not an aggregated chest total.
+                    // The read-only viewer preserves the convenient aggregated view.
+                    if (editing && managedAtlas) {
+                        for (const slot of p.contents || []) {
+                            if (typeof slot.item !== 'string' || !Number.isFinite(slot.count)) continue;
+                            if (slot.count < state.minCount || !(itemName(slot.item) + ' ' + slot.item).toLowerCase().includes(query)) continue;
+                            results.push({ x: p.x, y: p.y, z: p.z, dimension, town, ...slot });
+                        }
+                    } else {
+                        const counts = new Map();
+                        for (const slot of p.contents || []) {
+                            if (typeof slot.item !== 'string' || !Number.isFinite(slot.count)) continue;
+                            counts.set(slot.item, (counts.get(slot.item) || 0) + slot.count);
+                        }
+                        for (const [item, count] of counts) {
+                            if (count >= state.minCount && (itemName(item) + ' ' + item).toLowerCase().includes(query)) {
+                                results.push({ x: p.x, y: p.y, z: p.z, dimension, town, item, count });
+                            }
+                        }
+                    }
+                } else if (searchTab === 'signs') {
+                    const text = (Array.isArray(p.lines) ? p.lines.join('\n') : String(p.text || '')) + '\n' + (p.backLines || []).join('\n'); if ((!state.nonempty || text.trim()) && text.toLowerCase().includes(query)) results.push({ ...p, dimension, town });
+                } else if (searchTab === 'books' || searchTab === 'graphic_novels') {
+                    const text = (Array.isArray(p.pages) ? p.pages.join('\n') : String(p.text || '')); if ((text + ' ' + (p.title || '')).toLowerCase().includes(query) && String(p.author || '').toLowerCase().includes(state.author.trim().toLowerCase())) results.push({ ...p, dimension, town });
+                } else if (`${contentKinds[searchTab].label} ${p.size || ''} ${p.title || ''} ${p.placed ? 'placed' : 'stored'} ${p.path || ''}`.toLowerCase().includes(query)) results.push({ ...p, dimension, town });
             }
         }
         return results;
     }
     function goToResult(p) {
-        if (p.dimension===dimName) {frame(p.x-16,p.z-16,p.x+17,p.z+17);return;}
-        const url=new URL(location.href);const label={overworld:'Overworld',nether:'Nether',end:'End'}[p.dimension];
-        if(live) url.pathname=url.pathname.replace(/\/(Overworld|Nether|End)\//,'/'+label+'/');else url.searchParams.set('dimension',p.dimension);
-        url.searchParams.set('follow','0');url.searchParams.set('focus',`${p.x},${p.z}`);location.href=url.href;
+        if (p.dimension === dimensionName) { frame(p.x - 16, p.z - 16, p.x + 17, p.z + 17); return; }
+        const url = new URL(location.href); const label = { overworld: 'Overworld', nether: 'Nether', end: 'End' }[p.dimension];
+        if (live) url.pathname = url.pathname.replace(/\/(Overworld|Nether|End)\//, '/' + label + '/'); else url.searchParams.set('dimension', p.dimension);
+        url.searchParams.set('follow', '0'); url.searchParams.set('focus', `${p.x},${p.z}`); location.href = url.href;
     }
     async function copyResult(p) {
-        const d={overworld:'overworld',nether:'the_nether',end:'the_end'}[p.dimension];const command=`/execute in minecraft:${d} run tp @s ${p.x} ${p.y} ${p.z}`;
+        const d = { overworld: 'overworld', nether: 'the_nether', end: 'the_end' }[p.dimension]; const command = `/execute in minecraft:${d} run tp @s ${p.x} ${p.y} ${p.z}`;
         await copyTerrainTP(Promise.resolve(command), command);
     }
-    function addLocation(entry,text,p) {
-        const caption=document.createElement('div');caption.className='atlas-result-location';caption.textContent=`${p.town} · ${p.dimension} · ${p.x}, ${p.y}, ${p.z}`;text.append(caption);
-        const actions=document.createElement('div');actions.className='atlas-result-actions';actions.append(smallButton('Go to Map',()=>goToResult(p)),smallButton('Copy TP',()=>copyResult(p)));entry.append(actions);
+    function addLocation(entry, text, p) {
+        const caption = document.createElement('div'); caption.className = 'atlas-result-location'; caption.textContent = `${p.town} · ${p.dimension} · ${p.x}, ${p.y}, ${p.z}`; text.append(caption);
+        const actions = document.createElement('div');
+        actions.className = 'atlas-result-actions';
+        actions.append(smallButton('Go to Map', () => goToResult(p)), smallButton('Copy TP', () => copyResult(p)));
+        const edit = atlasEditor?.liveButton(searchTab, p);
+        if (edit) actions.append(edit);
+        entry.append(actions);
     }
     function showBook(p) {
-        const dialog=document.createElement('dialog'), title=document.createElement('h2'), content=document.createElement('div');title.textContent=p.title||'Untitled book';content.style.cssText='white-space:pre-wrap;overflow:auto;max-height:55vh;max-width:520px';content.textContent=(p.author?'By '+p.author+'\n\n':'')+(Array.isArray(p.pages)?p.pages.join('\n\n'):p.text||'');dialog.append(title,content,smallButton('Close',()=>dialog.close()));dialog.addEventListener('close',()=>dialog.remove());document.body.append(dialog);dialog.showModal();
+        const dialog = document.createElement('dialog'), title = document.createElement('h2'), content = document.createElement('div'); title.textContent = p.title || 'Untitled book'; content.style.cssText = 'white-space:pre-wrap;overflow:auto;max-height:55vh;max-width:520px'; content.textContent = (p.author ? 'By ' + p.author + '\n\n' : '') + (Array.isArray(p.pages) ? p.pages.join('\n\n') : p.text || ''); dialog.append(title, content, smallButton('Close', () => dialog.close())); dialog.addEventListener('close', () => dialog.remove()); document.body.append(dialog); dialog.showModal();
     }
-    function editVillageBounds(v, draft=v) {
+    function editVillageBounds(v, draft = v) {
         if (!editable || !editing || annotationWrites) return;
-        const key=placeKey(v), dialog=document.createElement('dialog'), form=document.createElement('form');
-        const title=document.createElement('h2');title.textContent='Village bounds — '+townName(v);
-        const inputs={}, fields=document.createElement('div');fields.style.cssText='display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px';
-        for(const [label,k] of boundFields){
-            const field=document.createElement('label'), input=document.createElement('input');
-            field.textContent=label;input.type='number';input.step='1';input.min='-30000000';input.max='30000000';input.required=true;input.value=String(draft[k]);input.style.cssText='display:block;width:100%;box-sizing:border-box';
-            field.append(input);fields.append(field);inputs[k]=input;
+        const key = placeKey(v), dialog = document.createElement('dialog'), form = document.createElement('form');
+        const title = document.createElement('h2'); title.textContent = 'Village bounds — ' + townName(v);
+        const inputs = {}, fields = document.createElement('div'); fields.style.cssText = 'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px';
+        for (const [label, k] of boundFields) {
+            const field = document.createElement('label'), input = document.createElement('input');
+            field.textContent = label; input.type = 'number'; input.step = '1'; input.min = '-30000000'; input.max = '30000000'; input.required = true; input.value = String(draft[k]); input.style.cssText = 'display:block;width:100%;box-sizing:border-box';
+            field.append(input); fields.append(field); inputs[k] = input;
         }
-        const status=document.createElement('div');status.setAttribute('role','status');status.style.cssText='margin:8px 0;color:#8c3024';
-        const actions=document.createElement('div');actions.style.cssText='display:flex;gap:6px;flex-wrap:wrap';
-        const save=document.createElement('button');save.type='submit';save.textContent='Save';
-        const cancel=smallButton('Cancel',()=>dialog.close());
-        const reset=smallButton('Reset to detected bounds',()=>commit(null));
-        const hadOverride=validBounds(annotations[key]?.bounds);reset.disabled=!hadOverride;
-        let busy=false;
-        async function commit(bounds){
-            if(busy)return;
-            if(bounds!==null&&!validBounds(bounds)){status.textContent='North must be ≤ South and West must be ≤ East. Use integer block coordinates.';return;}
-            busy=true;save.disabled=cancel.disabled=reset.disabled=true;Object.values(inputs).forEach(e=>e.disabled=true);
-            if(await saveAnnotation(key,{bounds})){
+        const status = document.createElement('div'); status.setAttribute('role', 'status'); status.style.cssText = 'margin:8px 0;color:#8c3024';
+        const actions = document.createElement('div'); actions.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap';
+        const save = document.createElement('button'); save.type = 'submit'; save.textContent = 'Save';
+        const cancel = smallButton('Cancel', () => dialog.close());
+        const reset = smallButton('Reset to detected bounds', () => commit(null));
+        const hadOverride = validBounds(annotations[key]?.bounds); reset.disabled = !hadOverride;
+        let busy = false;
+        async function commit(bounds) {
+            if (busy) return;
+            if (bounds !== null && !validBounds(bounds)) { status.textContent = 'North must be ≤ South and West must be ≤ East. Use integer block coordinates.'; return; }
+            busy = true; save.disabled = cancel.disabled = reset.disabled = true; Object.values(inputs).forEach(e => e.disabled = true);
+            if (await saveAnnotation(key, { bounds })) {
                 dialog.close();
-                const updated=places.find(p=>placeKey(p)===key);
-                if(updated&&selectedVillage===key)frame(updated.minX,updated.minZ,updated.maxX+1,updated.maxZ+1);
-            }else{
-                status.textContent='Could not save bounds. Your draft is retained.';
-                busy=false;save.disabled=cancel.disabled=false;reset.disabled=!hadOverride;Object.values(inputs).forEach(e=>e.disabled=false);
+                const updated = places.find(p => placeKey(p) === key);
+                if (updated && selectedVillage === key) frame(updated.minX, updated.minZ, updated.maxX + 1, updated.maxZ + 1);
+            } else {
+                status.textContent = 'Could not save bounds. Your draft is retained.';
+                busy = false; save.disabled = cancel.disabled = false; reset.disabled = !hadOverride; Object.values(inputs).forEach(e => e.disabled = false);
             }
         }
-        form.addEventListener('submit',e=>{e.preventDefault();commit(Object.fromEntries(boundFields.map(([,k])=>[k,inputs[k].valueAsNumber])));});
-        dialog.addEventListener('cancel',e=>{if(busy)e.preventDefault();});
-        dialog.addEventListener('close',()=>dialog.remove());
-        actions.append(save,reset,cancel);form.append(title,fields,status,actions);dialog.append(form);document.body.append(dialog);dialog.showModal();
+        form.addEventListener('submit', e => { e.preventDefault(); commit(Object.fromEntries(boundFields.map(([, k]) => [k, inputs[k].valueAsNumber]))); });
+        dialog.addEventListener('cancel', e => { if (busy) e.preventDefault(); });
+        dialog.addEventListener('close', () => dialog.remove());
+        actions.append(save, reset, cancel); form.append(title, fields, status, actions); dialog.append(form); document.body.append(dialog); dialog.showModal();
     }
-    function refreshSearch(force=false) {
-        const selected=activeVillage(), v=selected?.v;
-        updateOverlayControls();refreshContentMarkers();
-        villageTitle.textContent=v?townName(v):'No place selected';
-        villageStats.textContent=v?`Population: ${v.villagerCount} · Area: ${((v.maxX-v.minX+1)*(v.maxZ-v.minZ+1)).toLocaleString()} m²`:'Select a place to view its information.';
-        if(v){
-            const date=document.createElement('div');date.textContent='Discovered: '+(v.firstSeen||'Unknown');villageStats.append(date);
-            const bounds=document.createElement('div');bounds.textContent=`N (Z): ${v.minZ} · S (Z): ${v.maxZ} · W (X): ${v.minX} · E (X): ${v.maxX}`;bounds.style.cssText='font-size:12px;overflow-wrap:anywhere';villageStats.append(bounds);
-            if(validBounds(annotations[placeKey(v)]?.bounds)){const note=document.createElement('span');note.textContent='Manual bounds ';villageStats.append(note);}
-            if(editable&&editing){villageStats.append(smallButton('Edit bounds',()=>editVillageBounds(v)));const hint=document.createElement('div');hint.style.fontSize='11px';hint.textContent='Or drag a boundary edge or corner on the main map, then save.';villageStats.append(hint);}
+    function refreshSearch(force = false) {
+        const selected = activeVillage(), v = selected?.v;
+        updateOverlayControls(); refreshContentMarkers();
+        villageTitle.textContent = v ? townName(v) : 'No place selected';
+        villageStats.textContent = v ? `Population: ${v.villagerCount} · Area: ${((v.maxX - v.minX + 1) * (v.maxZ - v.minZ + 1)).toLocaleString()} m²` : 'Select a place to view its information.';
+        if (v) {
+            const date = document.createElement('div'); date.textContent = 'Discovered: ' + (v.firstSeen || 'Unknown'); villageStats.append(date);
+            const bounds = document.createElement('div'); bounds.textContent = `N (Z): ${v.minZ} · S (Z): ${v.maxZ} · W (X): ${v.minX} · E (X): ${v.maxX}`; bounds.style.cssText = 'font-size:12px;overflow-wrap:anywhere'; villageStats.append(bounds);
+            if (validBounds(annotations[placeKey(v)]?.bounds)) { const note = document.createElement('span'); note.textContent = 'Manual bounds '; villageStats.append(note); }
+            if (editable && editing) { villageStats.append(smallButton('Edit bounds', () => editVillageBounds(v))); const hint = document.createElement('div'); hint.style.fontSize = '11px'; hint.textContent = 'Or drag a boundary edge or corner on the main map, then save.'; villageStats.append(hint); }
         }
-        const state=searchStates[searchTab], results=searchResults(), pages=Math.max(1,Math.ceil(results.length/20));state.page=Math.max(0,Math.min(state.page,pages-1));
-        const key=JSON.stringify([scope,searchTab,state,selectedVillage,editing,results.length,results.slice(state.page*20,state.page*20+20)]);if(!force&&key===searchKey)return;searchKey=key;
-        resultPane.replaceChildren();resultPane.classList.toggle('signs',searchTab==='signs');resultPane.style.display=searchTab==='signs'?'grid':'block';resultPane.style.gridTemplateColumns='repeat(2,minmax(0,1fr))';resultPane.style.alignContent='start';resultPane.style.gap='8px';
-        for(const p of results.slice(state.page*20,state.page*20+20)){
-            const entry=document.createElement('div'),text=document.createElement('div');entry.className='atlas-result';text.className='atlas-result-text';entry.append(text);resultPane.append(entry);
-            if(searchTab==='villagers'){const name=document.createElement('strong');name.textContent=p.name||'Unnamed villager';const profession=document.createElement('div');profession.textContent=itemName(p.profession)||'Unknown profession';const face=document.createElement('span');face.className='atlas-villager-face';face.setAttribute('aria-hidden','true');name.prepend(face);text.append(name,profession);}
-            else if(searchTab==='signs'){const sign=document.createElement('div');sign.className='atlas-sign';const lines=Array.isArray(p.lines)?p.lines:[p.text||''];for(let i=0;i<4;i++){const line=document.createElement('span');line.textContent=lines[i]||'';sign.append(line);}text.append(sign);}
-            else if(searchTab==='books'||searchTab==='graphic_novels'){text.append(labelButton(p.title||'Untitled book',()=>showBook(p)));}
-            else{const title=document.createElement('strong');title.textContent=searchTab==='chests'?`${itemName(p.item)} × ${p.count}`:`${contentKinds[searchTab].label}${p.size?' '+p.size:''} × ${p.count} · ${p.placed?'Placed':'Stored '+(p.path||'')}`;text.append(title);}
-            addLocation(entry,text,p);
+        const state = searchStates[searchTab], results = searchResults(), pages = Math.max(1, Math.ceil(results.length / 20)); state.page = Math.max(0, Math.min(state.page, pages - 1));
+        const key = JSON.stringify([scope, searchTab, state, selectedVillage, editing, results.length, results.slice(state.page * 20, state.page * 20 + 20)]); if (!force && key === searchKey) return; searchKey = key;
+        resultPane.replaceChildren(); resultPane.classList.toggle('signs', searchTab === 'signs'); resultPane.style.display = searchTab === 'signs' ? 'grid' : 'block'; resultPane.style.gridTemplateColumns = 'repeat(2,minmax(0,1fr))'; resultPane.style.alignContent = 'start'; resultPane.style.gap = '8px';
+        for (const p of results.slice(state.page * 20, state.page * 20 + 20)) {
+            const entry = document.createElement('div'), text = document.createElement('div'); entry.className = 'atlas-result'; text.className = 'atlas-result-text'; entry.append(text); resultPane.append(entry);
+            if (isDesignLayer(searchTab)) { atlasEditor?.renderResult(entry, text, p); continue; }
+            if (searchTab === 'villagers') { const name = document.createElement('strong'); name.textContent = p.name || 'Unnamed villager'; const profession = document.createElement('div'); profession.textContent = itemName(p.profession) || 'Unknown profession'; const face = document.createElement('span'); face.className = 'atlas-villager-face'; face.setAttribute('aria-hidden', 'true'); name.prepend(face); text.append(name, profession); }
+            else if (searchTab === 'signs') { const sign = document.createElement('div'); sign.className = 'atlas-sign'; const lines = Array.isArray(p.lines) ? p.lines : [p.text || '']; for (let i = 0; i < 4; i++) { const line = document.createElement('span'); line.textContent = lines[i] || ''; sign.append(line); } text.append(sign); }
+            else if (searchTab === 'books' || searchTab === 'graphic_novels') { text.append(labelButton(p.title || 'Untitled book', () => showBook(p))); }
+            else { const title = document.createElement('strong'); title.textContent = searchTab === 'chests' ? `${itemName(p.item)} × ${p.count}` : `${contentKinds[searchTab].label}${p.size ? ' ' + p.size : ''} × ${p.count} · ${p.placed ? 'Placed' : 'Stored ' + (p.path || '')}`; text.append(title); }
+            addLocation(entry, text, p);
         }
-        if(!results.length){const e=document.createElement('p');e.textContent=searchTab==='villagers'&&!worldPOIs.some(({record})=>Array.isArray(record.villagers))?'Villager index unavailable; update the world map with the new converter.':searchTab==='books'&&!worldPOIs.some(({record})=>Array.isArray(record.books))?'Book index unavailable; update this world with a book-capable converter.':'No matching results';resultPane.append(e);}
-        pageRow.replaceChildren();const prev=smallButton('‹',()=>{state.page--;refreshSearch(true);}),next=smallButton('›',()=>{state.page++;refreshSearch(true);}),first=smallButton('«',()=>{state.page=0;refreshSearch(true);}),last=smallButton('»',()=>{state.page=pages-1;refreshSearch(true);});first.disabled=prev.disabled=state.page===0;last.disabled=next.disabled=state.page===pages-1;const indicator=document.createElement('span');indicator.style.fontSize='11px';indicator.textContent=`${results.length?state.page*20+1:0}–${Math.min(results.length,(state.page+1)*20)} of ${results.length} · ${state.page+1}/${pages}`;pageRow.append(first,prev,indicator,next,last);resultPane.scrollTop=0;
+        if (!results.length) { const e = document.createElement('p'); e.textContent = searchTab === 'villagers' && !worldPOIs.some(({ record }) => Array.isArray(record.villagers)) ? 'Villager index unavailable; update the world map with the new converter.' : searchTab === 'books' && !worldPOIs.some(({ record }) => Array.isArray(record.books)) ? 'Book index unavailable; update this world with a book-capable converter.' : 'No matching results'; resultPane.append(e); }
+        pageRow.replaceChildren(); const prev = smallButton('‹', () => { state.page--; refreshSearch(true); }), next = smallButton('›', () => { state.page++; refreshSearch(true); }), first = smallButton('«', () => { state.page = 0; refreshSearch(true); }), last = smallButton('»', () => { state.page = pages - 1; refreshSearch(true); }); first.disabled = prev.disabled = state.page === 0; last.disabled = next.disabled = state.page === pages - 1; const indicator = document.createElement('span'); indicator.style.fontSize = '11px'; indicator.textContent = `${results.length ? state.page * 20 + 1 : 0}–${Math.min(results.length, (state.page + 1) * 20)} of ${results.length} · ${state.page + 1}/${pages}`; pageRow.append(first, prev, indicator, next, last); resultPane.scrollTop = 0;
     }
     function boundsHandles() {
-        if (gpsFollow||!editable||!editing||!worldOrigin||!map.viewport().w||annotationWrites) return null;
-        const v=activeVillage()?.v;
+        if (gpsFollow || !editable || !editing || !worldOrigin || !map.viewport().w || annotationWrites) return null;
+        const v = activeVillage()?.v;
         if (!v) return null;
-        const b=boundsDrag?.draft||v;
-        const [left,top]=point(b.minX,b.minZ),[right,bottom]=point(b.maxX+1,b.maxZ+1);
-        return {v,b,left,top,right,bottom};
+        const b = boundsDrag?.draft || v;
+        const [left, top] = point(b.minX, b.minZ), [right, bottom] = point(b.maxX + 1, b.maxZ + 1);
+        return { v, b, left, top, right, bottom };
     }
     function drawBoundsHandles() {
-        const h=boundsHandles();if(!h)return;
-        const {left,top,right,bottom}=h;
-        ctx.save();ctx.strokeStyle='#fff6da';ctx.lineWidth=1;ctx.setLineDash([5,3]);
-        ctx.strokeRect(left,top,right-left,bottom-top);ctx.setLineDash([]);
-        ctx.fillStyle='#fff6da';ctx.strokeStyle='#352719';
-        for(const x of [left,(left+right)/2,right])for(const y of [top,(top+bottom)/2,bottom]){
-            if(x===(left+right)/2&&y===(top+bottom)/2)continue;
-            ctx.fillRect(x-3,y-3,6,6);ctx.strokeRect(x-3,y-3,6,6);
+        const h = boundsHandles(); if (!h) return;
+        const { left, top, right, bottom } = h;
+        mapContext.save(); mapContext.strokeStyle = '#fff6da'; mapContext.lineWidth = 1; mapContext.setLineDash([5, 3]);
+        mapContext.strokeRect(left, top, right - left, bottom - top); mapContext.setLineDash([]);
+        mapContext.fillStyle = '#fff6da'; mapContext.strokeStyle = '#352719';
+        for (const x of [left, (left + right) / 2, right]) for (const y of [top, (top + bottom) / 2, bottom]) {
+            if (x === (left + right) / 2 && y === (top + bottom) / 2) continue;
+            mapContext.fillRect(x - 3, y - 3, 6, 6); mapContext.strokeRect(x - 3, y - 3, 6, 6);
         }
-        ctx.restore();
+        mapContext.restore();
     }
     function boundsHit(e) {
-        const h=boundsHandles();if(!h)return null;
-        const rect=cv.getBoundingClientRect(),x=e.clientX-rect.left,y=e.clientY-rect.top,tolerance=7;
-        const {left,top,right,bottom}=h;
-        if(x<left-tolerance||x>right+tolerance||y<top-tolerance||y>bottom+tolerance)return null;
-        const dx=Math.abs(x-left)<=Math.abs(x-right)?'minX':'maxX',dz=Math.abs(y-top)<=Math.abs(y-bottom)?'minZ':'maxZ';
-        const edgeX=Math.min(Math.abs(x-left),Math.abs(x-right))<=tolerance?dx:null;
-        const edgeZ=Math.min(Math.abs(y-top),Math.abs(y-bottom))<=tolerance?dz:null;
-        return edgeX||edgeZ?{v:h.v,edgeX,edgeZ}:null;
+        const h = boundsHandles(); if (!h) return null;
+        const rect = mapCanvas.getBoundingClientRect(), x = e.clientX - rect.left, y = e.clientY - rect.top, tolerance = 7;
+        const { left, top, right, bottom } = h;
+        if (x < left - tolerance || x > right + tolerance || y < top - tolerance || y > bottom + tolerance) return null;
+        const dx = Math.abs(x - left) <= Math.abs(x - right) ? 'minX' : 'maxX', dz = Math.abs(y - top) <= Math.abs(y - bottom) ? 'minZ' : 'maxZ';
+        const edgeX = Math.min(Math.abs(x - left), Math.abs(x - right)) <= tolerance ? dx : null;
+        const edgeZ = Math.min(Math.abs(y - top), Math.abs(y - bottom)) <= tolerance ? dz : null;
+        return edgeX || edgeZ ? { v: h.v, edgeX, edgeZ } : null;
     }
-    cv.addEventListener('pointerdown',e=>{
-        if(boundsDrag){e.preventDefault();e.stopImmediatePropagation();return;}
-        if(e.button!==0)return;
-        const hit=boundsHit(e);if(!hit)return;
-        e.preventDefault();e.stopImmediatePropagation();
+    mapCanvas.addEventListener('pointerdown', e => {
+        if (atlasEditor?.pointerDown(e)) return;
+        if (boundsDrag) { e.preventDefault(); e.stopImmediatePropagation(); return; }
+        if (e.button !== 0) return;
+        const hit = boundsHit(e); if (!hit) return;
+        e.preventDefault(); e.stopImmediatePropagation();
         // Recenter at the existing center to stop any camera flight without moving the viewport.
-        const {px,py,scale}=map.viewport();map.center((cv.clientWidth/2-px)/scale,(cv.clientHeight/2-py)/scale);
-        const original=Object.fromEntries(boundFields.map(([,k])=>[k,hit.v[k]]));
-        boundsDrag={...hit,id:e.pointerId,startX:e.clientX,startY:e.clientY,scale:map.viewport().scale,original,draft:{...original}};
-        cv.setPointerCapture(e.pointerId);draw();
-    },true);
-    cv.addEventListener('pointermove',e=>{
-        if(!boundsDrag){const hit=boundsHit(e);cv.style.cursor=hit?(hit.edgeX&&hit.edgeZ?((hit.edgeX==='minX')===(hit.edgeZ==='minZ')?'nwse-resize':'nesw-resize'):hit.edgeX?'ew-resize':'ns-resize'):'';return;}
-        const d=boundsDrag;e.preventDefault();e.stopImmediatePropagation();if(d.id!==e.pointerId)return;
-        const clamp=n=>Math.max(-30000000,Math.min(30000000,n));
-        const {original,draft,edgeX,edgeZ}=d;
-        if(edgeX){const x=clamp(original[edgeX]+Math.round((e.clientX-d.startX)/d.scale));draft[edgeX]=edgeX==='minX'?Math.min(x,original.maxX):Math.max(x,original.minX);}
-        if(edgeZ){const z=clamp(original[edgeZ]+Math.round((e.clientY-d.startY)/d.scale));draft[edgeZ]=edgeZ==='minZ'?Math.min(z,original.maxZ):Math.max(z,original.minZ);}
+        const { px, py, scale } = map.viewport(); map.center((mapCanvas.clientWidth / 2 - px) / scale, (mapCanvas.clientHeight / 2 - py) / scale);
+        const original = Object.fromEntries(boundFields.map(([, k]) => [k, hit.v[k]]));
+        boundsDrag = { ...hit, id: e.pointerId, startX: e.clientX, startY: e.clientY, scale: map.viewport().scale, original, draft: { ...original } };
+        mapCanvas.setPointerCapture(e.pointerId); draw();
+    }, true);
+    mapCanvas.addEventListener('pointermove', e => {
+        if (atlasEditor?.pointerMove(e)) return;
+        if (!boundsDrag) { const hit = boundsHit(e); mapCanvas.style.cursor = hit ? (hit.edgeX && hit.edgeZ ? ((hit.edgeX === 'minX') === (hit.edgeZ === 'minZ') ? 'nwse-resize' : 'nesw-resize') : hit.edgeX ? 'ew-resize' : 'ns-resize') : ''; return; }
+        const d = boundsDrag; e.preventDefault(); e.stopImmediatePropagation(); if (d.id !== e.pointerId) return;
+        const clamp = n => Math.max(-30000000, Math.min(30000000, n));
+        const { original, draft, edgeX, edgeZ } = d;
+        if (edgeX) { const x = clamp(original[edgeX] + Math.round((e.clientX - d.startX) / d.scale)); draft[edgeX] = edgeX === 'minX' ? Math.min(x, original.maxX) : Math.max(x, original.minX); }
+        if (edgeZ) { const z = clamp(original[edgeZ] + Math.round((e.clientY - d.startY) / d.scale)); draft[edgeZ] = edgeZ === 'minZ' ? Math.min(z, original.maxZ) : Math.max(z, original.minZ); }
         draw();
-    },true);
-    function endBoundsDrag(e,commit) {
-        const d=boundsDrag;if(!d||d.id!==e.pointerId)return;
-        e.preventDefault();e.stopImmediatePropagation();boundsDrag=null;cv.style.cursor='';
-        if(cv.hasPointerCapture(d.id))cv.releasePointerCapture(d.id);
+    }, true);
+    function endBoundsDrag(e, commit) {
+        if (atlasEditor?.pointerEnd(e, commit)) return;
+        const d = boundsDrag; if (!d || d.id !== e.pointerId) return;
+        e.preventDefault(); e.stopImmediatePropagation(); boundsDrag = null; mapCanvas.style.cursor = '';
+        if (mapCanvas.hasPointerCapture(d.id)) mapCanvas.releasePointerCapture(d.id);
         draw();
-        const current=activeVillage()?.v;
-        if(commit&&editable&&editing&&current&&placeKey(current)===placeKey(d.v)&&boundFields.every(([,k])=>current[k]===d.original[k])&&boundFields.some(([,k])=>d.draft[k]!==d.original[k]))editVillageBounds(current,d.draft);
+        const current = activeVillage()?.v;
+        if (commit && editable && editing && current && placeKey(current) === placeKey(d.v) && boundFields.every(([, k]) => current[k] === d.original[k]) && boundFields.some(([, k]) => d.draft[k] !== d.original[k])) editVillageBounds(current, d.draft);
     }
-    cv.addEventListener('pointerup',e=>endBoundsDrag(e,true),true);
-    for(const type of ['pointercancel','lostpointercapture'])cv.addEventListener(type,e=>endBoundsDrag(e,false),true);
-    cv.addEventListener('wheel',e=>{if(boundsDrag){e.preventDefault();e.stopImmediatePropagation();}},{capture:true,passive:false});
-    window.addEventListener('keydown',e=>{if(e.key==='Escape'&&boundsDrag){e.preventDefault();e.stopImmediatePropagation();const id=boundsDrag.id;boundsDrag=null;cv.style.cursor='';if(cv.hasPointerCapture(id))cv.releasePointerCapture(id);draw();}},true);
-    let pendingFocus=new URLSearchParams(location.search).get('focus');
-    function focusFromURL() {if(!pendingFocus||!worldOrigin||!map.viewport().w)return;const coords=pendingFocus.split(',').map(Number);pendingFocus=null;if(coords.length===2&&coords.every(Number.isFinite))frame(coords[0]-16,coords[1]-16,coords[0]+17,coords[1]+17);}
+    mapCanvas.addEventListener('pointerup', e => endBoundsDrag(e, true), true);
+    for (const type of ['pointercancel', 'lostpointercapture']) mapCanvas.addEventListener(type, e => endBoundsDrag(e, false), true);
+    mapCanvas.addEventListener('wheel', e => { if (boundsDrag || atlasEditor?.isDragging()) { e.preventDefault(); e.stopImmediatePropagation(); } }, { capture: true, passive: false });
+    window.addEventListener('keydown', e => { if (e.key === 'Escape' && boundsDrag) { e.preventDefault(); e.stopImmediatePropagation(); const id = boundsDrag.id; boundsDrag = null; mapCanvas.style.cursor = ''; if (mapCanvas.hasPointerCapture(id)) mapCanvas.releasePointerCapture(id); draw(); } }, true);
+    let pendingFocus = new URLSearchParams(location.search).get('focus');
+    function focusFromURL() { if (!pendingFocus || !worldOrigin || !map.viewport().w) return; const coords = pendingFocus.split(',').map(Number); pendingFocus = null; if (coords.length === 2 && coords.every(Number.isFinite)) frame(coords[0] - 16, coords[1] - 16, coords[0] + 17, coords[1] + 17); }
     // Reuse the same ordered Places and camera flight as manual navigation.
     let tourTimer = 0, touring = false, tourIndex = 0;
     function stopPlaceTour() {
         if (!touring) return;
         touring = false; clearTimeout(tourTimer); tourTimer = 0;
-        const {w, px, py, scale} = map.viewport();
-        if (w && scale) map.center((cv.clientWidth/2-px)/scale, (cv.clientHeight/2-py)/scale);
+        const { w, px, py, scale } = map.viewport();
+        if (w && scale) map.center((mapCanvas.clientWidth / 2 - px) / scale, (mapCanvas.clientHeight / 2 - py) / scale);
     }
     function startPlaceTour() {
         if (gpsFollow || live || new URLSearchParams(location.search).has('focus') || editing || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
@@ -1765,11 +1798,11 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             if (document.hidden || !worldOrigin || !map.viewport().w || metadataBusy) {
                 tourTimer = setTimeout(visit, 500); return;
             }
-            const candidates = orderedPlaces().filter(({v}) => !hiddenPlace(v));
+            const candidates = orderedPlaces().filter(({ v }) => !hiddenPlace(v));
             if (!candidates.length) { stopPlaceTour(); return; }
-            const {v} = candidates[tourIndex++ % candidates.length];
+            const { v } = candidates[tourIndex++ % candidates.length];
             selectedVillage = placeKey(v);
-            frame(v.minX-16, v.minZ-16, v.maxX+17, v.maxZ+17);
+            frame(v.minX - 16, v.minZ - 16, v.maxX + 17, v.maxZ + 17);
             refreshSearch();
             draw();
             tourTimer = setTimeout(visit, 6500);
@@ -1777,13 +1810,13 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         tourTimer = setTimeout(visit, 0);
     }
     // Capture before the renderer handles the same user gesture; don't swallow it.
-    for (const type of ['pointerdown','wheel','click']) {
-        cv.addEventListener(type, stopPlaceTour, {capture:true, passive:true});
-        navigatorCanvas.addEventListener(type, stopPlaceTour, {capture:true, passive:true});
-        sidebar.addEventListener(type, stopPlaceTour, {capture:true, passive:true});
+    for (const type of ['pointerdown', 'wheel', 'click']) {
+        mapCanvas.addEventListener(type, stopPlaceTour, { capture: true, passive: true });
+        navigatorCanvas.addEventListener(type, stopPlaceTour, { capture: true, passive: true });
+        sidebar.addEventListener(type, stopPlaceTour, { capture: true, passive: true });
     }
     window.addEventListener('keydown', event => {
-        if (['Escape','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','+','-','Home'].includes(event.key)) stopPlaceTour();
+        if (['Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', '+', '-', 'Home'].includes(event.key)) stopPlaceTour();
     }, true);
     document.querySelector('header')?.addEventListener('pointerdown', stopPlaceTour, true);
     window.addEventListener('pagehide', stopPlaceTour);
@@ -1791,7 +1824,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         const { w, h, px, py, scale } = map.viewport();
         if (!worldOrigin || !w || !h)
             return null;
-        const box = cv.getBoundingClientRect(), [x,z]=map.screenToImage(e.clientX-box.left,e.clientY-box.top);
+        const box = mapCanvas.getBoundingClientRect(), [x, z] = map.screenToImage(e.clientX - box.left, e.clientY - box.top);
         if (x < 0 || z < 0 || x >= w || z >= h)
             return null;
         return [Math.floor(worldOrigin.x + x), Math.floor(worldOrigin.z + z)];
@@ -1803,7 +1836,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         const { generation } = map.viewport();
         if (!mapBase || !mapRoot)
             return Promise.resolve(null);
-        const rx = Math.floor(x / 512), rz = Math.floor(z / 512), folder = live ? decodeURIComponent(root).replace(/ Zoomify$/, '') : decodeURIComponent(new URL(mapRoot).pathname.split('/').slice(-2, -1)[0]);
+        const rx = Math.floor(x / 512), rz = Math.floor(z / 512), folder = live ? decodeURIComponent(liveMapURL).replace(/ Zoomify$/, '') : decodeURIComponent(new URL(mapRoot).pathname.split('/').slice(-2, -1)[0]);
         const base = new URL(mapBase, location.href), url = new URL((standalone ? 'DepthY/' : encodeURIComponent(folder + ' Zoomify') + '/Layers/DepthY/') + 'r.' + rx + '.' + rz + '.bin', base).href, key = url + (live ? '@' + generation : '');
         let record = depths.get(key);
         if (live && record?.missing && Date.now() - record.missing > 5000) {
@@ -1835,7 +1868,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         };
         return record.view ? Promise.resolve(sample(record.view)) : record.promise.then(sample);
     }
-    cv.addEventListener('pointermove', e => {
+    mapCanvas.addEventListener('pointermove', e => {
         const p = worldPoint(e), serial = ++hoverSerial;
         coords.textContent = p ? `X: ${p[0]}  Y: —  Z: ${p[1]}` : '';
         if (p)
@@ -1844,7 +1877,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
                     coords.textContent = `X: ${p[0]}  Y: ${y ?? '—'}  Z: ${p[1]}`;
             });
     });
-    cv.addEventListener('pointerleave', () => {
+    mapCanvas.addEventListener('pointerleave', () => {
         hoverSerial++;
         coords.textContent = '';
     });
@@ -1880,10 +1913,12 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
                     catch (error) { if (!copySelectedText(command)) throw error; }
                 } else if (!copySelectedText(command)) throw Error('Clipboard unavailable');
             } else if (navigator.clipboard?.write && typeof ClipboardItem === 'function') {
-                await navigator.clipboard.write([new ClipboardItem({ 'text/plain': result.then(value => {
-                            if (!value) throw Error('Terrain height unavailable');
-                            return new Blob([value], { type: 'text/plain' });
-                        }) })]);
+                await navigator.clipboard.write([new ClipboardItem({
+                    'text/plain': result.then(value => {
+                        if (!value) throw Error('Terrain height unavailable');
+                        return new Blob([value], { type: 'text/plain' });
+                    })
+                })]);
                 command = await result;
             } else {
                 command = await result;
@@ -1894,10 +1929,10 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
                 }
             }
             if (!command) throw Error('Terrain height unavailable');
-            tpStatus(`Copied: ${command}`, 10000);
+            showTeleportStatus(`Copied: ${command}`, 10000);
         } catch (_) {
             command = command || await result;
-            tpStatus(command ? `Copy failed: ${command}` : 'Terrain height unavailable; update the map first.', 10000);
+            showTeleportStatus(command ? `Copy failed: ${command}` : 'Terrain height unavailable; update the map first.', 10000);
         }
     }
     // Resolve height as soon as a finger touches terrain. Copy on touchend,
@@ -1907,23 +1942,23 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     const tapSlop = 8;
     function cancelTPTap() { tpTap = null; }
     const moved = (tap, touch) => Math.hypot(touch.clientX - tap.x, touch.clientY - tap.y) > tapSlop;
-    cv.addEventListener('touchstart', e => {
+    mapCanvas.addEventListener('touchstart', e => {
         cancelTPTap();
         if (e.touches.length !== 1 || boundsDrag) return;
         const touch = e.changedTouches[0], p = worldPoint(touch);
-        if (!gpsFollow&&(!p||boundsHit(touch))) return;
-        const tap = { id: touch.identifier, x: touch.clientX, y: touch.clientY, command: undefined, result: gpsFollow?Promise.resolve(null):terrainCommand(p) };
+        if (!gpsFollow && (!p || boundsHit(touch))) return;
+        const tap = { id: touch.identifier, x: touch.clientX, y: touch.clientY, command: undefined, result: gpsFollow ? Promise.resolve(null) : terrainCommand(p) };
         tpTap = tap;
         tap.result.then(command => { tap.command = command; });
     }, { passive: true });
     // A second finger anywhere cancels the tap, including across map edges.
     document.addEventListener('touchstart', e => { if (e.touches.length > 1) cancelTPTap(); }, { capture: true, passive: true });
-    cv.addEventListener('touchmove', e => {
+    mapCanvas.addEventListener('touchmove', e => {
         if (!tpTap) return;
         const touch = [...e.touches].find(t => t.identifier === tpTap.id);
         if (e.touches.length !== 1 || !touch || moved(tpTap, touch)) cancelTPTap();
     }, { passive: true });
-    cv.addEventListener('touchend', e => {
+    mapCanvas.addEventListener('touchend', e => {
         lastTouchEnd = performance.now();
         const tap = tpTap;
         cancelTPTap();
@@ -1931,38 +1966,39 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         const touch = [...e.changedTouches].find(t => t.identifier === tap.id);
         if (!touch || e.touches.length || moved(tap, touch)) return;
         if (e.cancelable) e.preventDefault();
-        if(releaseGPS())return;
-        if (tap.command === null) { tpStatus('Terrain height unavailable; update the map first.', 10000); return; }
-        tpStatus('Copying TP…');
+        if (releaseGPS()) return;
+        if (tap.command === null) { showTeleportStatus('Terrain height unavailable; update the map first.', 10000); return; }
+        showTeleportStatus('Copying TP…');
         // A pending sample uses a promised ClipboardItem where supported,
         // so the clipboard request itself starts during the user's gesture.
         void copyTerrainTP(tap.result, tap.command);
     }, { passive: false });
-    cv.addEventListener('touchcancel', () => { lastTouchEnd = performance.now(); cancelTPTap(); });
-    cv.addEventListener('pointercancel', cancelTPTap);
-    cv.addEventListener('contextmenu', e => { if (tpTap || performance.now() - lastTouchEnd < 800) e.preventDefault(); });
+    mapCanvas.addEventListener('touchcancel', () => { lastTouchEnd = performance.now(); cancelTPTap(); });
+    mapCanvas.addEventListener('pointercancel', cancelTPTap);
+    mapCanvas.addEventListener('contextmenu', e => { if (tpTap || performance.now() - lastTouchEnd < 800) e.preventDefault(); });
     window.addEventListener('blur', cancelTPTap);
     window.addEventListener('pagehide', cancelTPTap);
     document.addEventListener('visibilitychange', () => { if (document.hidden) cancelTPTap(); });
     // Pointer tracking is independent of the existing renderer. A tap releases
     // following; a two-finger gesture or wheel zoom keeps following enabled.
-    let gpsDown=null;
-    cv.addEventListener('pointerdown',e=>{gpsPointers.add(e.pointerId);if(gpsPointers.size===1)gpsDown={id:e.pointerId,x:e.clientX,y:e.clientY};else gpsDown=null;cancelAnimationFrame(gpsAnimation);});
-    cv.addEventListener('pointermove',e=>{if(gpsDown?.id===e.pointerId&&Math.hypot(e.clientX-gpsDown.x,e.clientY-gpsDown.y)>8)gpsDown=null;});
-    cv.addEventListener('pointerup',e=>{const tap=gpsDown?.id===e.pointerId;gpsPointers.delete(e.pointerId);gpsDown=null;if(tap&&e.pointerType!=='touch'&&gpsFollow)releaseGPS();});
-    for(const type of ['pointercancel','lostpointercapture'])cv.addEventListener(type,e=>{gpsPointers.delete(e.pointerId);gpsDown=null;});
-    cv.addEventListener('dblclick', e => {
-        if (e.sourceCapabilities?.firesTouchEvents || e.pointerType === 'touch' || performance.now() - lastTouchEnd < 800 || performance.now()-gpsReleased<500) return;
-        if(releaseGPS())return;
+    let gpsDown = null;
+    mapCanvas.addEventListener('pointerdown', e => { gpsPointers.add(e.pointerId); if (gpsPointers.size === 1) gpsDown = { id: e.pointerId, x: e.clientX, y: e.clientY }; else gpsDown = null; cancelAnimationFrame(gpsAnimation); });
+    mapCanvas.addEventListener('pointermove', e => { if (gpsDown?.id === e.pointerId && Math.hypot(e.clientX - gpsDown.x, e.clientY - gpsDown.y) > 8) gpsDown = null; });
+    mapCanvas.addEventListener('pointerup', e => { const tap = gpsDown?.id === e.pointerId; gpsPointers.delete(e.pointerId); gpsDown = null; if (tap && e.pointerType !== 'touch' && gpsFollow) releaseGPS(); });
+    for (const type of ['pointercancel', 'lostpointercapture']) mapCanvas.addEventListener(type, e => { gpsPointers.delete(e.pointerId); gpsDown = null; });
+    mapCanvas.addEventListener('dblclick', e => {
+        if (e.sourceCapabilities?.firesTouchEvents || e.pointerType === 'touch' || performance.now() - lastTouchEnd < 800 || performance.now() - gpsReleased < 500) return;
+        if (releaseGPS()) return;
         const p = worldPoint(e);
         if (p) void copyTerrainTP(terrainCommand(p));
     });
     syncGPSLayout();
     // Recenter immediately after viewport rotation, without changing zoom.
-    new ResizeObserver(()=>{if(gpsFollow)updateGPS();}).observe(cv);
+    new ResizeObserver(() => { if (gpsFollow) updateGPS(); }).observe(mapCanvas);
     void refreshMetadata();
-    if(managedAtlas&&!live){void refreshPositions();setInterval(refreshPositions,1000);
-        setInterval(()=>{if(!document.hidden&&!reducedMotion()&&[...livePeople.values()].some(p=>p.online&&p.dimension===dimName))draw();},180);
+    if (managedAtlas && !live) {
+void refreshPositions(); setInterval(refreshPositions, 1000);
+        setInterval(() => { if (!document.hidden && !reducedMotion() && [...livePeople.values()].some(p => p.online && p.dimension === dimensionName)) draw(); }, 180);
     }
     if (!standalone) setInterval(refreshMetadata, 5000);
     // Follow the conversion’s dimension/status and refresh live tiles without resetting pan/zoom.
@@ -1981,9 +2017,9 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         };
         let navKey = '';
         async function navigation() {
-            if (!cv.dataset.dimensions)
+            if (!mapCanvas.dataset.dimensions)
                 return null;
-            const response = await fetch(cv.dataset.dimensions, { cache: 'no-store' });
+            const response = await fetch(mapCanvas.dataset.dimensions, { cache: 'no-store' });
             if (!response.ok)
                 return null;
             const run = await response.json();
@@ -2010,7 +2046,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
                     const label = item.name + (run.active === item.name ? ' •' : '');
                     if (ready[i]) {
                         link.href = dimensionURL(item.name, false);
-                        dimensionThumb(link, label, `../${item.name}/${root}/TileGroup0/0-0-0.png?v=${Math.floor(Date.now() / 5000)}`);
+                        dimensionThumb(link, label, `../${item.name}/${liveMapURL}/TileGroup0/0-0-0.png?v=${Math.floor(Date.now() / 5000)}`);
                     }
                     else
                         link.textContent = label;
@@ -2043,7 +2079,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
                 catch (_) {
                 }
                 try {
-                    const response = await fetch(cv.dataset.status, { cache: 'no-store' });
+                    const response = await fetch(mapCanvas.dataset.status, { cache: 'no-store' });
                     if (response.ok)
                         state = (await response.text()).trim();
                 }
@@ -2054,12 +2090,12 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
                 const changed = state !== liveState;
                 liveState = state;
                 soundtrack.setLiveState(run ? run.phase === 'rendering' : state === 'rendering');
-                poi = null;
-                if (state === 'rendering' && cv.dataset.pois) {
+                worldPointsOfInterest = null;
+                if (state === 'rendering' && mapCanvas.dataset.pois) {
                     try {
-                        const r = await fetch(cv.dataset.pois, { cache: 'no-store' });
+                        const r = await fetch(mapCanvas.dataset.pois, { cache: 'no-store' });
                         if (r.ok)
-                            poi = await r.json();
+                            worldPointsOfInterest = await r.json();
                     }
                     catch (_) {
                     }
@@ -2075,13 +2111,13 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
                     }
                 }
                 draw();
-                const active = poi?.volumes?.[0]?.name;
-                msg(state === 'rendering' ? (active || 'Live Zoomify · preparing or updating tiles') : state === 'complete' ? (run?.phase === 'rendering' ? 'Dimension complete · other dimensions converting' : 'Map complete') : state === 'failed' || state === 'cancelled' ? `Conversion ${state} · tiles preserved` : 'Waiting for conversion…');
+                const active = worldPointsOfInterest?.volumes?.[0]?.name;
+                showStatus(state === 'rendering' ? (active || 'Live Zoomify · preparing or updating tiles') : state === 'complete' ? (run?.phase === 'rendering' ? 'Dimension complete · other dimensions converting' : 'Map complete') : state === 'failed' || state === 'cancelled' ? `Conversion ${state} · tiles preserved` : 'Waiting for conversion…');
             }
             catch (e) {
-                poi = null;
+                worldPointsOfInterest = null;
                 draw();
-                msg(e.message);
+                showStatus(e.message);
             }
             finally {
                 refreshing = false;
@@ -2090,17 +2126,40 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         setInterval(refresh, 1000);
         await refresh();
     }
+    // Authoring uses the same search, layers, canvas and authenticated Atlas
+    // routes. The public viewer does not instantiate editing functionality.
+    if (managedAtlas && !standalone && window.CinterForgeAtlasEditor) {
+        atlasEditor = window.CinterForgeAtlasEditor.create({
+            header: document.querySelector('header'),
+            inspectorHost: resultPane,
+            canvas: mapCanvas,
+            canEdit: () => editable && editing,
+            mapRoot: () => mapRoot,
+            dimension: () => dimensionName,
+            mapReady: () => !!worldOrigin && !gpsFollow && !!map.viewport().w,
+            layerEnabled: kind => enabledContentKinds.has(kind),
+            enableLayer: kind => enabledContentKinds.add(kind),
+            scale: () => map.viewport().scale,
+            worldAtPointer: worldPoint,
+            point,
+            frame,
+            draw,
+            status: showStatus,
+            refresh: () => { updateSearchControls(); refreshSearch(true); draw(); },
+        });
+    }
+    updateSearchControls();
     if (live) {
         if (location.protocol === 'file:')
-            msg('Live map needs the CraftMaster localhost preview server.');
+            showStatus('Live map needs the CraftMaster localhost preview server.');
         else
-            initializeLive().catch(e => msg(e.message));
+            initializeLive().catch(e => showStatus(e.message));
     }
     else if (location.protocol === 'file:') {
-        msg('Open this map through the CraftMaster HTTP preview server. Local file URLs do not support PFF byte ranges.');
+        showStatus('Open this map through the CraftMaster HTTP preview server. Local file URLs do not support PFF byte ranges.');
     }
     else
         map.initialize().then(refreshWorldStats).catch(e => {
-            msg(e.message);
+            showStatus(e.message);
         });
 })();

@@ -235,10 +235,13 @@ bool FinishWorldDeliverables(const std::string& folderName, const std::vector<MC
     const fs::path result = root / "Worlds" / name;
     std::error_code ec;
     fs::create_directories(result, ec);
-    if (ec || !fs::is_regular_file(result / (name + ".mcworld")) ||
+    const char* mode = std::getenv("CINTER_CRAFTMASTER_MAP_ONLY");
+    const bool mapOnly = mode && std::string(mode) == "1";
+    if (ec || (!mapOnly && !fs::is_regular_file(result / (name + ".mcworld"))) ||
         !fs::is_regular_file(result / (name + ".png")) ||
         !CopyCompletedFile(data / "zoomify-viewer.min.js", result / "zoomify-viewer.min.js") ||
         !CopyCompletedFile(data / "CinterForgeAtlas.js", result / "CinterForgeAtlas.js") ||
+        !CopyCompletedFile(data / "CinterForgeAtlasEditor.js", result / "CinterForgeAtlasEditor.js") ||
         !CopyCompletedFile(data / "TownNames.json", result / "TownNames.json"))
         return false;
     std::ifstream input(data / "world-template.htm", std::ios::binary);
@@ -324,38 +327,9 @@ bool FinishWorldDeliverables(const std::string& folderName, const std::vector<MC
 }
 }
 
-// Only transform a staged copy; the map provider owns the Java session lock,
-// backup and atomic commit. Refuse any NBT that this reader/writer cannot
-// round-trip byte-for-byte before editing it.
+// Read-only Java spawn verification.
 namespace {
 using NBTTree = std::unique_ptr<nbt_node,decltype(&nbt_free)>;
-NBTTree ReadEditableNBT(const fs::path& path) {
-    NBTTree tree(nbt_parse_path(path.string().c_str()),nbt_free);
-    if (!tree) throw std::runtime_error("Unreadable Java NBT");
-    auto raw=nbt_dump_binary(tree.get());
-    std::unique_ptr<void,decltype(&std::free)> bytes(raw.data,std::free);
-    if(!raw.data || !raw.len) throw std::runtime_error("NBT serialization unavailable");
-    gzFile stream=gzopen(path.string().c_str(),"rb");
-    if(!stream) throw std::runtime_error("Cannot read original NBT");
-    unsigned char chunk[65536]; size_t offset=0; int n=0; bool same=true;
-    while((n=gzread(stream,chunk,sizeof(chunk)))>0) {
-        if(offset+size_t(n)>raw.len || std::memcmp(raw.data+offset,chunk,size_t(n))) {same=false;break;}
-        offset+=size_t(n);
-    }
-    if(gzclose(stream)!=Z_OK || n<0 || !same || offset!=raw.len) throw std::runtime_error("NBT cannot be round-tripped losslessly; no changes made");
-    return tree;
-}
-nbt_node* MutableChild(nbt_node* node,const char* key) {return const_cast<nbt_node*>(Child(node,key));}
-void RemoveChild(nbt_node* node,const char* key) {
-    if(!node||node->type!=TAG_COMPOUND||!node->payload.tag_compound)return;
-    auto* list=node->payload.tag_compound;
-    for(auto* pos=list->entry.flink;pos!=&list->entry;) {
-        auto* next=pos->flink;
-        auto* item=reinterpret_cast<nbt_list*>(reinterpret_cast<char*>(pos)-offsetof(nbt_list,entry));
-        if(item->data&&item->data->name&&!std::strcmp(item->data->name,key)) {list_del(pos);nbt_free(item->data);std::free(item);}
-        pos=next;
-    }
-}
 void ReadInitialSpawn(const nbt_node* data,double (&pos)[3]) {
     const auto* spawn=Child(data,"spawn");
     if(spawn&&spawn->type==TAG_COMPOUND) {
@@ -367,24 +341,6 @@ void ReadInitialSpawn(const nbt_node* data,double (&pos)[3]) {
     }
     const char* names[]={"SpawnX","SpawnY","SpawnZ"};
     for(int i=0;i<3;++i) {const auto* value=Child(data,names[i]);if(!value||value->type!=TAG_INT)throw std::runtime_error("Initial world spawn unavailable");pos[i]=value->payload.tag_int;}
-}
-void ResetPlayerSpawn(nbt_node* player,const nbt_node* worldData) {
-    double xyz[3];ReadInitialSpawn(worldData,xyz);
-    auto* pos=MutableChild(player,"Pos"),*dimension=MutableChild(player,"Dimension");
-    if(!pos||pos->type!=TAG_LIST||!dimension||!pos->payload.tag_list)throw std::runtime_error("Player position unavailable");
-    auto* list=pos->payload.tag_list;int i=0;
-    for(auto* p=list->entry.flink;p!=&list->entry;p=p->flink) {
-        auto* item=reinterpret_cast<nbt_list*>(reinterpret_cast<char*>(p)-offsetof(nbt_list,entry));
-        if(i>=3||!item->data||item->data->type!=TAG_DOUBLE)throw std::runtime_error("Invalid player position");
-        item->data->payload.tag_double=xyz[i]+(i==1?0.0:0.5);++i;
-    }
-    if(i!=3)throw std::runtime_error("Invalid player position");
-    if(dimension->type==TAG_STRING) {
-        const char* overworld="minecraft:overworld";auto* value=static_cast<char*>(std::malloc(std::strlen(overworld)+1));if(!value)throw std::bad_alloc();std::strcpy(value,overworld);std::free(dimension->payload.tag_string);dimension->payload.tag_string=value;
-    } else if(dimension->type==TAG_INT) dimension->payload.tag_int=0;
-    else if(dimension->type==TAG_BYTE) dimension->payload.tag_byte=0;
-    else throw std::runtime_error("Unsupported player dimension");
-    for(const char* key:{"SpawnX","SpawnY","SpawnZ","SpawnAngle","SpawnDimension","SpawnForced","respawn"}) RemoveChild(player,key);
 }
 }
 // Read-only smoke gate using the existing Java NBT reader. The real server
@@ -403,40 +359,6 @@ int CraftMasterVerifyJavaSpawn(const std::string& levelPath,const std::string& n
         if(!mode||mode->type!=TAG_INT||mode->payload.tag_int!=0)
             throw std::runtime_error("Generated Java world is not Survival");
         std::cout<<"Verified persisted Java title, Survival and spawn (0,"<<y<<",0)\n";
-        return 0;
-    } catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
-}
-int CraftMasterStagePlayerEdit(const std::string& levelPath,const std::string& inputPath,const std::string& outputPath,const std::string& uuid,const std::string& action) {
-    try {
-        if(UUID(uuid)!=uuid||(action!="delete"&&action!="reset-spawn"))throw std::runtime_error("Invalid player operation");
-        const fs::path level=levelPath,input=inputPath,output=outputPath;
-        if(fs::exists(output)||fs::is_symlink(output)||!fs::is_regular_file(level)||!fs::is_regular_file(input))throw std::runtime_error("Invalid staged NBT paths");
-        // A level.dat may contain the single-player record; do not touch it if it belongs to another UUID.
-        const bool embedded=level==input;
-        if(embedded) {
-            NBTTree probe(nbt_parse_path(input.string().c_str()),nbt_free);
-            if(!probe || !Child(probe.get(),"Data"))throw std::runtime_error("Unreadable world level.dat");
-            if(PlayerUUID(Child(Child(probe.get(),"Data"),"Player"))!=uuid)return 3;
-        }
-        auto tree=ReadEditableNBT(input);
-        auto* data=embedded?MutableChild(tree.get(),"Data"):nullptr;
-        auto* player=embedded?MutableChild(data,"Player"):tree.get();
-        if(embedded&&PlayerUUID(player)!=uuid)return 3;
-        if(!player||player->type!=TAG_COMPOUND)throw std::runtime_error("Invalid player record");
-        if(!embedded) {const auto id=PlayerUUID(player);if(!id.empty()&&id!=uuid)throw std::runtime_error("Player UUID mismatch");}
-        if(action=="delete") {
-            if(!embedded)throw std::runtime_error("Only embedded deletion needs NBT transformation");
-            RemoveChild(data,"Player");
-        } else {
-            auto world=NBTTree(embedded?nullptr:nbt_parse_path(level.string().c_str()),nbt_free);
-            if(!embedded&&!world)throw std::runtime_error("Unreadable world initial spawn");
-            ResetPlayerSpawn(player,embedded?data:Child(world.get(),"Data"));
-        }
-        FILE* file=std::fopen(output.string().c_str(),"wb");if(!file)throw std::runtime_error("Cannot create staged player NBT");
-        const auto result=nbt_dump_file(tree.get(),file,STRAT_GZIP);const int closed=std::fclose(file);
-        if(result!=NBT_OK||closed)throw std::runtime_error("Cannot write staged player NBT");
-        auto check=ReadEditableNBT(output);
-        if(!check)throw std::runtime_error("Cannot verify staged player NBT");
         return 0;
     } catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

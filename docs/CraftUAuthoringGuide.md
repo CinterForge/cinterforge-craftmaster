@@ -1,6 +1,6 @@
 # CraftMaster University — Authoring guide
 
-**Developer edition · November 30, 2026**
+**Developer edition · December 1, 2026**
 
 The University is a Minecraft Java campus built from an Inform interactive-fiction project, Mosaicary Minecraft schematics, and CinterForge gameplay content. You can change the physical campus, professors, items, and Minecraft functions without rebuilding the native converter for ordinary content edits. This guide describes the new content-only publication workflow, which requires the updated CraftMaster application to be installed once first.
 
@@ -21,12 +21,13 @@ On the authoring Mac, the repositories are siblings under `~/Source`. `Builds` i
     InteractiveFiction/Projects/STORY-CraftMaster-University/
       Source/CraftMaster University.inform/Source/story.ni
       Data/
-        Campus.json                          # Physical campus and construction entry point
-        map.json                             # IF map overrides, not Minecraft placement
-        World.json                           # Authored entity inventory; historical IF provenance
-        Locations/<id>/data.json
-        Characters/<id>/data.json
-        Items/<id>/data.json
+        people.json                          # People, roles, biographies, relationships
+        places.json                          # Place identities and logical connections
+        things.json                          # Merchandise, items, ownership, contents
+        layout.json                          # All authored physical placement and construction
+        world.json                           # World configuration and source provenance
+        walkthrough.json                     # Ordered walkthrough instructions
+        map.json                             # Generated logical map (read only)
         java_object_datapack/                # Authored Java functions and gameplay
           data/cinter/function/              # Public commands; campus/ holds construction scripts
           data/cinterforge/function/         # Internal functions
@@ -47,9 +48,14 @@ On the authoring Mac, the repositories are siblings under `~/Source`. `Builds` i
       craftu/index.html                      # Portable University website (after Stage or Build content)
 ```
 
-`CINTER_CRAFTU_PROJECT` can point at a different complete project directory. `CINTER_CRAFTU_MODELS` can point at a different Mosaicary root containing `Models/`. Neither is needed with the normal paths above. All four authored content folders must be inside the project Data directory, not copied back into CraftMaster. Use the default shared Builds paths for macOS-managed Linux/Windows compiler guests; host-only absolute overrides are not automatically mapped into those guests. Build materializes verified runtime copies with the existing relative paths. Do not manually edit the generated structure cache or the installed release. For a coherent application snapshot, finish authoring edits before Build. Test and Publish operate on the completed Stage; they do not rehash or audit the authoring tree. The complete current repository already supports this layout.
+`CINTER_WORLD_PROJECT` selects the complete project directory. If exactly one project in the fixed `Builds/InteractiveFiction/Projects/` directory contains `Data/layout.json`, it is selected automatically. With multiple candidates, explicitly configure the project. `CINTER_CRAFTU_PROJECT` remains an environment-variable alias. `CINTER_CRAFTU_MODELS` can point at a different Mosaicary root containing `Models/`. Neither is needed with the normal paths above. All four authored content folders must be inside the project Data directory, not copied back into CraftMaster. Use the default shared Builds paths for macOS-managed Linux/Windows compiler guests; host-only absolute overrides are not automatically mapped into those guests. Build materializes verified runtime copies with the existing relative paths. Do not manually edit the generated structure cache or the installed release. For a coherent application snapshot, finish authoring edits before Build. Test and Publish operate on the completed Stage; they do not rehash or audit the authoring tree. The complete current repository already supports this layout.
 
 ## 2. The quick editing loop
+
+Open the selected world in the managed Atlas, enter **Edit**, and select **World design**. On the first edit, associate the world with the exact construction origin. No terrain is changed by binding or saving the design. The editor uses the existing search and layer controls; select Structures, Terrain regions, Physical placements, Authored people, Authored places, Authored things, Layout settings, World settings, or Walkthrough. Use the inspector or drag the selected physical footprint and then save. A design save updates only the owning JSON file; the content build and apply steps are explicit. A project must be writable on the host serving Atlas; an immutable published content revision is not a writable project.
+
+For existing live native signs, direct-slot books, chest stacks, or indexed villagers, choose **Edit live** in the corresponding search results. Start the selected Java world first. All live changes use guarded Java commands executed by Minecraft, never direct save-file writes. Front and back sign text, color/glow, native book title/author/pages, chest item/count and villager rename/move are supported by the new source paths. Old POI indexes may require a map refresh. A nested book is not editable through this initial command implementation. Unsupported operations fail explicitly.
+
 
 From `~/Source/cinterforge-craftmaster`, after the one-time application upgrade:
 
@@ -94,55 +100,37 @@ After installing the compatible CraftMaster application and Terminal update, use
 | --- | --- |
 | `craftmaster publish content local` | Build/validate the authored project, write the local distribution and activate it in the authoring host's CraftMaster state. |
 | `craftmaster publish content interserver` | Build and transfer the content to the configured InterServer over its existing authenticated SSH connection; activate it there. |
-| `craftmaster publish content beta` | Build and publish the content revision to the public beta channel. |
-| `craftmaster publish content release` | Build and publish the content revision to the public release channel. |
+| `craftmaster publish content beta` | Publish the content revision and complete InteractiveFiction Projects tree to the public beta channel. |
+| `craftmaster publish content release` | Publish the content revision and complete InteractiveFiction Projects tree to the public release channel. |
 | `craftmaster setup content local` | Verify and activate the existing local distribution; no build. |
 | `craftmaster setup content interserver` | Download the explicitly published InterServer revision over HTTPS using the existing administrator password; verify and activate locally. |
-| `craftmaster setup content beta` | Download and activate the latest published beta content; no authoring files or R2 credentials. |
-| `craftmaster setup content release` | Download and activate the latest published release content; no authoring files or R2 credentials. |
+| `craftmaster setup content beta` | Download and activate beta content; restore the complete published Projects tree. No R2 credentials. |
+| `craftmaster setup content release` | Download and activate release content; restore the complete published Projects tree. No R2 credentials. |
 
 Publish requires the authoring project, assets and the selected CraftMaster checkout beside the DevTools Builds directory. Setup needs only a compatible installed runtime. The local distribution consists of `Builds/Assets/CraftUContent/Content.zip` and `catalog.json`; both files are required. An installed Terminal reads these from its writable state `Assets/CraftUContent/` or the explicitly selected Assets library, and installs into its own writable application state rather than modifying the authoring library or the installed binary. The shell lifecycle uses the native Stage and its normal Builds state. InterServer Setup uses the configured deployment's public HTTPS host from the existing config; on a consumer without the deployment config, set `CINTER_CRAFTMASTER_INTERSERVER_URL` to the HTTPS origin. Its administrator password is prompted without echo, never included in the command or log. Public beta/release require no password on the consumer; only publish content cleared for public redistribution.
 
-All distributions carry a SHA-256 catalog and the verified immutable content revision. Setup rejects missing, corrupted or incompatible packages and leaves the previously selected content active. It does not install a native application, download schematics separately, compile Inform, stop game servers or modify a Minecraft world. After setup use the Java console reload/reconstruct process above (restart Java first if the client resource pack changed). InterServer retrieval and public CDN publication need live acceptance; the source/installer tests are offline.
+Public content publication also publishes the individual files of `Builds/InteractiveFiction/Projects/` into the `cinterforge` bucket at `InteractiveFiction/beta/Projects/` (beta) or `InteractiveFiction/Projects/` (release). The adjacent `Projects.json` lists file checksums and sizes for explicit Setup. Browser entry point: `https://cinterforge.ucreg.io/InteractiveFiction/beta/Projects/STORY-CraftMaster-University/Data/craftu/index.html`. Publish transfers new or changed objects, captures one stable file at a time, and records the checksum of the bytes actually uploaded. Local changes after capture are picked up on the next publication; unstable files are reported as deferred. This is not a whole-project atomic snapshot. Setup restores changed or missing published files, replacing changed published paths but preserving unrelated local-only files. Local and InterServer content commands do not contact this public project distribution. Only publish projects cleared for public redistribution.
+
+Explicit Setup and Publish verify content checksums. The content manifest does not bind content to a particular application hash; Java launch does not audit Stage, JDK, JAR, content inventories or content/engine compatibility. Content may be modified after installation. A real launch error is reported by Minecraft; content-pack preparation errors are logged without blocking Java launch. Existing EULA and concurrent-world access protection remain. Integrity checks belong to the explicit lifecycle, not normal Java startup. It does not install a native application, download schematics separately, compile Inform, stop game servers or modify a Minecraft world. After setup use the Java console reload/reconstruct process above (restart Java first if the client resource pack changed). InterServer retrieval and public CDN publication need live acceptance; the source/installer tests are offline.
 
 
 ## 3. Changing the physical campus
 
-Open `Data/Campus.json`. This is the current physical building placement source. `Data/map.json` represents the IF map and does not drive the Minecraft constructor. The current 424 × 424 `overall_xz` rectangle is `[-212,-212,211,211]`; `land_xz` is `[-204,-204,203,203]`. Both are editable; keep the land inside or equal to the perimeter. No moat margin is required. Adjust explicit block regions and outdoor fixture positions if resizing the site. Coordinates are offsets from the construction origin: X east, Z south, Y up. At origin `(0,64,0)`, ground grade is Y=64 and the origin marks the central monument.
+Use Atlas Edit → World design → Structures or Terrain regions. The fixed `Data/layout.json` is the physical authoring authority. `Data/map.json` is generated logical topology. All physical coordinates are offsets from the construction origin: X east, Y up, Z south. At origin `(0,64,0)`, the ground grade is Y=64. The current project uses `overall_xz` `[-212,-212,211,211]` and `land_xz` `[-204,-204,203,203]`. Adjust the explicit construction regions and outdoor fixture positions if resizing the site.
 
-Every entry in `placements` describes a source schematic. To add an outside building, put its `.schem` file anywhere under `Builds/Assets/` (for example `Assets/Schematics/Observatory.schem`). Add a placement to the existing array in `Data/Campus.json`:
+Each schematic placement is a compact, stable record:
 
 ```json
-{
-  "id": "observatory",
-  "source_path": "Schematics/Observatory.schem",
-  "center_xz": [150, 150]
-}
+{"anchor": [150, 0, 150], "id": "observatory", "path": "Assets/Schematics/Observatory.schem"}
 ```
 
-The coordinates above are an example; choose a free location within the campus. `source_path` is relative to `Builds/Assets`, not the repo or the project. No metadata sidecar, source ID, SHA-256, dimensions, anchor or bounds need to be written by hand. Existing Mosaicary `source_name` entries still work. Sponge v2 and v3 are supported; old numeric-ID MCEdit `.schematic` files must first be exported as Sponge v2 or v3. The export offset does not move an independent schematic away from its specified center.
-
-| Field | Meaning |
-| --- | --- |
-| `id` | Unique stable placement identifier; retain existing IDs when replacing buildings that contain faculty and furnishings. |
-| `source_path` | Asset-relative schematic path. Use this or the existing `source_name` model directory. |
-| `center_xz` | Center in campus-relative Minecraft X/Z coordinates. Change only this to move the building. |
-| `scale_xyz` | Optional; defaults to `[1,1,1]`. Native height is required. |
-| `source_grade_y` | Optional; defaults to the lowest non-air source layer. Override to align a different floor with grass grade. |
-| `location_id` | Optional association with an existing IF location; retain existing IDs or use an unambiguous association. |
-| `rotation` | Optional clockwise rotation: `0`, `90`, `180`, `270`. Default `0`. Bounds and template placement are calculated automatically. |
-| `elevation` | Optional vertical offset from the campus grade, in blocks. Default `0`. |
-| `lighting` | Optional boolean for automatic interior/roof lighting for this structure. Default `true`. |
-| `dorm_beds` | Optional boolean for the existing Soviet high-rise bed template; disable when replacing that dorm type. |
-| `source_url`, `author`, `license`, `license_url` | Optional provenance; retain accurate credits and verify redistribution rights before publishing third-party assets. |
-
-CraftMaster computes the source digest, identity, dimensions, bounds and anchor and seals them into the generated runtime content, without modifying your authored JSON. Any older derived values are refreshed automatically. For a replacement, use the new path and keep the ID and center; remove an old `source_grade_y` if you want the automatic ground alignment. Layout overlap, campus bounds, Java height and existing faculty/furniture placement still validate. The default Soviet high-rise bed template is specific to that model; other dorm models can use their own furniture or a project script. Automatic furniture and faculty placement is validated against the selected physical model.
+This is an example, not a current University placement. The fixed path is relative to Builds; schematic dimensions, bounds and hashes are derived from the asset, not authored. The editor changes existing placements; new-object creation is deferred. A missing asset can display only the anchor until its actual geometry becomes available. Optional placement fields include `rotation` (0, 90, 180, 270), `scale_xyz`, `source_grade_y`, `location_id`, `roof_color`, `lighting`, `dorm_beds`, and `roof_lighting`. The existing construction engine validates exact placement, collisions, floor heights and furniture at content Build. Generated `ResolvedLayout.json` is a runtime manifest, not a second authoring source.
 
 Run `./Cinter publish content local` or `./Cinter publish content interserver` after the one-time compatible application upgrade. Unchanged schematics reuse verified templates; changed bytes automatically regenerate the affected variants. Then reconstruct the campus as described above. No application rebuild is needed for subsequent schematic edits.
 
 ### Construction entry point and manual controls
 
-`construct_craftu.mcfunction` is the existing public Minecraft entry point. It queues the request; the application streams the ordered plan defined by `Campus.json` at the requested origin. The entire physical authoring definition belongs to the University, not Inform. Inform Build and CraftMaster content publishing never write `Campus.json`.
+`construct_craftu.mcfunction` is the existing public Minecraft entry point. It queues the request; the application streams the ordered plan defined by `layout.json` at the requested origin. The entire physical authoring definition belongs to the University, not Inform. Inform Build and CraftMaster content publishing never write `layout.json`.
 
 `construction.steps` is the ordered construction program. The default University now specifies its terrain entirely in project data, not in Python. The names of the regions are chosen by the author, not predefined engine stages:
 
@@ -152,7 +140,7 @@ Run `./Cinter publish content local` or `./Cinter publish content interserver` a
  {"region":"water"}, "buildings", "furnishings", "labels", "workstations", "faculty", "final_cleanup"]
 ```
 
-The remaining string entries call the existing engine operations. `workstations` must precede `faculty`. `cleanup` removes non-player entities in the rebuild area; `final_cleanup` removes hostile mobs and dropped items. The original terrain strings `foundation`, `terrain`, `water` are supported for old projects only; do not mix their legacy geometry with the new region-based recipe.
+The remaining string entries call the existing engine operations. `workstations` must precede `faculty`. `cleanup` removes non-player entities in the rebuild area; `final_cleanup` removes hostile mobs and dropped items. Terrain is always described by named region records; the old hardcoded terrain stages are no longer accepted.
 
 **No wall or moat:** delete the four `{"region":"moat_floor"}`, `{"region":"walls"}`, `{"region":"moat"}` and `{"region":"water"}` references from `steps`. Keep grading, foundation and roads. This affects future construction; it does not automatically erase walls or fill a moat already built. Add an explicit repair region or script if needed. If you want roads or grading to cover the former moat footprint too, edit those regions. A smaller construction program can omit any other operation, including cleanup, for targeted updates.
 
@@ -160,7 +148,7 @@ The remaining string entries call the existing engine operations. `workstations`
 
 ```json
 "plaza": [
-  {"from_xyz": [20, 0, 20], "to_xyz": [30, 0, 30], "block": "minecraft:polished_andesite"}
+  {"from": [20, 0, 20], "to": [30, 0, 30], "block": "minecraft:polished_andesite"}
 ]
 ```
 
@@ -224,20 +212,16 @@ The authored narrative is `Source/CraftMaster University.inform/Source/story.ni`
 
 The data consumed by Minecraft is separate from the compiled Z-machine story:
 
-- `Data/Locations/<id>/data.json`: names, connections, authored coordinates and room/floor relationships.
-- `Data/Characters/<id>/data.json`: faculty names, biographies, initial location, authored placement, workstation and merchandise IDs. For example, `marie-curie/data.json` links the Chemistry Building, her workstation and eight merchandise records.
-- `Data/Items/<id>/data.json`: seller, `emerald-price`, product identity, native/custom Minecraft representation, location and container relationships. For example, `alan-turing-supply/data.json` describes a paper trade for two emeralds.
-- `Data/World.json`: explicit entity inventory (`entities.Locations`, `entities.Characters`, `entities.Items`), start location and historical source provenance. The `counts` values are informational snapshots; actual record counts are computed.
-- `Data/Campus.json`: independent physical construction authority; Inform compilation never rewrites it.
-- `Data/craftu/item-artwork.json` in the University project: each item ID maps to its inventory art and gameplay candidate identity.
+- `Data/people.json`: people, names, biographies, roles, place and workstation associations, merchandise links.
+- `Data/places.json`: place identity, descriptions and connections.
+- `Data/things.json`: seller, price, quantity, item identity, holder and contents. Unsupported sale entries are explicitly marked `deferred`.
+- `Data/layout.json`: physical XYZ/rotation, placement hints, named regions, fixture and faculty overrides, construction program and furnishings.
+- `Data/world.json`: configuration, start location and source provenance, without a duplicate entity inventory.
+- `Data/walkthrough.json`: ordered gameplay instructions.
+- `Data/map.json`: generated Inform map, preserved separately from authored placement.
+- `Data/craftu/item-artwork.json`: item artwork, native representation and Java give-function references.
 
-The story's coordinate convention differs from Minecraft: the authored horizontal Y coordinate corresponds to negative Minecraft Z, and the authored vertical Z is an elevation. Let the existing conversion logic translate coordinates rather than blindly copying the three values.
-
-**Story editing workflow:** edit `story.ni`, then use Inform/Code Build and Play. Review the generated game, SVG and glTF. Manually maintain any corresponding Minecraft records. CraftMaster does not compile Inform, generate new characters or rooms, or rewrite authored data. A change to Inform alone does not require a Minecraft rebuild; the old `World.json` source hash is historical provenance, not a gate or proof of semantic consistency. The content archive still verifies the actual bytes of every member.
-
-**Adding or removing records:** use stable IDs. Add/remove the corresponding `Data/Locations`, `Data/Characters` or `Data/Items` record and its entry in `World.json`'s `entities` inventory. Keep connections, initial holders/locations, seller/list/workstation links and `Campus.json` references consistent. Add/remove matching item artwork entries in `Data/craftu/item-artwork.json`; a new faculty workstation may reference existing artwork through `workstation_model`. Supply any new models, textures or physical placement overrides explicitly. Update authored website pages if applicable. Removing an entity also requires removing or reassigning every record that references it. No fixed record counts or manual SHA updates are required. Existing faculty construction expects a workstation and a nonempty supported merchandise list. University-specific demonstration fixtures still require their records when the furnishings stage is enabled.
-
-Run `./Cinter build content` to validate before publishing. Errors identify missing/unlisted records, dangling references, missing artwork or invalid placements. The compiler's semantic graph and Minecraft data are not automatically compared: the designer must reconcile IF changes with the Minecraft inventory. No generated Minecraft data is written over the project.
+Use Atlas to edit the existing records. The saved JSON is intentionally readable and versionable, but manual editing is not the normal workflow. The compiler's logical graph and authored Minecraft records are not automatically synchronized. Use Inform Build/Play for narrative changes; validate any corresponding Minecraft design changes in Atlas. Adding/removing authored records through the UI is deferred. Stable IDs and existing links must be preserved. Use `./Cinter build content` to validate the current complete design, assets and construction before publishing.
 
 ## 5. Editing Minecraft functions and objects
 
@@ -251,17 +235,23 @@ The portable University directory is `Builds/Assets/craftu/index.html` after Sta
 
 | Change | Action |
 | --- | --- |
-| Move/swap a native building or edit a supported placement | Edit Campus.json; publish content; reconstruct. |
+| Move/swap a native building or edit a supported placement | Edit in Atlas; save design; publish content; explicitly reconstruct. |
 | Edit an existing price, professor or fixture record | Edit matching records; publish content; reconstruct. Keep story source synchronized. |
 | Change an authored Minecraft function | Publish content; reload Java datapacks. |
 | Add/change model geometry or inventory texture | Update source asset/registry; publish content; restart Java if the resource pack changed. |
 | Edit story | Inform Build/Play; manually reconcile any Minecraft data changes, then publish content if needed. |
-| Change construction stages, scripts, rotation, elevation or physical overrides | Edit Campus.json and/or project `.mcfunction` files; publish content and reconstruct. |
-| Add/remove supported characters, rooms or items | Update records, World.json inventory and all links/artwork; publish content and reconstruct. |
+| Change construction stages, scripts, rotation, elevation or physical overrides | Edit the existing layout in Atlas and/or project `.mcfunction` files; publish content and reconstruct. |
+| Add/remove supported characters, rooms or items | New-object authoring is deferred; maintain the fixed schema and references during developer migration. |
 | Change the entire saved world or preserve arbitrary manual builds | Normal world Save/Push/Pull, not content publishing. |
 | Update converter/controller/management code | Normal Setup, Build, Stage, application Publish. |
 
-## 7. One-time installation and troubleshooting
+## 7. Command compatibility and acceptance
+
+Java world representation and Java command syntax are the canonical authoring contract. Java commands run natively; the existing Bedrock management console has an explicit Java compatibility selection and a native Bedrock selection. `data/WorldCommands.json` is trusted engine-owned command metadata. `data/world_commands.py` translates the initial conservative common subset (`list`, time, weather, simple named-player teleport and `say`); all other Java syntax is rejected for Bedrock instead of being guessed. Missing Java functionality will need live Bedrock behavior-pack/API support. This source drop does not provide complete `.mcfunction` portability or native Bedrock parity. Existing Java-to-Bedrock conversion stays separate. Direct native player-save edits have been removed, including offline deletion/reset. Unsupported offline operations do not fall back to NBT writes.
+
+The initial Atlas editor and Java command generation have offline tests; native application compilation, browser drag/persistence acceptance, actual live Java command execution, full University construction and Bedrock translation/behavior-pack acceptance remain required. No model library was included with the supplied repository and Story archives. The current engine still contains general construction routines (including its existing dorm/faculty/furnishing algorithms); additional content-driven generalization is not represented as complete.
+
+## 8. One-time installation and troubleshooting
 
 The authoring machine needs the current CraftMaster repository, the current University project (including all four moved folders), the Mosaicary model library and a configured InterServer profile. Stop both game servers only for the one-time application deployment, then from the CraftMaster repository run:
 
@@ -279,3 +269,35 @@ If the builder reports an inventory mismatch or a missing reference, reconcile t
 ## 8. Acceptance status
 
 The package builder, archive closure checks, activation, simulated Java reload and construction-plan generation have been exercised offline. The new direct publication command and actual Minecraft reload/reconstruction still need live InterServer acceptance. The migrated default campus, now using project-owned block regions and Atlas labels, generated a 1,034-command plan for 22 structures, 30 faculty/workstation pairs and 511 offers without modifying terrain. The older layout generated 1,039 commands. Offline tests also generate a rotated/elevated building, exact faculty and fixture positions and an ordered script step. Variable record inventories and independently changed Inform source are also tested offline. Neither plan count proves the visual result, pathing, doors or furniture are correct in live Minecraft. Verify those with Design after publishing, and only then consider the new layout accepted.
+
+### Filesystem metadata is never content
+
+Finder `.DS_Store` files may appear at any depth, at any time, including after content activation. Exclude them from discovery, payload inventories, manifests, hashes, copying, packaging and verification. Treat AppleDouble `._*`, `__MACOSX` archive sidecars and the Finder custom folder icon `Icon\r` (literal carriage return) the same way. Exclude these metadata entries before portable filename validation. This must be consistent on both the producer and consumer sides: a user must not need to remove Finder metadata to start a server or republish content. Do not relax integrity checks for actual payload files, path traversal, symlinks or special files. Regression tests must inject metadata after publication and verify that real missing, extra and modified files are still rejected.
+
+### Project Portfolio
+
+The gallery page is `Data/craftu/portfolio.html`; the original photographs and the
+shared gallery manifest live under `Data/craftu/portfolio/images/` and
+`Data/craftu/portfolio/photos.json`. Per-photographer folders under
+`Data/craftu/portfolio/users/` hold references to shared originals, not copies.
+All photos and photographer galleries can be browsed together or individually. The public project
+publication serves the same gallery read-only. Open the live gallery at
+`http://localhost:20330/projects/STORY-CraftMaster-University/Data/craftu/portfolio.html`
+(or on the authenticated hosted management origin). A world with a saved design
+binding gets a Portfolio link in its managed Atlas. Uploads require existing
+management authorization and same-origin requests; the photographer field is
+an attribution label, not an authenticated player identity. Desktop and mobile
+file pickers and desktop drag-and-drop accept PNG, JPEG, WebP and GIF images
+(up to 25 MB each). Browsers control the initial file-picker folder.
+
+The gallery uses SHA-256 of the original image bytes as its identity and merges
+photographer associations on repeated imports. Removing an entry hides it from
+the gallery without deleting original bytes or published links. The managed
+page reflects changes immediately; the static Cloudflare copy reflects the last
+explicit project publication. The detached Assets/craftu portable export does not carry mutable photo data;
+open the original project or managed Atlas to view photographs. Native Bedrock photo extraction and automatic
+cross-host synchronization of mutable gallery records are separate work.
+Explicit project Setup restores the photo library into a new/empty project,
+but preserves a populated local library (including known users after removals).
+It does not merge independent hosts. Photo data is excluded from application
+content bundles and detached portable site copies.

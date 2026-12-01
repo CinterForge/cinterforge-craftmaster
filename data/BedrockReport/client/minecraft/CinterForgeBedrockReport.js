@@ -31,7 +31,19 @@
     const world=inspectedWorld(),allowed=!!inventory?.authorized,java=world?.edition==='java',local=hostingAllowed();
     $('selected-world-name').textContent=world?.command_name||'Select a world';
     $('set-current').disabled=!allowed||busy||!world||world.current||!!inventory.running;
+    if ($('world-discord')) $('world-discord').disabled = !allowed || busy || !world;
+    $('world-scan').disabled=!allowed||busy||!java;
     $('world-update').disabled=!allowed||busy||!java;
+    const update=inventory.bedrock_update;
+    if($('auto-bedrock-update')){
+      $('auto-map-update').checked=!!update?.map_enabled;
+      $('auto-map-update').disabled=!allowed||busy||!update?.supported;
+      $('auto-bedrock-update').checked=!!update?.enabled;
+      $('auto-bedrock-update').disabled=!allowed||busy||!update?.supported;
+      $('bedrock-update-status').textContent=!update?.supported?'Automatic load-aware conversion unavailable on this host.':
+        ((update.enabled||update.map_enabled)?'Auto: '+(update.message||'Waiting for saved Java changes'):'Automatic updates disabled')+
+        ((update.enabled||update.map_enabled)?' · Start below '+update.start_cpu_percent+'%, yield at '+update.pause_cpu_percent+'% CPU.':'');
+    }
     $('save-world').disabled=!allowed||busy||!java;
     $('world-download').disabled=!allowed||!world?.last_save;
     for(const id of ['world-pull','world-push']){$(id).hidden=!local;$(id).disabled=!local||busy||!java||!!inventory.running||!inventory.sync_targets?.length;}
@@ -40,7 +52,23 @@
   function setupWorldActions(){
     if(!adminWorkspace||!$('world-management'))return;
     $('set-current').onclick=()=>{const world=inspectedWorld();if(world)void act(['select',world]);};
+    setupDiscordEditor();
+    $('world-scan').onclick=()=>{const world=inspectedWorld();if(world)void operation('Updating Atlas…',async()=>{const result=await management('scan-map',{id:world.id});return result.message;});};
     $('world-update').onclick=()=>{const world=inspectedWorld();if(world)void act(['update',world]);};
+    if($('auto-map-update'))$('auto-map-update').onchange=()=>{
+      const enabled=$('auto-map-update').checked;
+      void operation('Changing automatic Atlas updates…',async()=>{
+        await management('auto-map-update',{enabled});
+        return enabled?'Automatic Atlas updates enabled.':'Automatic Atlas updates disabled.';
+      });
+    };
+    if($('auto-bedrock-update'))$('auto-bedrock-update').onchange=()=>{
+      const enabled=$('auto-bedrock-update').checked;
+      void operation(enabled?'Enabling automatic Bedrock updates…':'Disabling automatic Bedrock updates…',async()=>{
+        await management('auto-bedrock-update',{enabled});
+        return enabled?'Automatic Bedrock updates enabled.':'Automatic Bedrock updates disabled.';
+      });
+    };
     $('world-download').onclick=()=>downloadSave(inspectedWorld());
     $('save-world').onclick=()=>{const world=inspectedWorld();if(!world||!confirm('Save '+world.command_name+'? Both Minecraft servers will stop. Earlier timestamped saves will be retained.'))return;
       const publicDownload=!!inventory.hosted_deployment&&!!world.public_atlas_url&&confirm('Also share the complete saved world, including player data, through its published Atlas? Cancel keeps this save private.');
@@ -52,6 +80,56 @@
       const description=direction==='pull'?'Pull the last saved ZIP of '+world.folder+' from '+target+' and replace the local world? Save on the remote server first to include its latest changes.':'Push '+world.folder+' to '+target+' and replace the remote world?';
       if(!confirm(description+' The destination must be stopped. Its previous complete world will be retained in Backups.'))return;
       void operation((direction==='pull'?'Pulling':'Pushing')+' complete world…',async()=>{const result=await management('hosting-'+(direction==='pull'?'pull-saved':'push'),{target,folder:world.folder,world:world.id,replace:true});return result.message;});
+    };
+  }
+  function setupDiscordEditor() {
+    const dialog = $('discord-dialog');
+    const button = $('world-discord');
+    if (!dialog || !button) return;
+    const fields = {
+      server: $('discord-server'),
+      text_channel: $('discord-text-channel'),
+      voice_channel: $('discord-voice-channel'),
+      invite_url: $('discord-invite-url')
+    };
+    const status = $('discord-status');
+    const save = $('discord-save');
+    let editedWorldId = null;
+    button.onclick = async () => {
+      const world = inspectedWorld();
+      if (!world) return;
+      editedWorldId = world.id;
+      $('discord-world').textContent = world.command_name;
+      for (const field of Object.values(fields)) field.value = '';
+      save.disabled = true;
+      status.textContent = 'Loading…';
+      dialog.showModal();
+      try {
+        const record = await api('/api/craftmaster/world/discord?id=' + encodeURIComponent(world.id));
+        if (!dialog.open || editedWorldId !== world.id) return;
+        for (const [name, field] of Object.entries(fields)) field.value = record[name] || '';
+        status.textContent = '';
+        save.disabled = false;
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    };
+    $('discord-cancel').onclick = () => dialog.close();
+    $('discord-form').onsubmit = async event => {
+      event.preventDefault();
+      const settings = {};
+      for (const [name, field] of Object.entries(fields)) settings[name] = field.value;
+      save.disabled = true;
+      status.textContent = 'Saving…';
+      try {
+        await management('discord-update', {world: editedWorldId, settings});
+        dialog.close();
+        report('World Discord settings saved.');
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        save.disabled = false;
+      }
     };
   }
   const selectedWorld=()=>[...(inventory?.java_worlds||[]),...(inventory?.worlds||[])].find(w=>w.id===currentId());
@@ -409,7 +487,7 @@
         event.preventDefault();const command=input.value.trim();if(!command||input.disabled)return;
         commandSending[e]=true;input.disabled=$(e+'-send').disabled=true;
         try{
-          const result=await management('command',{edition:e,world:currentId(),command});
+          const result=await management('command',{edition:e,world:currentId(),command,language:e==='bedrock'?$('bedrock-command-language').value:'java'});
           consoleHistory[e].push(command);if(consoleHistory[e].length>100)consoleHistory[e].shift();historyIndex[e]=consoleHistory[e].length;
           input.value='';report(result.message);void pollConsole();
         }catch(error){report(error.message,true);}
@@ -542,7 +620,7 @@
     await operation(type === 'update' ? 'Updating '+world.command_name+'…' : 'Working…', async () => {
       if(managed){
         if(type==='select') {if(adminWorkspace&&(hasDraft('java')||hasDraft('bedrock'))&&!confirm('Switch worlds and discard unsaved server property edits?'))return 'Cancelled';await management('select',{id:world.id});return 'Current World: '+world.command_name;}
-        if(type==='update') {if(!confirm('Update this Java world for Bedrock? Running servers will save, stop, and restart after the update.'))return 'Cancelled';const replace_gameplay=confirm(inventory.direct_bedrock?'Deploy this Java conversion to the single playable Bedrock save? The previous save is moved to Backups, not merged or copied. Cancel keeps the existing playable save.':'Also replace the playable Bedrock save with the new Java conversion? This permanently replaces the old Bedrock gameplay after a successful update; it is not merged or archived. Cancel keeps the existing Bedrock gameplay.');return await managedConvert(world,replace_gameplay);}
+        if(type==='update') {if(!confirm('Update this Java world for Bedrock now, regardless of server load? Java players remain connected. A running automatic update will bypass load limits.'))return 'Cancelled';const replace_gameplay=confirm(inventory.direct_bedrock?'Also deploy the conversion to the playable Bedrock save? Only the affected Bedrock server will restart, if running. The previous save is moved to Backups, not merged or copied. Cancel keeps the existing playable save.':'Also replace the playable Bedrock save with the new Java conversion? Only the affected Bedrock server will restart, if running. This permanently replaces the old Bedrock gameplay after a successful update; it is not merged or archived. Cancel keeps the existing Bedrock gameplay.');return await managedConvert(world,replace_gameplay);}
       }
       if(type==='select'){
         await api('/api/bedrock/world/select',{name:world.id});
@@ -638,7 +716,7 @@
     }
     actions.append(button(world.current?'✓ Current World':'Set Current',['select',world],world.current));
     if(world.edition==='java'){
-      actions.append(button('Update for Bedrock',['update',world],!world.conversion?.needs_update || busy));
+      actions.append(button('Update for Bedrock',['update',world],busy || (!managed && !world.conversion?.needs_update)));
       actions.append(button('Map',['map',world],!world.conversion?.has_conversion && !world.conversion?.ready));
     }
     if(world.downloadable)actions.append(button('Download',['download',world]));

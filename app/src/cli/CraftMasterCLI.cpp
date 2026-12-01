@@ -21,7 +21,6 @@
 
 namespace fs = std::filesystem;
 int CraftMasterConvertNative(const std::string& javaPath);
-int CraftMasterStagePlayerEdit(const std::string&,const std::string&,const std::string&,const std::string&,const std::string&);
 int CraftMasterVerifyJavaSpawn(const std::string&,const std::string&,int);
 int CraftMasterRefreshMapPlayers(const std::string&,const std::string&);
 #ifdef _WIN32
@@ -259,8 +258,6 @@ int main(int argc, char** argv) {
             return CraftMasterVerifyJavaSpawn(argv[2],argv[3],y);
         } catch (const std::exception&) { return 2; }
     }
-    if (command == "stage-player-edit" && argc == 7)
-        return CraftMasterStagePlayerEdit(argv[2],argv[3],argv[4],argv[5],argv[6]);
     if (command == "refresh-map-players" && argc == 4)
         return CraftMasterRefreshMapPlayers(argv[2],argv[3]);
     if (command == "export-name") {
@@ -328,6 +325,7 @@ int main(int argc, char** argv) {
     }
     if (command == "convert" || command == "render") {
         fs::path world, data, outputRoot;
+        bool mapOnly = false;
 #ifdef _WIN32
         bool openPreview = _isatty(_fileno(stdout)) != 0;
 #else
@@ -339,6 +337,7 @@ int main(int argc, char** argv) {
             if (option == "--world" && i + 1 < argc) world = argv[++i];
             else if (option == "--data-dir" && i + 1 < argc) data = argv[++i];
             else if (option == "--output-root" && i + 1 < argc) outputRoot = argv[++i];
+            else if (option == "--map-only") mapOnly = true;
             else if (option == "--dimensions" && i + 1 < argc) dimensions = argv[++i];
             else if (option == "--open") openPreview = true;
             else if (option == "--no-open") openPreview = false;
@@ -355,15 +354,17 @@ int main(int argc, char** argv) {
         }
         try {
             world = fs::canonical(world);
-            if (outputRoot.empty()) outputRoot = world / "CinterForge";
+            fs::path outputOwner = world;
+            if (outputRoot.empty()) outputRoot = outputOwner / "CinterForge";
             outputRoot = fs::absolute(outputRoot).lexically_normal();
-            if (outputRoot != world / "CinterForge")
-                throw std::runtime_error("CraftMaster output must be inside the Java save: " + (world / "CinterForge").string());
+            if (outputRoot != outputOwner / "CinterForge")
+                throw std::runtime_error("CraftMaster output must be inside the owning Java save: " + (outputOwner / "CinterForge").string());
             if (fs::is_symlink(outputRoot)) throw std::runtime_error("linked CraftMaster output root");
             fs::create_directories(outputRoot);
             setEnv("CINTER_CRAFTMASTER_DATA_DIR",fs::absolute(data).string());
             setEnv("CINTER_CRAFTMASTER_OUTPUT_ROOT",outputRoot.string());
             setEnv("CINTER_CRAFTMASTER_JAVA_SAVES_ROOT",world.parent_path().string());
+            setEnv("CINTER_CRAFTMASTER_MAP_ONLY",mapOnly ? "1" : "0");
             const int code = CraftMasterConvertNative(world.string());
             if (code != 0 || !openPreview) return code;
             // A locally opened file:// page cannot byte-range fetch a PFF.
