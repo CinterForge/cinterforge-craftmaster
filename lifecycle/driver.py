@@ -10,6 +10,7 @@ import argparse
 import codecs
 from contextlib import contextmanager
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
@@ -854,15 +855,15 @@ def setup_mosaicary_structures():
     # for unrelated deployments to carry the authoring repositories.
     from data.craftu_construct import craftu_project, prepare_structures
     models = Path(os.environ.get('CINTER_CRAFTU_MODELS') or BUILDS/'Assets'/'Mosaicary').resolve()
-    if (models/'Models').is_dir():
-        project = craftu_project(REPO, BUILDS)
+    if os.environ.get('CINTER_CRAFTU_MODELS') and not (models/'Models').is_dir():
+        raise RuntimeError('Configured Mosaicary Models directory missing: '+str(models))
+    project = craftu_project(REPO, BUILDS)
+    if project is not None or (models/'Models').is_dir():
         if project is None:
             say('No world project configured; preparing base models only')
         else:
             say('Mosaicary CraftU placement plan: '+str(project/'Data/layout.json'))
         return prepare_structures(models, project, BUILDS, say)
-    elif os.environ.get('CINTER_CRAFTU_MODELS'):
-        raise RuntimeError('Configured Mosaicary Models directory missing: '+str(models))
     else:
         say('Mosaicary Models absent at '+str(models/'Models')+'; skipping optional structure authoring cache')
     return None
@@ -1211,48 +1212,119 @@ def accepted_stage_resources(accepted: dict, expected: dict) -> bool:
         name: digest for name, digest in expected.items() if not is_filesystem_metadata(name)}
 
 
+@contextmanager
+def craftu_site_lock():
+    """Serialize all local Stage and content-publish website replacements."""
+    lock = ROOT / 'Intermediates' / 'CraftUSite.lock'
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    if lock.is_symlink() or not lock.parent.is_dir():
+        raise RuntimeError('Unsafe CraftU site lock: ' + str(lock))
+    with lock.open('a+b') as handle:
+        handle.seek(0)
+        if not handle.read(1):
+            handle.write(b'\0'); handle.flush()
+        deadline = time.monotonic() + 30
+        while True:
+            handle.seek(0)
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('Timed out waiting for CraftU site lock: ' + str(lock)) from exc
+                time.sleep(0.1)
+        # Closing the handle releases the OS lock, including after an exception.
+        yield
+
+
+def cleanup_craftu_site_scratch(scratch: Path) -> None:
+    """Retired output is not a publication input; Finder may still touch it."""
+    retryable = (errno.ENOTEMPTY, errno.EEXIST, errno.EBUSY, errno.ENOENT)
+    for attempt in range(6):
+        try:
+            shutil.rmtree(scratch)
+            return
+        except OSError as exc:
+            if isinstance(exc, FileNotFoundError) and not scratch.exists():
+                return
+            if attempt < 5 and (exc.errno in retryable or
+                                (os.name == 'nt' and exc.errno == errno.EACCES)):
+                time.sleep(0.05 * (2 ** attempt))
+                continue
+            # Never turn a successful install into a failed content publish
+            # because an obsolete tree could not be removed. Report the path.
+            say(f'WARNING: CraftU site scratch cleanup deferred: {scratch}: {exc}')
+            return
+
+
 def stage_craftu_site(data: Path, destination: Path) -> None:
     """Export the verified Stage site and object packs as one portable folder."""
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
-        raise RuntimeError('Unsafe CraftU site destination: ' + str(destination))
-    with tempfile.TemporaryDirectory(prefix='CraftU-', dir=destination.parent) as temp:
-        from lifecycle.world_artifacts import is_filesystem_metadata
-        from data.portfolio import LIBRARY_PATH
-        mutable_library = data / Path(LIBRARY_PATH).relative_to('Data')
-        def ignore_metadata(folder, names):
-            return [name for name in names if is_filesystem_metadata(name)
-                    or Path(folder) / name == mutable_library]
-        pending = Path(temp) / 'craftu'
-        shutil.copytree(data / 'craftu', pending, ignore=ignore_metadata)
-        (pending/'offline-assets.js').write_text(minecraft_data.craftu_offline_assets(data), encoding='utf-8')
-        for pack in ('java_object_resources', 'java_object_datapack', 'bedrock_craftu_resources'):
-            shutil.copytree(data / pack, pending / pack, ignore=ignore_metadata)
-        # The authored site has sibling packs. The exported site contains those
-        # packs instead, so only the external pack path loses one parent step.
-        for page in pending.rglob('*.html'):
-            prefix = '../' * (len(page.relative_to(pending).parts) - 1)
-            source = page.read_text(encoding='utf-8')
-            updated = source.replace(prefix + '../java_object_resources/', prefix + 'java_object_resources/')
-            if updated != source:
-                page.write_text(updated, encoding='utf-8')
-        script = pending / 'site.js'
-        source = script.read_text(encoding='utf-8')
-        for old, new in (("'../java_object_resources/'", "'./java_object_resources/'"),
-                         ("img.src='../'+catalog", "img.src='./'+catalog")):
-            if source.count(old) != 1:
-                raise RuntimeError('CraftU viewer pack path changed: ' + old)
-            source = source.replace(old, new)
-        script.write_text(source, encoding='utf-8')
-        previous = Path(temp) / 'Previous'
-        if destination.exists():
-            os.replace(destination, previous)
+    with craftu_site_lock():
+        if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
+            raise RuntimeError('Unsafe CraftU site destination: ' + str(destination))
+        # Explicit cleanup rather than TemporaryDirectory: its implicit cleanup
+        # can fail after the new site has already been successfully installed.
+        scratch = Path(tempfile.mkdtemp(prefix='CraftU-', dir=destination.parent))
+        previous = scratch / 'Previous'
+        preserve_previous = False
+        phase = 'prepare'
         try:
-            os.replace(pending, destination)
-        except BaseException:
-            if previous.exists():
-                os.replace(previous, destination)
-            raise
+            from lifecycle.world_artifacts import is_filesystem_metadata
+            from data.portfolio import LIBRARY_PATH
+            mutable_library = data / Path(LIBRARY_PATH).relative_to('Data')
+            def ignore_metadata(folder, names):
+                return [name for name in names if is_filesystem_metadata(name)
+                        or Path(folder) / name == mutable_library]
+            pending = scratch / 'craftu'
+            shutil.copytree(data / 'craftu', pending, ignore=ignore_metadata)
+            (pending/'offline-assets.js').write_text(minecraft_data.craftu_offline_assets(data), encoding='utf-8')
+            for pack in ('java_object_resources', 'java_object_datapack', 'bedrock_craftu_resources'):
+                shutil.copytree(data / pack, pending / pack, ignore=ignore_metadata)
+            # The authored site has sibling packs. The exported site contains those
+            # packs instead, so only the external pack path loses one parent step.
+            for page in pending.rglob('*.html'):
+                prefix = '../' * (len(page.relative_to(pending).parts) - 1)
+                source = page.read_text(encoding='utf-8')
+                updated = source.replace(prefix + '../java_object_resources/', prefix + 'java_object_resources/')
+                if updated != source:
+                    page.write_text(updated, encoding='utf-8')
+            script = pending / 'site.js'
+            source = script.read_text(encoding='utf-8')
+            for old, new in (("'../java_object_resources/'", "'./java_object_resources/'"),
+                             ("img.src='../'+catalog", "img.src='./'+catalog")):
+                if source.count(old) != 1:
+                    raise RuntimeError('CraftU viewer pack path changed: ' + old)
+                source = source.replace(old, new)
+            script.write_text(source, encoding='utf-8')
+            phase = 'retire previous site'
+            if destination.exists():
+                os.replace(destination, previous)
+            phase = 'install replacement'
+            try:
+                os.replace(pending, destination)
+            except BaseException:
+                if previous.exists():
+                    try:
+                        os.replace(previous, destination)
+                    except BaseException as rollback:
+                        # Never delete the only previous copy if restoration fails.
+                        preserve_previous = True
+                        raise RuntimeError(f'CraftU site rollback failed: {destination}; '
+                                           f'previous site retained at {previous}: {rollback}') from rollback
+                raise
+        except OSError as exc:
+            raise RuntimeError(f'CraftU site {phase} failed: {destination}: {exc}') from exc
+        finally:
+            if not preserve_previous:
+                cleanup_craftu_site_scratch(scratch)
     say('CraftU portable site: ' + str(destination / 'index.html'))
 
 
@@ -4205,29 +4277,56 @@ def build_content() -> Path:
         return result
 
 
-def publish_projects(channel, cfg, scratch):
-    """Publish directly browsable files with a receipt for the bytes sent.
-
-    Capture one file at a time. Edits made after capture belong to the next
-    publication, not to a final audit of an already completed transfer.
-    """
+def story_reader(channel, cfg=None):
+    """Open existing distribution URLs; private channel stays authenticated."""
     from lifecycle import r2_transport as r2
     from lifecycle import world_artifacts as artifacts
-    prefix = minecraft_data.projects_prefix(channel)
+    from urllib.parse import unquote, urlsplit
+    if channel != 'internal':
+        return lambda url: urllib.request.urlopen(artifacts.public_request(url), timeout=90)
+    cfg = cfg or cloudflare_config(CHANNELS[channel][0])
+    from contextlib import contextmanager
+    @contextmanager
+    def open_private(url):
+        root = ROOT/'Intermediates'; root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='StoryRead-', dir=root) as tmp:
+            path = Path(tmp)/'Object'
+            r2._get_file(cfg, unquote(urlsplit(url).path.lstrip('/')), path)
+            with path.open('rb') as stream:
+                yield stream
+    return open_private
+
+
+def publish_projects(channel, cfg, scratch, *, selection=None, protect_edits=False):
+    """Publish an exact project inventory; a scoped push leaves other stories alone."""
+    from lifecycle import r2_transport as r2
+    from lifecycle import world_artifacts as artifacts
+    m = minecraft_data
+    prefix = m.projects_prefix(channel)
     root = BUILDS / 'InteractiveFiction' / 'Projects'
-    files = minecraft_data.project_files(root)
+    files = m.project_files(root, allow_empty=True)
     remote = r2._list_remote(cfg, prefix + '/Projects')
-    manifest = {'schema': minecraft_data.PROJECTS_SCHEMA, 'files': {}}
-    manifest_path = scratch / 'Projects.json'
+    base = artifacts.PUBLIC_WORLD_ORIGIN + prefix
+    previous = m.project_sync_baseline(BUILDS, channel)
+    old = {}
+    if remote:
+        with story_reader(channel, cfg)(base+'/Projects.json') as response:
+            old = m.validate_project_manifest(json.load(response))
+    scope = m.project_scope(files.keys() | old.keys() | previous.keys(), selection)
+    if scope:
+        files = {k: v for k,v in files.items() if k.startswith(scope)}
+    if not files and not old and not previous:
+        raise RuntimeError('No project files or previously published project to synchronize')
+    manifest = {'schema': m.PROJECTS_SCHEMA, 'files': dict(old)}
+    receipt = dict(previous)
     changed = 0
-    deferred = []
-    # A single temporary file also protects multipart uploads from concurrent
-    # edits. Retain the original extension for the transport's MIME detection.
+    conflicts = []
+    manifest_path = scratch / 'Projects.json'
     with tempfile.TemporaryDirectory(prefix='ProjectFile-', dir=scratch) as temp:
         for index, (name, path) in enumerate(files.items(), 1):
             captured = Path(temp) / path.name
             try:
-                receipt = None
+                entry = None
                 for attempt in range(3):
                     try:
                         if path.is_symlink() or path.resolve() != path.absolute():
@@ -4243,47 +4342,94 @@ def publish_projects(channel, cfg, scratch):
                         return (info.st_dev, info.st_ino, info.st_size,
                                 info.st_mtime_ns, info.st_ctime_ns)
                     if identity(before) == identity(after) == identity(current):
-                        receipt = {'sha256': sha(captured), 'bytes': captured.stat().st_size}
+                        entry = {'sha256': sha(captured), 'bytes': captured.stat().st_size}
                         break
-                if receipt is None:
-                    deferred.append(name)
-                    say('Project changed or disappeared while reading; deferred: ' + name)
+                if entry is None:
+                    raise RuntimeError('Project changed while reading; retry publication: ' + name)
+                if protect_edits and entry != old.get(name) and old.get(name) != previous.get(name):
+                    if entry != previous.get(name):
+                        conflicts.append(name); say('Story conflict, remote preserved: '+name)
+                    else:
+                        say('Incoming Story change, remote preserved: '+name)
                     continue
                 existing = remote.get(name, {})
-                if (existing.get('size') != receipt['bytes']
+                if (existing.get('size') != entry['bytes']
                         or existing.get('etag', '').lower() != r2.upload_etag(captured)):
                     say(f'Publishing Projects {index}/{len(files)}: {name}')
                     r2._put_file(cfg, prefix + '/Projects/' + name, captured)
                     changed += 1
-                manifest['files'][name] = receipt
+                manifest['files'][name] = entry
+                receipt[name] = entry
             finally:
                 captured.unlink(missing_ok=True)
-    if not manifest['files']:
-        raise RuntimeError('No stable project files available for publication')
-    minecraft_data.json_write(manifest_path, manifest)
+    removed = []
+    for name, entry in old.items():
+        if name in files or (scope and not name.startswith(scope)):
+            continue
+        if protect_edits and entry != previous.get(name):
+            if name in previous:
+                conflicts.append(name); say('Story deletion conflict, remote preserved: '+name)
+            else:
+                say('Incoming Story file, remote preserved: '+name)
+            continue
+        manifest['files'].pop(name, None); receipt.pop(name, None); removed.append(name)
+    for name in list(receipt):
+        if (not scope or name.startswith(scope)) and name not in files and name not in old:
+            receipt.pop(name)
+    # Commit the inventory before deleting obsolete objects. An old manifest
+    # must never refer to a file that this publication has already deleted.
+    m.json_write(manifest_path, manifest)
     r2._put_file(cfg, prefix + '/Projects.json', manifest_path)
     r2.purge_bucket_cache(cfg)
-    base = artifacts.PUBLIC_WORLD_ORIGIN + prefix
-    with urllib.request.urlopen(artifacts.public_request(base + '/Projects.json'), timeout=90) as response:
+    with story_reader(channel, cfg)(base+'/Projects.json') as response:
         if json.load(response) != manifest:
-            raise RuntimeError('Public Projects manifest verification failed')
-    say(f'Published InteractiveFiction Projects: {changed}/{len(files)} files uploaded; '
-        f'{len(manifest["files"])-changed} unchanged; {len(deferred)} deferred')
-    if deferred:
-        say('Deferred files will be picked up by the next content publication.')
+            raise RuntimeError('Projects manifest verification failed')
+    for name in removed:
+        r2._request(cfg, 'DELETE', key=prefix+'/Projects/'+name)
+        say('Removed unpublished Story file: '+name)
+    if removed:
+        r2.purge_bucket_cache(cfg)
+    m.save_project_sync(BUILDS, channel, receipt)
+    say(f'Published InteractiveFiction Projects: {changed} uploaded; {len(removed)} removed')
+    if conflicts:
+        raise RuntimeError('Story synchronization conflicts; remote files preserved: '+', '.join(conflicts))
     say('Projects: ' + base + '/Projects/')
 
 
-def publish_content_channel(channel):
+def story_operation(action, channel, selection=None):
+    from lifecycle import r2_transport as r2
+    m = minecraft_data
+    if channel not in CHANNELS:
+        raise ValueError('Story channel must be internal|beta|release')
+    origin = m.content_artifacts().PUBLIC_WORLD_ORIGIN
+    if action == 'report':
+        result = m.story_sync_status(BUILDS, channel, story_reader(channel), origin, selection=selection)
+        print(json.dumps(result, sort_keys=True), flush=True)
+        return result
+    if action == 'setup':
+        return m.restore_projects(BUILDS, channel, story_reader(channel), origin, say,
+                                  selection=selection, protect_edits=True)
+    if action == 'publish':
+        if os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS') == '1':
+            raise RuntimeError('Publishing disabled on this machine')
+        cfg = cloudflare_config(CHANNELS[channel][0]); r2._cache_purge_settings(cfg)
+        root = ROOT/'Intermediates'; root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='StoryPublish-',dir=root) as tmp:
+            return publish_projects(channel, cfg, Path(tmp), selection=selection, protect_edits=True)
+    raise ValueError('Unknown Story operation')
+
+
+def publish_content_channel(channel, *, archive=None, projects=True):
     from lifecycle import r2_transport as r2
     m=minecraft_data
     prefix=m.content_prefix(channel)
     cfg=cloudflare_config(CHANNELS[channel][0])
     r2._cache_purge_settings(cfg)
     # Check the source tree before changing the public content channel.
-    m.project_files(BUILDS/'InteractiveFiction'/'Projects')
-    archive=build_content(); record=m.content_receipt(archive)
+    if projects: m.project_files(BUILDS/'InteractiveFiction'/'Projects')
+    archive=archive or build_content(); record=m.content_receipt(archive)
     key=prefix+'/'+record['sha256']+'.zip'
+    (ROOT/'Intermediates').mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='ContentPublish-',dir=ROOT/'Intermediates') as tmp:
         scratch=Path(tmp); check=scratch/'verify.zip'
         if record['sha256']+'.zip' not in r2._list_remote(cfg,prefix): r2._put_file(cfg,key,archive)
@@ -4291,13 +4437,13 @@ def publish_content_channel(channel):
         if m.content_receipt(check)!=record: raise RuntimeError('R2 content verification failed')
         check.unlink(); r2.purge_bucket_cache(cfg)
         a=m.content_artifacts(); base=a.PUBLIC_WORLD_ORIGIN+prefix
-        def open_url(url): return urllib.request.urlopen(a.public_request(url),timeout=90)
+        open_url=story_reader(channel,cfg)
         m.download_content_archive(open_url,base,record,check,say)
         catalog=scratch/'catalog.json'; write_json(catalog,record)
         r2._put_file(cfg,prefix+'/catalog.json',catalog)
         r2.purge_bucket_cache(cfg)
         if m.download_content_catalog(open_url,base)!=record: raise RuntimeError('Public content catalog verification failed')
-        publish_projects(channel, cfg, scratch)
+        if projects: publish_projects(channel, cfg, scratch, protect_edits=True)
     say('Published CraftU content '+channel+': '+record['sha256'])
 
 
@@ -4374,7 +4520,7 @@ def package(target: str, *, allow_wine: bool = False, deployment: bool = False) 
             'platform': target, 'version': VERSION, 'converter_linked': True, 'execution_scope': scope}
 
 
-def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
+def publish(channel: str, targets: tuple[str, ...] | None = None, *, prepared=None, controller=None) -> None:
     """Publish validated native builds; world packages use explicit publish world.
 
     CraftMaster owns all three native platform artifacts. Consumers do not
@@ -4383,7 +4529,11 @@ def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
     if channel not in ('dryrun', *CHANNELS):
         raise ValueError('Publish channel must be dryrun|internal|beta|release')
     targets = targets if targets is not None else TARGETS
-    artifacts = {target: package(target, allow_wine=channel != 'release') for target in targets}
+    artifacts = prepared if prepared is not None else {target: package(target, allow_wine=channel != 'release') for target in targets}
+    root = ROOT / 'Distribution'
+    if 'linux' in artifacts and controller is None:
+        from lifecycle import deployment
+        controller = deployment.package_controller(sys.modules[__name__], root/'CinterForgeCraftMaster-Controller.zip')
     worlds = {}  # World publication is explicit: ./Cinter publish world.
     root = ROOT / 'Distribution'
     bucket_prefix = CHANNELS.get(channel, CHANNELS['release'])[1]
@@ -4393,6 +4543,7 @@ def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
     manifest = {'schema': SCHEMA, 'version': VERSION, 'channel': channel,
                 'capabilities': {'java_to_bedrock': True, 'maps': True, 'pff': True},
                 'artifacts': artifacts, 'worlds': worlds, 'worlds_prefix': world_prefix}
+    if controller is not None: manifest['deployment_controller'] = controller
     write_json(root / 'manifest.json', manifest)
     from lifecycle import r2_transport as r2
     from lifecycle.world_artifacts import public_request, public_http_error
@@ -4407,6 +4558,8 @@ def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
     jobs: list[tuple[Path, str, dict]] = []
     for target, details in artifacts.items():
         jobs.append((root / details['filename'], bucket_prefix + '/' + details['filename'], details))
+    if controller is not None:
+        jobs.append((root/controller['filename'], bucket_prefix+'/'+controller['filename'], controller))
     say('Publish validated ' + str(len(artifacts)) + ' native build(s) and ' +
         str(len(worlds)) + ' world(s); ' + str(len(jobs)) + ' files total')
     if channel == 'dryrun':
@@ -4484,6 +4637,95 @@ def publish(channel: str, targets: tuple[str, ...] | None = None) -> None:
         else:
             say('World output: ' + bucket + '/' + world_prefix + '/' + name)
     say(f'Publish PASS {channel} -> {bucket}/{prefix} + {world_prefix}; previous remote entries: {len(previous)}')
+
+
+def deployment_password(name):
+    import getpass, warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', getpass.GetPassWarning)
+        try: password = getpass.getpass('Administrator password for '+name+': ')
+        except (getpass.GetPassWarning, EOFError) as exc:
+            raise ValueError('Supply the administrator password using an interactive terminal') from exc
+    if not password or len(password.encode('utf-8'))>1024 or any(ord(c)<32 for c in password):
+        raise ValueError('Invalid administrator password')
+    return password
+
+
+def publish_destinations(destinations, *, platforms=None, build_first=False):
+    """Package once, publish to Cloudflare, then deploy exactly those files."""
+    from lifecycle import deployment
+    destinations = tuple(dict.fromkeys(destinations))
+    channels = tuple(d for d in destinations if d in CHANNELS)
+    servers = tuple(d for d in destinations if d not in CHANNELS)
+    if not channels or any(d not in deployment.targets() for d in servers):
+        raise ValueError('Expected one or more publication channels and configured deployment names')
+    if os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS')=='1':
+        raise RuntimeError('Publishing disabled on this machine')
+    platforms = platforms or (('linux',) if servers else TARGETS)
+    if servers and 'linux' not in platforms:
+        raise ValueError('Live deployment requires a Linux build')
+    passwords = {name:deployment_password(name) for name in servers}
+    for name in servers: deployment.target(name)
+    if build_first:
+        for platform in platforms: run_platform_lifecycle(platform, ('setup','build','stage','test'))
+    artifacts = {platform:package(platform,allow_wine='release' not in channels) for platform in platforms}
+    root=ROOT/'Distribution'
+    controller = deployment.package_controller(sys.modules[__name__], root/'CinterForgeCraftMaster-Controller.zip') if 'linux' in artifacts else None
+    for channel in channels:
+        publish(channel, platforms, prepared=artifacts, controller=controller)
+    for name in servers:
+        if build_first:
+            deployment.local(sys.modules[__name__], 'setup', name)
+        for entry in (artifacts['linux'], controller):
+            if sha(root/entry['filename']) != entry['sha256']:
+                raise RuntimeError('Prepared deployment changed after publication: '+entry['filename'])
+        deployment.local(sys.modules[__name__], 'publish', name, admin_password=passwords[name],
+                         application_archive=root/artifacts['linux']['filename'],
+                         controller_archive=root/controller['filename'])
+
+
+def deploy_published(channel, name):
+    """Download a released application and matching controller; no local Stage."""
+    from lifecycle import deployment
+    if channel not in CHANNELS: raise ValueError('Deploy channel must be internal|beta|release')
+    if os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS')=='1': raise RuntimeError('Deployment disabled on this machine')
+    deployment.target(name)
+    reader = story_reader(channel)
+    base = minecraft_data.content_artifacts().PUBLIC_WORLD_ORIGIN + CHANNELS[channel][1] + '/'
+    with reader(base+'manifest.json') as response:
+        doc = json.load(response)
+    if doc.get('schema') != SCHEMA or doc.get('channel') != channel:
+        raise RuntimeError('Invalid published CraftMaster manifest')
+    linux = doc.get('artifacts',{}).get('linux',{})
+    controller = doc.get('deployment_controller',{})
+    if (linux.get('platform')!='linux' or linux.get('converter_linked') is not True or
+            linux.get('execution_scope') not in ('native','linux-x64-guest')):
+        raise RuntimeError('Published Linux artifact is not accepted for deployment')
+    entries = ((linux,'CinterForgeCraftMaster-linux.zip',2*1024**3),
+               (controller,'CinterForgeCraftMaster-Controller.zip',64*1024**2))
+    for entry, filename, limit in entries:
+        if (entry.get('filename')!=filename or entry.get('version')!=doc.get('version') or
+                not isinstance(entry.get('version'),str) or not entry['version'] or
+                not re.fullmatch(r'[0-9a-f]{64}',str(entry.get('sha256'))) or
+                type(entry.get('bytes')) is not int or not 0<entry['bytes']<=limit):
+            raise RuntimeError('Invalid or missing published deployment artifact: '+filename)
+    password = deployment_password(name)
+    root = ROOT/'Intermediates'; root.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='Deploy-',dir=root) as temp:
+        paths=[]
+        for entry, filename, _ in entries:
+            path=Path(temp)/filename; h=hashlib.sha256(); count=0
+            say('Downloading published '+channel+' '+filename)
+            with reader(base+filename) as source, path.open('xb') as output:
+                for chunk in iter(lambda:source.read(1024*1024),b''):
+                    count+=len(chunk)
+                    if count>entry['bytes']: raise RuntimeError('Oversized deployment artifact: '+filename)
+                    h.update(chunk); output.write(chunk)
+            if count!=entry['bytes'] or h.hexdigest()!=entry['sha256']:
+                raise RuntimeError('Published deployment checksum mismatch: '+filename)
+            say('Verified published '+filename); paths.append(path)
+        deployment.local(sys.modules[__name__], 'publish', name, admin_password=password,
+                         application_archive=paths[0],controller_archive=paths[1])
 
 
 def run_platform_lifecycle(target: str, actions: tuple[str, ...], world_name: str | None = None) -> None:
@@ -4601,8 +4843,14 @@ def dispatch(args: list[str]) -> None:
               '       ./Cinter start bedrock "<worldname>" (local standalone Endstone display candidate)\n'
               '       ./Cinter diagnostics list | diagnostics get <case-id>\n'
               '       ./Cinter publish [craftmaster] [dryrun|internal|beta|release]\n'
+              '       ./Cinter publish <channel> [channel ...] [configured deployment ...]\n'
+              '       ./Cinter all linux publish <channel> [configured deployment ...]\n'
+              '       ./Cinter deploy <channel> <configured deployment>\n'
               '       ./Cinter setup|test <configured deployment>\n'
-              '       ./Cinter build content | setup|publish content local|beta|release|<configured deployment>\n'
+              '       ./Cinter report|setup|publish assets|stories <channel|configured deployment> [--select resource] [--replace]\n'
+              '       ./Cinter publish assets|stories <destination> [destination ...] [--select resource] [--replace]\n'
+              '       ./Cinter build content | setup content local|beta|release|<configured deployment>\n'
+              '       ./Cinter publish content <internal|beta|release|local|configured deployment> [...] [--replace]\n'
               '       ./Cinter publish <configured deployment> <admin_pass>\n'
               '       ./Cinter setup worlds <configured deployment> "<worldname>"\n'
               '       ./Cinter publish world|atlas \"<worldname>\" <configured deployment>\n'
@@ -4618,19 +4866,66 @@ def dispatch(args: list[str]) -> None:
             raise RuntimeError('Content installation requires a native host')
         from lifecycle import deployment
         destination=args[2]; url=None
-        if destination not in ('local','beta','release'):
+        if destination not in ('local','internal','beta','release'):
             url=os.environ.get('CINTER_CRAFTMASTER_INTERSERVER_URL') or 'https://'+deployment.target(destination)['publicHost']
         # A repository checkout can install content without a staged application.
+        if destination=='internal':
+            return minecraft_data.setup_content(BUILDS,REPO/'data',destination,private_reader=story_reader(destination))
         return minecraft_data.setup_content(BUILDS,REPO/'data',destination,interserver_url=url)
-    if len(args)==3 and args[:2]==['publish','content']:
+    if len(args)>=3 and action in ('report','setup','publish') and args[1] in ('assets','stories'):
+        if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
+            raise RuntimeError('Library synchronization requires the native authoring host')
+        from lifecycle import deployment, library_sync
+        values=list(args[2:]); selection=None; replace=False
+        if '--replace' in values:
+            if action=='report': raise ValueError('--replace requires setup or publish')
+            values.remove('--replace'); replace=True
+        if '--select' in values:
+            at=values.index('--select')
+            if at!=len(values)-2: raise ValueError('Use --select followed by one resource')
+            selection=values.pop(); values.pop()
+        known=set(CHANNELS)|set(deployment.targets())
+        # Retain the old single-channel positional resource selection.
+        if len(values)==2 and values[0] in known and values[1] not in known and selection is None:
+            selection=values.pop()
+        if not values or any(v not in known for v in values) or (action!='publish' and len(values)!=1):
+            raise ValueError('Expected a configured source or one or more publication destinations')
+        # Pin the same source inventory for a multi-destination publication.
+        expected_local=library_sync.inventory(library_sync.library_root(BUILDS,args[1]),args[1]) if action=='publish' and len(values)>1 else None
+        for dest in dict.fromkeys(values):
+            options={'replace':replace,'expected_local':expected_local,'require_equal':expected_local is not None} if replace or expected_local is not None else {}
+            result=library_sync.operation(sys.modules[__name__],args[1],action,dest,selection,**options)
+            if action=='report': print(json.dumps(result,sort_keys=True),flush=True)
+        return
+    if len(args)>=3 and args[:2]==['publish','content']:
         if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT') or os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS')=='1':
             raise RuntimeError('Content publication requires the native authoring host')
-        from lifecycle import deployment
-        if args[2]=='local':
-            build_content()
-            return minecraft_data.setup_content(BUILDS,REPO/'data','local')
-        if args[2] in ('beta','release'): return publish_content_channel(args[2])
-        return deployment.local(sys.modules[__name__], 'content', args[2])
+        from lifecycle import deployment, library_sync
+        destinations = list(dict.fromkeys(args[2:])); replace='--replace' in destinations
+        if replace: destinations.remove('--replace')
+        if not destinations or any(d not in (*CHANNELS,'local') and d not in deployment.targets() for d in destinations):
+            raise ValueError('Unknown content destination')
+        # Build once, then synchronize complete source libraries before any
+        # runtime activation. A remote-only edit is not silently overwritten.
+        archive = build_content()
+        remote_targets=[d for d in destinations if d!='local']
+        if remote_targets:
+            snapshot={k:library_sync.inventory(library_sync.library_root(BUILDS,k),k) for k in ('assets','stories')}
+            archive_hash=sha(archive)
+            for d in remote_targets:
+                for k in ('assets','stories'):
+                    library_sync.operation(sys.modules[__name__],k,'publish',d,replace=replace,
+                                           require_equal=True,expected_local=snapshot[k])
+            if sha(archive)!=archive_hash: raise RuntimeError('Generated content changed during publication')
+        for d in destinations:
+            if d in CHANNELS:
+                publish_content_channel(d, archive=archive, projects=False)
+        for d in destinations:
+            if d=='local':
+                minecraft_data.setup_content(BUILDS,REPO/'data','local')
+            elif d not in CHANNELS:
+                deployment.local(sys.modules[__name__], 'content', d, content_archive=archive)
+        return
     # A compiler guest is an offline software producer, not a Minecraft
     # installation. Do not run world commands (or selected-world acceptance)
     # using its reference mount or its disposable local home.
@@ -4639,6 +4934,13 @@ def dispatch(args: list[str]) -> None:
         if not fixture_test and (action not in ('setup', 'build', 'stage') or (
                 action == 'setup' and len(args) > 1 and args[1] == 'worlds')):
             raise RuntimeError('World and Test/Publish commands require a native Minecraft host')
+    if action=='deploy' and len(args)==3:
+        return deploy_published(args[1],args[2])
+    if action=='publish' and len(args)>2 and args[1] in CHANNELS:
+        return publish_destinations(args[1:])
+    if action=='all' and len(args)>=4 and args[1] in (*TARGETS,'all') and args[2]=='publish' and args[3] in CHANNELS:
+        if args[1]!='all' or len(args)>4:
+            return publish_destinations(args[3:], platforms=targets_for(args[1]), build_first=True)
     # Named remote targets extend only the existing lifecycle, not native platform selectors.
     if not os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
         from lifecycle import deployment

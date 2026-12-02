@@ -792,6 +792,55 @@ def craftu_batch(server, commands, timeout=180):
     return server.wait(lambda line: token in line and 'has the following' in line, timeout)
 
 
+
+def command_feedback(server):
+    """Read the actual Java 26.x gamerule from the console, not player chat."""
+    lines = craftu_batch(server, ['gamerule send_command_feedback'], timeout=20)
+    for line in reversed(lines):
+        match = re.fullmatch(r'(?:\[\d{2}:\d{2}:\d{2}\] \[Server thread/INFO\]: )?'
+                             r'(?:System chat: )?(?:Game rule )?send_command_feedback'
+                             r'(?:\s+is currently set to:?\s+|\s*:\s*)(true|false)\s*', line)
+        if match:
+            return match[1]
+    raise RuntimeError('Could not read Java send_command_feedback')
+
+
+@contextmanager
+def construction_feedback(server):
+    """Silence operator chat feedback only for the duration of a construction job."""
+    try:
+        original = command_feedback(server)
+    except (RuntimeError, OSError) as error:
+        # Java's default is true. Only use it if the live query is unavailable.
+        original = 'true'
+        log('WARNING: '+str(error)+'; will restore default send_command_feedback=true')
+    if original == 'false':
+        yield
+        return
+    body_failed = False
+    try:
+        craftu_batch(server, ['gamerule send_command_feedback false'], timeout=20)
+        yield
+    except BaseException:
+        body_failed = True
+        raise
+    finally:
+        # The write may have succeeded even when its barrier failed. Always
+        # attempt restoration while the server is alive, including cancellation.
+        if server.proc.poll() is None:
+            try:
+                craftu_batch(server, ['gamerule send_command_feedback '+original], timeout=20)
+                if command_feedback(server) != original:
+                    raise RuntimeError('Could not verify restored send_command_feedback')
+                craftu_batch(server, ['save-all flush'], timeout=300)
+            except Exception as error:
+                log('WARNING: could not restore construction command feedback: '+str(error))
+                if not body_failed:
+                    raise
+        else:
+            log('WARNING: Java exited before command feedback could be restored')
+
+
 def craftu_fill_limit(server):
     lines=craftu_batch(server,['gamerule max_block_modifications'])
     for line in reversed(lines):
@@ -821,9 +870,9 @@ MOSAICARY_PACK = 'MosaicaryStructures.zip'
 
 def mosaicary_cache(root, data_dir=None, *, verify=True):
     try:
-        from craftu_construct import mosaicary_roots, load_structure_index
+        from craftu_construct import mosaicary_roots, load_structure_index, verify_structure_pack
     except ModuleNotFoundError:
-        from data.craftu_construct import mosaicary_roots, load_structure_index
+        from data.craftu_construct import mosaicary_roots, load_structure_index, verify_structure_pack
     staged = Path(data_dir)/'craftu_construction'/'Mosaicary' if data_dir is not None else None
     candidates = (staged,) if staged is not None and staged.parent.exists() else mosaicary_roots(root)
     for models in candidates:
@@ -833,6 +882,7 @@ def mosaicary_cache(root, data_dir=None, *, verify=True):
             pack=directory.parent/MOSAICARY_PACK
             if verify and (not pack.is_file() or minecraft_data.digest(pack,'sha256')!=index['pack_sha256']):
                 raise RuntimeError('Mosaicary datapack missing or changed; rerun CraftMaster Setup')
+            if verify: verify_structure_pack(pack,index)
             return pack,index
     raise RuntimeError('No Mosaicary structure cache; staged data='+str(data_dir)+'; run CraftMaster Setup with Builds/Assets/Mosaicary/Models or deploy the complete CraftU payload')
 
@@ -945,6 +995,18 @@ def reload_content(server, root, world, data, startup_data):
         raise
 
 
+def craftu_command_warnings(result, checks, ordered_v2, log):
+    """Return failed command count; only v2 permits individual command failures."""
+    if not checks: return 0
+    snapshots=[line for line in result if 'has the following' in line and re.search(r't\d+:\s*-?\d+b?',line)]
+    successes={int(i):int(v) for i,v in re.findall(r't(\d+):\s*(-?\d+)b?',snapshots[-1])} if snapshots else {}
+    failed=[command for i,command in checks.items() if successes.get(i)!=1]
+    if failed:
+        if not ordered_v2: raise RuntimeError('CraftU template, faculty trade count or project script verification failed: '+failed[0])
+        for command in failed: log('WARNING: Java command not successful (may already match): '+command[:300])
+    return len(failed)
+
+
 def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
     try:
         from craftu_construct import create, LIMIT
@@ -963,6 +1025,7 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
     plan.parent.mkdir(exist_ok=True)
     authoring=data_dir is None or not (Path(data_dir)/'craftu_construction').is_dir()
     total=create(project, models, origin, plan, log, structures=pack.parent/'Structures', data=data_dir, authoring=authoring)
+    with plan.open(encoding="utf-8") as stream: ordered_v2=stream.readline().strip()=="# semantics ordered-v2"
     phases={0:'Clear existing campus entities',1:'Foundation',4:'Ground and moat walls',5:'Fill moat',6:'Buildings',7:'Outdoor lanterns and departmental furnishings',8:'Workstations',9:'Faculty and merchandise',10:'Clear hostile mobs and dropped items',11:'Campus and building signs'}
     ox,gy,oz=origin
     audience=f'@a[x={ox-260},y=-64,z={oz-260},dx=520,dy=383,dz=520]'
@@ -992,7 +1055,7 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
         ticket_snapshots[bounds]=(chunks,owned)
         return chunks,owned
     def window(bounds, commands, phase):
-        nonlocal done,last_sound
+        nonlocal done,last_sound,failed_commands
         check()
         chunks,owned=load_window(bounds)
         x,z,x1,z1=bounds
@@ -1012,10 +1075,10 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
             # Large fills get their own barrier; small strips/templates can batch.
             for group in craftu_groups(commands):
                 check()
-                # Native template commands have explicit success evidence, not
-                # merely a later barrier. Stop before counting a failed section.
+                # Native template commands have explicit success evidence.
+                # v2 reports individual failures and keeps the authored sequence running.
                 hooks={i for i,c in enumerate(group) if phase>=100 and ' run function cinter:campus/' in c}
-                checks={i:c for i,c in enumerate(group) if i in hooks or c.startswith('place template ') or (' if data entity ' in c and ' Offers.Recipes[' in c and ' unless data entity ' in c)}
+                checks={i:c for i,c in enumerate(group) if i in hooks or c.startswith('place template ') or (ordered_v2 and c.startswith(("setblock ","fill ","summon "))) or (' if data entity ' in c and ' Offers.Recipes[' in c and ' unless data entity ' in c)}
                 batch=['data modify storage cinterforge:craftu placed set value {}'] if checks else []
                 batch += [('execute in minecraft:overworld store '+('result' if i in hooks else 'success')+' storage cinterforge:craftu placed.t'+str(i)+(' int 1 run ' if i in hooks else ' byte 1 run ') if i in checks else 'execute in minecraft:overworld run ')+c for i,c in enumerate(group)]
                 if checks: batch.append('data get storage cinterforge:craftu placed')
@@ -1025,17 +1088,13 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
                     batch+=experience(f'CraftU: {phases.get(phase,"Project construction step")} — {done:,}/{total:,}',sound)
                     last_sound=now
                 result=craftu_batch(server,batch)
-                if checks:
-                    snapshots=[line for line in result if 'has the following' in line and re.search(r't\d+:\s*-?\d+b?',line)]
-                    successes={int(i):int(v) for i,v in re.findall(r't(\d+):\s*(-?\d+)b?',snapshots[-1])} if snapshots else {}
-                    failed=[c for i,c in checks.items() if successes.get(i)!=1]
-                    if failed: raise RuntimeError('CraftU template, faculty trade count or project script verification failed: '+failed[0])
+                failed_commands+=craftu_command_warnings(result,checks,ordered_v2,log)
                 done+=len(group)
         finally:
             if owned and server.proc.poll() is None:
                 removal=([f'forceload remove {x} {z} {x1} {z1}'] if len(owned)==len(chunks) else [f'forceload remove {xx} {zz}' for xx,zz in owned])
                 craftu_batch(server,['execute in minecraft:overworld run '+c for c in removal])
-    done=0; last_sound=0; previous=None; bounds=None; commands=[]; phase=None
+    done=0; failed_commands=0; last_sound=0; previous=None; bounds=None; commands=[]; phase=None
     log(f'CraftU construction started at {origin}; {total:,} commands')
     original_limit = None
     try:
@@ -1070,7 +1129,7 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
             from data.world_authoring import bind_design
         authored_world = json.loads((project / 'Data/world.json').read_text(encoding='utf-8'))
         bind_design(world, authored_world['story_id'], list(origin))
-        log(f'CraftU command stream completed: {done:,}/{total:,}; native gameplay and merchandise acceptance still required')
+        log(f'CraftU command stream completed: {done:,}/{total:,} attempted; {failed_commands:,} command warnings; native gameplay and merchandise acceptance still required')
     except BaseException:
         if server.proc.poll() is None:
             try: craftu_batch(server,['save-all flush'],300)
@@ -1338,12 +1397,13 @@ def host_foreground(command,root,name,*,managed_console=False,data_dir=None,worl
                 try:
                     if cancelled.is_set(): raise RuntimeError('Construction cancelled before starting')
                     origin=tuple(map(int,fields))
-                    if text.split()[0]=='cinter:construct_craftu':
-                        content=selected_content(root,data_dir)
-                        reload_content(server,root,world,content,startup_data)
-                        applied_data=content
-                        construct_craftu(server,root,world,origin,cancelled,content)
-                    else: prepare_testgrounds(server,world,data_dir,origin,cancelled)
+                    with construction_feedback(server):
+                        if text.split()[0]=='cinter:construct_craftu':
+                            content=selected_content(root,data_dir)
+                            reload_content(server,root,world,content,startup_data)
+                            applied_data=content
+                            construct_craftu(server,root,world,origin,cancelled,content)
+                        else: prepare_testgrounds(server,world,data_dir,origin,cancelled)
                 except Exception as error: log('Construction stopped: '+str(error))
                 finally:
                     with submission_lock: constructing.clear()

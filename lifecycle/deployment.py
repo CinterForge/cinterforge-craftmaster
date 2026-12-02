@@ -37,7 +37,7 @@ CADDY_SHA256 = '5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb
 CADDY_ASSET = f'caddy_{CADDY_VERSION}_linux_amd64.tar.gz'
 CADDY_URL = f'https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/{CADDY_ASSET}'
 RESERVED = {'internal', 'beta', 'release', 'dryrun', 'all', 'mac', 'linux', 'win',
-            'world', 'worlds', 'atlas', 'data', 'content', 'local', 'status', 'craftmaster', 'cinterforge-craftmaster'}
+            'world', 'worlds', 'assets', 'stories', 'atlas', 'data', 'content', 'local', 'status', 'craftmaster', 'cinterforge-craftmaster'}
 NAME = re.compile(r'[a-z][a-z0-9_-]{0,47}')
 PATH = re.compile(r'/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*')
 PORTS = {'craftmaster': 20330, 'java': 25565, 'bedrock': 19132, 'javaResourcePack': 20331}
@@ -504,7 +504,7 @@ if [ ! -e {q(self.install+'/Deployment.json')} ]; then
   printf '%s\\n' {q(json.dumps({'installRoot':self.install,'dataRoot':self.data},sort_keys=True))} > {q(self.install+'/Deployment.json')}
 fi
 ''','Provision Linux host')
-    def controller(self, scratch):
+    def controller(self, scratch, archive=None):
         # Check the remote identity and root ownership before transmitting any code.
         q=shlex.quote
         roots=(self.install,self.data,self.install+'/Controllers',self.install+'/Releases',self.incoming)
@@ -517,18 +517,21 @@ done
  test -f {q(stamp)}; test ! -L {q(stamp)}
  test "$(cat {q(stamp)})" = {q(json.dumps({'installRoot':self.install,'dataRoot':self.data},sort_keys=True))}
 """,'Verify configured deployment host')
-        files={p.relative_to(self.d.REPO).as_posix():p for p in (self.d.REPO/'lifecycle').glob('*.py')}
-        files.update({p.relative_to(self.d.REPO).as_posix():p for p in (self.d.REPO/'data').glob('*.py')})
-        files['data/PublishedWorlds.json']=self.d.REPO/'data/PublishedWorlds.json'
-        archive=scratch/'Controller.zip';zip_files(files,archive,self.d.say)
+        if archive is None:
+            archive = scratch/'Controller.zip'
+            package_controller(self.d, archive)
         remote,sha=self.upload(archive); destination=self.install+'/Controllers/Deployment'
         q=shlex.quote
         self.run('python3 -c '+q(BOOTSTRAP)+' '+shlex.join([remote,sha,destination])+'; rm -- '+q(remote),'Install controller')
         return destination
-    def operation(self,controller,action,*args):
+    def operation_script(self,controller,action,*args):
         settings={k:self.cfg[k] for k in ('installRoot','dataRoot','sourceChannel','worlds','acceptJavaEula','acceptBedrockEula','javaMemoryMiB','publicHost','host','adminHttpsProxy')}
-        script='cd '+shlex.quote(controller)+'; exec python3 -B -m lifecycle.deployment '+shlex.join([action,json.dumps(settings,separators=(',',':')),*args])
-        self.run(script,'Remote '+action)
+        return 'cd '+shlex.quote(controller)+'; exec python3 -B -m lifecycle.deployment '+shlex.join([action,json.dumps(settings,separators=(',',':')),*args])
+    def operation(self,controller,action,*args):
+        self.run(self.operation_script(controller,action,*args),'Remote '+action)
+    def capture_operation(self,controller,action,*args):
+        with heartbeat('Remote '+action,self.d.say):
+            return subprocess.check_output(self.command(self.operation_script(controller,action,*args)),**self.process_options())
     def report_fetch(self, _host, path, limit):
         # Registry publication reads private inventory only via authenticated SSH.
         if not path.startswith('/') or path.startswith('//') or '\\' in path: raise ValueError('Invalid report path')
@@ -553,14 +556,31 @@ done
         self.run("if command -v ufw >/dev/null 2>&1; then set -e; ufw allow 20300:20399/tcp; ufw allow 25565/tcp; ufw allow 19132/tcp; ufw allow 19132/udp; "+extra+"else echo 'UFW not installed; check provider/host firewall for TCP 20300-20399, TCP 25565, TCP/UDP 19132 and HTTPS TCP 80/443'; fi", 'Allow CinterForge service ports')
 
 
-def local(driver, action, name, world=None, *, saved=False, host_locked=False, admin_password=None):
+def package_controller(driver, archive):
+    """The same controller closure for direct and published deployment."""
+    files={p.relative_to(driver.REPO).as_posix():p for p in (driver.REPO/'lifecycle').glob('*.py')}
+    files.update({p.relative_to(driver.REPO).as_posix():p for p in (driver.REPO/'data').glob('*.py')})
+    files['data/PublishedWorlds.json']=driver.REPO/'data/PublishedWorlds.json'
+    zip_files(files, archive, driver.say)
+    return {'filename': archive.name, 'bytes': archive.stat().st_size,
+            'sha256': digest(archive), 'version': driver.VERSION}
+
+
+def local(driver, action, name, world=None, *, saved=False, host_locked=False, admin_password=None, content_archive=None, application_archive=None, controller_archive=None):
     verifier=admin_verifier(admin_password) if action=='publish' else None
     if os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS')=='1': raise RuntimeError('Deployment disabled on this machine')
     cfg=target(name)
     # Package locally before contacting the deployment host.
+    discord = None
     if action == 'publish':
-        with heartbeat('package Linux Stage', driver.say):
-            artifact = driver.package('linux', deployment=True)
+        from lifecycle.discord_lobby import publisher_config
+        discord = publisher_config(driver.REPO, driver.BUILDS, config_path())
+        driver.say('Discord lobby authorization: existing lobby receipt found' if discord else
+                   'Discord lobby authorization: no local provider; retaining any existing private deployment configuration')
+        if application_archive is None:
+            with heartbeat('package Linux Stage', driver.say):
+                artifact = driver.package('linux', deployment=True)
+                application_archive = driver.ROOT/'Distribution'/artifact['filename']
     from lifecycle import deployment_registry as registry
     registration=registry.settings(config_path(),driver) if config_path().is_file() and action in ('domain','unpublish') else None
     if action in ('domain','unpublish'):
@@ -576,7 +596,7 @@ def local(driver, action, name, world=None, *, saved=False, host_locked=False, a
             if not cfg['acceptJavaEula'] or not cfg['acceptBedrockEula']:
                 raise RuntimeError('Review Minecraft EULA and Privacy Policy, then explicitly set acceptJavaEula and acceptBedrockEula true for this deployment')
             ssh.provision()
-        controller=None if action=='retrieve' and saved else ssh.controller(scratch)
+        controller=None if action=='retrieve' and saved else (ssh.controller(scratch, archive=controller_archive) if controller_archive is not None else ssh.controller(scratch))
         if action=='setup': ssh.operation(controller,'setup')
         elif action=='publish':
             _https_hostname(cfg['publicHost'])
@@ -584,8 +604,8 @@ def local(driver, action, name, world=None, *, saved=False, host_locked=False, a
             # Send the verifier as a private checked file, not a logged SSH command argument.
             auth=scratch/'Administrator.json'
             fd=os.open(auth,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-            with os.fdopen(fd,'w') as stream: json.dump(verifier,stream)
-            remote,sha=ssh.upload(driver.ROOT/'Distribution'/artifact['filename'])
+            with os.fdopen(fd,'w') as stream: json.dump({'adminVerifier':verifier,'discordLobby':discord} if discord else verifier,stream)
+            remote,sha=ssh.upload(application_archive)
             auth_remote,auth_sha=ssh.upload(auth)
             ssh.operation(controller,'publish',remote,sha,auth_remote,auth_sha)
             # Check from the publishing machine as well as the server. A local
@@ -597,7 +617,7 @@ def local(driver, action, name, world=None, *, saved=False, host_locked=False, a
             cfg['adminHttpsProxy']=True
             driver.say('Public HTTPS administration verified: https://'+cfg['publicHost']+'/')
         elif action=='content':
-            artifact=driver.build_content()
+            artifact=content_archive if content_archive is not None else driver.build_content()
             remote,sha=ssh.upload(artifact)
             ssh.operation(controller,'content',remote,sha)
         elif action=='retrieve':
@@ -1583,7 +1603,7 @@ WantedBy=multi-user.target
         raise
 
 
-def _publish(cfg, archive, expected, verifier):
+def _publish(cfg, archive, expected, verifier, discord=None):
     if not valid_admin_verifier(verifier): raise ValueError('Administrator password verifier required')
     install=Path(cfg['installRoot']); controller=Path(__file__).resolve().parents[1]
     release=install/'Releases/linux'
@@ -1604,6 +1624,11 @@ def _publish(cfg, archive, expected, verifier):
     old_unit=unit.read_text('utf-8') if unit.is_file() else None
     old_active=active.read_text('utf-8') if active.is_file() else None
     old_config=service_config.read_text('utf-8') if service_config.is_file() else None
+    if discord is None and old_config:
+        discord=json.loads(old_config).get('discordLobby')
+    if discord is not None:
+        from lifecycle.discord_lobby import validate_config
+        discord=validate_config(discord)
     with tempfile.TemporaryDirectory(prefix='Application-',dir=install) as tmp:
         scratch=Path(tmp)
         pending=scratch/'Release';pending.mkdir()
@@ -1623,7 +1648,7 @@ def _publish(cfg, archive, expected, verifier):
                 source.rename(dest);installed.append(dest)
             binary,data=_stage(release)
             _run('runuser','-u',ACCOUNT,'--',binary,'export-name','--world-folder','CinterForge TestGrounds')
-            _write_atomic(service_config,json.dumps({**cfg,'release':str(release),'adminVerifier':verifier},sort_keys=True),service_private=True)
+            _write_atomic(service_config,json.dumps({**cfg,'release':str(release),'adminVerifier':verifier, **({'discordLobby':discord} if discord else {})},sort_keys=True),service_private=True)
             body=f'''[Unit]
 Description=CinterForge CraftMaster management
 After=network-online.target
@@ -1806,6 +1831,9 @@ def _install_content(cfg, archive, revision):
 def remote(action,cfg,args):
     if action.startswith('_'):
         _env(cfg)
+        if action in ('_library-report','_library-sync'):
+            from lifecycle.library_sync import remote_sync
+            return remote_sync(cfg,action.removeprefix('_library-'),*args)
         if action=='_content': return _install_content(cfg,Path(args[0]),args[1])
         if action=='_setup': return _setup_runtime(cfg)
         if action=='_verify-runtime': return _verify_runtime()
@@ -1820,6 +1848,7 @@ def remote(action,cfg,args):
             from lifecycle import driver
             # Read the root-owned service configuration at launch; never pass it to child games.
             driver.ADMIN_VERIFIER=cfg.get('adminVerifier')
+            driver.DISCORD_LOBBY_CONFIG=cfg.get('discordLobby')
             # Publication validates the deployed Stage. Runtime only resolves paths.
             stage=Path(cfg['release'])/'CinterForgeCraftMaster'
             binary,data=stage/'bin'/driver.target_exe('linux'),stage/'data'
@@ -1843,13 +1872,34 @@ def remote(action,cfg,args):
             auth=_incoming(cfg,*args[2:])
             try:
                 archive=_incoming(cfg,*args[:2])
-                if auth.stat().st_size>1024: raise ValueError('Invalid administrator verifier')
-                verifier=json.loads(auth.read_text('utf-8'))
+                if auth.stat().st_size>8192: raise ValueError('Invalid private deployment authorization file')
+                record=json.loads(auth.read_text('utf-8'))
+                discord=None
+                if isinstance(record,dict) and set(record)=={'adminVerifier','discordLobby'}:
+                    from lifecycle.discord_lobby import validate_config
+                    discord=validate_config(record['discordLobby'])
+                    verifier=record['adminVerifier']
+                else:
+                    verifier=record
                 if not valid_admin_verifier(verifier): raise ValueError('Invalid administrator verifier')
                 _require_idle()
                 with _provision_https(cfg):
-                    return _publish({**cfg,'adminHttpsProxy':True},archive,args[1],verifier)
+                    return _publish({**cfg,'adminHttpsProxy':True},archive,args[1],verifier,discord=discord)
             finally: auth.unlink(missing_ok=True)
+        if action=='library-report':
+            if len(args)!=1 or args[0] not in ('assets','stories'): raise ValueError('Unknown library')
+            return _as_service(cfg,'_library-report',*args)
+        if action=='library-sync':
+            if len(args)!=4 or args[0] not in ('assets','stories'): raise ValueError('Invalid library transfer')
+            kind,filename,checksum,token=args
+            archive=_incoming(cfg,filename,checksum)
+            try: return _as_service(cfg,'_library-sync',kind,str(archive),token)
+            finally: archive.unlink(missing_ok=True)
+        if action=='library-clean':
+            if len(args)!=1 or not re.fullmatch(r'[a-f0-9]{32}',args[0]): raise ValueError('Invalid library transfer token')
+            transfer=Path(cfg['dataRoot'])/'Backups'/('Library-'+args[0])
+            if transfer.resolve()!=transfer or not transfer.is_dir(): raise RuntimeError('Unsafe library transfer path')
+            (transfer/'Delta.zip').unlink(missing_ok=True); transfer.rmdir(); return
         if action=='content':
             archive=_incoming(cfg,*args)
             _as_service(cfg,'_content',str(archive),args[1])

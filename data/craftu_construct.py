@@ -23,6 +23,9 @@ import struct
 AIR = {'minecraft:air', 'minecraft:cave_air', 'minecraft:void_air', 'minecraft:structure_void'}
 TILE = 128  # 8x8 Java chunks, below the 256-ticket server limit
 LIMIT = 1_048_576  # temporarily raised in the live controller; restore afterwards
+# Bump when the native template/index contract changes incompatibly, not for
+# unrelated changes to construction planning, logging or source discovery.
+STRUCTURE_FORMAT_VERSION = 1
 
 
 def sha(path):
@@ -74,8 +77,8 @@ def project_content_data(runtime_root, builds=None):
 def inputs(runtime_root):
     story = craftu_project(runtime_root)
     models = Path(os.environ.get('CINTER_CRAFTU_MODELS') or builds_root(runtime_root) / 'Assets/Mosaicary').resolve()
-    if story is None or not (models / 'Models').is_dir():
-        raise ValueError('A world project and Builds/Assets/Mosaicary/Models are required')
+    if story is None:
+        raise ValueError('A world project is required')
     return story, models
 
 
@@ -278,8 +281,37 @@ def read_layout(project, *, resolved=True):
     return normalize_layout(layout)
 
 
+def is_layout_v2(layout):
+    return layout.get('schema') == 'cinterforge.world.layout.v2'
+
+
+def grid_rows(name, value):
+    """Named grids accept ordered rows; retain the original single-row form."""
+    if isinstance(value, list):
+        for i, row in enumerate(value):
+            yield f'{name}/{i}', row
+    else:
+        yield name, value
+
+
+def layout_fills(config):
+    # Legacy v2 content can still be installed without republishing it.
+    return config.get('fills', config.get('regions', {}))
+
+
 def normalize_layout(layout):
-    """Translate compact authored records to internal construction fields."""
+    """Translate authored records to internal construction fields, never write aliases back."""
+    if is_layout_v2(layout):
+        layout['positions']={group: layout.get(group,{}) for group in ('places','people','things')}
+        layout['record_order']={group:list(layout[group]) for group in ('places','people','things')}
+        layout['placements']=[]
+        for group in ('places','things','grids'):
+            records=layout.get(group,{}) if group!='grids' else layout.get('construction',{}).get('grids',{})
+            entries = ((key,row) for name,value in records.items() for key,row in grid_rows(name,value)) if group=='grids' else records.items()
+            for key,row in entries:
+                if 'path' not in row: continue
+                anchor=row.get('anchor') if group!='grids' else row['from']
+                layout['placements'].append({**row,'id':group+'/'+key,'anchor':anchor,'layout_group':group,'layout_key':key})
     for placement in layout['placements']:
         relative = Path(placement['path'])
         if not relative.parts or relative.parts[0] != 'Assets' or relative.is_absolute() or '..' in relative.parts:
@@ -288,14 +320,96 @@ def normalize_layout(layout):
         x, y, z = int_vector(placement['anchor'], 3, 'Structure anchor')
         placement['center_xz'] = [x, z]
         placement['elevation'] = y
-    for regions in layout.get('construction', {}).get('regions', {}).values():
-        for region in regions:
+    config = layout.get('construction', {})
+    fills = layout_fills(config) if is_layout_v2(layout) else config.get('regions', {})
+    for rows in fills.values():
+        for region in rows:
             for field in ('from', 'to'):
                 if field in region:
                     region[field + '_xyz'] = region.pop(field)
             if ':' not in region['block']:
                 region['block'] = 'minecraft:' + region['block']
     return layout
+
+
+def light_post_config(config):
+    """An optional authored Sponge schematic, relative to the shared Builds/Assets."""
+    if 'light_post' not in config:
+        return None
+    post=config['light_post']
+    if not isinstance(post,dict) or not {'path'}<=set(post)<={'path','spacing'}:
+        raise ValueError('construction.light_post requires path and optional spacing')
+    name=post['path']; spacing=post.get('spacing',10)
+    if not isinstance(name,str) or '\\' in name or ':' in name:
+        raise ValueError('Invalid light_post schematic path')
+    path=Path(name)
+    if (path.is_absolute() or not path.parts or path.parts[0]!='Assets' or '..' in path.parts
+            or path.suffix.lower()!='.schem' or name!=path.as_posix()):
+        raise ValueError('light_post schematic path must be relative to Builds/Assets')
+    if type(spacing) is not int or not 1<=spacing<=512:
+        raise ValueError('light_post spacing must be an integer from 1 to 512')
+    return Path(*path.parts[1:]),spacing
+
+
+def light_post_asset(assets, config):
+    relative,_=light_post_config(config)
+    assets=Path(assets).resolve(); path=(assets/relative).resolve()
+    if not path.is_relative_to(assets) or not path.is_file():
+        raise ValueError('Missing or unsafe light_post schematic: '+str(relative))
+    return path
+
+
+def light_post_model(path, spacing):
+    """Crop unused air margins and preserve typed block NBT and DataVersion.
+
+    Lamp templates are dry, stationary decorations, not repeated entities.
+    Keep each batch within the existing 48-block placement-window allowance.
+    """
+    digest=sha(path); root,(w,h,d),values=schematic(path)
+    if sha(path)!=digest: raise ValueError('Light post schematic changed while reading: '+str(path))
+    if root.get('Entities'):
+        raise ValueError('Light post schematic must not contain entities: '+str(path))
+    payloads={tuple(e['Pos']):typed_payload(root,e) for e in root['Blocks'].get('BlockEntities',[])}
+    cells=[]
+    for i,state in enumerate(values):
+        if state in AIR: continue
+        if fluid(state): raise ValueError('Light post schematic must be dry (no fluids or waterlogging): '+str(path))
+        y,rem=divmod(i,w*d); z,x=divmod(rem,w)
+        cells.append(((x,y,z),state,payloads.get((x,y,z))))
+    if not cells: raise ValueError('Empty light post schematic: '+str(path))
+    low=tuple(min(pos[j] for pos,_,_ in cells) for j in range(3))
+    high=tuple(max(pos[j] for pos,_,_ in cells) for j in range(3))
+    size=[b-a+1 for a,b in zip(low,high)]
+    if max(size)>48: raise ValueError('Light post occupied dimensions must not exceed 48 blocks: '+str(path))
+    if spacing<max(size[0],size[2]):
+        raise ValueError('Light post spacing must be at least its occupied width and depth: '+str(path))
+    cells=[(tuple(v-a for v,a in zip(pos,low)),state,payload) for pos,state,payload in cells]
+    return {'source_sha256':digest,'size':size,'spacing':spacing,
+            'batch_size':min(5,1+(48-size[2])//spacing)},cells,root['DataVersion']
+
+
+def resolved_light_post(campus, index):
+    """Reject stale settings or a stale utility index before planning commands."""
+    setting=light_post_config(campus.get('construction',{}))
+    info=campus.get('resolved_light_post')
+    if setting is None:
+        if info is not None or any('light_post' in section for key,section in index['utilities'].items() if key.startswith('path_')):
+            raise ValueError('Stale light post templates; run CraftMaster Setup')
+        return {'size':[2,3,1],'spacing':10,'batch_size':5}
+    if (not isinstance(info,dict) or info.get('spacing')!=setting[1] or info.get('path')!=setting[0].as_posix()):
+        raise ValueError('Unresolved light post schematic; run CraftMaster Setup')
+    size=info.get('size'); spacing=info['spacing']; batch_size=info.get('batch_size')
+    if (not isinstance(size,list) or len(size)!=3 or any(type(v) is not int or not 1<=v<=48 for v in size)
+            or spacing<max(size[0],size[2]) or type(batch_size) is not int
+            or batch_size!=min(5,1+(48-size[2])//spacing)
+            or not isinstance(info.get('source_sha256'),str) or not re.fullmatch(r'[a-f0-9]{64}',info['source_sha256'])):
+        raise ValueError('Invalid resolved light post geometry; run CraftMaster Setup')
+    w,h,d=size
+    for count in range(1,batch_size+1):
+        section=index['utilities'].get(f'path_{count}',{})
+        if section.get('light_post')!=info or section.get('size')!=[w,h,d+(count-1)*info['spacing']]:
+            raise ValueError('Stale light post templates; run CraftMaster Setup')
+    return info
 
 
 def resolve_campus(project, models, assets):
@@ -313,19 +427,25 @@ def resolve_campus(project, models, assets):
         if relative.is_absolute() or '..' in relative.parts or '\\' in str(relative):
             raise ValueError('Unsafe asset-relative schematic path: '+str(relative))
         path=(assets/relative).resolve()
-        if not path.is_relative_to(assets) or not path.is_file():
-            raise ValueError('Missing or unsafe schematic asset: '+str(relative))
+        if not path.is_relative_to(assets):
+            raise ValueError('Unsafe schematic asset: '+str(relative))
+        if not path.is_file() and is_layout_v2(campus):
+            campus.setdefault('placement_warnings',[]).append('Missing schematic asset: '+str(relative)); continue
+        if not path.is_file(): raise ValueError('Missing schematic asset: '+str(relative))
         # An exact reference to an existing Mosaicary model shares its variant.
-        if path.is_relative_to(model_dir) and path.name=='Asset.schem' and (path.parent/'Metadata.json').is_file():
+        if not p.get('include_air',False) and path.is_relative_to(model_dir) and path.name=='Asset.schem' and (path.parent/'Metadata.json').is_file():
             source=path.parent.relative_to(model_dir).as_posix()
         else:
             stem=re.sub(r'[^a-z0-9_-]+','_',path.stem.lower()).strip('_') or 'model'
-            source='_external/'+stem+'-'+hashlib.sha256(relative.as_posix().encode()).hexdigest()[:16]
+            source='_external/'+stem+'-'+hashlib.sha256(relative.as_posix().encode()).hexdigest()[:16]+('-air' if p.get('include_air',False) else '')
         if source in paths and paths[source]!=path:
             raise ValueError('Conflicting schematic identity: '+source)
         if source not in geometry:
             digest=sha(path)
-            root,(w,h,d),values=schematic(path)
+            try: root,(w,h,d),values=schematic(path)
+            except (ValueError,OSError,KeyError,IndexError,struct.error) as error:
+                if not is_layout_v2(campus): raise
+                campus.setdefault('placement_warnings',[]).append(f'Unreadable schematic {relative}: {error}'); continue
             if sha(path)!=digest: raise ValueError('Schematic changed while reading: '+str(path))
             external=source.startswith('_external/')
             if not external and root['Offset']!=[0,0,0]:
@@ -336,8 +456,10 @@ def resolve_campus(project, models, assets):
                 y,rem=divmod(i,w*d); z,x=divmod(rem,w)
                 low[0]=min(low[0],x); low[1]=min(low[1],y); low[2]=min(low[2],z)
                 high[0]=max(high[0],x); high[1]=max(high[1],y); high[2]=max(high[2],z)
-            if high[1]<0: raise ValueError('Empty schematic: '+str(path))
-            min_y=low[1]; dimensions=[b-a+1 for a,b in zip(low,high)]
+            if high[1]<0 and not p.get('include_air',False):
+                if not is_layout_v2(campus): raise ValueError('Empty schematic: '+str(path))
+                campus.setdefault('placement_warnings',[]).append('Empty schematic: '+str(path)); continue
+            min_y=low[1] if high[1]>=0 else 0; dimensions=[b-a+1 for a,b in zip(low,high)] if high[1]>=0 else [w,h,d]
             sidecar=path.parent/'Metadata.json'
             meta=json.loads(sidecar.read_text(encoding='utf-8')) if not external and sidecar.is_file() else {'id':source}
             geometry[source]=(digest,(w,h,d),min_y,dimensions)
@@ -345,24 +467,37 @@ def resolve_campus(project, models, assets):
         digest,(w,h,d),min_y,dimensions=geometry[source]
         scale=p.get('scale_xyz',[1,1,1])
         if not isinstance(scale,list) or len(scale)!=3 or any(type(v) is not int or v<=0 for v in scale) or scale[1]!=1 or w*h*d*math.prod(scale)>16_000_000:
-            raise ValueError('Unsupported schematic scale: '+label)
+            if not is_layout_v2(campus): raise ValueError('Unsupported schematic scale: '+label)
+            campus.setdefault('placement_warnings',[]).append('Unsupported schematic scale: '+label); continue
         center=p.get('center_xz')
         if center is None and 'bounds_xz' in p:
             a,b,c,e=p['bounds_xz']; center=[a+(c-a+1)//2,b+(e-b+1)//2]
         if not isinstance(center,list) or len(center)!=2 or any(type(v) is not int for v in center):
             raise ValueError('center_xz must be two integer coordinates: '+label)
         width,length=w*scale[0],d*scale[2]
-        if rotation_for(p) in (90,270): width,length=length,width
-        elevation_for(p)
+        try: rotation=rotation_for(p); elevation_for(p)
+        except ValueError as error:
+            if not is_layout_v2(campus): raise
+            campus.setdefault('placement_warnings',[]).append(str(error)); continue
+        if rotation in (90,270): width,length=length,width
         x,z=center[0]-width//2,center[1]-length//2
-        grade=p.get('source_grade_y',min_y)
+        # Preserve the established source-local anchor convention for existing models.
+        # This is not a search for a floor in the Minecraft world.
+        grade=p.get('source_grade_y',0 if p.get('include_air',False) else min_y)
         if type(grade) is not int or not 0<=grade<h:
-            raise ValueError('source_grade_y must be within the schematic: '+label)
+            if not is_layout_v2(campus): raise ValueError('source_grade_y must be within the schematic: '+label)
+            campus.setdefault('placement_warnings',[]).append('source_grade_y outside schematic: '+label); continue
         p.update(source_name=source,source_id=metadata[source]['id'],source_sha256=digest,
                  center_xz=center,anchor_xyz=[center[0],0,center[1]],scale_xyz=scale,
                  source_grade_y=grade,occupied_xyz=dimensions,bounds_xz=[x,z,x+width-1,z+length-1])
+        if is_layout_v2(campus): p['source_min_y']=min_y
         placements.append(p)
     campus['placements']=placements
+    config=campus.get('construction',{})
+    setting=light_post_config(config)
+    if setting is not None:
+        info,_,_=light_post_model(light_post_asset(assets,config),setting[1])
+        campus['resolved_light_post']={**info,'path':setting[0].as_posix()}
     return campus,paths,metadata
 
 
@@ -427,11 +562,68 @@ def atomic_bytes(path,content):
 def load_structure_index(directory):
     try:
         index=json.loads((directory/'Index.json').read_text(encoding='utf-8'))
-        if index['schema']!=1 or index['converter_sha256']!=sha(Path(__file__)):
-            raise ValueError('Structure converter changed; rerun Setup')
+        if index['schema']!=1:
+            raise ValueError('Unsupported structure index schema: '+repr(index['schema']))
+        # Existing schema-1 content predates the explicit format version but
+        # uses the same native structure contract. The source hash is provenance,
+        # not a runtime ABI. The consumer validates the actual pack and entries.
+        version=index.get('structure_format',1)
+        if type(version) is not int or version!=STRUCTURE_FORMAT_VERSION:
+            raise ValueError(f'Unsupported native structure format {version!r}; runtime supports {STRUCTURE_FORMAT_VERSION}; update CraftMaster or republish compatible content')
+        if not isinstance(index['variants'],dict) or not isinstance(index['utilities'],dict):
+            raise ValueError('Invalid native structure index inventory')
+        if not isinstance(index['pack_sha256'],str) or not re.fullmatch(r'[a-f0-9]{64}',index['pack_sha256']):
+            raise ValueError('Invalid native structure pack checksum')
         return index
     except (OSError,KeyError,ValueError) as e:
         raise ValueError('CraftMaster Setup structure cache unavailable/stale: '+str(e)) from e
+
+
+def native_section_id(identifier, ordinal, native_sha256, *, external=False):
+    # Minecraft can retain structure templates under an already-used resource ID.
+    # External assets are edited in place; identify their actual native bytes,
+    # not just the author's filename. Ordinary Mosaicary IDs remain compatible.
+    suffix=f'/rev_{native_sha256}' if external else ''
+    return f'mosaicary:{identifier}{suffix}/{ordinal:04d}'
+
+
+def verify_structure_pack(pack, index):
+    """Verify the exact native resource IDs and bytes, not only the outer ZIP hash.
+
+    Installed content carries the index and ZIP, not the loose cache files.
+    Every template and helper function used by the index must exist in that ZIP.
+    """
+    expected={}
+    def add(kind, resource, extension, checksum):
+        if not re.fullmatch(r'mosaicary:[a-z0-9_./-]+',resource):
+            raise ValueError('Invalid native structure resource ID: '+resource)
+        name='data/mosaicary/'+kind+'/'+resource.split(':',1)[1]+extension
+        if name in expected:
+            raise ValueError('Duplicate native structure resource: '+name)
+        expected[name]=checksum
+    for entry in index['variants'].values():
+        for section in entry['sections']:
+            add('structure',section['id'],'.nbt',entry['files'][section['file']])
+        add('function',entry['function_id'],'.mcfunction',entry['files'][entry['function']])
+    for section in index['utilities'].values():
+        add('structure',section['id'],'.nbt',section['sha256'])
+    try:
+        with zipfile.ZipFile(pack) as archive:
+            names=archive.namelist()
+            # Finder/AppleDouble entries never participate in the inventory.
+            names=[n for n in names if not filesystem_metadata(Path(n))]
+            if len(names)!=len(set(names)) or set(names)!=set(expected)|{'pack.mcmeta'}:
+                missing=sorted(set(expected)-set(names)); extra=sorted(set(names)-set(expected)-{'pack.mcmeta'})
+                raise ValueError(f'Native structure pack inventory mismatch: missing={missing[:5]}, extra={extra[:5]}')
+            for name,checksum in expected.items():
+                if hashlib.sha256(archive.read(name)).hexdigest()!=checksum:
+                    raise ValueError('Native structure pack checksum mismatch: '+name)
+    except (OSError,zipfile.BadZipFile,KeyError) as error:
+        raise ValueError('Invalid native structure pack '+str(pack)+': '+str(error)) from error
+
+
+def filesystem_metadata(relative):
+    return any(part in ('.DS_Store','__MACOSX','Icon\r') or part.startswith('._') for part in relative.parts)
 
 
 def placement_command(section,position,relative=False,rotation=0):
@@ -454,7 +646,9 @@ def convert_variant(path,relative,scale,directory,identifier):
     groups=defaultdict(list); entity_groups=defaultdict(list)
     block_data={tuple(e['Pos']):typed_payload(root,e) for e in root['Blocks'].get('BlockEntities',[])}
     for i,state in enumerate(values):
-        if state in AIR: continue # Overlay on prepared terrain; preserve untouched space.
+        if state in AIR:
+            if not relative.startswith('_external/') or not relative.split('/')[1].endswith('-air') or state=='minecraft:structure_void': continue
+            state='minecraft:air'  # explicit negative space; structure_void remains a mask
         y,rem=divmod(i,w*d); z,x=divmod(rem,w)
         for dy in range(sy):
             for dz in range(sz):
@@ -486,7 +680,7 @@ def convert_variant(path,relative,scale,directory,identifier):
         ents=[(shift(pos),shift(blockpos),payload) for pos,blockpos,payload in ents]
         file=(base/f'{i:04d}.nbt').as_posix(); data=template_bytes(root['DataVersion'],size,cells,ents)
         atomic_bytes(directory/file,data); files[file]=sha(directory/file)
-        entries.append({'id':f'mosaicary:{identifier}/{i:04d}','file':file,'offset':offset,'size':size,'pass':kind,'blocks':len(cells),'entities':len(ents)})
+        entries.append({'id':native_section_id(identifier,i,files[file],external=relative.startswith('_external/')),'file':file,'offset':offset,'size':size,'pass':kind,'blocks':len(cells),'entities':len(ents)})
     function=(base/'construct.mcfunction').as_posix()
     atomic_bytes(directory/function,('\n'.join(placement_command(s,s['offset'],True) for s in entries)+'\n').encode())
     files[function]=sha(directory/function)
@@ -652,24 +846,36 @@ def roof_lighting(dimensions, values, scale, grade, *, monument=False):
     return lights
 
 
-def utility_templates(directory, models, placements=(), *, paths=None):
+def utility_templates(directory, models, placements=(), *, paths=None, light_post=None):
     """Sparse native templates: no air cells, no replacement of surrounding blocks."""
     result={}
-    def add(key,cells,size):
+    def add(key,cells,size,version=3955,revision_id=False):
         relative=f'_craftu/{key}.nbt'
         path=directory/relative
-        data=template_bytes(3955,size,cells,[])
+        data=template_bytes(version,size,cells,[])
         if not path.is_file() or path.read_bytes()!=data: atomic_bytes(path,data)
-        result[key]={'id':'mosaicary:_craftu/'+key,'file':relative,'size':size,'pass':'solid','sha256':sha(path)}
-    for count in range(1,6):
-        cells=[]
-        for i in range(count):
-            z=i*10
-            cells.extend([((0,0,z),'minecraft:stone_brick_wall[up=true,north=none,east=none,south=none,west=none,waterlogged=false]',None),
-                          ((0,1,z),'minecraft:stone_brick_wall[up=true,north=none,east=none,south=none,west=none,waterlogged=false]',None),
-                          ((0,2,z),'minecraft:stone_bricks',None),((1,2,z),'minecraft:stone_bricks',None),
-                          ((1,1,z),'minecraft:lantern[hanging=true,waterlogged=false]',None)])
-        add(f'path_{count}',cells,(2,3,10*(count-1)+1))
+        digest=sha(path)
+        identifier=key+'_'+digest[:24] if revision_id else key
+        result[key]={'id':'mosaicary:_craftu/'+identifier,'file':relative,'size':size,'pass':'solid','sha256':digest}
+    if light_post is not None:
+        info,post_cells,version=light_post
+        w,h,d=info['size']; spacing=info['spacing']
+        for count in range(1,info['batch_size']+1):
+            cells=[((x,y,z+i*spacing),state,payload) for i in range(count)
+                   for (x,y,z),state,payload in post_cells]
+            key=f'path_{count}'
+            add(key,cells,(w,h,d+spacing*(count-1)),version,revision_id=True)
+            result[key]['light_post']=info
+    else:
+        for count in range(1,6):
+            cells=[]
+            for i in range(count):
+                z=i*10
+                cells.extend([((0,0,z),'minecraft:stone_brick_wall[up=true,north=none,east=none,south=none,west=none,waterlogged=false]',None),
+                              ((0,1,z),'minecraft:stone_brick_wall[up=true,north=none,east=none,south=none,west=none,waterlogged=false]',None),
+                              ((0,2,z),'minecraft:stone_bricks',None),((1,2,z),'minecraft:stone_bricks',None),
+                              ((1,1,z),'minecraft:lantern[hanging=true,waterlogged=false]',None)])
+            add(f'path_{count}',cells,(2,3,10*(count-1)+1))
     dorm_sources = {p['source_name'] for p in placements if p.get('dorm_beds', False)}
     if len(dorm_sources) > 1:
         raise ValueError('Dorm floor templates currently require one shared source')
@@ -706,8 +912,8 @@ def utility_templates(directory, models, placements=(), *, paths=None):
 
 def prepare_structures(models,project,builds,log=print,*,pack_meta=None):
     directory=structure_root(models,builds); models_dir=models/'Models'
-    sources={p.relative_to(models_dir).as_posix():p for p in sorted(models_dir.rglob('*.schem')) if p.is_file()}
-    if not sources: raise ValueError('Mosaicary Models has no schematics: '+str(models_dir))
+    sources={p.relative_to(models_dir).as_posix():p for p in sorted(models_dir.rglob('*.schem'))
+             if p.is_file() and not filesystem_metadata(p.relative_to(models_dir))}
     scales={relative:{(1,1,1)} for relative in sources}
     campus_placements=[]
     if project is not None and (project/'Data/layout.json').is_file():
@@ -716,7 +922,7 @@ def prepare_structures(models,project,builds,log=print,*,pack_meta=None):
         for p in campus_placements:
             relative=p['source_name']+'/Asset.schem'
             path=paths[p['source_name']]
-            if p['source_name'].startswith('_external/') and path.is_relative_to(models_dir.resolve()):
+            if p['source_name'].startswith('_external/') and not p.get('include_air',False) and path.is_relative_to(models_dir.resolve()):
                 # A loose schematic explicitly referenced inside the old Models
                 # tree is an outside asset, not a second legacy base model.
                 legacy=path.relative_to(models_dir.resolve()).as_posix()
@@ -725,6 +931,7 @@ def prepare_structures(models,project,builds,log=print,*,pack_meta=None):
             scales.setdefault(relative,set()).add(tuple(p['scale_xyz']))
     else:
         paths={}
+        if not sources: raise ValueError('Mosaicary Models has no schematics: '+str(models_dir))
     try:
         old=json.loads((directory/'Index.json').read_text(encoding='utf-8'))
         if old.get('schema')!=1 or not isinstance(old.get('variants'),dict):
@@ -733,6 +940,9 @@ def prepare_structures(models,project,builds,log=print,*,pack_meta=None):
     # The preceding delivered converter differs only in source/cache discovery.
     # Keep its verified template bytes eligible for reuse at the canonical location.
     reusable=old.get('converter_sha256') in (sha(Path(__file__)),
+        '06e9e0de711e43168226fc450eb6828944cb8ca7033830004f00dab8aec7d243',
+        '9ec1e07da7b1b4f8fcb8006a0b74aa908b3a3f9d1bbc38cc26ebfc1f4f1c4227',
+        'a255190250ca6b5fd6adf3ef424579d19b43cbc3b5d8ca34887728e77c9d22ed',
         'a2123d6134a5ba1f18e5652a5e620ec046a7630e6ab460cc44717e787f2f1df0',
         'd43b0ca9942e3438148baebc8a4695a31cb6c6b385072541636ee830c6192f47',
         '4980656c4efa279ff6e9704b45aba079254dd87d5d0afb00cfdaf6bc397373af',
@@ -746,6 +956,13 @@ def prepare_structures(models,project,builds,log=print,*,pack_meta=None):
         '5069a788e0a58975deeab617a53bcb80f8782d9974e110de4954ce22180e7bd3',
         '8ab69a1e5a8695efc87ac8b152acfc6d017bff68ec8da6bc2d0902d482fb3c7c')
     reusable=reusable or old.get('converter_sha256') in ('58bab0c0a4e64c0e7fa644b1fecfcc3ff613bc805ef2c1f87008982cb715cb26','f9f1435e8c809e256787d317c0e979583dccff7ba275b5525f83e6924731ffd9','f553fe711eed74cd7adafcbfc58882d1026873bdb46b2dd4449be5b643c6d19b')
+    # Producer-side reuse still checks source and per-file hashes below. New
+    # receipts use the explicit version; legacy receipts keep the known-safe
+    # source hash migration rules above. Never reuse an incompatible format.
+    if 'structure_format' in old:
+        reusable=type(old['structure_format']) is int and old['structure_format']==STRUCTURE_FORMAT_VERSION
+    elif STRUCTURE_FORMAT_VERSION!=1:
+        reusable=False
     variants={}; reused=converted=0; ids=set()
     for relative,path in sources.items():
         digest=sha(path)
@@ -757,19 +974,31 @@ def prepare_structures(models,project,builds,log=print,*,pack_meta=None):
             identifier=re.sub(r'[^a-z0-9_./-]+','_',stem).strip('/')+'/'+('x'.join(map(str,scale)))
             if identifier in ids: raise ValueError('Colliding Mosaicary template ID: '+identifier)
             ids.add(identifier); entry=old['variants'].get(key)
-            if reusable and entry and entry['source_sha256']==digest and all((directory/f).is_file() and sha(directory/f)==h for f,h in entry['files'].items()):
+            external=relative.startswith('_external/')
+            current_ids=not external or (entry and all(s['id']==native_section_id(identifier,i,entry['files'][s['file']],external=True)
+                         for i,s in enumerate(entry['sections'])))
+            if reusable and entry and current_ids and entry['source_sha256']==digest and all((directory/f).is_file() and sha(directory/f)==h for f,h in entry['files'].items()):
                 reused+=1
             else:
                 entry=convert_variant(path,relative,scale,directory,identifier); converted+=1
             if entry['source_sha256']!=digest or sha(path)!=digest:
                 raise ValueError('Mosaicary source changed during Setup: '+relative)
             variants[key]=entry
+            if external:
+                log(f'Standalone schematic {path}: {len(entry["sections"])} native .nbt templates at {directory/Path(relative).with_suffix("")/("x".join(map(str,scale)))}')
     light_placements=[p for p in campus_placements if p.get('lighting',True)]
     if project is not None and (project/'Data/layout.json').is_file():
         config=campus.get('construction',{})
         if not config.get('building_lighting',True) or 'furnishings' not in config.get('steps',list(CAMPUS_PHASES)):
             light_placements=[]
-    utilities=utility_templates(directory,models,light_placements,paths=paths)
+    post=None
+    if project is not None and (project/'Data/layout.json').is_file() and 'resolved_light_post' in campus:
+        info=campus['resolved_light_post']
+        actual,cells,version=light_post_model(light_post_asset(Path(builds)/'Assets',config),info['spacing'])
+        if {**actual,'path':info['path']}!=info:
+            raise ValueError('Light post schematic changed during Setup')
+        post=(info,cells,version)
+    utilities={} if project is not None and (project/'Data/layout.json').is_file() and is_layout_v2(campus) else utility_templates(directory,models,light_placements,paths=paths,light_post=post)
     for p in campus_placements:
         if sha(paths[p['source_name']])!=p['source_sha256']:
             raise ValueError('CraftU schematic changed during Setup: '+p['id'])
@@ -786,6 +1015,9 @@ def prepare_structures(models,project,builds,log=print,*,pack_meta=None):
     if pack.is_file() and sha(pack)==old.get('pack_sha256'):
         with zipfile.ZipFile(pack) as z:
             meta_matches=z.read('pack.mcmeta')==meta_bytes
+        if meta_matches and old.get('variants')==variants and old.get('utilities')==utilities:
+            try: verify_structure_pack(pack,{'variants':variants,'utilities':utilities})
+            except ValueError: meta_matches=False
     if converted or old.get('variants')!=variants or old.get('utilities')!=utilities or not meta_matches:
         directory.mkdir(parents=True,exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=directory.parent,delete=False) as f: pending=Path(f.name)
@@ -818,7 +1050,8 @@ def prepare_structures(models,project,builds,log=print,*,pack_meta=None):
             if not stale.resolve().is_relative_to(directory.resolve()):
                 raise ValueError('Unsafe obsolete utility cache path: '+section['file'])
             stale.unlink(missing_ok=True)
-    index={'schema':1,'converter_sha256':sha(Path(__file__)),'pack_sha256':sha(pack),'variants':variants,'utilities':utilities}
+    index={'schema':1,'structure_format':STRUCTURE_FORMAT_VERSION,'converter_sha256':sha(Path(__file__)),'pack_sha256':sha(pack),'variants':variants,'utilities':utilities}
+    verify_structure_pack(pack,index)
     atomic_bytes(directory/'Index.json',(json.dumps(index,indent=2)+'\n').encode())
     log(f'Mosaicary Setup: {len(sources)} models, {len(variants)} variants, {converted} converted, {reused} reused; {sum(len(v["sections"]) for v in variants.values())} native structure templates')
     return {'models':len(sources),'variants':len(variants),'converted':converted,'reused':reused,'pack_sha256':index['pack_sha256']}
@@ -894,8 +1127,9 @@ def construction_plan(campus, data, origin):
     ox,gy,oz=origin; outer,_=campus_bounds(campus)
     config=campus.get('construction',{})
     if not isinstance(config,dict): raise ValueError('construction must be an object')
-    unknown=set(config)-{'steps','regions','terrain','faculty','fixtures','outdoor_lighting','building_lighting','dorm_beds','bell_xyz','camera_xyz','sign_xyz','department_furnishings','map_labels','room_placements','open_floor_places','standins','demonstrations','welcome_sign'}
+    unknown=set(config)-{'steps','regions','terrain','faculty','fixtures','outdoor_lighting','light_post','building_lighting','dorm_beds','bell_xyz','camera_xyz','sign_xyz','department_furnishings','map_labels','room_placements','open_floor_places','standins','demonstrations','welcome_sign'}
     if unknown: raise ValueError('Unknown construction options: '+', '.join(sorted(unknown)))
+    light_post_config(config)
     for key in ('outdoor_lighting','building_lighting','dorm_beds','map_labels'):
         if key in config and type(config[key]) is not bool: raise ValueError(key+' must be boolean')
     for key in ('terrain','faculty','fixtures','department_furnishings','room_placements','welcome_sign'):
@@ -1027,7 +1261,7 @@ def entities(project, kind, layout=None, records=None):
             if 'facing' in position:
                 row['fixture-facing'] = position['facing']
         result[key] = row
-    if set(positions) - set(result):
+    if not is_layout_v2(layout) and set(positions) - set(result):
         raise ValueError('Unknown layout identities in ' + group)
     return result
 
@@ -1057,7 +1291,7 @@ def validate_project_records(project, world, campus, records=None):
                 for item in row.get(field,[]): ref(key,field,item,'Items')
             for direction,dest in row.get('connections',{}).items(): ref(key,'connection '+direction,dest,'Locations')
     for placement in campus['placements']:
-        if placement.get('location_id') is not None:
+        if not is_layout_v2(campus) and placement.get('location_id') is not None:
             ref(placement['id'],'location_id',placement['location_id'],'Locations')
     return tuple(groups.values())
 
@@ -1176,28 +1410,57 @@ def sheltered_floor(local, x, y, z, bounds, allow_open=False):
     return walls>=3
 
 
-def outdoor_lamp_runs(ox, oz, footprints, land=(-204,-204,203,203), reserved=None):
-    """Ten-block grid across open grounds, with clear path and building edges.
-
-    Reuse existing five-post sparse templates; neither posts nor their arms
-    may enter a building footprint, main walkway, bell or camera location.
-    """
+def outdoor_lamp_runs(ox, oz, footprints, land=(-204,-204,203,203), reserved=None,
+                      *, size=(2,3,1), spacing=10, batch_size=5, paths=None):
+    """Sparse rows on open grounds. Avoid full model footprints, not just anchors."""
     a,b,c,d=ox+land[0],oz+land[1],ox+land[2],oz+land[3]
+    w,_,depth=size
     if reserved is None: reserved=((ox+4,oz+31),(ox+4,oz+34))
+    if paths is None:
+        paths=[(ox-4,b,ox+4,d),(a,oz-4,c,oz+4)]
+    def overlap(x,z,box,pad=0):
+        lx,lz,hx,hz=box
+        return x<=hx+pad and x+w-1>=lx-pad and z<=hz+pad and z+depth-1>=lz-pad
     def clear(x,z):
-        return (abs(x-ox)>4 and abs(x+1-ox)>4 and abs(z-oz)>4
-                and not any(lx-2<=xx<=hx+2 and lz-2<=z<=hz+2
-                            for lx,lz,hx,hz in footprints for xx in (x,x+1))
-                and not any((xx,z) in reserved for xx in (x,x+1)))
-    for x in sorted(set(range(a+5,c-4,10)) | {c-5,ox-6,ox+6}):
+        return (a+5<=x and x+w-1<=c-4 and b+5<=z and z+depth-1<=d-4
+                and not any(overlap(x,z,box,2) for box in footprints)
+                and not any(overlap(x,z,box) for box in paths)
+                and not any(x<=xx<x+w and z<=zz<z+depth for xx,zz in reserved))
+    columns=set(range(a+5,c-4,spacing))
+    if (w,depth,spacing)==(2,1,10):
+        columns.update((c-5,ox-6,ox+6)) # Preserve legacy lamp grid.
+    for x in sorted(columns):
         run=[]
-        for z in range(b+9,d-4,10):
+        for z in range(b+9,d-4,spacing):
             if not clear(x,z):
                 if run: yield x,run[0],len(run); run=[]
                 continue
             run.append(z)
-            if len(run)==5: yield x,run[0],len(run); run=[]
+            if len(run)==batch_size: yield x,run[0],len(run); run=[]
         if run: yield x,run[0],len(run)
+
+
+def outdoor_post_plan(plan, campus, index, config, origin, footprints, land, reserved):
+    """Use the exact verified model dimensions when laying out the native batches."""
+    info=resolved_light_post(campus,index)
+    if not config.get('outdoor_lighting',True) or not plan.enabled(7): return 0,0
+    ox,gy,oz=origin
+    w,h,d=info['size']
+    if not -64<=gy+1<=gy+h<=319: raise ValueError('Light post exceeds Java world height')
+    paths=[]
+    for step in config.get('steps',[]):
+        if not isinstance(step,dict) or step.get('region') not in ('paths','water','moat','walls'): continue
+        for row in config['regions'][step['region']]:
+            a,_,b=row['from_xyz']; c,_,e=row['to_xyz']
+            paths.append((ox+a-1,oz+b-1,ox+c+1,oz+e+1))
+    runs=outdoor_lamp_runs(ox,oz,footprints,land,reserved,size=(w,h,d),spacing=info['spacing'],
+                          batch_size=info['batch_size'],paths=paths or None)
+    count=templates=0
+    for x,z,n in runs:
+        section=index['utilities'][f'path_{n}']
+        plan.command(7,0,x,z,placement_command(section,(x,gy+1,z)))
+        count+=n; templates+=1
+    return count,templates
 
 
 def authored_furnishings(plan,project,physical,locations,items,art,data,origin,occupied,free,floor,log,*,placements=None,config=None):
@@ -1431,6 +1694,249 @@ def section_position(p, dimensions, section, origin):
     return (x,y,z), (lx,lz)
 
 
+class OrderedPlan(Plan):
+    """Retain exact command order, coalescing only consecutive chunk windows."""
+    def __init__(self):
+        super().__init__([])
+        self.sequence = defaultdict(int)
+        self.last_tile = {}
+
+    def command(self, phase, order, x, z, command):
+        if not self.enabled(phase): return
+        tile=(x//TILE,z//TILE)
+        if self.last_tile.get(phase)!=tile:
+            self.sequence[phase]+=1
+            self.last_tile[phase]=tile
+        self.groups[phase,self.sequence[phase],tile].append(command)
+
+
+def layout_xyz(anchor, origin):
+    return tuple(a+b for a,b in zip(int_vector(anchor,3,'Placement anchor'),origin))
+
+
+def grid_anchors(row):
+    a=int_vector(row['from'],3,'Grid from'); b=int_vector(row['to'],3,'Grid to')
+    steps=[row.get(k,1) for k in ('xStep','yStep','zStep')]
+    if any(type(v) is not int or v<=0 for v in steps): raise ValueError('Grid steps must be positive integers')
+    if any(x>y for x,y in zip(a,b)): raise ValueError('Grid bounds are inverted')
+    # Deterministic order: Y, then Z, then X. Endpoints are inclusive if reached.
+    for y in range(a[1],b[1]+1,steps[1]):
+        for z in range(a[2],b[2]+1,steps[2]):
+            for x in range(a[0],b[0]+1,steps[0]):
+                yield [x,y,z]
+
+
+def create_layout_v2(campus,origin,output,structures,data,people,items,art,offers,log=print):
+    """Execute the author's operations, without inferring or rejecting geometry."""
+    index=load_structure_index(structures)
+    plan=OrderedPlan(); config=campus['construction']; ox,gy,oz=origin
+    resolved={(p['layout_group'],p['layout_key']):p for p in campus['placements']}
+    funcs=Path(data)/'java_object_datapack/data/cinterforge/function'
+    warnings=0
+    def warn(message):
+        nonlocal warnings
+        warnings+=1; log('WARNING: '+message)
+    for message in campus.get('placement_warnings',[]): warn(message)
+    footprints=[]
+    for p in campus['placements']:
+        if p['layout_group']=='grids': continue
+        a,b,c,d=p['bounds_xz']
+        for key,(x,z,x1,z1) in footprints:
+            if a<=x1 and x<=c and b<=z1 and z<=d:
+                warn(f'Schematic footprints overlap: {key} and {p["id"]}; authored order retained')
+        footprints.append((p['id'],(a,b,c,d)))
+    def emit(phase,pos,command):
+        x,y,z=pos
+        # Native world height is not a creative constraint: tell the author that
+        # Java will reject the command, then still send it.
+        if not -64<=y<=319: warn(f'Outside native world height at {pos}: {command[:180]}')
+        plan.command(phase,0,x,z,command)
+    def setblock(phase,pos,state,nbt='',*,strict=True):
+        if not re.fullmatch(r'[a-z0-9_.-]+:[a-z0-9_./-]+(?:\[[a-z0-9_=,.-]+\])?',state):
+            raise ValueError('Invalid native block state: '+str(state))
+        emit(phase,pos,'setblock '+' '.join(map(str,pos))+' '+state+nbt+(' strict' if strict else ''))
+    def sample_stack(record,kind):
+        if kind=='book':
+            return item_stack('minecraft:book',{'minecraft:custom_name':quote({'text':record['name'],'italic':False}), 'minecraft:custom_data':quote({'cinterforge':{'kind':'craftu_supply','craftu_id':record['id']}})})
+        base,components=give_components(funcs/'give'/f'{kind}.mcfunction')
+        components['minecraft:custom_name']=quote({'text':record['name'],'italic':False})
+        components['minecraft:custom_data']=components['minecraft:custom_data'].replace('cinterforge:{','cinterforge:{craftu_id:'+quote(record['id'])+',',1)
+        return item_stack(base,components)
+    def slotted(stack,i): return '{Slot:'+str(i)+'b,'+stack[1:]
+    def chest_nbt(record):
+        if not record: return ''
+        contents=[]; reserve=record.get('emerald-reserve',0)
+        for start in range(0,reserve,64): contents.append(item_stack('minecraft:emerald',count=min(64,reserve-start)))
+        for child in record.get('contents_ids',[]):
+            entry=items[child]; contents.append(sample_stack(entry,'card' if 'card' in entry['name'].lower() else 'book'))
+        if len(contents)>27: warn('Chest contains more than 27 authored stacks: '+record['id'])
+        return '{CustomName:'+quote({'text':record['name']})+',Items:['+','.join(slotted(v,i) for i,v in enumerate(contents))+']}'
+    def visual(phase,pos,payload,*,offset=(.5,.5,.5)):
+        coords=' '.join(str(v+d) for v,d in zip(pos,offset))
+        emit(phase,pos,f'summon minecraft:item_display {coords} '+payload)
+    def mount_payload(path,yaw):
+        return next(line.split('run summon minecraft:item_display ~ ~ ~ ',1)[1] for line in path.read_text().splitlines() if 'run summon minecraft:item_display ~ ~ ~ ' in line).replace('$(yaw)',str(yaw))
+    def object_at(phase,key,row,pos):
+        obj=row['object']; facing=row.get('facing','north'); record=items.get(key,{})
+        if facing not in DIRECTIONS: raise ValueError('Unknown facing: '+str(facing))
+        x,y,z=pos; yaw={'north':180,'east':270,'south':0,'west':90}[facing]
+        if obj.startswith('minecraft:'):
+            nbt=''
+            if obj.split('[')[0]=='minecraft:chest' and record.get('kind')=='equipment chest':
+                if '[' not in obj: obj+=f'[facing={facing},type=single]'
+                nbt=chest_nbt(record)
+            elif row.get('lines') is not None and obj.startswith('minecraft:oak_sign'):
+                back=row.get('back_lines')
+                if 'map_marker' in row:
+                    marker=row['map_marker']; a,b,c,d=marker['bounds_xz']; back=map_sign_back(marker['type'],marker['name'],(ox+a,oz+b,ox+c,oz+d))
+                emit(phase,pos,map_sign_command(pos,row['lines'],back,row.get('sign_rotation',8))+(' strict' if row.get('strict',True) else '')); return
+            elif 'facing' in row and '[' not in obj:
+                obj+=f'[facing={facing}]'
+            setblock(phase,pos,obj,nbt,strict=row.get('strict',True)); return
+        if not re.fullmatch(r'(?:cinter|cinterforge):[a-z0-9_]+',obj): raise ValueError('Unknown object ID: '+obj)
+        name=obj.split(':',1)[1]
+        if name=='workstation':
+            key=record.get('assigned_worker_id'); model=art.get(record.get('id'),{}).get('workstation_model')
+            if not key or not model: raise ValueError('Workstation requires an authored workstation record')
+            setblock(phase,pos,f'minecraft:lectern[facing={facing}]','{components:{"minecraft:custom_data":{cinterforge:{kind:"craftu_workstation",faculty:'+quote(key)+'}},"minecraft:item_model":'+quote(model)+'}}')
+            skin={'Tags':['craftu.lectern','craftu.lectern.'+key],'billboard':'fixed','item_display':'none','Rotation':[float(yaw),0.0],'item':{'id':'minecraft:paper','count':1,'components':{'minecraft:item_model':model,'minecraft:custom_data':{'faculty':key}}},'transformation':{'translation':[0.0,0.006,0.0],'left_rotation':[0.0,0.0,0.0,1.0],'right_rotation':[0.0,0.0,0.0,1.0],'scale':[1.012,1.012,1.012]},'view_range':3.0}
+            visual(phase,pos,re.sub(r'(?<![\w"])(-?\d+\.\d+)(?=[,}\]])',r'\1f',quote(skin))); return
+        if name=='terminal':
+            size=str(row.get('size','1'))
+            if size not in ('1','2','3','4','sm','med','lg','xl'): raise ValueError('Invalid terminal size: '+size)
+            dx,dz=DIRECTIONS[facing]; terminal_yaw={'north':0,'east':90,'south':180,'west':-90}[facing]
+            visual(phase,pos,mount_payload(funcs/'terminal/mount'/f'{size}.mcfunction',terminal_yaw),offset=(.5-dx*.5,.5,.5-dz*.5)); return
+        if name=='collection':
+            setblock(phase,pos,'minecraft:shulker_box[facing=up]','{components:{"minecraft:custom_data":{cinterforge:{kind:"collection"}}}}')
+            payload=mount_payload(funcs/'visual/attach_collection.mcfunction',yaw)
+            visual(phase,pos,payload); return
+        if name=='magazine_rack':
+            children=record.get('contents_ids',[]); inv=[slotted(sample_stack(items[c],'graphic_novel'),i) for i,c in enumerate(children)]
+            state=f'minecraft:chiseled_bookshelf[facing={facing}'+''.join(f',slot_{i}_occupied=true' for i in range(len(inv)))+']'
+            setblock(phase,pos,state,'{components:{"minecraft:custom_data":{cinterforge:{kind:"magazine_rack"}}},Items:['+','.join(inv)+']}')
+            visual(phase,pos,mount_payload(funcs/'visual/attach_magazine_rack.mcfunction',yaw),offset=(.5,1.5,.5)); return
+        if name=='binder':
+            base,components=give_components(funcs/'give/binder.mcfunction')
+            components['minecraft:bundle_contents']='['+','.join(sample_stack(items[c],'card') for c in record.get('contents_ids',[]))+']'
+            setblock(phase,pos,f'minecraft:chest[facing={facing},type=single]','{Items:['+slotted(item_stack(base,components),0)+']}'); return
+        if name=='camera': name='education_camera'
+        mount=funcs/'standin/mount'/f'{name}.mcfunction'
+        if mount.is_file():
+            payload=mount_payload(mount,yaw)
+            if 'craftu.standin.solid' in payload: setblock(phase,pos,'minecraft:barrier')
+            visual(phase,pos,payload); return
+        raise ValueError('No registered physical representation for '+obj)
+    def place(phase,group,key,row,anchor):
+        if 'path' in row and 'object' in row: raise ValueError('Specify path or object, not both')
+        if 'path' in row:
+            p=resolved.get((group,key))
+            if p is None: raise ValueError('Unresolved schematic: '+str(row['path']))
+            variant=variant_key(p['source_name']+'/Asset.schem',tuple(p['scale_xyz']))
+            entry=index['variants'].get(variant)
+            if not entry or entry['source_sha256']!=p['source_sha256']:
+                # Integrity errors are not artist-level conflicts.
+                raise RuntimeError('Missing/current native structure variant: '+variant)
+            # Resolved model bounds are centered on the authored anchor. Shift
+            # by the exact grid delta without recomputing geometry or snapping.
+            dx,dy,dz=(v-a for v,a in zip(anchor,p['anchor']))
+            offset_origin=(ox+dx,gy+dy,oz+dz)
+            dims=tuple(v//scale for v,scale in zip(entry['dimensions'],p['scale_xyz']))
+            for section in entry['sections']:
+                pos,(lx,lz)=section_position(p,dims,section,offset_origin)
+                if not -64<=pos[1]<=pos[1]+section['size'][1]-1<=319:
+                    warn(f'{group}/{key}: schematic section outside Java height at {pos}')
+                plan.command(phase,0,lx,lz,placement_command(section,pos,rotation=rotation_for(p)))
+        elif 'object' in row: object_at(phase,key,row,layout_xyz(anchor,origin))
+    def person_at(phase,key,row):
+        pos=layout_xyz(row['anchor'],origin); x,y,z=pos; person=people.get(key)
+        if person is None:
+            raise ValueError('No character definition: '+key)
+        if not re.fullmatch(r'[a-z0-9][a-z0-9_-]*',key): raise ValueError('Invalid character ID')
+        facing=row.get('facing','north'); yaw={'north':180,'east':270,'south':0,'west':90}[facing]
+        tag='craftu.'+key; recipes=offers.get(key,[]); groups=[]; batch=[]; length=0
+        for recipe in recipes:
+            if batch and length+len(recipe)>18000: groups.append(batch); batch=[]; length=0
+            batch.append(recipe); length+=len(recipe)+1
+        if batch: groups.append(batch)
+        first='['+','.join(groups[0] if groups else [])+']'
+        station=campus.get('things',{}).get(person.get('workstation_id'))
+        brain=''
+        if station:
+            nx,ny,nz=layout_xyz(station['anchor'],origin)
+            brain=f',Brain:{{memories:{{"minecraft:job_site":{{value:{{dimension:"minecraft:overworld",pos:[I;{nx},{ny},{nz}]}}}}}}}}'
+        name=quote(person['name']); prefix=f'execute positioned {x+.5} {y} {z+.5} '
+        target=f'@e[type=minecraft:villager,tag={tag},distance=..8,sort=nearest,limit=1]'
+        emit(phase,pos,f'summon minecraft:villager {x+.5} {y} {z+.5} {{Tags:["craftu.faculty","{tag}"],CustomName:{{text:{name}}},CustomNameVisible:1b,PersistenceRequired:1b,Rotation:[{yaw}f,0f],VillagerData:{{type:"minecraft:plains",profession:"minecraft:librarian",level:5}},Xp:250{brain},Offers:{{Recipes:{first}}}}}')
+        for batch in groups[1:]:
+            emit(phase,pos,'data modify storage cinterforge:craftu trade_batch set value ['+','.join(batch)+']')
+            emit(phase,pos,prefix+f'run data modify entity {target} Offers.Recipes append from storage cinterforge:craftu trade_batch[]')
+        if recipes: emit(phase,pos,prefix+f'if data entity {target} Offers.Recipes[{len(recipes)-1}] unless data entity {target} Offers.Recipes[{len(recipes)}]')
+    def one(phase,group,key,row,anchor=None):
+        try:
+            if group=='people': person_at(phase,key,row)
+            else: place(phase,group,key,row,anchor if anchor is not None else row['anchor'])
+        except (ValueError,KeyError,TypeError,OSError,StopIteration) as error:
+            warn(f'{group}/{key}: {error}; continuing')
+    def corner(v):
+        x,y,z=v
+        return (ox+x,319 if y=='world_top' else -64 if y=='world_bottom' else gy+y,oz+z)
+    cleanup_min=min([gy]+[gy+p['anchor'][1]-p['source_grade_y']+p.get('source_min_y',0) for p in campus['placements']])
+    fills=layout_fills(config)
+    for rows in fills.values():
+        for row in rows:
+            try: cleanup_min=min(cleanup_min,corner(row['from_xyz'])[1])
+            except (KeyError,TypeError,ValueError): pass  # logged when executing the fill
+    for i,step in enumerate(config['steps']):
+        phase=100+i; plan.steps.append(phase)
+        plan.names[phase]=' '.join(str(step if isinstance(step,str) else step.get('fill',step.get('region',step.get('grid',step))) if isinstance(step,dict) else step).splitlines())
+        if isinstance(step,str) and step in ('places','things','people'):
+            for key in campus['record_order'][step]: one(phase,step,key,campus[step][key])
+        elif isinstance(step,str) and step in ('cleanup','final_cleanup'):
+            a,b,c,d=campus['overall_xz']; low=max(-64,min(319,cleanup_min))
+            for _,(x,z,x1,z1) in tiles(ox+a,oz+b,ox+c,oz+d):
+                box=f'x={x},y={low},z={z},dx={x1-x},dy={319-low},dz={z1-z}'
+                kinds=('!minecraft:player',) if step=='cleanup' else ('#cinterforge:craftu_hostile','minecraft:item','minecraft:experience_orb')
+                for kind in kinds: plan.command(phase,0,x,z,f'kill @e[type={kind},{box}]')
+        elif isinstance(step,dict) and ('fill' in step or 'region' in step):
+            key=step.get('fill',step.get('region'))
+            if key not in fills: warn(f'Unknown fill: {key}'); continue
+            for row in fills[key]:
+                try:
+                    x,y,z=corner(row['from_xyz']); x1,y1,z1=corner(row['to_xyz']); block=row['block']
+                    if not re.fullmatch(r'[a-z0-9_.-]+:[a-z0-9_./-]+(?:\[[a-z0-9_=,.-]+\])?',block): raise ValueError('Invalid fill block')
+                    # Clip nothing; out-of-world fills are issued and warned by Java.
+                    if x1<x or y1<y or z1<z: raise ValueError('Inverted fill bounds')
+                    for tile,(a,b,c,d) in tiles(x,z,x1,z1):
+                        dy=max(1,LIMIT//((c-a+1)*(d-b+1)))
+                        for yy in range(y,y1+1,dy):
+                            plan.command(phase,0,a,b,f'fill {a} {yy} {b} {c} {min(y1,yy+dy-1)} {d} {block}'+(' strict' if row.get('strict',False) else ''))
+                except (ValueError,KeyError,TypeError) as error: warn(f'Fill {key}: {error}; continuing')
+        elif isinstance(step,dict) and 'grid' in step:
+            key=step['grid']
+            if key not in config.get('grids',{}): warn(f'Unknown grid: {key}'); continue
+            for row_key,row in grid_rows(key,config['grids'][key]):
+                try:
+                    for anchor in grid_anchors(row): one(phase,'grids',row_key,row,anchor)
+                except (ValueError,KeyError,TypeError) as error: warn(f'Grid {row_key}: {error}; continuing')
+        elif isinstance(step,dict) and len(step)==1 and next(iter(step)) in ('place','thing','person'):
+            kind,key=next(iter(step.items())); group={'place':'places','thing':'things','person':'people'}[kind]
+            if key not in campus[group]: warn(f'Unknown {kind}: {key}'); continue
+            one(phase,group,key,campus[group][key])
+        elif isinstance(step,dict) and 'function' in step:
+            # Retain existing sandboxed project datapack script contract.
+            legacy={**campus,'construction':{'steps':[step]}}
+            try:
+                hook,_=construction_plan(legacy,data,origin)
+                plan.scripts[phase]=hook.scripts[100]
+            except (ValueError,KeyError,TypeError) as error: warn(f'Project script: {error}; continuing')
+        else: warn('Unknown construction step: '+repr(step))
+    total=plan.write(output)
+    # Explicit marker for live nonfatal command verification.
+    atomic_bytes(output,b'# semantics ordered-v2\n'+output.read_bytes())
+    log(f'CraftU ordered layout: {total} commands, {warnings} planning warnings')
+    return total
+
+
 def create(project,models,origin,output,log=print,*,structures=None,data=None,authoring=False):
     ox,gy,oz=origin
     if authoring:
@@ -1440,9 +1946,9 @@ def create(project,models,origin,output,log=print,*,structures=None,data=None,au
         campus=read_layout(project)
         paths={}; metadata={}
     world=json.loads((project/'Data/world.json').read_text(encoding='utf-8'))
-    outer,land=campus_bounds(campus)
+    outer,land=(int_vector(campus['overall_xz'],4,'overall_xz'),int_vector(campus['land_xz'],4,'land_xz')) if is_layout_v2(campus) else campus_bounds(campus)
     x0,z0,x1,z1=ox+outer[0],oz+outer[1],ox+outer[2],oz+outer[3]
-    if max(abs(x0),abs(x1),abs(z0),abs(z1))>29_999_000:
+    if not is_layout_v2(campus) and max(abs(x0),abs(x1),abs(z0),abs(z1))>29_999_000:
         raise ValueError('Campus outside Java coordinate limit')
     locations,people,items=validate_project_records(project,world,campus)
     if world.get('source_sha256') and world['source_sha256']!=sha(project/world['source']):
@@ -1470,6 +1976,8 @@ def create(project,models,origin,output,log=print,*,structures=None,data=None,au
         if not art[person['workstation_id']].get('workstation_model'):
             raise ValueError('Missing workstation artwork model: '+key)
     offers,deferred=faculty_offers(people,items,art,data)
+    if is_layout_v2(campus):
+        return create_layout_v2(campus,origin,output,structures if structures is not None else structure_root(models),data,people,items,art,offers,log)
     # Surface campus only. Keep the authored model foundations, but do not
     # excavate or construct the former shared underground floors.
     plan,config=construction_plan(campus,data,origin); F=plan.fill
@@ -1541,7 +2049,6 @@ def create(project,models,origin,output,log=print,*,structures=None,data=None,au
     # Paths and lamps avoid original building footprints. No guessed room placement.
     footprints=[(ox+p['bounds_xz'][0],oz+p['bounds_xz'][1],ox+p['bounds_xz'][2],oz+p['bounds_xz'][3]) for p in campus['placements']]
     def inside(x,z): return any(a<=x<=c and b<=z<=d for a,b,c,d in footprints)
-    lamp_count=lamp_templates=0
     bell_pos=relative_position(config['bell_xyz'],origin,'bell_xyz')
     camera_pos=relative_position(config['camera_xyz'],origin,'camera_xyz')
     if plan.enabled(7):
@@ -1557,11 +2064,8 @@ def create(project,models,origin,output,log=print,*,structures=None,data=None,au
         x,y,z=entrance_sign
         if not (x0<=x<=x1 and z0<=z<=z1) or inside(x,z): raise ValueError('Campus welcome sign overlaps building or lies outside campus')
         plan.command(11,200,x,z,map_sign_command(entrance_sign,config['welcome_sign']['lines'],map_sign_back('[Campus]',config['welcome_sign']['name'],(x0,z0,x1,z1)),8))
-    for x,z,count in (outdoor_lamp_runs(ox,oz,footprints,land,reserved) if config.get('outdoor_lighting',True) and plan.enabled(7) else ()):
-        section=utilities[f'path_{count}']
-        plan.command(7,0,x,z,placement_command(section,(x,gy+1,z)))
-        lamp_count+=count; lamp_templates+=1
-    log(f'CraftU outdoor lighting: {lamp_count} hanging lantern posts in {lamp_templates} sparse template placements')
+    lamp_count,lamp_templates=outdoor_post_plan(plan,campus,index,config,origin,footprints,land,reserved)
+    log(f'CraftU outdoor lighting: {lamp_count} light posts in {lamp_templates} sparse template placements')
     # Furnish the dormitories after their original structure templates are placed.
     # The template is sparse: only eight bed halves, no air or wall replacement.
     dorms=[p for p in campus['placements'] if p.get('dorm_beds', False) and config.get('dorm_beds',True) and plan.enabled(7)]

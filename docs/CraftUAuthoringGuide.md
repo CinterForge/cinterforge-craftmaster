@@ -1,6 +1,6 @@
 # CraftMaster University — Authoring guide
 
-**Developer edition · December 1, 2026**
+**Developer edition · December 2, 2026**
 
 The University is a Minecraft Java campus built from an Inform interactive-fiction project, Mosaicary Minecraft schematics, and CinterForge gameplay content. You can change the physical campus, professors, items, and Minecraft functions without rebuilding the native converter for ordinary content edits. This guide describes the new content-only publication workflow, which requires the updated CraftMaster application to be installed once first.
 
@@ -52,7 +52,7 @@ On the authoring Mac, the repositories are siblings under `~/Source`. `Builds` i
 
 ## 2. The quick editing loop
 
-Open the selected world in the managed Atlas, enter **Edit**, and select **World design**. On the first edit, associate the world with the exact construction origin. No terrain is changed by binding or saving the design. The editor uses the existing search and layer controls; select Structures, Terrain regions, Physical placements, Authored people, Authored places, Authored things, Layout settings, World settings, or Walkthrough. Use the inspector or drag the selected physical footprint and then save. A design save updates only the owning JSON file; the content build and apply steps are explicit. A project must be writable on the host serving Atlas; an immutable published content revision is not a writable project.
+Open the selected world in the managed Atlas, enter **Edit**, and select **World design**. On the first edit, associate the world with the exact construction origin. No terrain is changed by binding or saving the design. The editor uses the existing search and layer controls; select Structures, Fills, Physical placements, Authored people, Authored places, Authored things, Layout settings, World settings, or Walkthrough. Use the inspector or drag the selected physical footprint and then save. A design save updates only the owning JSON file; the content build and apply steps are explicit. A project must be writable on the host serving Atlas; an immutable published content revision is not a writable project.
 
 For existing live native signs, direct-slot books, chest stacks, or indexed villagers, choose **Edit live** in the corresponding search results. Start the selected Java world first. All live changes use guarded Java commands executed by Minecraft, never direct save-file writes. Front and back sign text, color/glow, native book title/author/pages, chest item/count and villager rename/move are supported by the new source paths. Old POI indexes may require a map refresh. A nested book is not editable through this initial command implementation. Unsupported operations fail explicitly.
 
@@ -114,75 +114,56 @@ Public content publication also publishes the individual files of `Builds/Intera
 Explicit Setup and Publish verify content checksums. The content manifest does not bind content to a particular application hash; Java launch does not audit Stage, JDK, JAR, content inventories or content/engine compatibility. Content may be modified after installation. A real launch error is reported by Minecraft; content-pack preparation errors are logged without blocking Java launch. Existing EULA and concurrent-world access protection remain. Integrity checks belong to the explicit lifecycle, not normal Java startup. It does not install a native application, download schematics separately, compile Inform, stop game servers or modify a Minecraft world. After setup use the Java console reload/reconstruct process above (restart Java first if the client resource pack changed). InterServer retrieval and public CDN publication need live acceptance; the source/installer tests are offline.
 
 
-## 3. Changing the physical campus
+## 3. Changing the physical campus (layout v2)
 
-Use Atlas Edit → World design → Structures or Terrain regions. The fixed `Data/layout.json` is the physical authoring authority. `Data/map.json` is generated logical topology. All physical coordinates are offsets from the construction origin: X east, Y up, Z south. At origin `(0,64,0)`, the ground grade is Y=64. The current project uses `overall_xz` `[-212,-212,211,211]` and `land_xz` `[-204,-204,203,203]`. Adjust the explicit construction regions and outdoor fixture positions if resizing the site.
-
-Each schematic placement is a compact, stable record:
+`Data/layout.json` has one authoritative spatial record per place, person or thing. The corresponding descriptive JSON records retain their biographies, merchandise, inventories and logical relationships. No separate `placements` or `positions` arrays are authored. The legacy v1 reader is retained for existing content, but the v2 planner never calls its automatic floor, lighting or furniture generators.
 
 ```json
-{"anchor": [150, 0, 150], "id": "observatory", "path": "Assets/Schematics/Observatory.schem"}
-```
-
-This is an example, not a current University placement. The fixed path is relative to Builds; schematic dimensions, bounds and hashes are derived from the asset, not authored. The editor changes existing placements; new-object creation is deferred. A missing asset can display only the anchor until its actual geometry becomes available. Optional placement fields include `rotation` (0, 90, 180, 270), `scale_xyz`, `source_grade_y`, `location_id`, `roof_color`, `lighting`, `dorm_beds`, and `roof_lighting`. The existing construction engine validates exact placement, collisions, floor heights and furniture at content Build. Generated `ResolvedLayout.json` is a runtime manifest, not a second authoring source.
-
-Run `./Cinter publish content local` or `./Cinter publish content interserver` after the one-time compatible application upgrade. Unchanged schematics reuse verified templates; changed bytes automatically regenerate the affected variants. Then reconstruct the campus as described above. No application rebuild is needed for subsequent schematic edits.
-
-### Construction entry point and manual controls
-
-`construct_craftu.mcfunction` is the existing public Minecraft entry point. It queues the request; the application streams the ordered plan defined by `layout.json` at the requested origin. The entire physical authoring definition belongs to the University, not Inform. Inform Build and CraftMaster content publishing never write `layout.json`.
-
-`construction.steps` is the ordered construction program. The default University now specifies its terrain entirely in project data, not in Python. The names of the regions are chosen by the author, not predefined engine stages:
-
-```json
-["cleanup", {"region":"moat_floor"}, {"region":"foundation"}, {"region":"clear"},
- {"region":"grade"}, {"region":"walls"}, {"region":"moat"}, {"region":"paths"},
- {"region":"water"}, "buildings", "furnishings", "labels", "workstations", "faculty", "final_cleanup"]
-```
-
-The remaining string entries call the existing engine operations. `workstations` must precede `faculty`. `cleanup` removes non-player entities in the rebuild area; `final_cleanup` removes hostile mobs and dropped items. Terrain is always described by named region records; the old hardcoded terrain stages are no longer accepted.
-
-**No wall or moat:** delete the four `{"region":"moat_floor"}`, `{"region":"walls"}`, `{"region":"moat"}` and `{"region":"water"}` references from `steps`. Keep grading, foundation and roads. This affects future construction; it does not automatically erase walls or fill a moat already built. Add an explicit repair region or script if needed. If you want roads or grading to cover the former moat footprint too, edit those regions. A smaller construction program can omit any other operation, including cleanup, for targeted updates.
-
-**New construction geometry:** add any named region to `construction.regions`, then reference it at the desired point in `steps`. A region is an ordered list of inclusive block cuboids, for example:
-
-```json
-"plaza": [
-  {"from": [20, 0, 20], "to": [30, 0, 30], "block": "minecraft:polished_andesite"}
-]
-```
-
-Insert `{"region":"plaza"}` in `steps` to build it. The same primitive handles walls, foundation, clearing, excavating, water, paths, platforms, one-block decorations and other authored cuboids. Use `minecraft:air` to remove blocks. X, Y and Z are offsets from the construction origin; `"world_top"` and `"world_bottom"` can replace a Y offset for the fixed Java height limits. Bounds are validated and large fills automatically split into loaded windows. The region name is reported in construction progress. Region data is never rewritten by Inform or the content builder. For arbitrary Minecraft logic, use the existing `.mcfunction` steps below. Neither new region names nor new scripts require application code changes.
-
-| Campus setting | Controls |
-| --- | --- |
-| `overall_xz`, `land_xz` | Campus perimeter and building land; no required moat margin. |
-| `construction.regions` | Author-defined block cuboids, materials and heights; referenced in `steps`. |
-| `construction.outdoor_lighting`, `building_lighting`, `dorm_beds` | Enable/disable the built-in lantern grid, building light overlays and Soviet high-rise bed template. |
-| `construction.bell_xyz`, `camera_xyz`, `sign_xyz` | Exact campus-relative positions of the existing outdoor bell, camera and welcome sign. |
-| `construction.map_labels` | Generate named building signs and campus boundary marker (default true). |
-| Placement `atlas_name`, `atlas_sign_xyz` | Optional map label (false disables it) and exact campus-relative sign position next to the building. |
-| `construction.department_furnishings` | Map of logical room IDs to lists of native Minecraft furnishing block names (without `minecraft:`). |
-| `construction.faculty`, `construction.fixtures` | Exact physical placement overrides by stable character/fixture ID. |
-
-For example, a manual faculty override (edit the coordinates to clear adjacent cells in the selected building):
-
-```json
-"faculty": {
-  "alan-turing": { "position_xyz": [-137, 1, 102], "facing": "east" }
+"places": {
+  "chemistry-building": {"anchor": [-140, 0, -112], "path": "Assets/Mosaicary/Models/European long house/Asset.schem", "source_grade_y": 32},
+  "front-gate": {"anchor": [0, 0, 212]}
 },
-"fixtures": {
-  "chemistry-building-equipment-chest": { "position_xyz": [-140, 1, -113], "facing": "east" }
+"people": {
+  "marie-curie": {"anchor": [-149, 1, -116], "facing": "north"}
+},
+"things": {
+  "station-marie-curie": {"anchor": [-149, 1, -115], "object": "cinter:workstation", "facing": "north"},
+  "chemistry-furnace": {"anchor": [-143, 1, -120], "object": "minecraft:furnace[facing=south]"},
+  "chemistry-light": {"anchor": [-144, 3, -120], "object": "minecraft:lantern[hanging=true]"},
+  "garden-statue": {"anchor": [85, 0, 150], "path": "Assets/Schematics/Statue.schem"}
 }
 ```
 
-These are fields inside `construction`. Coordinates use Minecraft X/Y/Z relative to the construction origin, not Inform X/Y/Z. Faculty `position_xyz` is the NPC feet; the adjacent lectern faces the NPC. Fixture `facing` points toward the interaction cell. Optional `placement_id` selects a different physical building without changing the logical Inform location. Exact overrides take precedence over automatic floor selection and are rejected if obstructed or outside the building. The engine does not silently move an explicitly overridden position. For custom script-built rooms, keep automatic furnishing/faculty stages disabled if their cells cannot be validated from the schematics.
+Anchors are XYZ relative to the construction origin. People use feet Y; native blocks use their exact block cell; schematic anchors retain the horizontal-center convention and align source `source_grade_y` (default: lowest occupied source Y; 0 for air-inclusive schematics) to the authored anchor Y, without inspecting or snapping to world terrain. `rotation` is 0, 90, 180 or 270 degrees. Native block-state syntax goes directly in `object`. Existing physically supported CinterForge IDs (both `cinter:` and `cinterforge:` prefixes) include terminal, workstation, collection, magazine_rack, binder, camera and registered Education stand-ins. The workstation ID must identify an actual descriptive workstation record; its position is independent of its owner's feet. Inventory-only objects without a physical representation produce warnings. Equipment chest records retain their authored contents and reserves.
 
-### Atlas labels and villagers
+### Ordered construction
 
-The `labels` stage creates a readable sign beside each physical building. Its back text identifies the place and exact world-coordinate bounds; the entrance sign marks the campus boundary. Atlas uses these markers as named places instead of inferring overlapping bell-centered villages within the campus. Normal villages outside the campus retain the existing detection algorithm. The right-hand Villagers tab lists saved NPC names, professions and locations separately from players; select a villager to locate it on the map. Unnamed NPCs use a generic label. Player names and skins use existing saved profile data when available.
+`construction.steps` is the execution order. A group step (`places`, `things`, `people`) runs its records in file order. `{"place":"id"}`, `{"thing":"id"}`, and `{"person":"id"}` run an individual record wherever desired. Named fills and grids may be repeated or interleaved. `cleanup` and `final_cleanup` retain the existing bounded entity cleanup purposes.
 
-To label an already constructed campus without clearing terrain, temporarily set `construction.steps` to `["labels"]`, publish content and run the construction command at the same origin. Save the Java world and update its Atlas using the existing map update workflow. Restore the normal stage list before the next full construction. The stage uses the current layout; do not run it against a different physical campus. The new Atlas index requires a compatible native converter deployment once; older cached POI records are refreshed on update. Live map and in-game acceptance remain outstanding.
+```json
+"construction": {
+  "steps": ["cleanup", {"fill": "foundation"}, "places", {"grid": "outdoor-lights"}, "things", "people", "final_cleanup"],
+  "fills": {
+    "foundation": [
+      {"from": [-204, -4, -204], "to": [203, -1, 203], "block": "minecraft:dirt"}
+    ]
+  },
+  "grids": {
+    "outdoor-lights": [
+      {"from": [-198, 1, -198], "to": [198, 1, 198], "path": "Assets/Schematics/Decorations/LightPost.schem", "xStep": 10, "zStep": 10}
+    ],
+    "cutouts": [
+      {"from": [20, 1, 20], "to": [30, 3, 30], "object": "minecraft:air", "xStep": 5, "zStep": 5}
+    ]
+  }
+}
+```
+
+Fills are inclusive cuboids and can use `world_top` or `world_bottom` for Y. Named fills and grids contain ordered arrays of operations (the earlier single-object grid syntax is still accepted). Grids repeat a schematic or native/registered object; positive `xStep`, `yStep`, `zStep` default to 1. Grid order is Y, Z, X; each endpoint is included if the step reaches it. Later operations overwrite earlier ones, including intentional overlaps and `minecraft:air`. `include_air: true` includes the actual air cells of a schematic (structure void still masks cells); by default the schematic overlays only occupied cells. Both types of asset are converted and packed through the same source cache, including a separate air-inclusive variant when necessary. Native block placement defaults to Java `strict`; set `strict: false` on a block record to request normal neighbor updates. Normal subsequent Minecraft gameplay can still affect a placed block or entity.
+
+The v2 planner does not relocate, auto-align to nearby floors, avoid buildings, skip overlaps, or invent interior lighting. Author the lights, beds, equipment, signs and workstations explicitly in `things`. Missing/unusable individual references and rejected native commands are warnings; valid remaining commands continue. Unsafe file paths, corrupt generated packages, incompatible content, lost server connectivity and cancellation still stop the operation. Plan counters count attempted commands, with separate warning totals, not proof that every block exists in-game. `map_marker` on an explicitly placed oak sign may declare a marker `type`, `name` and relative `bounds_xz`; these are converted to world-coordinate sign metadata. Automatically generated building labels are no longer part of v2.
+
+Fill rows may specify `strict: true` to suppress immediate native block/shape updates. New assets belong under `Builds/Assets/Schematics` or `Builds/Assets/Mosaicary/Models`; refer to them via `path`. Content publication automatically converts referenced Sponge `.schem` files to `.nbt` and verifies the native structure archive. No manual NBT conversion is needed. Atlas asset upload and library/collection management are deferred.
 
 ### Project-owned Minecraft scripts
 
@@ -192,7 +173,7 @@ Add a native Minecraft function to:
 Data/java_object_datapack/data/cinter/function/campus/garden_bench.mcfunction
 ```
 
-An optional `garden_bench` example ships with the project. To run it, add the following object to `construction.steps`, for example immediately after `"furnishings"`:
+An optional `garden_bench` example ships with the project. To run it, add the following object to `construction.steps`, for example immediately after `"things"`:
 
 ```json
 {
@@ -202,9 +183,9 @@ An optional `garden_bench` example ships with the project. To run it, add the fo
 }
 ```
 
-The example is not active in the default campus. Choose a clear location. The script runs in the Java Overworld at the exact campus-relative origin specified by `at_xyz`; relative `~` commands therefore move with the campus. `bounds_xz` declares the inclusive campus-relative horizontal area the script accesses, aligned to loaded chunks by the controller. Each script window is limited to 256 chunks; split larger jobs into separate script steps. Keep all operations in the declared window and world height. The bounds are a chunk-loading contract, not a sandbox for trusted operator-authored Minecraft functions. End a script with `return 1` on verified success and `return fail` otherwise (the sample checks its placed blocks). A missing function or failed result stops construction; cancellation is checked between stages/batches, not inside a running native function. No Python, shell, new application file or host-side script is needed. Publish and reconstruct with the existing commands; there is no separate script publication step.
+The example is not active in the default campus. Choose a clear location. The script runs in the Java Overworld at the exact campus-relative origin specified by `at_xyz`; relative `~` commands therefore move with the campus. `bounds_xz` declares the inclusive campus-relative horizontal area the script accesses, aligned to loaded chunks by the controller. Each script window is limited to 256 chunks; split larger jobs into separate script steps. Keep all operations in the declared window and world height. The bounds are a chunk-loading contract, not a sandbox for trusted operator-authored Minecraft functions. End a script with `return 1` on verified success and `return fail` otherwise (the sample checks its placed blocks). A missing function or failed individual result is a warning in v2; legacy v1 stops construction. cancellation is checked between stages/batches, not inside a running native function. No Python, shell, new application file or host-side script is needed. Publish and reconstruct with the existing commands; there is no separate script publication step.
 
-Custom scripts can define landscaping, additional paths, decorations, walls, lighting, furniture, blocks and native commands. They are not included in the constructor's schematic collision/automatic furniture model. Use them at the right stage and test in a disposable world. The built-in campus-specific furnishing recipes remain available; they are not a free-form universal entity importer. Java-native execution and rotated-template visual acceptance remain to be tested live.
+Custom scripts can define landscaping, additional paths, decorations, walls, lighting, furniture, blocks and native commands. They are not included in the constructor's schematic collision/automatic furniture model. Use them at the right stage and test in a disposable world. The old campus-specific furnishing generators are used only when loading legacy v1 layouts. Java-native execution and rotated-template visual acceptance remain to be tested live.
 
 ## 4. Editing the story, professors, rooms and merchandise
 
@@ -215,13 +196,13 @@ The data consumed by Minecraft is separate from the compiled Z-machine story:
 - `Data/people.json`: people, names, biographies, roles, place and workstation associations, merchandise links.
 - `Data/places.json`: place identity, descriptions and connections.
 - `Data/things.json`: seller, price, quantity, item identity, holder and contents. Unsupported sale entries are explicitly marked `deferred`.
-- `Data/layout.json`: physical XYZ/rotation, placement hints, named regions, fixture and faculty overrides, construction program and furnishings.
+- `Data/layout.json`: explicit XYZ/rotation records for places, people and things; named fills, grids and ordered construction steps.
 - `Data/world.json`: configuration, start location and source provenance, without a duplicate entity inventory.
 - `Data/walkthrough.json`: ordered gameplay instructions.
 - `Data/map.json`: generated Inform map, preserved separately from authored placement.
 - `Data/craftu/item-artwork.json`: item artwork, native representation and Java give-function references.
 
-Use Atlas to edit the existing records. The saved JSON is intentionally readable and versionable, but manual editing is not the normal workflow. The compiler's logical graph and authored Minecraft records are not automatically synchronized. Use Inform Build/Play for narrative changes; validate any corresponding Minecraft design changes in Atlas. Adding/removing authored records through the UI is deferred. Stable IDs and existing links must be preserved. Use `./Cinter build content` to validate the current complete design, assets and construction before publishing.
+Edit the compact authored JSON directly. Existing Atlas records remain readable; asset uploads and new authoring UI are deferred. The compiler's logical graph and authored Minecraft records are not automatically synchronized. Use Inform Build/Play for narrative changes; validate any corresponding Minecraft design changes in Atlas. Adding/removing authored records through the UI is deferred. Stable IDs and existing links must be preserved. Use `./Cinter build content` to validate the current complete design, assets and construction before publishing.
 
 ## 5. Editing Minecraft functions and objects
 
@@ -235,13 +216,13 @@ The portable University directory is `Builds/Assets/craftu/index.html` after Sta
 
 | Change | Action |
 | --- | --- |
-| Move/swap a native building or edit a supported placement | Edit in Atlas; save design; publish content; explicitly reconstruct. |
+| Move/swap a native building or edit a supported placement | Edit `layout.json`; publish content; explicitly reconstruct. |
 | Edit an existing price, professor or fixture record | Edit matching records; publish content; reconstruct. Keep story source synchronized. |
 | Change an authored Minecraft function | Publish content; reload Java datapacks. |
 | Add/change model geometry or inventory texture | Update source asset/registry; publish content; restart Java if the resource pack changed. |
 | Edit story | Inform Build/Play; manually reconcile any Minecraft data changes, then publish content if needed. |
-| Change construction stages, scripts, rotation, elevation or physical overrides | Edit the existing layout in Atlas and/or project `.mcfunction` files; publish content and reconstruct. |
-| Add/remove supported characters, rooms or items | New-object authoring is deferred; maintain the fixed schema and references during developer migration. |
+| Change construction stages, scripts, rotation, elevation or physical overrides | Edit `layout.json` and/or project `.mcfunction` files; publish content and reconstruct. |
+| Add/remove supported characters, rooms or items | Add explicit layout records; add descriptive definitions only when needed for narrative or gameplay references. |
 | Change the entire saved world or preserve arbitrary manual builds | Normal world Save/Push/Pull, not content publishing. |
 | Update converter/controller/management code | Normal Setup, Build, Stage, application Publish. |
 
@@ -249,7 +230,7 @@ The portable University directory is `Builds/Assets/craftu/index.html` after Sta
 
 Java world representation and Java command syntax are the canonical authoring contract. Java commands run natively; the existing Bedrock management console has an explicit Java compatibility selection and a native Bedrock selection. `data/WorldCommands.json` is trusted engine-owned command metadata. `data/world_commands.py` translates the initial conservative common subset (`list`, time, weather, simple named-player teleport and `say`); all other Java syntax is rejected for Bedrock instead of being guessed. Missing Java functionality will need live Bedrock behavior-pack/API support. This source drop does not provide complete `.mcfunction` portability or native Bedrock parity. Existing Java-to-Bedrock conversion stays separate. Direct native player-save edits have been removed, including offline deletion/reset. Unsupported offline operations do not fall back to NBT writes.
 
-The initial Atlas editor and Java command generation have offline tests; native application compilation, browser drag/persistence acceptance, actual live Java command execution, full University construction and Bedrock translation/behavior-pack acceptance remain required. No model library was included with the supplied repository and Story archives. The current engine still contains general construction routines (including its existing dorm/faculty/furnishing algorithms); additional content-driven generalization is not represented as complete.
+The initial Atlas editor and Java command generation have offline tests; native application compilation, browser drag/persistence acceptance, actual live Java command execution, full University construction and Bedrock translation/behavior-pack acceptance remain required. No model library was included with the supplied repository and Story archives. The v1 compatibility code remains for old content. The migrated v2 layout does not use those automatic placement algorithms.
 
 ## 8. One-time installation and troubleshooting
 

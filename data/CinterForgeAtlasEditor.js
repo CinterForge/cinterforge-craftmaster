@@ -8,7 +8,7 @@
 
     const layers = {
         design_structures: {label: 'Structures', color: '#357ebd'},
-        design_regions: {label: 'Terrain regions', color: '#bc8438'},
+        design_regions: {label: 'Fills', color: '#bc8438'},
         design_positions: {label: 'Physical placements', color: '#7058ad'},
         design_people: {label: 'Authored people', color: '#846c46'},
         design_places: {label: 'Authored places', color: '#458856'},
@@ -99,28 +99,35 @@
             const layout = files.layout;
             const result = [];
             if (layer === 'design_structures') {
-                for (const [index, placement] of layout.placements.entries()) {
+                for (const [index, placement] of (layout.placements || []).entries()) {
                     result.push(record(layer, 'layout', ['placements', index], placement.id));
                 }
+                if (layout.schema === 'cinterforge.world.layout.v2') {
+                    for (const group of ['places', 'things']) for (const [name, row] of Object.entries(layout[group] || {})) {
+                        if (row.path) result.push(record(layer, 'layout', [group, name], name));
+                    }
+                }
             } else if (layer === 'design_regions') {
-                for (const [name, regions] of Object.entries(layout.construction.regions || {})) {
+                const fillKey = 'fills' in layout.construction ? 'fills' : 'regions';
+                for (const [name, regions] of Object.entries(layout.construction[fillKey] || {})) {
                     for (const [index, region] of regions.entries()) {
-                        result.push(record(layer, 'layout', ['construction', 'regions', name, index], `${name} ${index + 1} — ${region.block}`));
+                        result.push(record(layer, 'layout', ['construction', fillKey, name, index], `${name} ${index + 1} — ${region.block}`));
                     }
                 }
             } else if (layer === 'design_positions') {
-                for (const [group, positions] of Object.entries(layout.positions || {})) {
+                for (const [group, positions] of Object.entries(layout.positions || (layout.schema === 'cinterforge.world.layout.v2' ? {places: layout.places, people: layout.people, things: layout.things} : {}))) {
                     for (const name of Object.keys(positions)) {
-                        result.push(record(layer, 'layout', ['positions', group, name], group + ' — ' + name));
+                        if (!layout.positions && positions[name].path) continue;
+                        result.push(record(layer, 'layout', layout.positions ? ['positions', group, name] : [group, name], group + ' — ' + name));
                     }
                 }
             } else if (layer === 'design_layout') {
                 for (const key of Object.keys(layout)) {
-                    if (['schema', 'placements', 'positions', 'construction'].includes(key)) continue;
+                    if (['schema', 'placements', 'positions', 'construction', 'places', 'people', 'things'].includes(key)) continue;
                     result.push(record(layer, 'layout', [key], key));
                 }
                 for (const key of Object.keys(layout.construction || {})) {
-                    if (key === 'regions') continue;
+                    if (key === 'fills' || key === 'regions') continue;
                     result.push(record(layer, 'layout', ['construction', key], key));
                 }
             } else if (layer === 'design_world') {
@@ -156,7 +163,7 @@
             }
             let anchor = value?.anchor;
             if (!anchor && ['people', 'places', 'things'].includes(record.file)) {
-                anchor = design.files.layout.positions?.[record.file]?.[value.id]?.anchor;
+                anchor = (design.files.layout.positions?.[record.file] || design.files.layout[record.file])?.[value.id]?.anchor;
             }
             if (!Array.isArray(anchor)) return null;
             let width = 1;

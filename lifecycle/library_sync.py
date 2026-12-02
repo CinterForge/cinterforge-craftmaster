@@ -1,0 +1,486 @@
+"""Content-library synchronization over existing R2 and SSH transports.
+
+Assets and Stories keep their existing wire manifests and relative paths. All
+working files and receipts live under the owning Builds directory; the server
+uses its persistent Builds root. World saves retain their snapshot protocol.
+"""
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+from zipfile import ZipFile
+
+from lifecycle import minecraft_data as md, world_artifacts as wa
+
+SCHEMAS = {'assets': 'cinterforge.assets-files.v1', 'stories': md.PROJECTS_SCHEMA}
+ROOTS = {'assets': 'Assets', 'stories': 'InteractiveFiction/Projects'}
+MAX_MANIFEST = 32 * 1024**2
+DIR = {'directory': True}
+
+
+def library_root(builds, kind):
+    return Path(builds) / ROOTS[kind]
+
+
+def ignored(kind, name):
+    return wa.is_filesystem_metadata(name) or (kind == 'assets' and name in (
+        'index.json', '.cinterforge_sync_hashes.json', 'cinterforge_sync_hashes.json'))
+
+
+def safe_root(root):
+    root = Path(root).absolute()
+    if root.resolve() != root or (root.exists() and not root.is_dir()):
+        raise RuntimeError('Unsafe library root: ' + str(root))
+    return root
+
+
+def target(root, name):
+    path = root.joinpath(*wa.safe_member(name.rstrip('/')).parts)
+    if path.resolve() != path.absolute():
+        raise RuntimeError('Linked library path: ' + name)
+    return path
+
+
+def record(path):
+    before = path.stat()
+    h = md.digest(path)
+    after = path.stat()
+    if (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        raise RuntimeError('Library file changed while reading: ' + str(path))
+    return {'sha256': h, 'bytes': after.st_size}
+
+
+def inventory(root, kind, *, missing_ok=False):
+    root = safe_root(root)
+    files = {}; dirs = []
+    if not root.exists():
+        if missing_ok: return manifest(kind, {})
+        raise RuntimeError('Local library folder missing: ' + str(root))
+    def fail(error): raise error
+    for parent, names, leaves in os.walk(root, followlinks=False, onerror=fail):
+        base = Path(parent)
+        names[:] = [n for n in names if not ignored(kind, (base/n).relative_to(root).as_posix())]
+        for n in sorted(names + leaves):
+            path = base/n; rel = path.relative_to(root).as_posix()
+            if ignored(kind, rel): continue
+            wa.safe_member(rel)
+            if path.is_symlink(): raise RuntimeError('Linked library member: ' + rel)
+            if path.is_dir():
+                if kind == 'assets': dirs.append(rel)
+            elif path.is_file(): files[rel] = record(path)
+            else: raise RuntimeError('Nonregular library member: ' + rel)
+    return validate(kind, {'schema': SCHEMAS[kind], 'files': files, 'directories': dirs} if kind == 'assets'
+                    else {'schema': SCHEMAS[kind], 'files': files})
+
+
+def manifest(kind, entries):
+    files = {k:v for k,v in sorted(entries.items()) if not k.endswith('/')}
+    doc = {'schema': SCHEMAS[kind], 'files': files}
+    if kind == 'assets':
+        dirs = {k.rstrip('/') for k in entries if k.endswith('/')}
+        # Infer parents of all files, including legacy indexes without directories.
+        for name in [*files, *dirs]:
+            dirs.update(p.as_posix() for p in Path(name).parents if p.as_posix() != '.')
+        doc.update(file_count=len(files), directories=sorted(dirs))
+    return doc
+
+
+def validate(kind, doc):
+    if not isinstance(doc, dict) or doc.get('schema') != SCHEMAS[kind] or not isinstance(doc.get('files'), dict):
+        raise RuntimeError('Invalid ' + kind + ' manifest')
+    entries = {}
+    for name, value in doc['files'].items():
+        if not isinstance(name, str): raise ValueError('Invalid library member')
+        if ignored(kind, name): continue
+        wa.safe_member(name)
+        if (not isinstance(value, dict) or set(value) != {'sha256','bytes'} or
+                not re.fullmatch(r'[a-f0-9]{64}', str(value.get('sha256'))) or
+                type(value.get('bytes')) is not int or not 0 <= value['bytes'] <= 100*1024**3):
+            raise RuntimeError('Invalid library file receipt: ' + name)
+        entries[name] = value
+    if kind == 'assets':
+        dirs = doc.get('directories', [])
+        if not isinstance(dirs, list) or not all(isinstance(n,str) for n in dirs) or len(dirs) != len(set(dirs)):
+            raise RuntimeError('Invalid Assets directory inventory')
+        for name in dirs:
+            if ignored(kind, name): continue
+            wa.safe_member(name); entries[name+'/'] = DIR
+    normalized = manifest(kind, entries)
+    files = normalized['files']; dirs = set(normalized.get('directories', []))
+    wa.check_portable_paths([*files, *dirs])
+    for name in [*files, *dirs]:
+        if any(p.as_posix() in files for p in Path(name).parents) or name in files and name in dirs:
+            raise ValueError('Library file/directory collision: ' + name)
+    return normalized
+
+
+def entries(doc):
+    return {**doc['files'], **{n+'/': DIR for n in doc.get('directories', [])}}
+
+
+def scope_entries(kind, names, selection):
+    if selection is None: return set(names)
+    if kind == 'stories':
+        prefix = md.project_scope(names, selection)
+        return {n for n in names if n.startswith(prefix)}
+    value = wa.safe_member(selection.rstrip('/')).as_posix()
+    matched = {n for n in names if n == value or n.startswith(value+'/')}
+    if not matched:
+        # An exact UCI path component, not a substring, may identify a model.
+        roots = {'/'.join(n.rstrip('/').split('/')[:i+1]) for n in names
+                 for i, part in enumerate(n.rstrip('/').split('/')) if part == value}
+        if len(roots) != 1: raise ValueError('Asset selection not uniquely found: '+selection)
+        prefix = next(iter(roots))
+        matched = {n for n in names if n == prefix or n.startswith(prefix+'/')}
+    return matched
+
+
+def plan(kind, local, remote, baseline, selection=None):
+    l, r, b = map(entries, (local, remote, baseline))
+    scope = scope_entries(kind, l.keys() | r.keys() | b.keys(), selection)
+    result = md.compare_sync_files(*({k:v for k,v in d.items() if k in scope} for d in (l,r,b)))
+    # A directory is structural metadata, not a separately changed asset.
+    result['counts'] = {key: sum(not n.endswith('/') for n in result[key])
+                        for key in ('upload','download','conflict','current')}
+    return result
+
+
+def apply_changes(kind, destination, source, names):
+    d = entries(destination); s = entries(source)
+    for name in names:
+        if name in s: d[name] = s[name]
+        else: d.pop(name, None)
+    return validate(kind, manifest(kind, d))
+
+
+def revision(doc):
+    return hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(',',':')).encode()).hexdigest()
+
+
+def read_manifest(kind, path):
+    if path.resolve()!=path.absolute(): raise RuntimeError('Linked library receipt')
+    if not path.is_file(): return manifest(kind,{})
+    if path.stat().st_size > MAX_MANIFEST: raise RuntimeError('Library manifest too large')
+    return validate(kind, json.loads(path.read_text('utf-8')))
+
+
+def receipt_path(builds, kind, identity):
+    if kind == 'stories' and identity in ('internal','beta','release'):
+        return md.project_sync_receipt(builds, identity)
+    return Path(builds)/'CinterForgeCraftMaster/Sync'/(kind+'-'+hashlib.sha256(identity.encode()).hexdigest()+'.json')
+
+
+def update_receipt(kind, baseline, final, current, names):
+    # Advance only synchronized paths; do not acknowledge incoming or outgoing
+    # changes which this operation did not transfer.
+    return apply_changes(kind, baseline, final, list(current)+list(names))
+
+
+def checked_copy(source, destination, expected):
+    if not source.is_file() or source.is_symlink(): raise RuntimeError('Missing library file: '+str(source))
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, destination)
+    if record(destination) != expected: raise RuntimeError('Library file checksum mismatch: '+str(source))
+
+
+def apply_local(root, kind, expected, desired, names, payload, scratch, report=print):
+    """Check every incoming byte and destination revision before replacing files.
+
+    The caller owns a private scratch area on the same persistent volume. Back
+    up touched files so an I/O error can roll back completed file replacements.
+    """
+    root = safe_root(root); root.mkdir(parents=True, exist_ok=True)
+    if inventory(root, kind) != expected: raise RuntimeError('Destination library changed; retry synchronization')
+    old, new = entries(expected), entries(desired)
+    names = set(names)
+    # Parent directories inferred by the wire manifest can also be required by
+    # an individually selected file. Track those changes for rollback.
+    names |= {n for n in old.keys() | new.keys() if n.endswith('/') and old.get(n)!=new.get(n)}
+    if desired != apply_changes(kind, expected, desired, names):
+        raise RuntimeError('Library delta changes unselected files')
+    incoming = {n for n in names if not n.endswith('/') and n in new}
+    if set(payload) != incoming: raise RuntimeError('Unexpected library payload members')
+    for name in incoming:
+        if record(payload[name]) != new[name]: raise RuntimeError('Library payload checksum mismatch: '+name)
+    # Validate all paths before any mutation. Directory/file type changes are
+    # intentionally rejected if other, unselected content would be overwritten.
+    for name in names: target(root, name)
+    saved = {}; installed = []; made_dirs = []; removed_dirs = []
+    backup = scratch/'Original'; backup.mkdir()
+    def move(source, destination):
+        try: os.replace(source,destination)
+        except OSError as exc:
+            if exc.errno!=errno.EXDEV: raise
+            checked_copy(source,destination,record(source)); source.unlink()
+    def parents(path):
+        missing=[]; current=path
+        while not current.exists() and current!=root:
+            missing.append(current); current=current.parent
+        for directory in reversed(missing): directory.mkdir(); made_dirs.append(directory)
+    try:
+        for name in sorted(names):
+            if name.endswith('/') or name not in old: continue
+            path = target(root,name); out = backup/name; out.parent.mkdir(parents=True,exist_ok=True)
+            move(path,out); saved[name] = out
+        for name in sorted((n for n in names if n.endswith('/') and n not in new), key=lambda n:-n.count('/')):
+            path = target(root,name)
+            if path.is_dir():
+                try: path.rmdir(); removed_dirs.append(path)
+                except OSError:
+                    # Ignore Finder metadata, never remove unrelated content.
+                    if any(not ignored(kind,p.relative_to(root).as_posix()) for p in path.iterdir()): raise
+                    # Metadata must not prevent deletion of an authored folder.
+                    for p in path.iterdir():
+                        if p.is_dir() and not p.is_symlink(): shutil.rmtree(p)
+                        else: p.unlink()
+                    path.rmdir(); removed_dirs.append(path)
+        for name in sorted(n for n in names if n.endswith('/') and n in new):
+            path=target(root,name)
+            parents(path)
+        for i,name in enumerate(sorted(incoming),1):
+            path = target(root,name); parents(path.parent)
+            if path.exists(): raise RuntimeError('Destination path unexpectedly exists: '+name)
+            report(f'Installing {i}/{len(incoming)}: {name}')
+            # Copy to destination volume then atomically replace. A selected
+            # local folder may be on a different volume from Builds.
+            with tempfile.NamedTemporaryFile(dir=path.parent,prefix='Library-',delete=False) as stream:
+                pending=Path(stream.name)
+            try: checked_copy(payload[name],pending,new[name]); os.replace(pending,path); installed.append(path)
+            finally: pending.unlink(missing_ok=True)
+        for name in sorted(n for n in names if not n.endswith('/') and n not in new): report('Removed: '+name)
+        if inventory(root,kind) != desired: raise RuntimeError('Library verification failed after installation')
+    except BaseException:
+        for path in reversed(installed): path.unlink(missing_ok=True)
+        for path in reversed(made_dirs):
+            try: path.rmdir()
+            except OSError: pass
+        for path in reversed(removed_dirs): path.mkdir(parents=True,exist_ok=True)
+        for name,out in saved.items():
+            path=target(root,name); path.parent.mkdir(parents=True,exist_ok=True); move(out,path)
+        raise
+
+
+def write_request(path, request):
+    path.write_text(json.dumps(request, sort_keys=True), encoding='utf-8')
+    if path.stat().st_size > 2*MAX_MANIFEST: raise RuntimeError('Library request too large')
+
+
+def read_request(path):
+    if path.stat().st_size > 2*MAX_MANIFEST: raise RuntimeError('Library request too large')
+    return json.loads(path.read_text('utf-8'))
+
+
+def payload_zip(archive, files, request, scratch, report):
+    from lifecycle.deployment import zip_files
+    info = scratch/'Request.json'; write_request(info,request)
+    zip_files({'Request.json':info, **{'Files/'+n:p for n,p in files.items()}},archive,report)
+
+
+def unpack_payload(archive, scratch, report):
+    from lifecycle.deployment import extract
+    scratch.mkdir(); extract(archive,scratch,report)
+    info = scratch/'Request.json'
+    request=read_request(info)
+    payload = {p.relative_to(scratch/'Files').as_posix():p for p in (scratch/'Files').rglob('*') if p.is_file()}
+    if any(p != info and not p.is_relative_to(scratch/'Files') for p in scratch.rglob('*') if p.is_file()):
+        raise RuntimeError('Unexpected library archive member')
+    return request,payload
+
+
+def remote_sync(cfg, action, kind, *args):
+    """Executed as the CraftMaster service owner under the deployment lock."""
+    from lifecycle import deployment as dep
+    data = Path(cfg['dataRoot']); root=library_root(data/'Builds',kind)
+    if action == 'report':
+        print(json.dumps(inventory(root,kind,missing_ok=True),sort_keys=True),flush=True); return
+    archive=Path(args[0]); token=args[1]
+    if not re.fullmatch(r'[a-f0-9]{32}',token): raise ValueError('Invalid library transfer token')
+    work=data/'Backups'; work.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='LibraryWork-',dir=work) as tmp:
+        scratch=Path(tmp); request,payload=unpack_payload(archive,scratch/'Payload',dep._say)
+        if request.get('kind') != kind or request.get('action') not in ('publish','setup'): raise RuntimeError('Invalid library request')
+        expected=validate(kind,request['expected']); actual=inventory(root,kind,missing_ok=True)
+        if actual!=expected: raise RuntimeError('Server library changed; retry synchronization')
+        names=request['names']
+        if not isinstance(names,list) or len(names)!=len(set(names)): raise RuntimeError('Invalid library selection')
+        for name in names:
+            wa.safe_member(name.rstrip('/'))
+            if ignored(kind,name.rstrip('/')): raise RuntimeError('Reserved library member in request')
+        if request['action']=='publish':
+            desired=validate(kind,request['desired'])
+            apply_local(root,kind,expected,desired,names,payload,scratch,dep._say)
+        else:
+            if payload: raise RuntimeError('Unexpected download request payload')
+            files={n:target(root,n) for n in names if n in actual['files']}
+            transfer=work/('Library-'+token); transfer.mkdir(mode=0o700)
+            try:
+                payload_zip(transfer/'Delta.zip',files,{'kind':kind,'manifest':actual},scratch,dep._say)
+                if inventory(root,kind)!=actual: raise RuntimeError('Server library changed during packaging')
+            except BaseException:
+                shutil.rmtree(transfer); raise
+
+
+class ServerTransport:
+    def __init__(self, ssh, controller, kind, scratch, report):
+        self.ssh=ssh; self.controller=controller; self.kind=kind; self.scratch=scratch; self.report=report
+    def get_manifest(self):
+        raw=self.ssh.capture_operation(self.controller,'library-report',self.kind)
+        if len(raw)>MAX_MANIFEST: raise RuntimeError('Server library manifest too large')
+        return validate(self.kind,json.loads(raw))
+    def push(self, expected, desired, names, files):
+        import uuid
+        archive=self.scratch/'Push.zip'
+        payload_zip(archive,files,{'kind':self.kind,'action':'publish','expected':expected,
+                                 'desired':desired,'names':sorted(names)},self.scratch,self.report)
+        remote,checksum=self.ssh.upload(archive)
+        self.ssh.operation(self.controller,'library-sync',self.kind,remote,checksum,uuid.uuid4().hex)
+        if self.get_manifest()!=desired: raise RuntimeError('Server library verification failed')
+    def pull(self, expected, names):
+        import uuid
+        token=uuid.uuid4().hex; archive=self.scratch/'PullRequest.zip'
+        payload_zip(archive,{}, {'kind':self.kind,'action':'setup','expected':expected,
+                                 'names':sorted(names)},self.scratch,self.report)
+        remote,checksum=self.ssh.upload(archive)
+        self.ssh.operation(self.controller,'library-sync',self.kind,remote,checksum,token)
+        try:
+            local=self.scratch/'Pull.zip'
+            self.ssh.download(self.ssh.data+'/Backups/Library-'+token+'/Delta.zip',local)
+            doc,files=unpack_payload(local,self.scratch/'Download',self.report)
+            if doc.get('kind')!=self.kind or validate(self.kind,doc['manifest'])!=expected:
+                raise RuntimeError('Server library snapshot changed')
+            return files
+        finally:
+            self.ssh.operation(self.controller,'library-clean',token)
+
+
+def asset_prefix(cfg, channel):
+    # Preserve Terminal's existing provider-aware path and optional override.
+    provider=str(cfg.get('object_prefix') or '').strip('/')
+    explicit=os.environ.get('CINTERFORGE_ASSETS_CLOUDFLARE_PREFIX','').strip().strip('/')
+    if explicit:
+        base=(provider if provider.endswith('/assets') else provider+'/assets') if explicit=='assets' and provider and provider!='assets' else explicit
+    elif not provider: base='assets'
+    elif provider=='assets' or provider.endswith('/assets'): base=provider
+    else: base=provider+'/assets'
+    return base+('/beta' if channel=='beta' else '')
+
+
+class R2Transport:
+    def __init__(self, cfg, channel, kind, scratch, report):
+        from lifecycle import r2_transport as r2
+        self.r2=r2; self.cfg=cfg; self.kind=kind; self.scratch=scratch; self.report=report
+        if kind=='assets':
+            self.prefix=asset_prefix(cfg,channel); self.index=self.prefix+'/index.json'
+        else:
+            prefix=md.projects_prefix(channel); self.prefix=prefix+'/Projects'; self.index=prefix+'/Projects.json'
+    def get_manifest(self):
+        from urllib.error import HTTPError
+        try: _,_,raw=self.r2._request(self.cfg,'GET',key=self.index)
+        except (RuntimeError,HTTPError) as exc:
+            cause=exc if isinstance(exc,HTTPError) else exc.__cause__
+            if isinstance(cause,HTTPError) and cause.code==404: return manifest(self.kind,{})
+            raise
+        if len(raw)>MAX_MANIFEST: raise RuntimeError('R2 library manifest too large')
+        return validate(self.kind,json.loads(raw))
+    def push(self, expected, desired, names, files):
+        if self.get_manifest()!=expected: raise RuntimeError('Remote library changed; retry synchronization')
+        self.r2._cache_purge_settings(self.cfg)
+        for i,(name,path) in enumerate(sorted(files.items()),1):
+            entry=desired['files'][name]
+            self.report(f'Uploading {i}/{len(files)}: {name}')
+            self.r2._put_file(self.cfg,self.prefix+'/'+name,path)
+            with tempfile.TemporaryDirectory(prefix='Verify-',dir=self.scratch) as tmp:
+                check=Path(tmp)/path.name
+                self.r2._get_file(self.cfg,self.prefix+'/'+name,check,expected_size=entry['bytes'])
+                if record(check)!=entry: raise RuntimeError('R2 library upload verification failed: '+name)
+        if self.get_manifest()!=expected: raise RuntimeError('Concurrent R2 library publication; retry after review')
+        index=self.scratch/'Index.json'; index.write_text(json.dumps(desired,sort_keys=True),encoding='utf-8')
+        self.r2._put_file(self.cfg,self.index,index)
+        if self.get_manifest()!=desired: raise RuntimeError('R2 library index verification failed')
+        # Only explicitly deleted, previously synchronized objects are removed.
+        for name in sorted(n for n in names if n in expected['files'] and n not in desired['files']):
+            self.r2._request(self.cfg,'DELETE',key=self.prefix+'/'+name); self.report('Removed: '+name)
+        self.r2.purge_bucket_cache(self.cfg)
+    def pull(self, expected, names):
+        result={}
+        for i,name in enumerate(sorted(n for n in names if n in expected['files']),1):
+            entry=expected['files'][name]; path=self.scratch/'Download'/name
+            self.report(f'Downloading {i}: {name}')
+            self.r2._get_file(self.cfg,self.prefix+'/'+name,path,expected_size=entry['bytes'])
+            if record(path)!=entry: raise RuntimeError('R2 library download verification failed: '+name)
+            result[name]=path
+        if self.get_manifest()!=expected: raise RuntimeError('Remote library changed during download')
+        return result
+
+
+def synchronize(root, builds, kind, identity, transport, action, scratch, *, selection=None, replace=False, require_equal=False, expected_local=None, report=print):
+    root=safe_root(root)
+    local=inventory(root,kind,missing_ok=action!='publish'); remote=transport.get_manifest()
+    if expected_local is not None and local!=expected_local: raise RuntimeError('Local library changed between publication destinations; retry')
+    receipt=receipt_path(builds,kind,identity); baseline=read_manifest(kind,receipt)
+    status=plan(kind,local,remote,baseline,selection)
+    if action=='report': return status
+    if action not in ('publish','setup'): raise ValueError('Unknown library operation')
+    if replace and action=='setup' and not entries(remote) and entries(local):
+        raise RuntimeError('Refusing to replace a populated local library from an empty source')
+    direction='upload' if action=='publish' else 'download'
+    opposite='download' if action=='publish' else 'upload'
+    if replace:
+        # Explicit one-way mirror within the selected resource only. Never
+        # infer authority from timestamps or silently resolve a conflict.
+        names=sorted(set(status[direction]+status[opposite]+status['conflict']))
+    else:
+        if status['conflict']:
+            raise RuntimeError('Library synchronization conflicts; both versions preserved: '+', '.join(status['conflict']))
+        if require_equal and status[opposite]:
+            raise RuntimeError('Library has incoming changes; synchronize first or explicitly use --replace: '+', '.join(status[opposite][:10]))
+        names=status[direction]
+    if not names:
+        final=local if action=='setup' else remote
+    elif action=='publish':
+        final=apply_changes(kind,remote,local,names)
+        files={}
+        for name in names:
+            if name not in local['files']: continue
+            captured=scratch/'Upload'/name
+            checked_copy(target(root,name),captured,local['files'][name]); files[name]=captured
+        if inventory(root,kind)!=local: raise RuntimeError('Local library changed during capture')
+        transport.push(remote,final,names,files)
+    else:
+        final=apply_changes(kind,local,remote,names)
+        payload=transport.pull(remote,names)
+        apply_local(root,kind,local,final,names,payload,scratch,report)
+    if action=='publish' and inventory(root,kind)!=local:
+        raise RuntimeError('Local library changed during publication; retry')
+    md.json_write(receipt,update_receipt(kind,baseline,final,status['current'],names))
+    report(f'{kind.title()} {action}: {sum(not n.endswith("/") for n in names)} file changes; '
+           f'{0 if replace else status["counts"][opposite]} changes pending opposite direction')
+    return status
+
+
+def operation(driver, kind, action, destination, selection=None, *, root=None, replace=False, require_equal=False, expected_local=None):
+    from lifecycle import deployment as dep
+    if kind not in ROOTS: raise ValueError('Unknown library')
+    if action=='publish' and os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS')=='1':
+        raise RuntimeError('Publishing disabled on this machine')
+    root=Path(root) if root is not None else library_root(driver.BUILDS,kind)
+    work=driver.ROOT/'Intermediates'; work.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='Library-',dir=work) as tmp:
+        scratch=Path(tmp)
+        if destination in driver.CHANNELS:
+            cfg=driver.cloudflare_config(driver.CHANNELS[destination][0])
+            transport=R2Transport(cfg,destination,kind,scratch,driver.say)
+            return synchronize(root,driver.BUILDS,kind,destination,transport,action,scratch,selection=selection,replace=replace,require_equal=require_equal,expected_local=expected_local,report=driver.say)
+        cfg=dep.target(destination); ssh=dep.SSH(cfg,driver,name=destination)
+        identity='ssh:'+cfg['sshUser']+'@'+cfg['host']+':'+str(cfg['sshPort'])+':'+cfg['dataRoot']
+        with ssh.authentication(scratch):
+            controller=ssh.controller(scratch)
+            transport=ServerTransport(ssh,controller,kind,scratch,driver.say)
+            return synchronize(root,driver.BUILDS,kind,identity,transport,action,scratch,selection=selection,replace=replace,require_equal=require_equal,expected_local=expected_local,report=driver.say)

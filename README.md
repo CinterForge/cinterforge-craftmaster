@@ -402,3 +402,72 @@ All four authored folders (`java_object_datapack`, `java_object_resources`, `bed
 ### Content distribution and Java launch
 
 `./Cinter publish content beta` and `./Cinter publish content release` publish the existing runtime content bundle and the complete `Builds/InteractiveFiction/Projects/` tree as individual public R2 objects. `./Cinter setup content beta|release` restores published files to that same local project root. Beta objects are under `InteractiveFiction/beta/Projects/`; release objects under `InteractiveFiction/Projects/`. Use the existing public host `https://cinterforge.ucreg.io/`. Setup, Build, Test and Publish own integrity checks; normal Java startup does not validate application or content hashes, JDK or JAR hashes, or Stage receipts. Minecraft reports actual runtime failures. EULA and exclusive world access remain enforced. See `docs/CraftUAuthoringGuide.md`.
+
+## Complete Assets and Stories library synchronization
+
+Assets (`Builds/Assets`) and Stories (`Builds/InteractiveFiction/Projects`)
+can be synchronized independently with Cloudflare or any configured SSH hosting
+target. The existing Assets index and Projects manifest formats and Cloudflare
+paths are unchanged. A hosted target uses the same two library roots beneath
+its persistent `dataRoot/Builds`; they survive application upgrades.
+
+```sh
+./Cinter report assets beta
+./Cinter report stories interserver
+./Cinter setup assets interserver
+./Cinter setup stories interserver
+./Cinter publish assets beta interserver
+./Cinter publish stories beta interserver
+./Cinter publish assets beta interserver --select 'Schematics/LightPost.schem'
+./Cinter publish stories beta interserver --select STORY-CraftMaster-University
+```
+
+Replace `interserver` with an existing configured deployment name. Setup takes
+one source; Publish accepts multiple destinations. A stacked publication pins
+the local inventory and refuses to publish mismatched revisions. Scope selection
+is an exact asset path, folder, unambiguous UCI, or Story folder. For an older
+single-destination Story command, the positional project selection remains valid.
+
+Report classifies additions, edits and deletions as upload/download/conflict/
+current using the last synchronized manifest for that endpoint. Transfers use
+verified SHA-256 file records and skip unchanged files. The local and remote
+copies are preserved when both have diverged. Pull before publishing if remote
+changes must be retained. An explicitly selected `--replace` makes the source
+copy authoritative within that scope, including deletion of destination-only
+files; review `report` first. An empty remote source cannot replace a populated
+local library. Finder/AppleDouble metadata and transport receipts are excluded.
+The private per-endpoint receipts are under `Builds/CinterForgeCraftMaster/Sync`.
+Cloudflare publishing and server publishing are separate commits, not a
+cross-provider atomic transaction; retry failed destinations independently.
+
+### Hot construction updates
+
+```sh
+./Cinter publish content interserver
+./Cinter publish content beta interserver
+```
+
+Builds the construction archive once, synchronizes complete Assets and Stories
+to each requested remote destination, then publishes/activates the same archive.
+It does not restart Java or Bedrock. Remote changes or conflicts prevent runtime
+activation until reconciled (or explicitly overridden with `--replace`). On a
+new authoring machine, pull the source libraries first. To install the pulled
+construction archive locally, run `./Cinter setup content local`. Existing
+runtime-only `setup content <destination>` remains available.
+
+Software publication is separate:
+
+```sh
+./Cinter all linux publish beta interserver
+./Cinter publish internal beta interserver
+./Cinter deploy beta interserver
+```
+
+The first builds once, then publishes the accepted Linux application and matching
+controller to Cloudflare and the configured server. Deploy retrieves and verifies
+published Linux artifacts without a local Stage or compilation. Existing server
+administrative authentication and game-server-idle deployment requirements remain.
+World synchronization still uses the existing complete-save SSH transfer and
+Cloudflare catalog mechanisms, including their world locks and preservation of
+server-local administration; this change does not yet unify the two World
+archive formats. Terminal Services-menu and aggregate operations are deferred.

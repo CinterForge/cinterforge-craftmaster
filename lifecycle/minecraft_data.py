@@ -10,6 +10,7 @@ reference directory, independently of their native Java world discovery.
 from __future__ import annotations
 
 import csv
+import errno
 import hashlib
 import json
 import os
@@ -861,24 +862,28 @@ def craftu_runtime_sources(builds: Path, authored: Path):
     from data.craftu_construct import craftu_project, resolve_campus
     project = craftu_project(authored, builds)
     models = Path(os.environ.get('CINTER_CRAFTU_MODELS') or builds/'Assets/Mosaicary').resolve()
-    if project is None or not (models/'Models').is_dir():
+    if project is None:
         # Unrelated converter-only builds remain supported. A deployment with
         # current authoring inputs must carry the complete construction closure.
         return {}
     resolved = resolve_campus(project, models, builds/'Assets')
     return _craftu_construction_sources(project, models, builds/'Assets/Mosaicary/Structures',
-                                       resolved=resolved, generated=builds/'CinterForgeCraftMaster/Intermediates/CraftUResolved')
+                                       resolved=resolved, generated=builds/'CinterForgeCraftMaster/Intermediates/CraftUResolved',
+                                       assets=builds/'Assets')
 
 
-def _craftu_construction_sources(project: Path, models: Path, structures: Path, *, resolved=None, generated=None):
+def _craftu_construction_sources(project: Path, models: Path, structures: Path, *, resolved=None, generated=None, assets=None):
     try:
-        from data.craftu_construct import load_structure_index, variant_key, validate_project_records
+        from data.craftu_construct import (load_structure_index, variant_key, validate_project_records,
+                                           light_post_asset, light_post_model, resolved_light_post, verify_structure_pack)
     except ModuleNotFoundError:
-        from craftu_construct import load_structure_index, variant_key, validate_project_records
+        from craftu_construct import (load_structure_index, variant_key, validate_project_records,
+                                      light_post_asset, light_post_model, resolved_light_post, verify_structure_pack)
     index = load_structure_index(structures)
     pack = structures.parent/'MosaicaryStructures.zip'
     if not pack.is_file() or digest(pack) != index['pack_sha256']:
         raise RuntimeError('Missing/current Mosaicary structure pack; run Setup')
+    verify_structure_pack(pack,index)
     sources = {}
     def add(group, root, relative):
         relative = Path(relative)
@@ -926,6 +931,18 @@ def _craftu_construction_sources(project: Path, models: Path, structures: Path, 
                 meta['id'] != placement['source_id'] or
                 not entry or entry['source_sha256'] != placement['source_sha256']):
             raise RuntimeError('Stale CraftU structure variant: '+key+'; run Setup')
+    info=resolved_light_post(campus,index) if campus.get("schema")!="cinterforge.world.layout.v2" else None
+    if 'resolved_light_post' in campus:
+        relative='LightPost.schem'
+        if resolved is not None:
+            path=light_post_asset(assets if assets is not None else models.parent,campus['construction'])
+            sources['craftu_construction/Mosaicary/'+relative]=path
+        else:
+            add('Mosaicary',models,relative)
+            path=models/relative
+        actual,_,_=light_post_model(path,info['spacing'])
+        if {**actual,'path':info['path']}!=info:
+            raise RuntimeError('Stale CraftU light post schematic; run Setup')
     add('Mosaicary',structures.parent,'Structures/Index.json')
     add('Mosaicary',structures.parent,'MosaicaryStructures.zip')
     return sources
@@ -1027,12 +1044,38 @@ def active_content(builds: Path, fallback: Path):
     return directory/'data'
 
 
+def cleanup_build_resource_scratch(scratch: Path) -> None:
+    """Finder or the VM's shared filesystem can race obsolete-tree cleanup."""
+    retryable = (errno.ENOTEMPTY, errno.EEXIST, errno.EBUSY, errno.ENOENT)
+    for attempt in range(6):
+        try:
+            shutil.rmtree(scratch)
+            return
+        except OSError as exc:
+            if isinstance(exc, FileNotFoundError) and not scratch.exists():
+                return
+            if attempt < 5 and (exc.errno in retryable or
+                                (os.name == 'nt' and exc.errno == errno.EACCES)):
+                time.sleep(0.05 * (2 ** attempt))
+                continue
+            # The retired tree is not part of the installed closure. Never
+            # mask the original error or invalidate an otherwise good Build.
+            print(f'WARNING: CraftMaster resource scratch cleanup deferred: {scratch}: {exc}',
+                  file=sys.stderr, flush=True)
+            return
+
+
 def stage_build_resources(builds: Path, authored: Path, destination: Path, names):
     """Assemble a Build-owned closure. Stage only copies this exact closure."""
     destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
+        raise RuntimeError('Unsafe CraftMaster resource destination: ' + str(destination))
     refs = reference_root(builds)
-    with tempfile.TemporaryDirectory(prefix='Resources-', dir=destination.parent) as temp:
-        pending = Path(temp) / 'data'
+    scratch = Path(tempfile.mkdtemp(prefix='Resources-', dir=destination.parent))
+    previous = scratch / 'Previous'
+    preserve_previous = False
+    try:
+        pending = scratch / 'data'
         pending.mkdir()
         sources = {**authored_runtime_sources(authored, names),
                    **craftu_runtime_sources(builds, authored),
@@ -1049,9 +1092,22 @@ def stage_build_resources(builds: Path, authored: Path, destination: Path, names
                     hasher.update(block)
             hashes[name] = hasher.hexdigest()
         if destination.exists():
-            shutil.rmtree(destination)
-        os.replace(pending, destination)
-    return hashes
+            os.replace(destination, previous)
+        try:
+            os.replace(pending, destination)
+        except BaseException:
+            if previous.exists():
+                try:
+                    os.replace(previous, destination)
+                except BaseException as rollback:
+                    preserve_previous = True
+                    raise RuntimeError(f'CraftMaster resource rollback failed: {destination}; '
+                                       f'previous resources retained at {previous}: {rollback}') from rollback
+            raise
+        return hashes
+    finally:
+        if not preserve_previous:
+            cleanup_build_resource_scratch(scratch)
 
 
 # Content distribution is runtime-owned: it does not import the authoring driver.
@@ -1134,12 +1190,12 @@ PROJECTS_SCHEMA = 'cinterforge.interactivefiction.projects.v1'
 
 
 def projects_prefix(channel):
-    if channel not in ('beta', 'release'):
-        raise ValueError('Projects channel must be beta or release')
+    if channel not in ('internal', 'beta', 'release'):
+        raise ValueError('Projects channel must be internal, beta or release')
     return 'InteractiveFiction' + ('/beta' if channel == 'beta' else '')
 
 
-def project_files(root):
+def project_files(root, *, allow_empty=False):
     artifacts = content_artifacts()
     if not root.is_dir() or root.is_symlink():
         raise RuntimeError('Missing InteractiveFiction Projects directory: ' + str(root))
@@ -1153,7 +1209,7 @@ def project_files(root):
         if path.is_file():
             files[relative.as_posix()] = path
     artifacts.check_portable_paths(files)
-    if not files:
+    if not files and not allow_empty:
         raise RuntimeError('No project files to publish: ' + str(root))
     return files
 
@@ -1169,7 +1225,7 @@ def validate_project_manifest(manifest):
     if not isinstance(manifest, dict) or manifest.get('schema') != PROJECTS_SCHEMA:
         raise RuntimeError('Invalid InteractiveFiction Projects manifest')
     files = manifest.get('files')
-    if not isinstance(files, dict) or not files:
+    if not isinstance(files, dict):
         raise RuntimeError('Missing InteractiveFiction Projects inventory')
     files = {name: entry for name, entry in files.items()
              if not artifacts.is_filesystem_metadata(name)}
@@ -1183,7 +1239,67 @@ def validate_project_manifest(manifest):
     return files
 
 
-def restore_projects(builds, channel, open_url, origin, report=print):
+def project_scope(names, selection):
+    """Resolve one project folder, never a substring or arbitrary path."""
+    if selection is None:
+        return None
+    folders = {name.split('/', 1)[0] for name in names}
+    matches = [name for name in folders if selection.casefold() in
+               (name.casefold(), name.removeprefix('STORY-').casefold())]
+    if len(matches) != 1:
+        raise ValueError('Story not uniquely found: ' + repr(selection))
+    return matches[0] + '/'
+
+
+def project_sync_receipt(builds, channel):
+    projects_prefix(channel)  # validate channel before forming the filename
+    return builds / 'CinterForgeCraftMaster' / 'Sync' / ('Stories-' + channel + '.json')
+
+
+def project_sync_baseline(builds, channel):
+    path = project_sync_receipt(builds, channel)
+    return validate_project_manifest(json_read(path)) if path.is_file() else {}
+
+
+def save_project_sync(builds, channel, files):
+    json_write(project_sync_receipt(builds, channel), {'schema': PROJECTS_SCHEMA, 'files': files})
+
+
+def compare_sync_files(local, remote, previous):
+    """Three-way dirty-state comparison; absence is a meaningful revision.
+
+    Counts are files, including deletes. Without a common baseline, different
+    existing files are conflicts, not an inferred direction based on clocks.
+    """
+    result = {key: [] for key in ('upload', 'download', 'conflict', 'current')}
+    for name in sorted(local.keys() | remote.keys() | previous.keys()):
+        l, r, b = local.get(name), remote.get(name), previous.get(name)
+        if l == r:
+            state = 'current'
+        elif l == b:
+            state = 'download'
+        elif r == b:
+            state = 'upload'
+        else:
+            state = 'conflict'
+        result[state].append(name)
+    return {**result, 'counts': {key: len(value) for key, value in result.items()}}
+
+
+def story_sync_status(builds, channel, open_url, origin, *, selection=None):
+    with open_url(origin.rstrip('/') + '/' + projects_prefix(channel) + '/Projects.json') as response:
+        remote = validate_project_manifest(json.load(response))
+    root = builds / 'InteractiveFiction' / 'Projects'
+    local = project_manifest(project_files(root, allow_empty=True))['files'] if root.exists() else {}
+    previous = project_sync_baseline(builds, channel)
+    scope = project_scope(local.keys() | remote.keys() | previous.keys(), selection)
+    if scope:
+        local, remote, previous = ({k: v for k, v in d.items() if k.startswith(scope)}
+                                   for d in (local, remote, previous))
+    return compare_sync_files(local, remote, previous)
+
+
+def restore_projects(builds, channel, open_url, origin, report=print, *, selection=None, protect_edits=False):
     """Restore published files, preserving unrelated local-only project files.
 
     Explicit Setup may replace a changed published file. It never deletes a
@@ -1197,6 +1313,12 @@ def restore_projects(builds, channel, open_url, origin, report=print):
     root.mkdir(parents=True, exist_ok=True)
     if root.resolve() != root.absolute():
         raise RuntimeError('Linked Projects directory')
+    previous = project_sync_baseline(builds, channel)
+    receipt = dict(previous)
+    local_files = project_files(root, allow_empty=True)
+    scope = project_scope(files.keys() | previous.keys() | local_files.keys(), selection)
+    if scope:
+        files = {k: v for k, v in files.items() if k.startswith(scope)}
     from data.portfolio import LIBRARY_PATH, gallery
     # A published project is a snapshot. Never replace a populated local user
     # library with an older snapshot; a new or empty project can be restored.
@@ -1209,16 +1331,29 @@ def restore_projects(builds, channel, open_url, origin, report=print):
         if manifest.get('photos') or manifest.get('users'):
             preserve_libraries.add(project.name)
     downloaded = 0
+    conflicts = []
+    def preserved(relative):
+        return relative.parts[0] in preserve_libraries and relative.parts[1:1+len(library_parts)] == library_parts
     for index, (name, entry) in enumerate(sorted(files.items()), 1):
         relative = content_artifacts().safe_member(name)
-        if relative.parts[0] in preserve_libraries and relative.parts[1:1+len(library_parts)] == library_parts:
+        if preserved(relative):
             continue
         target = root.joinpath(*relative.parts)
         if target.resolve() != target.absolute():
             raise RuntimeError('Linked project file: ' + name)
         if (target.is_file() and target.stat().st_size == entry['bytes']
                 and digest(target) == entry['sha256']):
+            receipt[name] = entry
             continue
+        if protect_edits:
+            local = {'sha256': digest(target), 'bytes': target.stat().st_size} if target.is_file() else None
+            if local != previous.get(name) and local != entry:
+                if entry != previous.get(name):
+                    conflicts.append(name)
+                    report('Preserving conflicting local Story file: ' + name)
+                else:
+                    report('Pending local Story change, preserved: ' + name)
+                continue
         target.parent.mkdir(parents=True, exist_ok=True)
         report(f'Restoring Projects {index}/{len(files)}: {name}')
         pending = None
@@ -1238,12 +1373,36 @@ def restore_projects(builds, channel, open_url, origin, report=print):
                     raise RuntimeError('Project file checksum mismatch: ' + name)
             os.replace(pending, target)
             downloaded += 1
+            receipt[name] = entry
         finally:
             if pending is not None:
                 pending.unlink(missing_ok=True)
+    # Remove only files previously synchronized with this channel, and only
+    # when the local bytes are still that revision. Unknown files are not ours.
+    removed = 0
+    for name, old in sorted(previous.items()):
+        if (scope and not name.startswith(scope)) or name in files:
+            continue
+        relative = content_artifacts().safe_member(name)
+        if preserved(relative):
+            continue
+        target = root.joinpath(*relative.parts)
+        if target.resolve() != target.absolute():
+            raise RuntimeError('Linked project file: ' + name)
+        if target.exists():
+            if not target.is_file() or target.stat().st_size != old['bytes'] or digest(target) != old['sha256']:
+                conflicts.append(name)
+                report('Preserving locally modified deleted Story file: ' + name)
+                continue
+            target.unlink(); removed += 1
+            report('Removed unpublished Story file: ' + name)
+        receipt.pop(name, None)
+    save_project_sync(builds, channel, receipt)
     for name in sorted(preserve_libraries):
         report(f'Preserved local user photo library: {name}')
-    report(f'InteractiveFiction Projects restored: {downloaded}/{len(files)} files downloaded')
+    report(f'InteractiveFiction Projects restored: {downloaded}/{len(files)} files downloaded, {removed} removed')
+    if conflicts:
+        raise RuntimeError('Story synchronization conflicts; local files preserved: ' + ', '.join(conflicts))
     return root
 
 def download_content_catalog(open_url, base):
@@ -1269,7 +1428,7 @@ def download_content_archive(open_url, base, record, archive, report):
     report(f'Download verified: {total:,} bytes')
 
 
-def setup_content(builds, engine, target, *, local_directory=None, interserver_url=None, report=print):
+def setup_content(builds, engine, target, *, local_directory=None, interserver_url=None, report=print, private_reader=None):
     """Consumer path for local distributions, public CDN, or authenticated InterServer."""
     if target=='local':
         directory=local_directory or builds/'Assets/CraftUContent'
@@ -1280,10 +1439,14 @@ def setup_content(builds, engine, target, *, local_directory=None, interserver_u
         if archive.is_symlink() or content_receipt(archive)!=record: raise RuntimeError('Local distribution checksum mismatch')
         return install_content(builds,engine,archive,record['sha256'],report)
     logout=None
-    if target in ('beta','release'):
+    if target in ('internal','beta','release'):
         artifacts=content_artifacts()
         base=artifacts.PUBLIC_WORLD_ORIGIN+content_prefix(target)
-        def open_url(url): return urllib.request.urlopen(artifacts.public_request(url),timeout=90)
+        if target=='internal':
+            if private_reader is None: raise RuntimeError('Internal content requires authenticated R2 access')
+            open_url=private_reader
+        else:
+            def open_url(url): return urllib.request.urlopen(artifacts.public_request(url),timeout=90)
     else:
         import getpass
         import warnings
@@ -1329,8 +1492,8 @@ def setup_content(builds, engine, target, *, local_directory=None, interserver_u
             record=download_content_catalog(open_url,base)
             download_content_archive(open_url,base,record,archive,report)
             installed = install_content(builds,engine,archive,record['sha256'],report)
-            if target in ('beta', 'release'):
-                restore_projects(builds, target, open_url, artifacts.PUBLIC_WORLD_ORIGIN, report)
+            if target in ('internal', 'beta', 'release'):
+                restore_projects(builds, target, open_url, artifacts.PUBLIC_WORLD_ORIGIN, report, protect_edits=True)
             return installed
     finally:
         if logout is not None:

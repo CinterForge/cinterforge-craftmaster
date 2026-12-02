@@ -1,6 +1,8 @@
 """Offline data ownership/closure tests. Fixtures are not Minecraft parity evidence."""
 from __future__ import annotations
 import tempfile
+import errno
+import shutil
 import io
 import tarfile
 import os
@@ -23,6 +25,49 @@ class ReferenceDataTest(unittest.TestCase):
     @property
     def project_data(self):
         return m.project_content_data(driver.REPO/'data')
+
+    def test_build_resource_scratch_cleanup_and_rollback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root/'source.json'
+            source.write_bytes(b'new resource')
+            destination = root/'Runtime/linux/data'
+            destination.mkdir(parents=True)
+            (destination/'old.json').write_bytes(b'previous resource')
+            original_rmtree = shutil.rmtree
+            original_replace = os.replace
+            with (patch.object(m, 'reference_root', return_value=root),
+                  patch.object(m, 'REFERENCE_NAMES', ()),
+                  patch.object(m, 'authored_runtime_sources', return_value={'new.json': source}),
+                  patch.object(m, 'craftu_runtime_sources', return_value={}),
+                  patch.object(m, 'reviewed_overlay', return_value=source),
+                  patch.object(m.time, 'sleep')):
+                # Actual shared-mount symptom: repeated ENOTEMPTY removing a
+                # retired directory must not invalidate the installed closure.
+                error = OSError(errno.ENOTEMPTY, 'Directory not empty')
+                with (patch.object(m.shutil, 'rmtree', side_effect=error) as cleanup,
+                      patch('sys.stderr', new_callable=io.StringIO) as stderr):
+                    hashes = m.stage_build_resources(root, root, destination, ())
+                    self.assertEqual(cleanup.call_count, 6)
+                    self.assertIn('cleanup deferred', stderr.getvalue())
+                self.assertEqual(hashes, {'new.json': m.digest(source), 'ResourcesNew.json': m.digest(source)})
+                self.assertEqual((destination/'new.json').read_bytes(), b'new resource')
+                self.assertFalse((destination/'old.json').exists())
+                self.assertEqual({p.name for p in destination.iterdir()}, set(hashes))
+                for retired in destination.parent.glob('Resources-*'):
+                    original_rmtree(retired)
+                # A failed actual replacement must still fail, not be treated
+                # as harmless cleanup. The previous installed tree survives.
+                def fail_install(src, dst):
+                    if Path(src).name == 'data' and Path(dst) == destination and Path(src) != destination:
+                        raise OSError(errno.EIO, 'install failed')
+                    return original_replace(src, dst)
+                source.write_bytes(b'next version')
+                with patch.object(m.os, 'replace', side_effect=fail_install):
+                    with self.assertRaisesRegex(OSError, 'install failed'):
+                        m.stage_build_resources(root, root, destination, ())
+                self.assertEqual((destination/'new.json').read_bytes(), b'new resource')
+                self.assertEqual(list(destination.parent.glob('Resources-*')), [])
 
     def test_repository_content_commands_do_not_require_stage(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -729,6 +774,7 @@ print('Pack and plan verified:',count)
             root=Path(temp); builds=root/'Builds'; models=builds/'Assets'/'Mosaicary'; folder=models/'Models'/'Example'
             pack_meta=self.project_data/'java_object_datapack/pack.mcmeta'
             folder.mkdir(parents=True); source=folder/'Asset.schem'
+            (folder/'Metadata.json').write_text(json.dumps({'id':'example'}))
             def write_source(solid):
                 palette=c.compound(c.named(3,'minecraft:air',c.integer(0)),
                                    c.named(3,solid,c.integer(1)),
@@ -799,7 +845,7 @@ print('Pack and plan verified:',count)
             with ZipFile(directory.parent/'MosaicaryStructures.zip') as z:
                 self.assertIn('data/mosaicary/structure/_craftu/path_5.nbt',z.namelist())
                 self.assertFalse(any('/ceiling_' in name for name in z.namelist()))
-            plan=c.Plan(); plan.fill(1,0,0,-64,0,127,63,127,'minecraft:air')
+            plan=c.Plan([1]); plan.fill(1,0,0,-64,0,127,63,127,'minecraft:air')
             self.assertEqual(len(plan.groups[1,0,(0,0)]),2)
             for cmd in plan.groups[1,0,(0,0)]:
                 x,y,z,x1,y1,z1=map(int,cmd.split()[1:7])
@@ -807,7 +853,10 @@ print('Pack and plan verified:',count)
 
     def test_external_schematic_authoring_and_cache(self):
         from data import craftu_construct as c
-        import gzip, struct
+        import gzip, struct, shutil
+        from zipfile import ZipFile
+        from lifecycle import world_artifacts
+        import runpy, sys
         test_root=driver.BUILDS/'CinterForgeCraftMaster/Tests'; test_root.mkdir(parents=True,exist_ok=True)
         with tempfile.TemporaryDirectory(dir=test_root) as temp:
             builds=Path(temp); assets=builds/'Assets'; models=assets/'Mosaicary'
@@ -826,11 +875,22 @@ print('Pack and plan verified:',count)
                     c.named(11,'Offset',c.integer(3)+c.integer(4)+c.integer(0)*2),
                     c.named(10,'Palette',palette),c.named(7,'BlockData',c.integer(1)+bytes([1])),
                     c.named(9,'BlockEntities',c.nlist(10,[entity])))),mtime=0)
-            # One real v3 source is sufficient to exercise the ordinary base cache.
-            source=driver.BUILDS/'Assets/Mosaicary/Models/Large sand pyramid/Asset.schem'
-            if not source.is_file(): self.skipTest('Optional Mosaicary fixture absent')
-            base.write_bytes(source.read_bytes())
+            # Self-contained v3 base model plus v2 loose model; no optional library.
+            blocks=c.compound(c.named(10,'Palette',c.compound(c.named(3,'minecraft:stone',c.integer(0)))),
+                c.named(7,'Data',c.integer(1)+bytes([0])),c.named(9,'BlockEntities',c.nlist(10,[])))
+            base.write_bytes(gzip.compress(c.named(10,'Schematic',c.compound(
+                c.named(3,'Version',c.integer(3)),c.named(3,'DataVersion',c.integer(3955)),
+                *(c.named(2,k,struct.pack('>h',1)) for k in ('Width','Height','Length')),
+                c.named(11,'Offset',c.integer(3)+c.integer(0)*3),c.named(10,'Blocks',blocks))),mtime=0))
+            (base.parent/'Metadata.json').write_text(json.dumps({'id':'existing'}))
+            (base.parent/'._Asset.schem').write_text('AppleDouble debris')
+            noise=models/'Models/__MACOSX/Noise.schem'; noise.parent.mkdir(); noise.write_text('metadata')
             outside.write_bytes(v2_schematic('minecraft:chest'))
+            (project/'Source').mkdir(); (project/'Source/story.ni').write_text('Fixture')
+            for file,value in {'world':{'source':'Source/story.ni','start_location_id':'start'},
+                               'people':[],'places':[{'id':'start'}],'things':[],
+                               'walkthrough':[],'map':{}}.items():
+                (project/'Data'/(file+'.json')).write_text(json.dumps(value))
             authored={'placements':[{'id':'outside','path':'Assets/Schematics/Outside Building.schem','anchor':[10,0,20]}]}
             path.write_text(json.dumps(authored)); original=path.read_bytes()
             campus,paths,meta=c.resolve_campus(project,models,assets)
@@ -841,26 +901,305 @@ print('Pack and plan verified:',count)
             root,dimensions,values=c.schematic(outside)
             self.assertEqual((dimensions,values),((1,1,1),['minecraft:chest']))
             self.assertIn(b'Outside',c.typed_payload(root,root['Blocks']['BlockEntities'][0]))
-            pack_meta=self.project_data/'java_object_datapack/pack.mcmeta'
+            pack_meta=project/'Data/java_object_datapack/pack.mcmeta'; pack_meta.parent.mkdir()
+            pack_meta.write_text(json.dumps({'pack':{'pack_format':48,'description':'Fixture'}}))
             first=c.prepare_structures(models,project,builds,lambda _:None,pack_meta=pack_meta)
             self.assertEqual((first['converted'],first['reused']),(2,0))
             index=c.load_structure_index(c.structure_root(models,builds)); self.assertIn(key,index['variants'])
             entry=index['variants'][key]; section=entry['sections'][0]
             nbt=c.NBT(c.structure_root(models,builds)/section['file']).root()
             self.assertEqual(nbt['blocks'][0]['nbt']['CustomName'],'Outside')
+            directory=c.structure_root(models,builds); pack=directory.parent/'MosaicaryStructures.zip'
+            member='data/mosaicary/structure/'+section['id'].split(':')[1]+'.nbt'
+            self.assertIn('/rev_'+entry['files'][section['file']]+'/',section['id'])
+            with ZipFile(pack) as archive:
+                self.assertEqual(archive.read(member),(directory/section['file']).read_bytes())
+            # Verify the deployed closure and install the actual native pack as the Java controller does.
+            closure=m._craftu_construction_sources(project,models,directory,resolved=(campus,paths,meta),
+                    generated=builds/'Resolved',assets=assets)
+            installed=builds/'Installed'; records={}
+            for filename,source in closure.items():
+                dest=installed/filename; dest.parent.mkdir(parents=True,exist_ok=True); shutil.copyfile(source,dest)
+                records['data/'+filename]=m.digest(source)
+            self.assertEqual(m.verify_craftu_deployment_sources(installed,records),records)
+            world=builds/'World'; world.mkdir()
+            with patch.dict(sys.modules,{'minecraft_data':m,'world_artifacts':world_artifacts}):
+                j=runpy.run_path(str(driver.REPO/'data/java_server.py'))
+            # Deployed content may have been built by a different compatible
+            # construction script. Test both legacy and versioned receipts.
+            runtime_index=installed/'craftu_construction/Mosaicary/Structures/Index.json'
+            receipt=json.loads(runtime_index.read_text())
+            self.assertEqual(receipt['structure_format'],c.STRUCTURE_FORMAT_VERSION)
+            self.assertEqual(receipt['converter_sha256'],c.sha(Path(c.__file__)))
+            legacy={k:v for k,v in receipt.items() if k!='structure_format'}
+            legacy['converter_sha256']='a'*64
+            for compatible in (legacy,{**receipt,'converter_sha256':'b'*64}):
+                runtime_index.write_text(json.dumps(compatible))
+                _,checked=j['mosaicary_cache'](builds,installed)
+                self.assertEqual(checked,compatible)
+                j['install_mosaicary_pack'](world,builds,installed)
+            runtime_index.write_text(json.dumps({**receipt,'structure_format':c.STRUCTURE_FORMAT_VERSION+1}))
+            with self.assertRaisesRegex(ValueError,'Unsupported native structure format'):
+                j['mosaicary_cache'](builds,installed)
+            runtime_index.write_text(json.dumps(receipt))
+            # Exercise the exact hot-reload entry point with a different
+            # producer hash and actual installed structure bytes. Only the
+            # Minecraft console and unrelated Essentials pack are mocked.
+            from unittest.mock import Mock
+            revision='d'*64
+            live_data=builds/revision/'data'
+            shutil.copytree(installed,live_data)
+            live_index=live_data/'craftu_construction/Mosaicary/Structures/Index.json'
+            live_index.write_text(json.dumps(legacy))
+            essentials=world/'datapacks'/j['PACK_NAME']
+            server=Mock()
+            def install_essentials(*args,**kwargs): essentials.write_bytes(b'Essentials fixture')
+            console=Mock(side_effect=[['Storage cinterforge:craftu has the following contents: "'+revision+'"'],
+                                     ['file/'+j['PACK_NAME']+' file/'+j['MOSAICARY_PACK']]])
+            with patch.dict(j['reload_content'].__globals__,{'addon_archive':Mock(return_value=b'same resource pack'),
+                         'install_addon_data':install_essentials,'craftu_batch':console}):
+                j['reload_content'](server,builds,world,live_data,installed)
+            server.send.assert_called_once_with('reload')
+            self.assertEqual(console.call_count,2)
+            with ZipFile(world/'datapacks/MosaicaryStructures.zip') as archive:
+                self.assertEqual(archive.read(member),(directory/section['file']).read_bytes())
+            # A pack can have a valid outer checksum and still omit a resource.
+            broken=builds/'Broken.zip'
+            with ZipFile(pack) as archive, ZipFile(broken,'w') as output:
+                for filename in archive.namelist():
+                    if filename!=member: output.writestr(filename,archive.read(filename))
+            with self.assertRaisesRegex(ValueError,'Native structure pack inventory mismatch'):
+                c.verify_structure_pack(broken,index)
+            # Recompute the outer ZIP digest, simulating a bad but internally
+            # consistent receipt: missing native resources must still fail.
+            runtime_pack=runtime_index.parent.parent/'MosaicaryStructures.zip'
+            original_pack=runtime_pack.read_bytes()
+            runtime_pack.write_bytes(broken.read_bytes())
+            runtime_index.write_text(json.dumps({**receipt,'pack_sha256':c.sha(runtime_pack)}))
+            with self.assertRaisesRegex(ValueError,'Native structure pack inventory mismatch'):
+                j['mosaicary_cache'](builds,installed)
+            runtime_pack.write_bytes(original_pack)
+            runtime_index.write_text(json.dumps(receipt))
+            # Unrelated converter source edits must not regenerate valid NBT.
+            (directory/'Index.json').write_text(json.dumps({**index,'converter_sha256':'c'*64}))
             again=c.prepare_structures(models,project,builds,lambda _:None,pack_meta=pack_meta)
             self.assertEqual((again['converted'],again['reused']),(0,2))
+            legacy_cache={k:v for k,v in index.items() if k!='structure_format'}
+            legacy_cache['converter_sha256']='06e9e0de711e43168226fc450eb6828944cb8ca7033830004f00dab8aec7d243'
+            (directory/'Index.json').write_text(json.dumps(legacy_cache))
+            migrated=c.prepare_structures(models,project,builds,lambda _:None,pack_meta=pack_meta)
+            self.assertEqual((migrated['converted'],migrated['reused']),(0,2))
+            self.assertEqual(c.load_structure_index(directory)['structure_format'],c.STRUCTURE_FORMAT_VERSION)
             outside.write_bytes(v2_schematic('minecraft:trapped_chest'))
             changed=c.prepare_structures(models,project,builds,lambda _:None,pack_meta=pack_meta)
             self.assertEqual((changed['converted'],changed['reused']),(1,1))
             resolved,_,_=c.resolve_campus(project,models,assets)
             self.assertNotEqual(resolved['placements'][0]['source_sha256'],p['source_sha256'])
             self.assertEqual(resolved['placements'][0]['source_name'],name)
+            changed_index=c.load_structure_index(directory)
+            changed_section=changed_index['variants'][key]['sections'][0]
+            self.assertNotEqual(changed_section['id'],section['id'])
+            self.assertEqual(changed_index['variants']['Existing/Asset.schem@1x1x1'],index['variants']['Existing/Asset.schem@1x1x1'])
+            with ZipFile(pack) as archive:
+                self.assertNotIn(member,archive.namelist())
+                self.assertIn('data/mosaicary/structure/'+changed_section['id'].split(':')[1]+'.nbt',archive.namelist())
+            # No Mosaicary library or sidecar metadata is required for a loose schematic.
+            shutil.rmtree(models/'Models')
+            only=c.prepare_structures(models,project,builds,lambda _:None,pack_meta=pack_meta)
+            self.assertEqual((only['models'],only['variants'],only['reused']),(1,1,1))
+            with patch.object(driver,'BUILDS',builds), patch.dict(os.environ,{'CINTER_WORLD_PROJECT':str(project),'CINTER_CRAFTU_MODELS':''}):
+                self.assertEqual(driver.setup_mosaicary_structures()['models'],1)
+                self.assertTrue(m.craftu_runtime_sources(builds,driver.REPO/'data'))
             self.assertEqual(path.read_bytes(),original)
             for invalid in ('../outside.schem','/outside.schem','Schematics/missing.schem'):
                 path.write_text(json.dumps({'placements':[dict(authored['placements'][0],path='Assets/'+invalid)]}))
-                with self.assertRaisesRegex(ValueError,'schematic'):
+                with self.assertRaisesRegex(ValueError,'(?i)schematic'):
                     c.resolve_campus(project,models,assets)
+
+    def test_authored_light_post_content_and_placement(self):
+        from data import craftu_construct as c
+        import gzip, struct, shutil
+        from zipfile import ZipFile
+        test_root=driver.BUILDS/'CinterForgeCraftMaster/Tests'; test_root.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=test_root) as temp:
+            builds=Path(temp); assets=builds/'Assets'; models=assets/'Mosaicary'
+            base=models/'Models/Base/Asset.schem'; base.parent.mkdir(parents=True)
+            post=assets/'Schematics/Decorations/LightPost.schem'; post.parent.mkdir(parents=True)
+            project=builds/'Project'; data=project/'Data'; data.mkdir(parents=True)
+            (project/'Source').mkdir(); (project/'Source/story.ni').write_text('Fixture')
+            for name,value in {'world':{'source':'Source/story.ni','start_location_id':'start'},
+                               'people':[],'places':[{'id':'start'}],'things':[],
+                               'walkthrough':[],'map':{}}.items():
+                (data/(name+'.json')).write_text(json.dumps(value))
+            pack_meta=data/'java_object_datapack/pack.mcmeta'; pack_meta.parent.mkdir()
+            pack_meta.write_text(json.dumps({'pack':{'pack_format':48,'description':'Fixture'}}))
+            def write_schematic(path, dimensions, cells):
+                w,h,d=dimensions; states=['minecraft:air']+sorted(set(cells.values()))
+                values=bytearray(w*h*d)
+                for (x,y,z),state in cells.items(): values[(y*d+z)*w+x]=states.index(state)
+                palette=c.compound(*(c.named(3,state,c.integer(i)) for i,state in enumerate(states)))
+                blocks=c.compound(c.named(10,'Palette',palette),c.named(7,'Data',c.integer(len(values))+values),
+                                  c.named(9,'BlockEntities',c.nlist(10,[])))
+                payload=c.compound(c.named(3,'Version',c.integer(3)),c.named(3,'DataVersion',c.integer(3955)),
+                    *(c.named(2,k,struct.pack('>h',v)) for k,v in zip(('Width','Height','Length'),dimensions)),
+                    c.named(11,'Offset',c.integer(3)+c.integer(0)*3),c.named(10,'Blocks',blocks))
+                path.write_bytes(gzip.compress(c.named(10,'',c.compound(c.named(10,'Schematic',payload))),mtime=0))
+            write_schematic(base,(1,1,1),{(0,0,0):'minecraft:stone'})
+            cells={(1,2,1):'minecraft:stone_bricks',(1,3,1):'minecraft:stone_bricks',
+                   (3,4,2):'minecraft:sea_lantern'}
+            write_schematic(post,(5,6,4),cells)
+            layout={'overall_xz':[-60,-60,60,60],'land_xz':[-55,-55,55,55],'placements':[],
+                'construction':{'steps':[{'region':'paths'},'furnishings'],'regions':{'paths':[
+                    {'from':[-55,0,-3],'to':[55,0,3],'block':'stone_bricks'},
+                    {'from':[-3,0,-55],'to':[3,0,55],'block':'stone_bricks'}]},
+                    'outdoor_lighting':True,'light_post':{'path':'Assets/Schematics/Decorations/LightPost.schem','spacing':12}}}
+            authored=data/'layout.json'; authored.write_text(json.dumps(layout)); original=authored.read_bytes()
+            directory=c.structure_root(models,builds)
+            first=c.prepare_structures(models,project,builds,lambda _:None)
+            index=c.load_structure_index(directory)
+            campus,paths,meta=c.resolve_campus(project,models,assets); info=c.resolved_light_post(campus,index)
+            self.assertEqual((info['size'],info['spacing'],info['batch_size']),([3,3,2],12,4))
+            section=index['utilities']['path_4']; native=c.NBT(directory/section['file']).root()
+            self.assertEqual(native['size'],[3,3,38]); self.assertEqual(len(native['blocks']),12)
+            self.assertEqual({tuple(b['pos']) for b in native['blocks']},
+                             {(x-1,y-2,z-1+i*12) for x,y,z in cells for i in range(4)})
+            with ZipFile(directory.parent/'MosaicaryStructures.zip') as archive:
+                self.assertEqual(archive.read('data/mosaicary/structure/'+section['id'].split(':')[1]+'.nbt'),
+                                 (directory/section['file']).read_bytes())
+            plan,config=c.construction_plan(campus,data,(17,64,-29))
+            land=layout['land_xz']; reserved=[(27,-19)]; footprint=[(25,-10,40,10)]
+            count,batches=c.outdoor_post_plan(plan,campus,index,config,(17,64,-29),footprint,land,reserved)
+            self.assertGreater(count,0); self.assertLess(batches,count)
+            posts=[]
+            for commands in plan.groups.values():
+                for command in commands:
+                    if not command.startswith('place template '): continue
+                    _,_,identifier,x,y,z,*_=command.split(); x,y,z=map(int,(x,y,z))
+                    key=next(k for k,v in index['utilities'].items() if v['id']==identifier)
+                    self.assertEqual(y,65)
+                    posts.extend((x,z+i*12) for i in range(int(key.split('_')[1])))
+            self.assertEqual(len(posts),count)
+            used=set()
+            for x,z in posts:
+                for xx in range(x,x+3):
+                    for zz in range(z,z+2):
+                        self.assertNotIn((xx,zz),used); used.add((xx,zz))
+                        self.assertTrue(abs(xx-17)>4 and abs(zz+29)>4)
+                        self.assertFalse(23<=xx<=42 and -12<=zz<=12)
+                        self.assertNotIn((xx,zz),reserved)
+            # Exact standalone content closure, including the original authored asset.
+            closure=m._craftu_construction_sources(project,models,directory,resolved=(campus,paths,meta),
+                    generated=builds/'Resolved',assets=assets)
+            self.assertEqual(closure['craftu_construction/Mosaicary/LightPost.schem'],post)
+            installed=builds/'Installed'; records={}
+            for name,source in closure.items():
+                dest=installed/name; dest.parent.mkdir(parents=True,exist_ok=True); shutil.copyfile(source,dest)
+                records['data/'+name]=m.digest(source)
+            self.assertEqual(m.verify_craftu_deployment_sources(installed,records),records)
+            runtime_project=installed/'craftu_construction/Project'
+            runtime_models=installed/'craftu_construction/Mosaicary'
+            runtime_campus=c.read_layout(runtime_project)
+            runtime_index=c.load_structure_index(runtime_models/'Structures')
+            self.assertEqual(c.resolved_light_post(runtime_campus,runtime_index),info)
+            again=c.prepare_structures(models,project,builds,lambda _:None)
+            self.assertEqual(again['pack_sha256'],first['pack_sha256']); self.assertEqual(again['reused'],1)
+            write_schematic(post,(5,6,4),{**cells,(3,4,2):'minecraft:glowstone'})
+            updated,_,_=c.resolve_campus(project,models,assets)
+            with self.assertRaisesRegex(ValueError,'Stale light post'): c.resolved_light_post(updated,index)
+            changed=c.prepare_structures(models,project,builds,lambda _:None)
+            changed_index=c.load_structure_index(directory)
+            self.assertNotEqual(changed['pack_sha256'],first['pack_sha256'])
+            self.assertNotEqual(changed_index['utilities']['path_4']['id'],section['id'])
+            self.assertEqual(changed['reused'],1); self.assertEqual(authored.read_bytes(),original)
+            config=updated['construction']; config['outdoor_lighting']=False
+            self.assertEqual(c.outdoor_post_plan(c.Plan(),updated,changed_index,config,(0,64,0),[],land,[]),(0,0))
+            alternate=post.with_name('Alternate.schem'); shutil.copyfile(post,alternate)
+            layout['construction']['light_post']={'path':'Assets/Schematics/Decorations/Alternate.schem','spacing':24}
+            authored.write_text(json.dumps(layout))
+            c.prepare_structures(models,project,builds,lambda _:None)
+            alternate_index=c.load_structure_index(directory)
+            alternate_campus,_,_=c.resolve_campus(project,models,assets)
+            alternate_info=c.resolved_light_post(alternate_campus,alternate_index)
+            self.assertEqual((alternate_info['path'],alternate_info['spacing'],alternate_info['batch_size']),
+                             ('Schematics/Decorations/Alternate.schem',24,2))
+            self.assertEqual(set(alternate_index['utilities']),{'path_1','path_2'})
+            self.assertFalse((directory/'_craftu/path_4.nbt').exists())
+            alternate.unlink()
+            with self.assertRaisesRegex(ValueError,'Missing or unsafe light_post'): c.resolve_campus(project,models,assets)
+            layout['construction']['light_post']['path']='Assets/Schematics/Decorations/LightPost.schem'
+            layout['construction']['light_post']['spacing']=2; authored.write_text(json.dumps(layout))
+            with self.assertRaisesRegex(ValueError,'spacing must be at least'): c.resolve_campus(project,models,assets)
+            layout['construction']['light_post']['path']='Assets/../outside.schem'; authored.write_text(json.dumps(layout))
+            with self.assertRaisesRegex(ValueError,'relative to Builds/Assets'): c.resolve_campus(project,models,assets)
+            layout['construction'].pop('light_post'); authored.write_text(json.dumps(layout))
+            c.prepare_structures(models,project,builds,lambda _:None)
+            default_index=c.load_structure_index(directory)
+            self.assertEqual(default_index['utilities']['path_5']['id'],'mosaicary:_craftu/path_5')
+            self.assertEqual(len(c.NBT(directory/default_index['utilities']['path_5']['file']).root()['blocks']),25)
+
+    def test_ordered_layout_v2_grids_and_air(self):
+        from data import craftu_construct as c
+        root=driver.ROOT/'Tests'; root.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root) as temp:
+            temp=Path(temp); builds=temp/'Builds'; models=builds/'Assets/Mosaicary'; project=temp/'Project'; data=project/'Data'; data.mkdir(parents=True)
+            meta=data/'java_object_datapack/pack.mcmeta'; meta.parent.mkdir(); meta.write_text('{"pack":{"description":"test","pack_format":48}}')
+            asset=models/'Models/Block/Asset.schem'; asset.parent.mkdir(parents=True)
+            (asset.parent/'Metadata.json').write_text('{"id":"test-block"}')
+            # Two cells, one stone and one air. Two variants of the same source
+            # must coexist; including air cannot invalidate the ordinary model.
+            def sponge():
+                return c.gzip.compress(c.named(10,'',c.compound(c.named(3,'Version',c.integer(3)),c.named(3,'DataVersion',c.integer(3955)),c.named(2,'Width',c.struct.pack('>h',2)),c.named(2,'Height',c.struct.pack('>h',1)),c.named(2,'Length',c.struct.pack('>h',1)),c.named(11,'Offset',c.integer(3)+c.integer(0)*3),c.named(10,'Blocks',c.compound(c.named(10,'Palette',c.compound(c.named(3,'minecraft:stone',c.integer(0)),c.named(3,'minecraft:air',c.integer(1)))),c.named(7,'Data',c.integer(2)+bytes([0,1])),c.named(9,'BlockEntities',c.nlist(10,[])))),c.named(9,'Entities',c.nlist(10,[])))))
+            asset.write_bytes(sponge())
+            layout={'schema':'cinterforge.world.layout.v2','overall_xz':[-10,-10,10,10],'land_xz':[-9,-9,9,9],
+                    'construction':{'steps':['places',{'fill':'base'},{'grid':'native'},{'grid':'models'},'things',{'thing':'first'}],
+                                    'fills':{'base':[{'from':[0,1,0],'to':[2,2,0],'block':'stone'},{'from':[0,1,0],'to':[0,1,0],'block':'air'}]},
+                                    'grids':{'native':[{'from':[0,1,0],'to':[2,2,0],'object':'minecraft:air','xStep':2},{'from':[3,1,0],'to':[3,1,0],'object':'minecraft:gold_block'}],'models':[{'from':[128,0,0],'to':[129,0,0],'path':'Assets/Mosaicary/Models/Block/Asset.schem','include_air':True}]}},
+                    'places':{'p':{'anchor':[0,0,0],'path':'Assets/Mosaicary/Models/Block/Asset.schem'},'q':{'anchor':[0,0,0],'path':'Assets/Mosaicary/Models/Block/Asset.schem'},'missing':{'anchor':[0,0,0],'path':'Assets/Schematics/Missing.schem'}},
+                    'people':{},'things':{'first':{'anchor':[128,2,0],'object':'minecraft:gold_block'},'second':{'anchor':[0,2,0],'object':'minecraft:stone'},'third':{'anchor':[128,2,0],'object':'minecraft:air'},'bad':{'anchor':[0,2,0],'object':'cinter:unknown'}}}
+            (data/'layout.json').write_text(json.dumps(layout))
+            c.prepare_structures(models,project,builds,lambda _:None,pack_meta=meta)
+            directory=c.structure_root(models,builds)
+            index=c.load_structure_index(directory); self.assertEqual(len(index['variants']),2); self.assertEqual(index['utilities'],{})
+            normal=next(v for k,v in index['variants'].items() if not k.startswith('_external/'))
+            air=next(v for k,v in index['variants'].items() if k.startswith('_external/'))
+            self.assertEqual(sum(s['blocks'] for s in normal['sections']),1)
+            self.assertEqual(sum(s['blocks'] for s in air['sections']),2)
+            self.assertTrue(any(b['Name']=='minecraft:air' for section in air['sections'] for b in c.NBT(directory/section['file']).root()['palette']))
+            campus,_,_=c.resolve_campus(project,models,builds/'Assets')
+            # Deployment serializes dictionaries with sort_keys; record_order must still win.
+            campus=json.loads(json.dumps(campus,sort_keys=True)); logs=[]; plan=temp/'Plan.mcfunction'
+            c.create_layout_v2(campus,(0,64,0),plan,directory,data,{},{},{},{},logs.append)
+            commands=[line for line in plan.read_text().splitlines() if not line.startswith('#')]
+            self.assertEqual(sum(line.startswith('place template ') for line in commands),4)
+            self.assertEqual([line for line in commands if line.startswith('setblock 128 66 0')],['setblock 128 66 0 minecraft:gold_block strict','setblock 128 66 0 minecraft:air strict','setblock 128 66 0 minecraft:gold_block strict'])
+            self.assertIn('setblock 2 66 0 minecraft:air strict',commands)
+            self.assertLess(commands.index('fill 0 65 0 2 66 0 minecraft:stone'),commands.index('fill 0 65 0 0 65 0 minecraft:air'))
+            self.assertLess(commands.index('fill 0 65 0 0 65 0 minecraft:air'),commands.index('setblock 0 65 0 minecraft:air strict'))
+            self.assertIn('setblock 3 65 0 minecraft:gold_block strict',commands)
+            # Previously published v2 content using regions is still usable.
+            legacy=json.loads(json.dumps(campus)); cfg=legacy['construction']; cfg['regions']=cfg.pop('fills')
+            cfg['steps']=[{'region':step['fill']} if isinstance(step,dict) and 'fill' in step else step for step in cfg['steps']]
+            legacy_plan=temp/'Legacy.mcfunction'
+            c.create_layout_v2(legacy,(0,64,0),legacy_plan,directory,data,{},{},{},{},lambda _:None)
+            self.assertEqual(plan.read_bytes(),legacy_plan.read_bytes())
+            self.assertTrue(any('footprints overlap' in log for log in logs)); self.assertTrue(any('Unresolved schematic' in log for log in logs)); self.assertTrue(any('No registered physical representation' in log for log in logs))
+            self.assertTrue(plan.read_text().startswith('# semantics ordered-v2\n'))
+            c.verify_structure_pack(directory.parent/'MosaicaryStructures.zip',index)
+            self.assertEqual(c.prepare_structures(models,project,builds,lambda _:None,pack_meta=meta)['reused'],2)
+            self.assertEqual(c.load_structure_index(directory)['pack_sha256'],index['pack_sha256'])
+
+    def test_ordered_layout_v2_live_command_warnings(self):
+        import runpy,sys
+        from lifecycle import world_artifacts
+        with patch.dict(sys.modules, {'minecraft_data':m,'world_artifacts':world_artifacts}):
+            runtime=runpy.run_path(str(driver.REPO/'data/java_server.py'))
+        check=runtime['craftu_command_warnings']; logs=[]
+        commands={0:'place template mosaicary:test 0 64 0',1:'setblock 0 64 0 minecraft:air strict',2:'setblock 1 64 0 minecraft:stone strict'}
+        response=['Storage has the following contents: {t0: 0b, t1: 1b, t2: 1b}']
+        self.assertEqual(check(response,commands,True,logs.append),1)
+        self.assertEqual(len(logs),1); self.assertIn(commands[0],logs[0])
+        self.assertEqual(check(['Storage has the following contents: {t0: 1b}'],{0:commands[0]},True,logs.append),0)
+        with self.assertRaisesRegex(RuntimeError,'verification failed'): check(response,commands,False,logs.append)
 
     def test_craftu_project_construction_steps(self):
         from data import craftu_construct as c
@@ -1116,6 +1455,55 @@ print('Pack and plan verified:',count)
         self.assertTrue({'minecraft:creeper','minecraft:zombie','minecraft:skeleton','minecraft:spider'}<=types)
         self.assertFalse({'minecraft:player','minecraft:villager','minecraft:item_display','minecraft:wolf','minecraft:cow'}&types)
         with self.assertRaises(ValueError): c.campus_entity_cleanup(plan,0,0,1,1,-65)
+
+    def test_construction_feedback_preserves_live_rule(self):
+        import runpy, sys
+        from unittest.mock import Mock
+        from lifecycle import world_artifacts
+        with patch.dict(sys.modules, {'minecraft_data': m, 'world_artifacts': world_artifacts}):
+            runtime = runpy.run_path(str(driver.REPO/'data/java_server.py'))
+        scope = runtime['construction_feedback']
+        rule = 'gamerule send_command_feedback'
+        for initial in ('true', 'false', None):
+            for fail in (False, True):
+                with self.subTest(initial=initial, fail=fail):
+                    server = Mock(); server.proc.poll.return_value = None
+                    state = [initial]; sent = []
+                    def batch(server, commands, timeout=180):
+                        sent.extend(commands)
+                        if commands == [rule]:
+                            if state[0] is None:
+                                return ['[12:00:00] [Server thread/INFO]: <Player> Game rule send_command_feedback is currently set to false']
+                            return ['[12:00:00] [Server thread/INFO]: System chat: Game rule send_command_feedback is currently set to '+state[0]]
+                        if commands[0].startswith(rule+' '):
+                            state[0] = commands[0].split()[-1]
+                        return []
+                    def construction():
+                        with scope(server):
+                            self.assertEqual(state[0], 'false')
+                            if fail:
+                                raise RuntimeError('Construction cancelled')
+                    with patch.dict(scope.__wrapped__.__globals__, {'craftu_batch': batch, 'log': Mock()}):
+                        if fail:
+                            with self.assertRaisesRegex(RuntimeError, 'Construction cancelled'):
+                                construction()
+                        else:
+                            construction()
+                    self.assertEqual(state[0], initial or 'true')
+                    self.assertEqual(sent, [rule] if initial == 'false' else
+                                     [rule, rule+' false', rule+' true', rule, 'save-all flush'])
+                    self.assertFalse(any('command_block_output' in cmd for cmd in sent))
+        # Even when the disabling command was delivered but its barrier failed,
+        # try to restore the original rule and preserve the underlying exception.
+        server = Mock(); server.proc.poll.return_value = None
+        batch = Mock(side_effect=[['Game rule send_command_feedback: true'],
+                                  RuntimeError('barrier failed'), [],
+                                  ['Game rule send_command_feedback: true'], []])
+        with patch.dict(scope.__wrapped__.__globals__, {'craftu_batch': batch, 'log': Mock()}):
+            with self.assertRaisesRegex(RuntimeError, 'barrier failed'):
+                with scope(server):
+                    self.fail('Construction should not begin after a failed barrier')
+        self.assertEqual(batch.call_args_list[2].args[1], [rule+' true'])
 
     def test_craftu_large_fill_batch_and_rule(self):
         import runpy, sys
