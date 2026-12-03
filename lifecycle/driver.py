@@ -1917,6 +1917,15 @@ def cached_host_runtime(archive: Path, target: str, *, arch: str | None = None) 
     return cache / ('python/python.exe' if target == 'win' else 'python/bin/cinter-python')
 
 
+def story_runtime(target):
+    """Story previews require the newly tested Server dialogue closure only."""
+    archive = verified_runtime_env(target)
+    receipt = read_setup_receipt(target)['server_runtime_env']['test']
+    if 'RiveScript Standard Brain offline conversation and player isolation' not in receipt['passed_probes']:
+        raise RuntimeError('Server RuntimeEnv lacks accepted Standard Brain dialogue; finish Server Test/Publish and run CraftMaster Setup')
+    return cached_host_runtime(archive, target)
+
+
 def hosted_atlas_source(source: dict, scratch: Path) -> tuple[Path, str, str]:
     """Associate only a converted world's actual Java parent, never a name guess."""
     path = Path(source['path'])
@@ -2802,6 +2811,10 @@ class CraftMasterManagement:
         self.resources = HostResources(java_saves_root, self.resource_pids)
         from lifecycle.admin_players import Players
         self.players = Players(self, ROOT)
+        from lifecycle.story_sessions import Sessions
+        self.story_sessions = Sessions(BUILDS / "InteractiveFiction/Projects",
+                                       ROOT / "Intermediates/StorySessions",
+                                       lambda: story_runtime(self.target))
 
     def server_logs(self, source):
         from lifecycle.server_logs import tail
@@ -3434,6 +3447,36 @@ class CraftMasterManagement:
     def action(self, action, payload):
         if not isinstance(payload, dict):
             raise ValueError('Invalid management request')
+        if action.startswith('story-'):
+            with self.lock:
+                if self.closing: raise RuntimeError('Management service is shutting down')
+                return self.story_sessions.action(action.removeprefix('story-'), payload)
+        if action.startswith('library-'):
+            # Same native authoring library transport as the existing CLI.
+            # No credentials, arbitrary filesystem roots or secret settings in responses.
+            if os.environ.get('CINTER_DEPLOY_PUBLIC_HOST'):
+                raise RuntimeError('Library synchronization is local-only')
+            from lifecycle import deployment, library_sync
+            with self.lock:
+                if self.closing: raise RuntimeError('Management service is shutting down')
+                op = action.removeprefix('library-')
+                if op == 'sources':
+                    return {'channels': list(CHANNELS), 'servers': sorted(deployment.targets()),
+                            'libraries': list(library_sync.ROOTS)}
+                if op not in ('report', 'setup', 'publish'):
+                    raise ValueError('Unknown library operation')
+                kind, destination = payload.get('kind'), payload.get('destination')
+                if not isinstance(kind, str) or kind not in library_sync.ROOTS:
+                    raise ValueError('Select Assets or Stories')
+                if not isinstance(destination, str) or destination not in (set(CHANNELS)|set(deployment.targets())):
+                    raise ValueError('Select a configured library source or destination')
+                selection = payload.get('selection')
+                if selection is not None and not isinstance(selection, str):
+                    raise ValueError('Invalid library selection')
+                replace = payload.get('replace', False)
+                if type(replace) is not bool or (replace and (op == 'report' or payload.get('confirm') is not True)):
+                    raise ValueError('Explicit replacement confirmation required')
+                return library_sync.operation(sys.modules[__name__], kind, op, destination, selection, replace=replace)
         if action == 'discord-update':
             if not isinstance(payload.get('world'), str) or not isinstance(payload.get('settings'), dict):
                 raise ValueError('Specify the world and Discord settings')
@@ -3693,8 +3736,10 @@ class CraftMasterManagement:
         if self.background_update:
             self.background_update.cancel.set()
         with self.lock:
-            try: self.stop_java()
-            finally: self.stop_bedrock()
+            try: self.story_sessions.close()
+            finally:
+                try: self.stop_java()
+                finally: self.stop_bedrock()
 
 
 def start_craftmaster(*, installed=None, bind_address=None):
@@ -4838,6 +4883,7 @@ def dispatch(args: list[str]) -> None:
               '       ./Cinter setup worlds [internal|beta|release ["<worldname>" [<sha256>]]]\n'
               '       ./Cinter worlds [internal|beta|release|local]\n'
               '       ./Cinter convert "<worldname>"\n'
+              '       ./Cinter test story (offline native Story and conversation smoke)\n'
               '       ./Cinter start craftmaster (persistent management report on port 20330)\n'
               '       ./Cinter start java "<worldname>" [--memory-mib MIB] [--check]\n'
               '       ./Cinter start bedrock "<worldname>" (local standalone Endstone display candidate)\n'
@@ -4859,6 +4905,15 @@ def dispatch(args: list[str]) -> None:
               '       ./Cinter all linux publish <configured deployment> <admin_pass>')
         return
     action = args[0]
+    if args == ['test','story']:
+        if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
+            raise RuntimeError('Story acceptance requires the native authoring host')
+        from lifecycle.story_sessions import Sessions, smoke
+        target = native_target()
+        sessions = Sessions(BUILDS/'InteractiveFiction/Projects', ROOT/'Intermediates/StorySessions',
+                            lambda: story_runtime(target))
+        try: return smoke(sessions)
+        finally: sessions.close()
     if args == ['build','content']:
         return build_content()
     if len(args)==3 and args[:2]==['setup','content']:

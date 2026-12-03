@@ -854,7 +854,7 @@ class TestPreview:
                         match = re.fullmatch(r'/api/craftmaster/manage/([a-z]+(?:-[a-z]+)*)', self.path)
                         atlas = re.fullmatch(r'/atlas/([0-9a-f]{24})/Maps/([^/]+)/(MapAnnotations.json|MapPlayers.json|WorldDesign.json|WorldObject.json)', self.path)
                         if match:
-                            if (match.group(1) in ('pull-publish',) or match.group(1).startswith('hosting-')) and not owner.owner_loopback(self):
+                            if (match.group(1) in ('pull-publish',) or match.group(1).startswith(('hosting-', 'story-', 'library-'))) and not owner.owner_loopback(self):
                                 self.send_error(403,'Use the trusted local owner console (SSH tunnel for hosted worlds)');return
                             result = owner.management.action(match.group(1), payload)
                         elif atlas:

@@ -591,3 +591,120 @@ def test_world_discord_settings_http(tmp_path, monkeypatch):
         assert request('POST', save_route, json.dumps({'world': first_id, 'settings': {}}), session)[0] == 200
         assert json.loads(request('GET', route)[1]) == {'current_world': 'Candlewood', **empty}
         manager.console_command.assert_not_called()
+
+
+def test_story_session_management_routes(tmp_path, monkeypatch):
+    c, _, _ = owner(tmp_path, monkeypatch)
+    c.story_sessions = Mock()
+    c.story_sessions.action.return_value = {'schema':'cinterforge.craftmaster.story-session.v1','provisional':True}
+    with Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=c) as view:
+        port = view.server.server_port
+        conn = http.client.HTTPConnection('127.0.0.1',port,timeout=5)
+        def post(action, payload, origin=None, headers=None):
+            conn.request('POST','/api/craftmaster/manage/'+action,json.dumps(payload),
+                         {'Content-Type':'application/json','Origin':origin or f'http://127.0.0.1:{port}',**(headers or {})})
+            response=conn.getresponse(); return response.status,response.read()
+        assert post('story-list',{})[0] == 200
+        c.story_sessions.action.assert_called_once_with('list',{})
+        assert post('story-open',{'story':'STORY-Visitor-Centre'},'http://elsewhere.example')[0] == 403
+        assert post('story-list',{},headers={'X-Forwarded-For':'192.0.2.10'})[0] == 403
+        assert c.story_sessions.action.call_count == 1
+        assert post('library-sources',{},headers={'X-Forwarded-For':'192.0.2.10'})[0] == 403
+        conn.close()
+
+
+def test_story_candidate_hash_and_explicit_provisional(tmp_path):
+    import hashlib
+    from lifecycle.story_sessions import candidate, Sessions
+    project=tmp_path/'STORY-Visitor-Centre'
+    (project/'Source').mkdir(parents=True); (project/'Story').mkdir()
+    source=project/'Source/story.ni'; source.write_text('Lobby is a room.\n')
+    sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+    native=project/'Story/native_game.json'
+    model={'schema':'cinterforge.native-game.profile.v1','source_sha256':sha(source),'diagnostics':[]}
+    native.write_text(json.dumps(model))
+    receipt={'schema':'cinterforge.inform7.build-candidate.v1','story_id':project.name,
+             'source_entry':'Source/story.ni','source_sha256':sha(source),'native_profile_supported':True,
+             'native_diagnostics':[],'files':{'native_game.json':sha(native)}}
+    (project/'Story/candidate.json').write_text(json.dumps(receipt))
+    assert candidate(project)==model
+    runtime=Mock(); sessions=Sessions(tmp_path,tmp_path/'scratch',runtime)
+    assert sessions.action('list',{})['stories']==[{'id':project.name,'available':True}]
+    with pytest.raises(ValueError,match='Explicit provisional'): sessions.action('open',{'story':project.name})
+    with pytest.raises(ValueError,match='Invalid Story ID'): sessions.action('open',{'story':'../escape','provisional':True})
+    runtime.assert_not_called()
+    native.write_text('{}')
+    with pytest.raises(ValueError,match='hash mismatch'): candidate(project)
+    source.write_text('Changed.')
+    with pytest.raises(ValueError,match='source changed'): candidate(project)
+
+
+def test_library_management_reuses_sync_and_rejects_unconfirmed_replacement(tmp_path, monkeypatch):
+    from lifecycle import deployment, library_sync
+    c, _, _ = owner(tmp_path, monkeypatch)
+    monkeypatch.setattr(deployment, 'targets', lambda: {'server-a': {'sshPassword': 'private'}})
+    operation = Mock(return_value={'counts': {'upload': 1}})
+    monkeypatch.setattr(library_sync, 'operation', operation)
+    sources = c.action('library-sources', {})
+    assert sources['servers'] == ['server-a'] and 'private' not in json.dumps(sources)
+    payload = {'kind': 'stories', 'destination': 'server-a', 'selection': 'STORY-Dracula'}
+    assert c.action('library-report', payload) == {'counts': {'upload': 1}}
+    operation.assert_called_once_with(driver, 'stories', 'report', 'server-a', 'STORY-Dracula', replace=False)
+    with pytest.raises(ValueError, match='confirmation'):
+        c.action('library-publish', {**payload, 'replace': True})
+    with pytest.raises(ValueError, match='configured'):
+        c.action('library-setup', {**payload, 'destination': 'https://elsewhere'})
+    assert operation.call_count == 1
+    c.action('library-publish', {**payload, 'replace': True, 'confirm': True})
+    operation.assert_called_with(driver, 'stories', 'publish', 'server-a', 'STORY-Dracula', replace=True)
+
+
+def test_story_currency_and_workstation_catalog(tmp_path):
+    from lifecycle.story_sessions import world_currency, merchandise_catalog
+    data = tmp_path/'Data'; data.mkdir()
+    currency = world_currency(tmp_path)
+    assert currency == {'name':'Emerald','icon':None,'exchange_rate':1,'native_item':'minecraft:emerald'}
+    people = {'guide': {'name':'Guide','workstation_id':'station'}}
+    things = {'station':{'name':'Station','assigned_worker_id':'guide','initial_location_id':'lobby'},
+              'redstone':{'name':'Redstone Dust','seller_id':'guide','emerald-price':3,'minecraft_id':'minecraft:redstone'}}
+    places = {'lobby': {'name':'Lobby'}}
+    row, = merchandise_catalog(people, things, places, currency)
+    assert (row['workstation'],row['location'],row['price']) == ('Station','Lobby',3)
+    config = {'currency':{'name':'Credit','icon':'Currency.png','exchange_rate':2}}
+    (data/'world.json').write_text(json.dumps(config))
+    # Real transparent one-pixel PNG, not a generated production currency asset.
+    import base64
+    (data/'Currency.png').write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='))
+    currency = world_currency(tmp_path)
+    assert currency['name']=='Credit' and currency['native_item'] is None
+    assert merchandise_catalog(people,things,places,currency)[0]['price'] is None
+    things['redstone']['price']=6
+    assert merchandise_catalog(people,things,places,currency)[0]['price']==6
+    config['currency']['icon']='../Currency.png'
+    (data/'world.json').write_text(json.dumps(config))
+    with pytest.raises(ValueError, match='Unsafe'):
+        world_currency(tmp_path)
+
+
+def test_story_context_macros_real_javascript(tmp_path):
+    import shutil, subprocess
+    from lifecycle.story_sessions import CONTEXT_JS
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Existing Node unavailable; packaged dialogue is covered by Cinter test story')
+    # This checks the actual macro JavaScript, not RiveScript trigger dispatch.
+    script = '''const assert = require('node:assert/strict');
+    const macros = {}; const bot = {setSubroutine(name, fn) { macros[name] = fn; }};
+    ''' + CONTEXT_JS + '''
+    cinterContext = {character:'guide',entities:[{id:'guide',name:'Guide',category:'person',location:'Lobby'},{id:'seller',name:'Seller',category:'person',location:'Gallery',biography:'Chemist'}],merchandise:[{id:'redstone',name:'Redstone Dust',minecraft_id:'minecraft:redstone',seller_id:'seller',workstation:'Seller workstation',location:'Gallery',price:3,currency:'Emerald'}]};
+    assert.match(macros.cinter_find_merchandise(bot,['redstone','dust']), /Seller workstation in Gallery/);
+    assert.match(macros.cinter_find_merchandise(bot,['redstone']), /3 Emeralds/);
+    assert.match(macros.cinter_my_merchandise(), /no listed merchandise/);
+    assert.match(macros.cinter_who(bot,['seller']), /Chemist/);
+    assert.match(macros.cinter_where(bot,['seller']), /Gallery/);
+    cinterContext.entities[1].location='Lobby';
+    assert.match(macros.cinter_where(bot,['seller']), /Lobby/);
+    assert.match(macros.cinter_find_merchandise(bot,['unobtainium']), /do not know/);
+    '''
+    result=subprocess.run([node,'-e',script],cwd=tmp_path,capture_output=True,text=True,timeout=20)
+    assert result.returncode==0, result.stderr

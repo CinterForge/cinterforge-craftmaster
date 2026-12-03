@@ -471,3 +471,86 @@ World synchronization still uses the existing complete-save SSH transfer and
 Cloudflare catalog mechanisms, including their world locks and preservation of
 server-local administration; this change does not yet unify the two World
 archive formats. Terminal Services-menu and aggregate operations are deferred.
+
+## Story and Services integration — Terminal handoff (Phase 3A)
+
+CraftMaster hosts the provisional native Story session contract on its existing
+management listener (port 20330). Server owns the compiler, native engine and
+RiveScript Standard Brain; CraftMaster runs the engine inside the verified,
+relocated Server RuntimeEnv. No alternate interpreter, separate HTTP listener,
+new download, or client mod is introduced. An accepted RuntimeEnv with the
+Standard Brain Test probe is required **only when opening a Story session**.
+
+After the current Server release succeeds, run CraftMaster `./Cinter setup mac`
+(or the native target), `./Cinter build mac`, `./Cinter stage mac`, then:
+
+```sh
+./Cinter test story
+./Cinter start craftmaster
+```
+
+`test story` is an explicit native-host offline integration smoke; it requires the
+current built CraftU and Dracula projects under `Builds/InteractiveFiction/Projects`.
+It starts actual packaged RuntimeEnv workers, executes north in both native
+models, tests Standard Brain name recall, tests a cross-department Redstone Dust
+referral, checks that dialogue does not mutate native game state, and closes the
+workers. It does not start Minecraft, write either project, or certify gameplay.
+The ordinary native converter Test remains separate and unchanged.
+
+### Management contract for Terminal
+
+All calls below are JSON `POST /api/craftmaster/manage/<operation>` on the same
+existing management service. They require the trusted loopback owner and matching
+Origin (not the public Atlas, hosted admin browser, or forwarded request). Error
+responses report the actual cause. Terminal should use its host-side bridge rather
+than cross-origin browser fetches, and report long operation progress through the
+existing logs. No credentials are returned in source listings.
+
+| Operation | Request fields |
+|---|---|
+| `story-list` | `{}` — source candidates; full freshness and runtime checks on open |
+| `story-open` | `story`, `provisional: true` — returns opaque session token and state |
+| `story-state` | `session` |
+| `story-command` | `session`, `command` — native game text command |
+| `story-action` | `session`, `action`, `args` — stable noun/second/direction operands |
+| `story-catalog` | `session` — all authored merchandise, workstation, seller, location, price and currency |
+| `story-talk` | `session`, `character` (stable Person ID), `message` — returns reply and session state |
+| `story-close` | `session` — releases owned worker |
+| `library-sources` | `{}` — existing channel and configured server names |
+| `library-report` | `kind` (`assets` or `stories`), `destination`, optional `selection` |
+| `library-setup` | same fields — download using existing conflict-aware synchronization |
+| `library-publish` | same fields — upload using existing conflict-aware synchronization |
+
+Library transfer is per destination and uses canonical library roots. Explicit
+`replace: true` additionally requires `confirm: true`; normal transfers preserve
+conflicting edits. Existing CLI multi-destination publication, hosting profile
+operations, world transfer, conversion, server console, properties and Atlas
+endpoints are unchanged. Terminal still owns Services-menu aggregation, source
+selection, configuration UI, custom library-root handling and host-side dispatch.
+
+Sessions are isolated owner previews (one logical player per session, separate
+conversation per character), limited to eight and reaped on later calls after 30
+minutes of inactivity. They are nonpersistent and **not Minecraft-bound**.
+Story source/extension and native-model hashes must match the candidate. The
+engine remains experimental until complete semantic coverage and acceptance.
+The dialogue context is a fresh read-only logical snapshot, not live physical
+state or a public character knowledge policy. Character `.rive` extensions are
+optional at `Data/Dialogue/<stable-person-id>.rive`; unknown authored values are
+not fabricated. The common CraftMaster query macros answer `where can I buy …`,
+`who sells …`, `what do you sell`, `where is …`, and `who is …`. All NPCs query the
+same authored workstation catalog, not separate copies or actual stock counts.
+
+World currency is optional `Data/world.json` property `currency` with exactly
+`name`, `icon` (Data-relative PNG), and `exchange_rate` (units per emerald).
+Omission means native Emerald at 1:1. A custom currency is configuration-only
+in this phase: the interface does not claim a native item, exchange service or
+live balance. Existing emerald prices remain unchanged; a custom currency needs
+an explicit `price` for a quoted listing until the conversion policy is completed.
+No current world configuration, existing trade or authored character is changed.
+
+Phase 3B still owns live player authentication and persistence, physical event
+and action dispatch, knowledge filtering, actual purchases and exchanges,
+custom currency packs, per-character dialogue/defaults, website/phone live play,
+Java/Bedrock dialogs and full manifestation fidelity. Terminal can wrap the
+provisional session and management APIs now without representing them as live
+Minecraft gameplay. Companion remains untouched.
