@@ -177,3 +177,49 @@ The uploaded University project is authoritative for all four migrated folders: 
 ## Lightweight application lifecycle — current
 
 Routine Test runs only the staged native conversion/incremental fixture. The older live-source fingerprint gates, guest replays, recursive Build/Stage audits and optional user-save enumeration have been removed. Setup owns dependencies; Build copies and hashes the actual runtime resources once; Stage assembles the application. Publish uses only the declared Stage members and verifies the package itself; unrelated authoring edits or Finder metadata are not publication inputs. Explicit TestGrounds and selected-world testing remain available. Receiver-side archive and content integrity checks remain intact. This supersedes the older source-provenance gates described above.
+
+
+## Built-in Lobby and Story resource ownership (2026-12-03)
+
+The sole authored Lobby project is `Builds/InteractiveFiction/Projects/STORY-Lets-All-Go-to-the-Lobby`. CraftMaster Build consumes its Data and authored Source, bundling them under the product’s `data/Projects/` resource directory. There is no second authored project inside the CraftMaster repository. Stage copies the already-built resource closure using the existing Build receipt, without reading the canonical project. Terminal consumes the platform's packaged CraftMaster Stage and seeds only a missing Lobby into the user's chosen Projects folder, regardless of other projects, preserving existing edits and the separate Assets library. There is no Terminal-owned CraftU starter archive.
+
+Lobby is the server welcome Story and one-of-each-object acceptance fixture. Other Stories may depend on the base resources, never on each other. CraftMaster University remains the comprehensive native Java/Bedrock binding development project; Candlewood is a Minecraft-world narrative; Dracula is the full literary game. During migration the existing University pack and construction closure remain an optional compatibility overlay when that project is installed. Without University, Build can inventory the built-in Java Essentials and skip the University site/structure closure. The explicit University content publisher continues to require its own authored project. Removal of the remaining compatibility overlay and live Story-world selection/installation are separate work.
+
+The bundled source intentionally omits stale generated Inform candidates and Play/Site output. The editable Lobby must be built by the existing Server compiler. This resource ownership change alone is not live Minecraft acceptance. Map rendering, bound-world construction, persistent physical transactions/scoreboard/collection and Java-to-Bedrock parity remain required.
+
+## Standalone bound Story construction
+
+CraftMaster Build packages the canonical Lobby authored project from the shared
+`Builds/InteractiveFiction/Projects` directory. Stage installs that Build output.
+Terminal does not participate in this lifecycle. With the desired Java save closed:
+
+```sh
+./Cinter story attach STORY-Lets-All-Go-to-the-Lobby "CinterForge Lobby"
+./Cinter start java "CinterForge Lobby"
+```
+
+Join the running server as an operator and execute the native Java function:
+
+```mcfunction
+/function cinter:construct {story:"lobby",x:0,y:64,z:0}
+/function cinter:construct {story:"lobby",x:"~",y:"~",z:"~-10"}
+```
+
+Use either absolute integer coordinates or quoted native relative coordinates. The second example positions the Lobby ten blocks north of the caller. The datapack resolves the coordinates in the caller's Java command context, and passes only integer block coordinates to CraftMaster. Attachment does not construct the Lobby. Start with an empty flat Java world.
+
+The Story argument must match the bound identity or its alias. The XYZ origin
+translates the authored geometry; there is deliberately no whole-Story rotation.
+The start location anchor and facing set the world spawn. Stop Java before
+converting the closed save with `./Cinter convert "CinterForge Lobby"`. Native
+Java construction and converted Bedrock gameplay require real client acceptance.
+
+## Installed Story attachment command
+
+Build includes the existing `lifecycle/story_sessions.py` alongside
+`minecraft_data.py` and `world_artifacts.py` in the runtime resource closure.
+The packaged command `python -B data/minecraft_data.py story attach <project>
+<Java-save>` verifies the Stage resource hashes and delegates to the same
+`attach_story_item_packs` used by `./Cinter story attach`. Terminal passes an
+explicit selected editable Story; the standalone Lobby attachment continues
+to use the bundled Lobby snapshot. No duplicated pack builder or repository
+Projects directory. Native save lock and identity checks remain in the owner.

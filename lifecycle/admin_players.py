@@ -454,7 +454,7 @@ class Players:
                 entry['last_seen']=max(entry.get('last_seen',0),unresolved.get('last_seen',0))
         return token
 
-    def _java_root(self,row): return java.hosting_directory(self.root/'Server/Java',Path(row['path']))
+    def _java_root(self,row): return java.hosting_directory(self.control.java_root,Path(row['path']))
 
     def _scan_java(self, records, row):
         path=Path(row['path']); world=row['name']; hosting=self._java_root(row)

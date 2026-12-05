@@ -67,10 +67,80 @@ def craftu_project(runtime_root, builds=None):
     return candidates[0] if candidates else None
 
 
+def craftu_content_project(runtime_root, builds=None):
+    """Resolve the existing CraftU content owner, not the active Story/world.
+
+    The legacy runtime closure contains CraftU-specific packs and layout data.
+    Other authored Stories must not make that shared application input ambiguous.
+    Keep the dedicated legacy override and standalone authoring workflows.
+    An active world override must not replace the canonical shared pack owner.
+    """
+    override = os.environ.get('CINTER_CRAFTU_PROJECT')
+    if override:
+        owner = Path(override).resolve()
+        if not (owner / 'Data/layout.json').is_file():
+            raise ValueError('Configured CraftU project missing Data/layout.json: ' + str(owner))
+        return owner
+    owner = builds_root(runtime_root, builds) / 'InteractiveFiction/Projects/STORY-CraftMaster-University'
+    if (owner / 'Data/layout.json').is_file():
+        return owner
+    return None
+
+
+LOBBY_PROJECT = 'STORY-Lets-All-Go-to-the-Lobby'
+
+
+def bundled_lobby(data_root):
+    """Resolve the built product’s packaged Lobby, never the authoring tree."""
+    project = Path(data_root) / 'Projects' / LOBBY_PROJECT
+    if not (project / 'Data/world.json').is_file() or not (project / 'Data/layout.json').is_file():
+        raise RuntimeError('Missing built-in Lobby project: ' + str(project))
+    return project
+
+
+def canonical_lobby(runtime_root, builds=None):
+    """The single editable Lobby input used by the owner Build lifecycle."""
+    project = builds_root(runtime_root, builds) / "InteractiveFiction/Projects" / LOBBY_PROJECT
+    if project.is_symlink() or not (project / "Data/world.json").is_file() or not (project / "Data/layout.json").is_file():
+        raise RuntimeError("Missing canonical Lobby project: " + str(project))
+    return project
+
+
+def story_project(story_id, runtime_root, data_root, projects_root=None):
+    """Resolve one exact bound identity. Explicit project selections win.
+
+    A deployed server may operate from its built-in Lobby without an authoring
+    folder. Other Stories must have a configured or installed project.
+    """
+    if not isinstance(story_id, str) or not re.fullmatch(r'STORY-[A-Za-z0-9_-]{1,121}', story_id):
+        raise ValueError('Invalid bound Story ID')
+    override = os.environ.get('CINTER_WORLD_PROJECT')
+    if override:
+        project = Path(override).absolute()
+        if project.name != story_id:
+            raise ValueError('Configured project differs from bound Story: '+story_id)
+    elif projects_root is not None:
+        project = Path(projects_root).absolute()/story_id
+    elif story_id == LOBBY_PROJECT:
+        # The standalone CraftMaster runtime consumes its Build-owned snapshot.
+        # Explicit authoring selections remain available through projects_root.
+        project = bundled_lobby(data_root)
+    else:
+        project = builds_root(runtime_root)/'InteractiveFiction/Projects'/story_id
+    if not project.exists() and not override and story_id == LOBBY_PROJECT:
+        project = bundled_lobby(data_root)
+    if (not project.is_dir() or any(p.is_symlink() for p in (project,*project.parents))
+            or not (project/'Data/world.json').is_file() or not (project/'Data/layout.json').is_file()):
+        raise ValueError('Bound Story project unavailable: '+str(project))
+    if json.loads((project/'Data/world.json').read_text(encoding='utf-8')).get('story_id') != story_id:
+        raise ValueError('Bound Story identity mismatch: '+str(project))
+    return project
+
+
 def project_content_data(runtime_root, builds=None):
-    project = craftu_project(runtime_root, builds)
+    project = craftu_content_project(runtime_root, builds)
     if project is None:
-        raise RuntimeError('Configure a world project under Builds/InteractiveFiction/Projects or set CINTER_WORLD_PROJECT')
+        raise RuntimeError('Configure the shared CraftU content project under Builds/InteractiveFiction/Projects or set CINTER_CRAFTU_PROJECT')
     return project / 'Data'
 
 
@@ -1007,7 +1077,7 @@ def prepare_structures(models,project,builds,log=print,*,pack_meta=None):
     variants=json.loads(json.dumps(variants)); utilities=json.loads(json.dumps(utilities))
     # Pack contains only currently indexed variants, never stale removed sections.
     pack=directory.parent/'MosaicaryStructures.zip'
-    meta_path = Path(pack_meta) if pack_meta is not None else (project/'Data' if project is not None else project_content_data(Path(__file__).parent))/'java_object_datapack/pack.mcmeta'
+    meta_path = Path(pack_meta) if pack_meta is not None else (project/'Data' if project is not None else canonical_lobby(Path(__file__).parent)/'Data')/'java_object_datapack/pack.mcmeta'
     meta=json.loads(meta_path.read_text())
     meta['pack']['description']='CinterForge Mosaicary structures'
     meta_bytes=json.dumps(meta).encode()
@@ -1309,6 +1379,45 @@ def give_components(path):
     for part in re.split(r',(?=minecraft:[a-z0-9_]+=)',body):
         key,value=part.split('=',1); components[key]=value
     return base,components
+
+
+def graphic_novel_components(project, record, data):
+    """Bind one authored Story/PDF identity to the existing Graphic Novel item.
+
+    The same component set is used for stocked rack displays and purchased
+    items. This only describes the stack; authorization, portable PDF storage
+    and the player's Books/Collection are owned by the live controller.
+    """
+    key = record.get('id')
+    title = record.get('title') or record.get('name')
+    relative = record.get('pdf')
+    if (record.get('content-class') != 'graphic-novel' or record.get('minecraft_id') != 'cinter:graphic_novel'
+            or not isinstance(key, str) or not re.fullmatch(r'[a-z0-9][a-z0-9_-]*', key)
+            or not isinstance(title, str) or not 1 <= len(title) <= 32
+            or any(ord(ch) < 32 for ch in title)
+            or not isinstance(relative, str) or '\\' in relative or ':' in relative):
+        raise ValueError('Invalid authored Graphic Novel binding')
+    rel = Path(relative)
+    root = Path(project) / 'Data'
+    if rel.is_absolute() or '..' in rel.parts or rel.suffix.lower() != '.pdf':
+        raise ValueError('Unsafe Graphic Novel PDF path')
+    pdf = root / rel
+    if (not pdf.is_file() or not pdf.resolve().is_relative_to(root.resolve())
+            or any(path.is_symlink() for path in (pdf, *pdf.parents))):
+        raise ValueError('Missing or linked Graphic Novel PDF')
+    with pdf.open('rb') as stream:
+        if stream.read(5) != b'%PDF-':
+            raise ValueError('Graphic Novel content must be a PDF')
+    base, components = give_components(Path(data)/'java_object_datapack/data/cinterforge/function/give/graphic_novel.mcfunction')
+    if (base != 'minecraft:written_book' or components.get('minecraft:item_model') != '"cinterforge:graphic_novel"'
+            or components.get('minecraft:custom_data') != '{cinterforge:{kind:"graphic_novel"}}'):
+        raise ValueError('Incompatible shared Graphic Novel item definition')
+    content = {'story': Path(project).name, 'thing': key, 'pdf': rel.as_posix(), 'pdf_sha256': sha(pdf)}
+    components['minecraft:custom_data'] = quote({'cinterforge': {'kind': 'graphic_novel', **content}})
+    components['minecraft:custom_name'] = quote({'text': title, 'italic': False})
+    components['minecraft:written_book_content'] = quote({'title': title, 'author': 'CinterForge',
+        'pages': [{'raw': {'text': 'Graphic Novel: '+title+'\nRead the PDF in your Books on Atlas once the Card is in your collection.'}}]})
+    return base, components, content
 
 
 def sale_stack(record,art,data):
@@ -1726,9 +1835,9 @@ def grid_anchors(row):
                 yield [x,y,z]
 
 
-def create_layout_v2(campus,origin,output,structures,data,people,items,art,offers,log=print):
+def create_layout_v2(campus,origin,output,structures,data,people,items,art,offers,log=print,*,project=None,story_mode=False,previous_origin=None):
     """Execute the author's operations, without inferring or rejecting geometry."""
-    index=load_structure_index(structures)
+    index=load_structure_index(structures) if campus['placements'] else {'variants': {}}
     plan=OrderedPlan(); config=campus['construction']; ox,gy,oz=origin
     resolved={(p['layout_group'],p['layout_key']):p for p in campus['placements']}
     funcs=Path(data)/'java_object_datapack/data/cinterforge/function'
@@ -1756,6 +1865,10 @@ def create_layout_v2(campus,origin,output,structures,data,people,items,art,offer
             raise ValueError('Invalid native block state: '+str(state))
         emit(phase,pos,'setblock '+' '.join(map(str,pos))+' '+state+nbt+(' strict' if strict else ''))
     def sample_stack(record,kind):
+        if kind=='graphic_novel' and record.get('pdf'):
+            if project is None: raise ValueError('Graphic Novel requires its authored Story project')
+            base, components, _ = graphic_novel_components(project,record,data)
+            return item_stack(base,components)
         if kind=='book':
             return item_stack('minecraft:book',{'minecraft:custom_name':quote({'text':record['name'],'italic':False}), 'minecraft:custom_data':quote({'cinterforge':{'kind':'craftu_supply','craftu_id':record['id']}})})
         base,components=give_components(funcs/'give'/f'{kind}.mcfunction')
@@ -1771,8 +1884,14 @@ def create_layout_v2(campus,origin,output,structures,data,people,items,art,offer
             entry=items[child]; contents.append(sample_stack(entry,'card' if 'card' in entry['name'].lower() else 'book'))
         if len(contents)>27: warn('Chest contains more than 27 authored stacks: '+record['id'])
         return '{CustomName:'+quote({'text':record['name']})+',Items:['+','.join(slotted(v,i) for i,v in enumerate(contents))+']}'
-    def visual(phase,pos,payload,*,offset=(.5,.5,.5)):
+    def visual(phase,pos,payload,*,offset=(.5,.5,.5),story_key=None):
         coords=' '.join(str(v+d) for v,d in zip(pos,offset))
+        if story_mode and story_key is not None:
+            tag='cinterforge.story_object.'+story_key
+            if not re.fullmatch(r'[a-z0-9_.-]+',tag): raise ValueError('Invalid Story object identity')
+            target=f'@e[type=minecraft:item_display,tag={tag},distance=..0.25]'
+            emit(phase,pos,f'execute positioned {coords} if entity {target} run kill {target}')
+            payload=payload.replace('Tags:[','Tags:['+quote(tag)+',',1)
         emit(phase,pos,f'summon minecraft:item_display {coords} '+payload)
     def mount_payload(path,yaw):
         return next(line.split('run summon minecraft:item_display ~ ~ ~ ',1)[1] for line in path.read_text().splitlines() if 'run summon minecraft:item_display ~ ~ ~ ' in line).replace('$(yaw)',str(yaw))
@@ -1801,20 +1920,46 @@ def create_layout_v2(campus,origin,output,structures,data,people,items,art,offer
             setblock(phase,pos,f'minecraft:lectern[facing={facing}]','{components:{"minecraft:custom_data":{cinterforge:{kind:"craftu_workstation",faculty:'+quote(key)+'}},"minecraft:item_model":'+quote(model)+'}}')
             skin={'Tags':['craftu.lectern','craftu.lectern.'+key],'billboard':'fixed','item_display':'none','Rotation':[float(yaw),0.0],'item':{'id':'minecraft:paper','count':1,'components':{'minecraft:item_model':model,'minecraft:custom_data':{'faculty':key}}},'transformation':{'translation':[0.0,0.006,0.0],'left_rotation':[0.0,0.0,0.0,1.0],'right_rotation':[0.0,0.0,0.0,1.0],'scale':[1.012,1.012,1.012]},'view_range':3.0}
             visual(phase,pos,re.sub(r'(?<![\w"])(-?\d+\.\d+)(?=[,}\]])',r'\1f',quote(skin))); return
+        if name=='arcade':
+            setblock(phase,pos,f'minecraft:lectern[facing={facing}]','{components:{"minecraft:custom_data":{cinterforge:{kind:"cinterforge"}},"minecraft:item_model":"cinterforge:cinterforge"}}')
+            payload=mount_payload(funcs/'visual/attach_cinterforge.mcfunction',yaw)
+            visual(phase,pos,payload,offset=(.5,1.5,.5),story_key=key); return
+        if name=='map':
+            width,height=row.get('width'),row.get('height')
+            if any(type(v) is not int or not 1<=v<=16 for v in (width,height)) or row.get('scope','world')!='world':
+                raise ValueError('Invalid world Map dimensions or scope')
+            # A distinct native display, not a Terminal or a CraftU inventory icon.
+            # Static grass-green placeholder until the Atlas renderer supplies the texture.
+            # Block displays are corner-anchored; center the screen on the authored anchor.
+            dx,dz=DIRECTIONS[facing]
+            px=x+.5-width/2 if dz else x+.5-.03125
+            pz=z+.5-width/2 if dx else z+.5-.03125
+            # A wall-mounted Map sits just outside the front face of its authored support block.
+            if row.get('wall_mounted', False):
+                px += dx * .532
+                pz += dz * .532
+            scale=[width,height,.0625] if dz else [.0625,height,width]
+            payload={'Tags':['cinterforge.map','cinterforge.story_map.'+key], 'block_state':{'Name':'minecraft:green_concrete'}, 'billboard':'fixed', 'transformation':{'translation':[0.0,0.0,0.0],'left_rotation':[0.0,0.0,0.0,1.0],'right_rotation':[0.0,0.0,0.0,1.0],'scale':scale},'view_range':4.0}
+            # Exact SNBT floating-point scale (including integer-valued dimensions).
+            payload['transformation']['scale']=[float(v) for v in scale]
+            snbt=re.sub(r'(?<![\w"])(-?\d+\.\d+)(?=[,}\]])',r'\1f',quote(payload))
+            target=f'@e[type=minecraft:block_display,tag=cinterforge.story_map.{key},distance=..0.25]'
+            emit(phase,pos,f'execute positioned {px} {y} {pz} if entity {target} run kill {target}')
+            emit(phase,pos,f'summon minecraft:block_display {px} {y} {pz} '+snbt); return
         if name=='terminal':
             size=str(row.get('size','1'))
             if size not in ('1','2','3','4','sm','med','lg','xl'): raise ValueError('Invalid terminal size: '+size)
             dx,dz=DIRECTIONS[facing]; terminal_yaw={'north':0,'east':90,'south':180,'west':-90}[facing]
-            visual(phase,pos,mount_payload(funcs/'terminal/mount'/f'{size}.mcfunction',terminal_yaw),offset=(.5-dx*.5,.5,.5-dz*.5)); return
+            visual(phase,pos,mount_payload(funcs/'terminal/mount'/f'{size}.mcfunction',terminal_yaw),offset=(.5-dx*.5,.5,.5-dz*.5),story_key=key); return
         if name=='collection':
             setblock(phase,pos,'minecraft:shulker_box[facing=up]','{components:{"minecraft:custom_data":{cinterforge:{kind:"collection"}}}}')
             payload=mount_payload(funcs/'visual/attach_collection.mcfunction',yaw)
-            visual(phase,pos,payload); return
+            visual(phase,pos,payload,story_key=key); return
         if name=='magazine_rack':
             children=record.get('contents_ids',[]); inv=[slotted(sample_stack(items[c],'graphic_novel'),i) for i,c in enumerate(children)]
             state=f'minecraft:chiseled_bookshelf[facing={facing}'+''.join(f',slot_{i}_occupied=true' for i in range(len(inv)))+']'
             setblock(phase,pos,state,'{components:{"minecraft:custom_data":{cinterforge:{kind:"magazine_rack"}}},Items:['+','.join(inv)+']}')
-            visual(phase,pos,mount_payload(funcs/'visual/attach_magazine_rack.mcfunction',yaw),offset=(.5,1.5,.5)); return
+            visual(phase,pos,mount_payload(funcs/'visual/attach_magazine_rack.mcfunction',yaw),offset=(.5,1.5,.5),story_key=key); return
         if name=='binder':
             base,components=give_components(funcs/'give/binder.mcfunction')
             components['minecraft:bundle_contents']='['+','.join(sample_stack(items[c],'card') for c in record.get('contents_ids',[]))+']'
@@ -1853,6 +1998,45 @@ def create_layout_v2(campus,origin,output,structures,data,people,items,art,offer
             raise ValueError('No character definition: '+key)
         if not re.fullmatch(r'[a-z0-9][a-z0-9_-]*',key): raise ValueError('Invalid character ID')
         facing=row.get('facing','north'); yaw={'north':180,'east':270,'south':0,'west':90}[facing]
+        if story_mode:
+            # Reuse the existing Cinter visual, but do not install the default
+            # emerald shop or allow vanilla trades outside Story transactions.
+            tag='cinterforge.story_person.'+key
+            target=f'@e[type=minecraft:villager,tag={tag},distance=..2,sort=nearest,limit=1]'
+            prefix=f'execute positioned {x+.5} {y} {z+.5} '
+            name=quote(person['name'])
+            # Authored Story characters are controlled by the Character SDK.
+            # Generic non-Story villagers still use vanilla AI.
+            stationary = project is not None and project.name == LOBBY_PROJECT and key == 'cinter'
+            tags = quote(tag) + ',"cinterforge.character"' + (',"cinterforge.stationary_vendor"' if stationary else '')
+            no_ai = '1b'
+            # Preserve the native job-site binding and Story-owned purchases.
+            station_id = person.get('workstation_id')
+            station = campus.get('things', {}).get(station_id)
+            station_record = items.get(station_id, {})
+            brain = ''
+            profession = 'minecraft:nitwit'
+            experience = ''
+            level = 1
+            if station and station.get('object') in ('cinter:arcade', 'cinterforge:arcade', 'cinter:workstation', 'cinterforge:workstation'):
+                if station_record.get('assigned_worker_id') != key:
+                    raise ValueError('Story workstation assignment mismatch: ' + key)
+                nx, ny, nz = layout_xyz(station['anchor'], origin)
+                profession = 'minecraft:librarian'
+                level = 5
+                experience = ',Xp:250'
+                brain = f',Brain:{{memories:{{"minecraft:job_site":{{value:{{dimension:"minecraft:overworld",pos:[I;{nx},{ny},{nz}]}}}}}}}}'
+            emit(phase,pos,prefix+f'if entity {target} run kill {target}')
+            emit(phase,pos,f'summon minecraft:villager {x+.5} {y} {z+.5} {{Tags:[{tags}],CustomName:{{text:{name}}},CustomNameVisible:1b,PersistenceRequired:1b,NoAI:{no_ai},Rotation:[{yaw}f,0f],VillagerData:{{type:"minecraft:plains",profession:"{profession}",level:{level}}}{experience}{brain},Offers:{{Recipes:[]}}}}')
+            if person.get('character-asset')=='CINTERASST20261127175052#CINTERen':
+                emit(phase,pos,'scoreboard players add #next cf_id 1')
+                emit(phase,pos,prefix+f'run scoreboard players operation {target} cf_id = #next cf_id')
+                emit(phase,pos,prefix+f'run tag {target} add cinterforge.cinter_initialized')
+                emit(phase,pos,prefix+f'run tag {target} add cinterforge.cinter')
+                if stationary:
+                    # Persist the single current vendor identity across chunk unloads.
+                    emit(phase,pos,'scoreboard players operation #lobby_vendor cf_id = #next cf_id')
+            return
         tag='craftu.'+key; recipes=offers.get(key,[]); groups=[]; batch=[]; length=0
         for recipe in recipes:
             if batch and length+len(recipe)>18000: groups.append(batch); batch=[]; length=0
@@ -1886,6 +2070,30 @@ def create_layout_v2(campus,origin,output,structures,data,people,items,art,offer
         for row in rows:
             try: cleanup_min=min(cleanup_min,corner(row['from_xyz'])[1])
             except (KeyError,TypeError,ValueError): pass  # logged when executing the fill
+    # Lobby construction is a destructive reset of its bounded authored build,
+    # not a live SDK reload. Remove the old display entities AND their barriers
+    # before any replacement can run the native visual maintenance tick.
+    if story_mode and project is not None and project.name == 'STORY-Lets-All-Go-to-the-Lobby':
+        phase=90; plan.steps.append(phase); plan.names[phase]='Clear previous Lobby'
+        # A villager can have wandered far beyond either construction footprint.
+        # Native selectors without spatial limits cover all loaded matching entities.
+        plan.command(phase,0,ox,oz,'kill @e[type=minecraft:villager,tag=cinterforge.story_person.cinter]')
+        a,b,c,d=campus['overall_xz']
+        top=max([0]+[row.get('bounds_y',[0,0])[1] for row in campus['places'].values() if not row.get('unbounded')])
+        origins=[tuple(origin)]
+        if previous_origin is not None and tuple(previous_origin)!=tuple(origin): origins.insert(0,tuple(previous_origin))
+        for px,py,pz in origins:
+            low=max(-64,py); high=min(319,py+top)
+            for _,(x,z,x1,z1) in tiles(px+a,pz+b,px+c,pz+d):
+                box=f'x={x},y={low},z={z},dx={x1-x},dy={high-low},dz={z1-z}'
+                plan.command(phase,0,x,z,f'kill @e[type=!minecraft:player,{box}]')
+                plan.command(phase,0,x,z,f'fill {x} {low} {z} {x1} {high} {z1} minecraft:air')
+            # Clear only the authored slab, not the grass beneath the entrance.
+            for row in fills.get('floor',[]):
+                x,y,z=row['from_xyz']; x1,y1,z1=row['to_xyz']
+                if type(y) is int and type(y1) is int and -64<=py+y<=py+y1<=319:
+                    for _,(u,v,u1,v1) in tiles(px+x,pz+z,px+x1,pz+z1):
+                        plan.command(phase,0,u,v,f'fill {u} {py+y} {v} {u1} {py+y1} {v1} minecraft:air')
     for i,step in enumerate(config['steps']):
         phase=100+i; plan.steps.append(phase)
         plan.names[phase]=' '.join(str(step if isinstance(step,str) else step.get('fill',step.get('region',step.get('grid',step))) if isinstance(step,dict) else step).splitlines())
@@ -1933,11 +2141,11 @@ def create_layout_v2(campus,origin,output,structures,data,people,items,art,offer
     total=plan.write(output)
     # Explicit marker for live nonfatal command verification.
     atomic_bytes(output,b'# semantics ordered-v2\n'+output.read_bytes())
-    log(f'CraftU ordered layout: {total} commands, {warnings} planning warnings')
+    log(f'Story ordered layout: {total} commands, {warnings} planning warnings')
     return total
 
 
-def create(project,models,origin,output,log=print,*,structures=None,data=None,authoring=False):
+def create(project,models,origin,output,log=print,*,structures=None,data=None,authoring=False,previous_origin=None):
     ox,gy,oz=origin
     if authoring:
         assets=Path(os.environ['CINTER_BUILDS_ROOT'])/'Assets' if os.environ.get('CINTER_BUILDS_ROOT') else models.parent
@@ -1957,6 +2165,13 @@ def create(project,models,origin,output,log=print,*,structures=None,data=None,au
         runtime = Path(__file__).resolve().parent
         data = runtime if project.resolve() == (runtime/'craftu_construction/Project').resolve() else project/'Data'
     data=Path(data)
+    if (project/'Data/item-artwork.json').is_file():
+        if not is_layout_v2(campus):
+            raise ValueError('Story construction requires layout v2')
+        if campus['placements']:
+            raise ValueError('Story schematic placement needs the existing prepared structure closure')
+        art=json.loads((project/'Data/item-artwork.json').read_text(encoding='utf-8'))['records']
+        return create_layout_v2(campus,origin,output,None,data,people,items,art,{},log,project=project,story_mode=True,previous_origin=previous_origin)
     art=json.loads((data/'craftu/item-artwork.json').read_text(encoding='utf-8'))['records']
     if set(art)!=set(items):
         raise ValueError('CraftU artwork inventory mismatch: missing='+str(sorted(set(items)-set(art)))+'; extra='+str(sorted(set(art)-set(items))))
@@ -1977,7 +2192,7 @@ def create(project,models,origin,output,log=print,*,structures=None,data=None,au
             raise ValueError('Missing workstation artwork model: '+key)
     offers,deferred=faculty_offers(people,items,art,data)
     if is_layout_v2(campus):
-        return create_layout_v2(campus,origin,output,structures if structures is not None else structure_root(models),data,people,items,art,offers,log)
+        return create_layout_v2(campus,origin,output,structures if structures is not None else structure_root(models),data,people,items,art,offers,log,project=project)
     # Surface campus only. Keep the authored model foundations, but do not
     # excavate or construct the former shared underground floors.
     plan,config=construction_plan(campus,data,origin); F=plan.fill

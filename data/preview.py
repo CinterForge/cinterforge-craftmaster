@@ -726,6 +726,43 @@ class TestPreview:
             html = html.replace('</header>', '<a id="atlas-public-edit" href="/admin/edit/' + edit_key + '">Edit</a></header>', 1)
         return html
 
+    def story_site(self, key):
+        """Locate the already-generated website of the explicitly bound Story.
+
+        Local authoring only: do not expose arbitrary project files or treat a
+        stale generated site as the current build. The path comes from the
+        owner's saved attachment, never a browser-supplied project directory.
+        """
+        from lifecycle.story_sessions import regular
+        row = self.management.world(key)
+        if row['edition'] != 'java':
+            raise ValueError('A bound Java world is required')
+        binding = Path(row['path']) / 'CinterForge/WorldDesign.json'
+        if not self.safe_file(binding):
+            raise ValueError('No bound Story')
+        story = json.loads(binding.read_text('utf-8'))['story_id']
+        if not isinstance(story, str) or not re.fullmatch(r'STORY-[A-Za-z0-9_-]+', story):
+            raise ValueError('Invalid Story binding')
+        selected = self.management.manager._world_settings().get('management_story_projects', {}).get(key)
+        project = Path(selected) if selected else self.management.story_sessions.projects / story
+        if project.name != story or not project.is_absolute():
+            raise ValueError('Bound project unavailable')
+        config = json.loads(regular(project, 'Data/world.json').read_text('utf-8'))
+        if config.get('story_id') != story:
+            raise ValueError('Bound project identity mismatch')
+        manifest = json.loads(regular(project, 'Site/site-manifest.json').read_text('utf-8'))
+        # The existing Server-generated manifest identifies its Inform source.
+        source = config.get('source')
+        if not source:
+            from lifecycle.story_sessions import semantic_member
+            receipt = json.loads(regular(project, semantic_member(project, 'candidate.json')).read_text('utf-8'))
+            source = receipt['source_entry']
+        if (manifest.get('schema') != 'cinterforge.story.site.v1' or
+                hashlib.sha256(regular(project, source).read_bytes()).hexdigest() != manifest.get('source_sha256')):
+            raise ValueError('Story website is stale; rebuild and stage the Story')
+        regular(project, 'Site/index.html')
+        return project / 'Site'
+
     def hosted_inventory(self, *, owner_access=False, admin_access=False) -> dict:
         row = {'id': 'hosted', 'command_name': self.hosted_name, 'name': self.hosted_name,
                'edition': self.hosted_edition, 'current': True,
@@ -747,6 +784,19 @@ class TestPreview:
                 entry=self.management.rows.get(item['id'],{})
                 if entry.get('edition')!='java': continue
                 folder=Path(entry['path']); item['folder']=folder.name; export=entry.get('export',item['name'])
+                binding=folder/'CinterForge/WorldDesign.json'
+                try:
+                    if self.safe_file(binding):
+                        story=json.loads(binding.read_text('utf-8')).get('story_id')
+                        if isinstance(story,str) and re.fullmatch(r'STORY-[A-Za-z0-9_-]+',story):
+                            item['story_id']=story
+                            if owner_access:
+                                try:
+                                    self.story_site(item['id'])
+                                    item['website_url']='/story-site/'+item['id']+'/index.html'
+                                except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                                    item['website_status']='Build and stage the bound Story website first.'
+                except (OSError,ValueError,AttributeError): pass
                 if not self.safe_component(folder.name) or not self.safe_component(export): continue
                 manifest=folder/'CinterForge/HostedAtlas/AtlasManifest.json'
                 try:
@@ -846,6 +896,7 @@ class TestPreview:
                         self.send_header('Content-Length','0'); self.end_headers(); return
                     if not owner.management_authorized(self, write=True):
                         self.send_error(403, 'Cross-origin management request'); return
+                    payload = None
                     try:
                         n = int(self.headers.get('Content-Length', '0'))
                         if not 1 <= n <= MAP_ANNOTATION_MAX_REQUEST or self.headers.get_content_type() != 'application/json':
@@ -867,8 +918,16 @@ class TestPreview:
                             self.send_error(404); return
                         body = json.dumps(result).encode('utf-8'); status = 200
                     except (ValueError, OSError, RuntimeError, TypeError, KeyError, IndexError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
-                        print('[CRAFTMASTER] Management request failed: ' + str(exc), flush=True)
-                        body = json.dumps({'error': str(exc)}).encode('utf-8'); status = 409
+                        # Identify the actual edition that reached the server, rather than
+                        # leaving an ambiguous Setup message in the shared footer.
+                        message = str(exc)
+                        if (self.path == '/api/craftmaster/manage/start' and
+                                isinstance(payload, dict) and
+                                payload.get('edition') in ('java', 'bedrock', 'both')):
+                            edition = {'java':'Java', 'bedrock':'Bedrock', 'both':'Java and Bedrock'}[payload['edition']]
+                            message = 'Start ' + edition + ' failed: ' + message
+                        print('[CRAFTMASTER] Management request failed: ' + message, flush=True)
+                        body = json.dumps({'error': message}).encode('utf-8'); status = 409
                     self.send_response(status); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
                     return
                 target = '/Maps/' + quote(owner.world, safe='') + '/MapAnnotations.json'
@@ -1044,6 +1103,52 @@ class TestPreview:
                         self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8')
                         self.send_header('Content-Length',str(len(body)));self.end_headers();return io.BytesIO(body)
                     self.send_error(403);return None
+                if owner.management and path.startswith('/story-site/'):
+                    # The built website is authored HTML/JS. Isolate its origin
+                    # exactly as for the existing sandboxed pack gallery, so it
+                    # cannot read or issue privileged Admin requests.
+                    if not owner.owner_loopback(self):
+                        self.send_error(403); return None
+                    parts = unquote(path).split('/')
+                    try:
+                        if len(parts) < 4 or not re.fullmatch(r'[0-9a-f]{24}', parts[2]) or any(not owner.safe_component(p) for p in parts[3:]):
+                            raise ValueError('Invalid site asset')
+                        site = owner.story_site(parts[2])
+                        if parts[3:] == ['__cinter_revision']:
+                            body = hashlib.sha256((site/'site-manifest.json').read_bytes()).hexdigest().encode('ascii')
+                            self.send_response(200); self.send_header('Content-Type','text/plain')
+                            self.send_header('Access-Control-Allow-Origin','null')
+                            self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(body)))
+                            self.end_headers(); return io.BytesIO(body)
+                        file = site.joinpath(*parts[3:])
+                        if not owner.safe_file(file):
+                            raise ValueError('Site asset unavailable')
+                        content = file.read_bytes() if file.suffix.lower() in ('.html','.htm') else None
+                        if content is not None:
+                            revision = hashlib.sha256((site/'site-manifest.json').read_bytes()).hexdigest()
+                            # Same local, read-only sandbox; no privileged host APIs or credentials.
+                            script = ('<script>(function(){var Revision='+json.dumps(revision)+';'
+                                      'var Url="/story-site/'+parts[2]+'/__cinter_revision";'
+                                      'setInterval(function(){if(document.hidden)return;fetch(Url,{cache:"no-store",credentials:"omit"})'
+                                      '.then(function(Response){return Response.ok?Response.text():Revision;})'
+                                      '.then(function(Value){if(/^[a-f0-9]{64}$/.test(Value)&&Value!==Revision)location.reload();})'
+                                      '.catch(function(){});},2000);})();</script>').encode('utf-8')
+                            head = re.search(br'<head(?:\s[^>]*)?>',content,re.I)
+                            if head:content=content[:head.end()]+script+content[head.end():]
+                            else:content+=script
+                            stream = io.BytesIO(content)
+                        else:
+                            stream = file.open('rb')
+                    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                        self.send_error(404, 'Build and stage the bound Story website first'); return None
+                    self.send_response(200)
+                    self.send_header('Content-Type', self.guess_type(str(file)))
+                    self.send_header('Content-Length', str(len(content) if content is not None else file.stat().st_size))
+                    self.send_header('Cache-Control','no-store')
+                    self.send_header('X-Content-Type-Options', 'nosniff')
+                    self.send_header('Access-Control-Allow-Origin', 'null')
+                    self.send_header('Content-Security-Policy', "sandbox allow-scripts allow-downloads; form-action 'none'; base-uri 'none'; object-src 'none'")
+                    self.end_headers(); return stream
                 if path in ('/server-log/', '/api/craftmaster/logs'):
                     if not owner.management_authorized(self):
                         self.send_error(404); return None
@@ -1369,51 +1474,6 @@ class TestPreview:
     def complete(self):
         self.phase = 'complete'
         print('[CRAFTMASTER PREVIEW] Final map: ' + self.url.rstrip('/') + self.state()['url'], flush=True)
-
-
-def serve_worlds_report(discover, *, browser=True):
-    """Foreground read-only localhost report using the owner's actual native scan."""
-    from html import escape
-    from http.server import BaseHTTPRequestHandler
-    class ReportHandler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path not in ('/', '/index.html'):
-                self.send_error(404)
-                return
-            try:
-                worlds = discover()
-                rows = []
-                for world in worlds:
-                    title = escape(world['name'])
-                    dimensions = escape(', '.join(world.get('dimensions', {})))
-                    rows.append(f'<tr><td>{title}</td><td>{dimensions}</td></tr>')
-                body = ('<!doctype html><html lang="en"><meta charset="utf-8">'
-                        '<meta name="viewport" content="width=device-width,initial-scale=1">'
-                        '<title>CinterForge CraftMaster — Worlds</title><style>'
-                        'body{font:16px system-ui;max-width:900px;margin:3rem auto;padding:0 1rem;}'
-                        'table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:12px;border-bottom:1px solid #aaa}'
-                        '</style><h1>CinterForge CraftMaster</h1><h2>Local Java worlds</h2>'
-                        '<p>Reload to refresh. Use Cinter convert or Cinter start java in the console.</p>'
-                        '<table><thead><tr><th>World</th><th>Dimensions</th></tr></thead><tbody>'
-                        + (''.join(rows) or '<tr><td colspan="2">No local saves found</td></tr>') + '</tbody></table></html>').encode('utf-8')
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                self.send_error(500, 'World scan failed')
-                return
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/html; charset=utf-8')
-            self.send_header('Cache-Control', 'no-store')
-            self.send_header('Content-Length', str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-    with ThreadingHTTPServer(('127.0.0.1', 0), ReportHandler) as server:
-        url = f'http://127.0.0.1:{server.server_port}/'
-        print('[CRAFTMASTER] Worlds report: ' + url + ' (Ctrl-C to close)', flush=True)
-        if browser:
-            webbrowser.open(url)
-        try:
-            server.serve_forever(poll_interval=.25)
-        except KeyboardInterrupt:
-            pass
 
 
 def serve(folder: Path, *, browser: bool = True,

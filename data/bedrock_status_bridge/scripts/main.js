@@ -1,6 +1,7 @@
 // Minecraft Script API → the existing Bedrock console → the existing Terminal host.
 // CinterForge Essentials: item definitions, commands and communications only.
 import './storage.js';
+import { previewNpcMenu, liveNpcEvent, customStoryEvent } from './npc_ui.js';
 import { world, system, ScriptEventSource, ItemStack, CommandPermissionLevel,
   CustomCommandParamType, CustomCommandStatus, InputPermissionCategory } from '@minecraft/server';
 
@@ -534,6 +535,23 @@ system.afterEvents.scriptEventReceive.subscribe(event => {
   if (!event.id.startsWith('cinter:')) return;
   const sender = event.sourceEntity?.name ?? event.initiator?.name ??
     (event.sourceBlock ? 'CommandBlock' : 'World');
+  if(event.id==='cinter:event') {
+    try {customStoryEvent(event);} catch(error) {console.warn('Story custom event rejected: '+String(error));}
+    return; // Never treat authored custom event data as a host shell command.
+  }
+  if (event.id.startsWith('cinter:npc_ui_')) {
+    if (event.id === 'cinter:npc_ui_preview' && event.sourceType === ScriptEventSource.Server) {
+      try {
+        const request=JSON.parse(event.message);
+        const player=world.getAllPlayers().find(p=>p.name===request.player);
+        if (!player) throw new Error('NPC preview player is not online');
+        system.run(()=>previewNpcMenu(player,request.menu).catch(error=>console.warn('CINTERFORGE_NPC_UI_FAILED:'+String(error))));
+      } catch(error) {console.warn('CINTERFORGE_NPC_UI_FAILED:'+String(error));}
+    } else if (event.sourceType === ScriptEventSource.Server) {
+      try {liveNpcEvent(event);} catch(error) {console.warn('CINTERFORGE_NPC_UI_FAILED:'+String(error));}
+    }
+    return; // Never forward these events to the host shell.
+  }
   if (event.id === 'cinter:atlas_positions') {
     // Explicitly reserved: never forward a player-supplied request to the host.
     if (event.sourceType !== ScriptEventSource.Server || !/^[a-f0-9]{32}$/.test(event.message)) return;

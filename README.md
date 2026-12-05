@@ -280,7 +280,7 @@ The planned Linux amd64 `container` target will compose the existing CraftMaster
 After a current native Build and Stage, use the existing lifecycle entry point:
 
 ```sh
-./Cinter                         # foreground localhost Java worlds report
+./Cinter                         # foreground CraftMaster Admin Console (Worlds)
 ./Cinter worlds local            # native Java inventory in console
 ./Cinter convert "Candlewood"    # existing converter + verified Atlas/export
 ./Cinter start java "Candlewood" # foreground Java console; type stop to save

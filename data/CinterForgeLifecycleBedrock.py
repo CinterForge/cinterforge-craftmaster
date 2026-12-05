@@ -60,18 +60,20 @@ def _safe_extract(archive: Path, target: Path) -> None:
 
 
 class CinterForgeLifecycleBedrock:
-    def __init__(self, builds: Path, system: str, *, app: str | None = None):
-        """Bind only the developer Builds Bedrock installation and test paths."""
+    def __init__(self, builds: Path, system: str, *, app: str | None = None, installed_servers: Path | None = None):
+        """Bind the developer or explicitly installed server state, never the app payload."""
         self.builds = builds.resolve(strict=True)
         self.platform = system
         self.target = 'linux' if system == 'mac' else system
         self.app = app or os.environ.get('CPH_APP_ID', 'CinterForgeTerminal')
         if not APP_PATTERN.fullmatch(self.app):
             raise ValueError('Invalid application instance identifier')
-        self.root = self.builds / 'Servers/Bedrock'
+        self.installed_servers = installed_servers
+        self.root = (installed_servers if installed_servers is not None else self.builds / 'Servers') / 'Bedrock'
         self.package_dir = self.root / 'Packages' / self.target
         self.package = self.package_dir / 'current'
-        self.run_root = self.builds / 'Run' / 'Bedrock' / self.app
+        self.run_root = (self.root / 'Run' / self.app if installed_servers is not None
+                         else self.builds / 'Run' / 'Bedrock' / self.app)
         self.receipt = self.run_root / 'eula-acceptance.json'
         self.log_root = self.builds / 'Logs' / ('CinterForgeCraftMaster' if self.app == 'CinterForgeCraftMaster' else 'CinterForgeTerminal') / 'Bedrock'
         self.install_log = self.log_root / 'bedrock-install.log'
@@ -231,7 +233,7 @@ class CinterForgeLifecycleBedrock:
 
     def _verify_log_write(self) -> None:
         try:
-            if self.builds.name != 'Builds':
+            if self.installed_servers is None and self.builds.name != 'Builds':
                 raise OSError(f'Invalid lifecycle Builds root: {self.builds}')
             if self.root.is_symlink() or self.install_log.is_symlink():
                 raise OSError('Refusing linked Bedrock installation/log directory')
@@ -1089,7 +1091,8 @@ def _vm_watchdog_main(argv: list[str]) -> int:
     pid, native_owner = int(pid_text), int(owner_text)
     if pid <= 1 or native_owner <= 1 or system != 'mac':
         raise ValueError('Invalid Bedrock watchdog identity')
-    manager = CinterForgeLifecycleBedrock(Path(builds), system)
+    installed = os.environ.get('CINTER_CRAFTMASTER_INSTALLED_SERVERS')
+    manager = CinterForgeLifecycleBedrock(Path(builds), system, installed_servers=Path(installed) if installed else None)
     while True:
         if not manager._launcher_pid_matches(pid):
             return 0

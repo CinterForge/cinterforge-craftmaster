@@ -1,0 +1,59 @@
+"""Launch the existing CraftMaster management controller from an installed Stage.
+
+Terminal supplies only its writable state and shared installed server paths.
+This entry point never reads a source checkout or runs a build lifecycle.
+The private stdin pipe represents the lifetime of the owning Terminal service.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import sys
+import threading
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--state', required=True, type=Path)
+    parser.add_argument('--servers', required=True, type=Path)
+    parser.add_argument('--java-saves', required=True, type=Path)
+    args = parser.parse_args()
+    data = Path(__file__).resolve().parent
+    package = data.parent
+    state = args.state.absolute()
+    servers = args.servers.absolute()
+    for path in (state, servers, args.java_saves.absolute()):
+        if any(p.is_symlink() for p in (path, *path.parents)) or path == package or path.is_relative_to(package):
+            raise RuntimeError('Unsafe installed management state: ' + str(path))
+    state.mkdir(parents=True, exist_ok=True)
+    # Driver state uses its existing layout, rooted outside the app payload.
+    os.environ['CINTER_BUILDS_ROOT'] = str(state)
+    os.environ['CINTER_CRAFTMASTER_INSTALLED_SERVERS'] = str(servers)
+    os.environ['CINTER_CRAFTMASTER_SAVES_ROOT'] = str(args.java_saves.absolute())
+    for key in ('CINTER_WORLD_PROJECT', 'CINTER_CRAFTU_PROJECT', 'CINTER_DEPLOY_PUBLIC_HOST',
+                'CINTER_DEPLOY_DIRECT_BEDROCK', 'CINTER_CRAFTMASTER_REFERENCE_ROOT'):
+        os.environ.pop(key, None)
+    # Only the two installed package namespaces are added to isolated Python.
+    sys.path[:0] = [str(package), str(data)]
+    from lifecycle import driver
+    driver.REPO = package
+    driver.INSTALLED_SERVERS = servers
+    target = driver.native_target()
+    binary = package / 'bin' / driver.target_exe(target)
+    stop = threading.Event()
+
+    def watch_owner():
+        # EOF also covers a crashed Terminal. Never stop an external service.
+        try:
+            while os.read(sys.stdin.fileno(), 4096):
+                pass
+        finally:
+            stop.set()
+
+    threading.Thread(target=watch_owner, daemon=True).start()
+    driver.start_craftmaster(installed=(binary, data), bind_address='127.0.0.1', stop_event=stop)
+
+
+if __name__ == '__main__':
+    main()

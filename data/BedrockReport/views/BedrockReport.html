@@ -38,7 +38,8 @@
     html[data-management] .report-layout{flex:1 1 0;min-height:0;max-width:none;grid-template-columns:220px minmax(0,1fr) minmax(300px,370px);grid-template-areas:"admin center properties";align-items:stretch;overflow:hidden}
     html[data-management] main{grid-area:center;display:flex;flex-direction:column;padding:14px 18px;min-height:0;overflow:hidden}
     html[data-management] .admin-panel{grid-area:admin;border-left:0;border-right:1px solid #344c65;padding:14px 12px;overflow:auto}
-    .property-panel{grid-area:properties;min-width:0;min-height:0;display:flex;flex-direction:column;gap:10px;padding:14px;background:#162435;border-left:1px solid #344c65;overflow:hidden}
+    .property-panel{grid-area:properties;min-width:0;min-height:0;display:flex;flex-direction:column;gap:10px;padding:14px;background:#162435;border-left:1px solid #344c65;overflow-y:auto;overflow-x:hidden}
+    .property-panel>*{flex-shrink:0}
     .admin-tabs{display:flex;gap:5px;border-bottom:1px solid #344c65;padding-bottom:8px;flex:none}
     .admin-tabs button{flex:1;white-space:nowrap;background:transparent;border-color:transparent;color:#b6cbdc;font-size:.88rem;padding:8px 6px}
     .admin-tabs button[aria-selected="true"]{background:#304f71;border-color:#6687a9;color:#fff}
@@ -63,7 +64,7 @@
     .property-actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;flex:none}
     .property-actions button{padding:7px 3px;font-size:.83rem}
     .property-note{font-size:.75rem;color:#aec5d6;min-height:1.2em;margin:0;overflow-wrap:anywhere}
-    .property-list{overflow:auto;min-height:0;flex:1;border-top:1px solid #344c65;padding-right:3px}
+    .property-list{overflow:visible;min-height:0;flex:none;border-top:1px solid #344c65;padding-right:3px}
     .property-group{margin:12px 0 2px;font-size:.85rem;color:#e2e8f0}.property-row{display:grid;gap:5px;padding:9px 0;border-bottom:1px solid #293e53;font-size:.77rem}
     .property-row label{color:#d0e0ec;overflow-wrap:anywhere;font-weight:600}.property-row small{color:#a5bed0;line-height:1.3}.property-row input,.property-row select{font-size:.8rem}.property-row input:disabled{opacity:.68}
     .property-row[hidden]{display:none}.property-row .secret-clear{font-weight:400;display:flex;align-items:center;gap:5px}.secret-clear input{width:auto}.property-row.dirty label{color:#ffce86}.property-row input[type=password]::placeholder{color:#a5bed0}
@@ -148,7 +149,7 @@
 <section id="join-panel" class="join-panel management-only" aria-label="Connect to Minecraft" hidden>
   <img id="join-thumb" class="join-mobile-thumb" alt="World map" hidden>
   <div class="join-details"><h2 id="join-world">No current world</h2><div id="join-bedrock-status" class="join-state">Bedrock stopped</div><div id="join-bedrock-address" class="join-address"></div><div id="join-java-address" class="join-address java-connection"></div></div>
-  <div class="join-actions"><a id="join-play" class="play" hidden>Play Minecraft</a><a id="join-add" hidden>Add to Minecraft</a><button id="join-copy-bedrock" type="button">Copy Bedrock Address</button><button id="join-copy-java" class="java-connection" type="button">Copy Java Address</button><button id="join-map" type="button">View Atlas</button></div>
+  <div class="join-actions"><a id="join-play" class="play" hidden>Play Minecraft</a><a id="join-add" hidden>Add to Minecraft</a><button id="join-copy-bedrock" type="button">Copy Bedrock Address</button><button id="join-copy-java" class="java-connection" type="button">Copy Java Address</button><button id="join-map" type="button">View Atlas</button><button id="join-website" type="button" disabled>View Website</button></div>
 </section>
 <button id="mobile-admin-toggle" class="mobile-admin-toggle management-only" type="button" aria-expanded="false" aria-controls="admin-layout">Administration ▾</button>
 <div class="report-layout" id="admin-layout">
@@ -228,7 +229,7 @@
     <!-- management-log -->
   </aside>
   <aside class="property-panel management-only" aria-label="Server properties">
-    <section id="world-management" aria-label="Selected world controls"><h3 id="selected-world-name">World actions</h3><button id="set-current" type="button">Set Current</button><button id="world-discord" type="button">Discord</button><button id="world-scan" type="button">Update Map</button><button id="world-update" type="button">Update for Bedrock</button><button id="save-world" type="button">Save World</button><button id="world-download" type="button">Download</button><button id="world-pull" type="button">Pull</button><button id="world-push" type="button">Push</button><label style="grid-column:1/-1"><input id="auto-map-update" type="checkbox"> Auto-update Atlas when load is low</label><label style="grid-column:1/-1"><input id="auto-bedrock-update" type="checkbox"> Auto-update Bedrock when load is low</label><p id="bedrock-update-status" class="property-note" role="status"></p><p id="world-save-status" class="property-note"></p></section><button type="button" id="mobile-properties-toggle" class="mobile-properties-toggle" aria-expanded="false" aria-controls="property-list">Server properties ▾</button><h2>Server properties</h2>
+    <section id="world-management" aria-label="Selected world controls"><h3 id="selected-world-name">World actions</h3><p id="bound-story-name" class="property-note"></p><button id="set-current" type="button">Set Current</button><button id="bind-story" type="button" hidden>Bind Story</button><p id="bind-story-status" hidden role="status"></p><button id="world-discord" type="button">Discord</button><button id="world-scan" type="button">Update Map</button><button id="world-update" type="button">Update for Bedrock</button><button id="save-world" type="button">Save World</button><button id="world-download" type="button">Download</button><button id="world-pull" type="button">Pull</button><button id="world-push" type="button">Push</button><label style="grid-column:1/-1"><input id="auto-map-update" type="checkbox"> Auto-update Atlas when load is low</label><label style="grid-column:1/-1"><input id="auto-bedrock-update" type="checkbox"> Auto-update Bedrock when load is low</label><p id="bedrock-update-status" class="property-note" role="status"></p><p id="world-save-status" class="property-note"></p></section><button type="button" id="mobile-properties-toggle" class="mobile-properties-toggle" aria-expanded="false" aria-controls="property-list">Server properties ▾</button><h2>Server properties</h2>
     <nav class="admin-tabs" role="tablist" aria-label="Properties edition">
       <button type="button" role="tab" data-properties="bedrock" aria-selected="true">Bedrock</button>
       <button type="button" role="tab" data-properties="java" aria-selected="false">Java</button>

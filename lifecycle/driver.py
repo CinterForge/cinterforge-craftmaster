@@ -36,13 +36,15 @@ BUILDS = Path(os.environ.get('CINTER_BUILDS_ROOT', str(REPO.parent / 'Builds')))
 ROOT = BUILDS / 'CinterForgeCraftMaster'
 LOGS = BUILDS / 'Logs/CinterForgeCraftMaster/Lifecycle'
 TARGETS = ('mac', 'linux', 'win')
+# Installed desktop service sets its writable server root explicitly.
+INSTALLED_SERVERS = None
 VERSION = '0.2.0'
 SCHEMA = 'cinterforge.craftmaster.distribution.v1'
 DATA = ('Resources.json', 'Contours.json', 'MCTemplate.mcworld',
         'world-template.htm', 'zoomify-viewer.min.js', 'CinterForgeAtlas.js', 'CinterForgeAtlasEditor.js', 'TownNames.json', 'preview.py', 'portfolio.py', 'portfolio.html', 'world_authoring.py', 'world_commands.py', 'WorldCommands.json', 'BedrockUpdate.json',
         'BedrockReport/views/BedrockReport.html', 'BedrockReport/client/minecraft/CinterForgeBedrockReport.js',
         'BedrockReport/css/card-frames.css', 'BedrockReport/cards/WorldCard.png',
-        'java_server.py', 'craftu_construct.py', 'JavaGenerate.mcfunction', 'CinterForgeJava.py',
+        'java_server.py', 'craftu_construct.py', 'JavaGenerate.mcfunction', 'CinterForgeJava.py', 'management.py',
         'CinterForgeBedrockAccess.py', 'CinterForgeBedrockProperties.py', 'CinterForgeLifecycleBedrock.py')
 # Acceptance world is deliberately fixed: never substitute the newest save.
 ACCEPTANCE_WORLD = 'Candlewood (Candlewood)'
@@ -96,9 +98,16 @@ def targets_for(selection: str) -> tuple[str, ...]:
 def asset_check(root: Path, *, authored=False) -> None:
     # Source validation reads the external project; installed/Stage validation
     # must read its own sealed runtime copy, never the authoring workspace.
-    project_data = minecraft_data.project_content_data(root) if authored else root
     if authored:
-        minecraft_data.project_pack_sources(project_data)
+        from data.craftu_construct import craftu_content_project, canonical_lobby
+        legacy = craftu_content_project(root.parent, BUILDS)
+        project_data = minecraft_data.project_content_data(root) if legacy is not None else canonical_lobby(root.parent, BUILDS)/'Data'
+        if legacy is not None:
+            minecraft_data.project_pack_sources(project_data)
+        else:
+            minecraft_data.base_project_pack_sources(root, BUILDS)
+    else:
+        project_data = root
     for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds'):
         if not (root / pack / 'manifest.json').is_file():
             raise RuntimeError('Missing required CraftMaster pack: ' + pack)
@@ -111,12 +120,12 @@ def asset_check(root: Path, *, authored=False) -> None:
     objects = ('graphic_novel', 'card', 'binder', 'collection', 'magazine_rack')
     items = (*objects, *('terminal_' + size for size in sizes))
     required = {
-        'bedrock_status_bridge': ('entities/cinterforge_visual.json', 'blocks/cinterforge_upper.json', 'scripts/storage.js', 'entities/collection_visual.json', 'entities/magazine_rack_visual.json', 'items/binder.json', 'items/cinter_spawn_egg.json', 'items/cinterforge.json', 'entities/cinter.json', 'trading/economy_trades/cinter.json'),
+        'bedrock_status_bridge': ('entities/cinterforge_visual.json', 'blocks/cinterforge_upper.json', 'scripts/storage.js', 'scripts/npc_ui.js', 'entities/collection_visual.json', 'entities/magazine_rack_visual.json', 'items/binder.json', 'items/cinter_spawn_egg.json', 'items/cinterforge.json', 'entities/cinter.json', 'trading/economy_trades/cinter.json'),
         'bedrock_terminal_resources': ('entity/cinterforge_visual.entity.json', 'textures/entity/cinter_arcade.png', 'textures/blocks/cinter_arcade_upper.png', 'models/entity/cinter_storage.geo.json', 'entity/collection_visual.entity.json', 'entity/magazine_rack_visual.entity.json', 'animations/cinter_storage.animation.json', 'render_controllers/cinter_storage.render_controllers.json', 'textures/entity/cinter_storage.png', 'models/entity/cinter_character.geo.json', 'entity/cinter.entity.json', 'animations/cinter.animation.json', 'animation_controllers/cinter.animation_controllers.json', 'render_controllers/cinter.render_controllers.json', 'textures/entity/cinterforge_cinter.png', 'textures/items/cinter_spawn_egg.png', 'textures/items/cinter_arcade.png', 'textures/textures_list.json', 'textures/items/cinter_binder.png', 'textures/items/cinter_binder_open_front.png', 'textures/items/cinter_binder_open_back.png'),
         'java_object_datapack': (
             'pack.mcmeta', 'data/minecraft/tags/function/load.json',
             'data/cinterforge/function/load.mcfunction',
-            *(f'data/cinter/function/{name}.mcfunction' for name in ('help','give')),
+            *(f'data/cinter/function/{name}.mcfunction' for name in ('help','give','construct')),
             'data/cinterforge/function/give/all.mcfunction',
             'data/cinterforge/function/testgrounds/prepare.mcfunction',
             'data/cinterforge/function/tick.mcfunction', 'data/minecraft/tags/function/tick.json',
@@ -148,6 +157,8 @@ def asset_check(root: Path, *, authored=False) -> None:
     for pack, names in required.items():
         for name in names:
             path = (project_data if pack in minecraft_data.PROJECT_PACKS else root) / pack / name
+            if authored and pack in minecraft_data.BASE_JAVA_PACKS and not path.is_file():
+                path = canonical_lobby(root.parent, BUILDS) / 'Data' / pack / name
             if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
                 missing.append(f'{pack}/{name}')
     if missing:
@@ -163,7 +174,7 @@ def asset_check(root: Path, *, authored=False) -> None:
     # Exact existing CinterForge browser runtime, vendored only for the portable
     # CraftU site. No CDN access or independent engine pin during Build/Stage.
     viewer_vendor = project_data / 'craftu/vendor/babylon/9.26.1/babylon.js'
-    if not viewer_vendor.is_file() or sha(viewer_vendor) != '2aa5ca3f8c6710f0a9e6db0eabf0772a1c950a431241a1197c5e7f68f33bc6d6':
+    if (project_data/'craftu').is_dir() and (not viewer_vendor.is_file() or sha(viewer_vendor) != '2aa5ca3f8c6710f0a9e6db0eabf0772a1c950a431241a1197c5e7f68f33bc6d6'):
         raise RuntimeError('CraftU Babylon.js 9.26.1 bundle integrity mismatch')
     preview = root / 'preview.py'
     # Validate with the actual lifecycle interpreter, including Python 3.11.
@@ -853,11 +864,11 @@ def _standalone_sources(target):
 def setup_mosaicary_structures():
     # Optional local authored Mosaicary inputs: no download, and no requirement
     # for unrelated deployments to carry the authoring repositories.
-    from data.craftu_construct import craftu_project, prepare_structures
+    from data.craftu_construct import craftu_content_project, prepare_structures
     models = Path(os.environ.get('CINTER_CRAFTU_MODELS') or BUILDS/'Assets'/'Mosaicary').resolve()
     if os.environ.get('CINTER_CRAFTU_MODELS') and not (models/'Models').is_dir():
         raise RuntimeError('Configured Mosaicary Models directory missing: '+str(models))
-    project = craftu_project(REPO, BUILDS)
+    project = craftu_content_project(REPO, BUILDS)
     if project is not None or (models/'Models').is_dir():
         if project is None:
             say('No world project configured; preparing base models only')
@@ -1364,7 +1375,8 @@ def stage(target: str) -> None:
         if staging.exists():
             shutil.rmtree(staging)
         os.replace(staged, staging)
-    stage_craftu_site(staging / 'data', BUILDS / 'Assets/craftu')
+    if (staging/'data/craftu').is_dir():
+        stage_craftu_site(staging / 'data', BUILDS / 'Assets/craftu')
     # Restaging the exact accepted binary/resources does not invalidate Test.
     accepted_path = acceptance_root(target) / 'acceptance.json'
     if accepted_path.is_file():
@@ -1917,8 +1929,38 @@ def cached_host_runtime(archive: Path, target: str, *, arch: str | None = None) 
     return cache / ('python/python.exe' if target == 'win' else 'python/bin/cinter-python')
 
 
+def installed_story_runtime(target):
+    """Resolve Terminal's existing Stage-installed Server RuntimeEnv in user state.
+
+    Terminal's RuntimeEnv Stage/install owns archive and inventory verification.
+    Hosting only resolves that installed closure; no developer Setup receipt,
+    extraction, download or content checksum gate belongs in this path.
+    """
+    arch = _runtime_env_arch(target)
+    root = BUILDS / 'CinterForgeServer' / 'Installed' / target / arch / 'RuntimeEnv'
+    receipt_path = root / 'terminal-install.json'
+    launcher = root / ('python/python.exe' if target == 'win' else 'python/bin/cinter-python')
+    bundle = root / 'python/iftoolchain'
+    engine = bundle / 'CinterForgeServer/cf/ifserver/engine'
+    try:
+        if not all(_runtime_env_regular(p) for p in (receipt_path, root/'manifest.json', launcher,
+                                                    engine/'story_session.py', engine/'conversation.py')):
+            raise ValueError('missing installed interpreter, receipt or Story engine')
+        receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+        if (receipt.get('schema') != 'cinterforge.terminal.server-environment.v1' or
+                receipt['artifact'].get('platform') != target or receipt['artifact'].get('arch') != arch or
+                not (bundle/'Tools').is_dir() or (bundle/'Tools').is_symlink() or
+                (target != 'win' and not os.access(launcher, os.X_OK))):
+            raise ValueError('incomplete or incompatible installed RuntimeEnv')
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise RuntimeError('Installed Story RuntimeEnv unavailable; run code install or code update in Terminal: ' + str(error)) from error
+    return launcher
+
+
 def story_runtime(target):
-    """Story previews require the newly tested Server dialogue closure only."""
+    """Resolve the Server-owned dialogue runtime for the current hosting mode."""
+    if INSTALLED_SERVERS is not None:
+        return installed_story_runtime(target)
     archive = verified_runtime_env(target)
     receipt = read_setup_receipt(target)['server_runtime_env']['test']
     if 'RiveScript Standard Brain offline conversation and player isolation' not in receipt['passed_probes']:
@@ -2320,7 +2362,7 @@ def standalone_manager(target):
             python = display / 'python' / ('python.exe' if self.target == 'win' else 'bin/python3')
             return [str(python), '-B', '-s', str(display / 'launch.py')], {}
 
-    return Standalone(BUILDS, target, app='CinterForgeCraftMaster')
+    return Standalone(BUILDS, target, app='CinterForgeCraftMaster', installed_servers=INSTALLED_SERVERS)
 
 
 def converted_terminal_seeds(world: Path) -> list[dict]:
@@ -2466,7 +2508,7 @@ def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=No
         install_standalone_adapter(manager, alias, deploy, provider, launcher, evidence, **({'direct_source':source_path} if direct else {}))
         source = {**source,'converted_terminals':seeds}
         # No runtime depends on the temporary preparation directory after launch.
-        from data.CinterForgeBedrockAccess import install_selected_world_pack, install_cinter_utility_pack
+        from data.CinterForgeBedrockAccess import install_selected_world_pack, install_cinter_utility_pack, install_world_story_pack
         if pack_world is None:
             path = Path(source['path'])
             if path.parent.name == 'Bedrock' and path.parent.parent.name == 'CinterForge' and path.parent.parent.parent.parent == java_saves_root():
@@ -2477,6 +2519,7 @@ def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=No
         record, addon = selected_world_pack(pack_world or source)
         kwargs = {'direct_source':source_path} if direct else {}
         install_selected_world_pack(manager.run_root, alias, record, addon, report=say, **kwargs)
+        install_world_story_pack(manager.run_root, alias, Path((pack_world or source)['path']), report=say, **kwargs)
         retire_legacy_fixture_registration(active, deploy)
         install_cinter_utility_pack(manager.run_root, alias, report=say, **kwargs)
         report('Verifying installed Essentials and pack registrations')
@@ -2793,12 +2836,14 @@ class CraftMasterManagement:
     def __init__(self, target, binary, data, manager):
         import threading
         self.target, self.binary, self.data, self.manager = target, binary, data, manager
+        self.java_root = INSTALLED_SERVERS / 'Java' if INSTALLED_SERVERS is not None else ROOT / 'Server/Java'
         self.lock = threading.RLock()
         self.discord_lock = threading.RLock()
         self.discord_sync_stop = None
         self.java = None; self.java_log = None; self.java_key = None
         self.service_log = None
         self.bedrock_key = None; self.bedrock_offset = 0; self.bedrock_started = 0
+        self.bedrock_npc = None; self.bedrock_npc_offset = 0
         self.bedrock_attempt_offset = None; self.bedrock_start_stage = None
         self.bedrock_launch_error = None
         self.display = None
@@ -3045,18 +3090,64 @@ class CraftMasterManagement:
     def start_java(self, row):
         if row['edition'] != 'java': raise ValueError('Java requires a Java world')
         if self.java_status() in ('running','starting'): return
+        # Open the real Java console log before preflight, so a failed request
+        # never leaves the user with an empty console and an unexplained error.
+        from lifecycle.server_logs import append
+        LOGS.mkdir(parents=True, exist_ok=True)
+        self.java_log = LOGS / ('managed-java-' + uuid.uuid4().hex + '.log')
+        append(self.java_log, 'Start Java requested: ' + row['name'])
+        try:
+            self._launch_java(row)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            append(self.java_log, 'START FAILED: ' + str(error))
+            say('Managed Java startup failed: ' + str(error))
+            raise
+
+    def _launch_java(self, row):
+        from lifecycle.server_logs import append
         world = Path(row['path'])
         from lifecycle.world_artifacts import require_closed_java_save
         require_closed_java_save(world)
-        root = ROOT / 'Server/Java'; _, arch = java_runtime.native_target()
-        prepared = java_runtime.launch_runtime(root, minecraft_data, target=self.target, arch=arch,
-            setup_mac_builds=BUILDS if self.target == 'mac' else None)
+        root = self.java_root; _, arch = java_runtime.native_target()
+        installed = INSTALLED_SERVERS is not None
+        if installed and not minecraft_data.java_eula_accepted(root):
+            raise RuntimeError('Java is not installed for this application. Run java install in Terminal to review the EULA and install it.')
+        try:
+            prepared = java_runtime.launch_runtime(root, minecraft_data, target=self.target, arch=arch,
+                setup_mac_builds=BUILDS if self.target == 'mac' and not installed else None)
+            if installed and not all(path.is_file() for path in prepared):
+                raise FileNotFoundError('Missing installed Java executable or server JAR')
+        except (FileNotFoundError, KeyError, ValueError, TypeError) as error:
+            if installed:
+                raise RuntimeError('Installed Java runtime is incomplete; run java install in Terminal.') from error
+            raise
+        extra = ['--memory-mib', os.environ.get('CINTER_DEPLOY_JAVA_MEMORY_MIB','2048'), '--managed-console']
+        binding_path = world/'CinterForge/WorldDesign.json'
+        if binding_path.is_file():
+            try: extra.extend(('--story-python', str(story_runtime(self.target))))
+            except (OSError, ValueError, RuntimeError, KeyError) as error:
+                message = 'Live Story runtime unavailable; Java remains launchable: ' + str(error)
+                append(self.java_log, message)
+                say(message)
+        selected_project = self.manager._world_settings().get('management_story_projects', {}).get(row['id'])
+        if selected_project:
+            # A moved/stale authoring folder is not a Java hosting dependency.
+            # Omit the override; the controller can use the bundled bound Story.
+            try:
+                from data.craftu_construct import story_project
+                project = Path(selected_project)
+                binding = json.loads(binding_path.read_text('utf-8'))
+                if project.name != binding.get('story_id') or story_project(project.name, REPO, self.data, project.parent) != project:
+                    raise ValueError('Authoring project differs from the world binding; attach again')
+                extra.extend(('--projects-root', str(project.parent)))
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as error:
+                message = 'Story project override unavailable; Java remains launchable: ' + str(error)
+                append(self.java_log, message)
+                say(message)
         command = java_runtime.controller_command(self.binary, self.data, root, world, 'serve',
-            prepared=prepared, extra=('--memory-mib',os.environ.get('CINTER_DEPLOY_JAVA_MEMORY_MIB','2048'),'--managed-console'))
+            prepared=prepared, extra=tuple(extra))
         self.players.apply(row,'java')
-        LOGS.mkdir(parents=True, exist_ok=True)
-        self.java_log = LOGS / ('managed-java-' + uuid.uuid4().hex + '.log')
-        with self.java_log.open('wb') as log:
+        with self.java_log.open('ab') as log:
             self.java = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
                 start_new_session=(os.name != 'nt'))
         self.java_key = row['id']; self.java_ready = False
@@ -3139,6 +3230,34 @@ class CraftMasterManagement:
             self._bedrock_progress('Waiting for native Bedrock console readiness')
             enforce_bedrock_startup(self.manager,startup_commands)
             self._bedrock_progress('Native console ready; startup commands submitted')
+            if row['edition']=='java':
+                try:
+                    from lifecycle.npc_ui import NativeNpcHost, BedrockNpcAdapter, event_volumes
+                    from lifecycle.story_sessions import catalog_rows
+                    from data.craftu_construct import story_project
+                    world = Path(row['path'])
+                    binding = json.loads((world/'CinterForge/WorldDesign.json').read_text('utf-8'))
+                    selected = self.manager._world_settings().get('management_story_projects', {}).get(row['id'])
+                    project = story_project(binding['story_id'],REPO,self.data,Path(selected).parent if selected else None)
+                    adapter = BedrockNpcAdapter(self.manager,self.data)
+                    self.bedrock_npc = NativeNpcHost(world,project,self.data,story_runtime(self.target),'bedrock',adapter)
+                    self.bedrock_npc_offset = self.manager._log_path().stat().st_size
+                    from data.world_authoring import design_binding
+                    _,fallback,volumes=event_volumes(project,design_binding(world,project.name))
+                    adapter.send('config',{'story':project.name,'people':[],'fallback':fallback})
+                    for action,field,items in [('people','people',list(catalog_rows(project,'people'))),('volumes','volumes',volumes)]:
+                        batch=[]
+                        for item in items:
+                            if batch and len(json.dumps({field:batch+[item]},ensure_ascii=True))>1500:
+                                adapter.send(action,{field:batch});batch=[]
+                            batch.append(item)
+                        if batch:adapter.send(action,{field:batch})
+                    adapter.send('ready',{})
+                    self.bedrock_npc.emit('server_started')
+                    self.bedrock_npc.refresh_scoreboard('Started')
+                except (OSError,ValueError,RuntimeError,KeyError,ImportError) as error:
+                    if self.bedrock_npc is not None: self.bedrock_npc.close(); self.bedrock_npc=None
+                    say('Live Story NPCs unavailable; Bedrock remains running: '+str(error))
         except BaseException:
             # Keep the original exception even if cleanup also fails. Never
             # discard the owner of a still-running world or force-stop it.
@@ -3150,7 +3269,15 @@ class CraftMasterManagement:
                 say('Bedrock launch cleanup failed: ' + str(cleanup))
             raise
 
+    def tick_bedrock_npcs(self):
+        if self.bedrock_npc is not None:
+            from lifecycle.npc_ui import bedrock_poll_npcs
+            self.bedrock_npc_offset = bedrock_poll_npcs(self.bedrock_npc,self.manager._log_path(),self.bedrock_npc_offset)
+
     def stop_bedrock(self):
+        if self.bedrock_npc is not None:
+            if self.manager.status()['running']:self.bedrock_npc.emit('server_stopping')
+            self.bedrock_npc.close(); self.bedrock_npc=None
         if self.manager.status()['running']:
             if not self.bedrock_key: raise RuntimeError('External Bedrock session must be stopped by its owner')
             if self.manager.stop(graceful_only=True)['running']: raise RuntimeError('Bedrock has not stopped')
@@ -3417,7 +3544,7 @@ class CraftMasterManagement:
 
     def property_editor(self, edition):
         from lifecycle.admin_properties import Editor
-        return Editor(edition, world=self.world(), java_root=ROOT/'Server/Java',
+        return Editor(edition, world=self.world(), java_root=self.java_root,
                       manager=self.manager, deployed=bool(os.environ.get('CINTER_DEPLOY_PUBLIC_HOST')), players=self.players)
 
     def server_command(self, edition, command, language="native"):
@@ -3444,10 +3571,47 @@ class CraftMasterManagement:
         else: raise ValueError('Invalid server edition')
         return {'message':'Command submitted to '+edition.title()+'; check the live log for its response.'}
 
+    def reload_story_api(self, payload):
+        """Use the existing Java owner; never start, stop or switch a world."""
+        world_id = payload.get('world')
+        if self.java_key != world_id or self.java_status() != 'running':
+            return {'updated':False,'message':'Bound Java world is not running'}
+        row = self.world(world_id)
+        binding = json.loads((Path(row['path'])/'CinterForge/WorldDesign.json').read_text('utf-8'))
+        raw = payload.get('project')
+        selected = self.manager._world_settings().get('management_story_projects',{}).get(world_id)
+        if not isinstance(raw,str) or not selected or Path(raw).resolve()!=Path(selected).resolve() or Path(raw).name!=binding.get('story_id'):
+            raise ValueError('Running Java world is not bound to this exact editable Story')
+        request = uuid.uuid4().hex
+        offset = self.java_log.stat().st_size
+        self.java.stdin.write(('cinter:reload_api '+request+'\n').encode('ascii'))
+        self.java.stdin.flush()
+        marker = '[CraftMaster Java] CINTER_JAVA_API_RELOAD '+request+' '
+        deadline = time.monotonic()+60
+        while self.java.poll() is None and time.monotonic()<deadline:
+            with self.java_log.open('rb') as stream:
+                stream.seek(offset)
+                while True:
+                    line=stream.readline()
+                    if not line.endswith(b'\n'):break
+                    offset=stream.tell()
+                    text=line.decode('utf-8','replace').rstrip('\r\n')
+                    if text.startswith(marker):
+                        result=text[len(marker):]
+                        if re.fullmatch(r'OK [a-f0-9]{64}',result):
+                            return {'updated':True,'revision':result[3:],'message':'CinterForge API Updated'}
+                        raise RuntimeError(result.removeprefix('ERROR '))
+            time.sleep(.05)
+        raise RuntimeError('Java API reload acknowledgement not received; inspect Java log')
+
     def action(self, action, payload):
         if not isinstance(payload, dict):
             raise ValueError('Invalid management request')
-        if action.startswith('story-'):
+        if action == 'story-reload-api':
+            with self.lock:
+                if self.closing: raise RuntimeError('Management service is shutting down')
+                return self.reload_story_api(payload)
+        if action.startswith('story-') and action != 'story-attach-world':
             with self.lock:
                 if self.closing: raise RuntimeError('Management service is shutting down')
                 return self.story_sessions.action(action.removeprefix('story-'), payload)
@@ -3577,6 +3741,28 @@ class CraftMasterManagement:
                                                    'auto_map_update':update.map_enabled})
                 update.set_phase('idle', 'Automatic updates: Atlas '+('on' if update.map_enabled else 'off')+
                                  ', Bedrock '+('on' if update.enabled else 'off'))
+            elif action == 'story-attach-world':
+                # Keep the authoring path on this host, not in the portable save.
+                self.require_stopped()
+                row = self.world(payload.get('id'))
+                if row['edition'] != 'java' or payload.get('id') != row['id']:
+                    raise ValueError('Select an existing Java save')
+                from data.craftu_construct import story_project
+                raw = payload.get('project')
+                if not isinstance(raw, str) or not Path(raw).is_absolute():
+                    raise ValueError('Select the authored Story project')
+                project = Path(raw)
+                resolved = story_project(project.name, REPO, self.data, project.parent)
+                if resolved != project:
+                    raise ValueError('Story project selection is not canonical')
+                minecraft_data.attach_story_item_packs(resolved, Path(row['path']))
+                self.selected = row['id']
+                settings = self.manager._world_settings()
+                projects = dict(settings.get('management_story_projects', {}))
+                projects[self.selected] = str(resolved)
+                self.manager._save_world_settings({**settings, 'management_selected': self.selected,
+                                                  'management_story_projects': projects})
+                return {'message': 'Attached '+project.name+' to '+row['name'], 'world': row['id']}
             elif action == 'refresh': self.refresh()
             elif action == 'select':
                 if not isinstance(payload.get('id'), str): raise ValueError('World ID required')
@@ -3612,6 +3798,7 @@ class CraftMasterManagement:
                 result['message']='Saved world retrieved and published to Cloudflare '+channel+'.'
             elif action == 'start':
                 row = self.world(); edition = payload.get('edition')
+                if payload.get('world', row['id']) != row['id']: raise RuntimeError('Selected world changed; refresh the console first')
                 if edition not in ('java','bedrock','both'): raise ValueError('Invalid server edition')
                 if edition == 'both' and row['edition'] != 'java': edition = 'bedrock'
                 if row['edition']=='java' and not os.environ.get('CINTER_DEPLOY_PUBLIC_HOST'):
@@ -3634,6 +3821,7 @@ class CraftMasterManagement:
                 if edition in ('bedrock','both'): self.start_bedrock(row)
                 if edition in ('java','both'): self.start_java(row)
             elif action == 'stop':
+                if payload.get('world', self.selected) != self.selected: raise RuntimeError('Selected world changed; refresh the console first')
                 edition = payload.get('edition')
                 if edition not in ('java','bedrock','both'): raise ValueError('Invalid server edition')
                 if edition == 'both':
@@ -3742,13 +3930,13 @@ class CraftMasterManagement:
                 finally: self.stop_bedrock()
 
 
-def start_craftmaster(*, installed=None, bind_address=None):
+def start_craftmaster(*, installed=None, bind_address=None, open_browser=False, stop_event=None):
     from lifecycle.server_logs import capture
     with capture(LOGS) as service_log:
-        return _start_craftmaster(installed=installed, bind_address=bind_address, service_log=service_log)
+        return _start_craftmaster(installed=installed, bind_address=bind_address, service_log=service_log, open_browser=open_browser, stop_event=stop_event)
 
 
-def _start_craftmaster(*, installed=None, bind_address=None, service_log=None):
+def _start_craftmaster(*, installed=None, bind_address=None, service_log=None, open_browser=False, stop_event=None):
     import importlib.util
     import signal
     import threading
@@ -3783,11 +3971,14 @@ def _start_craftmaster(*, installed=None, bind_address=None, service_log=None):
             if bind_address is not None: preview.bind_address = bind_address
             preview.admin_verifier=globals().get('ADMIN_VERIFIER')
             control.preview = preview; control.refresh(); control.setup_background_update()
-            stop = threading.Event()
+            stop = stop_event if stop_event is not None else threading.Event()
             def terminate(signum, frame): stop.set()
             previous = signal.signal(signal.SIGTERM, terminate)
             try:
                 with preview:
+                    if open_browser:
+                        import webbrowser
+                        webbrowser.open('http://127.0.0.1:20330/admin/')
                     say('CraftMaster management: http://127.0.0.1:20330/ (' + ('private loopback' if bind_address == '127.0.0.1' else 'management available on all IPv4 interfaces') + ')')
                     try:
                         discord_config = globals().get('DISCORD_LOBBY_CONFIG')
@@ -3798,6 +3989,10 @@ def _start_craftmaster(*, installed=None, bind_address=None, service_log=None):
                         next_players=0
                         while not stop.wait(.5):
                             control.maybe_background_update()
+                            if control.bedrock_npc is not None and control.lock.acquire(blocking=False):
+                                try: control.tick_bedrock_npcs()
+                                except (OSError,RuntimeError,ValueError) as error: say('Bedrock NPC polling deferred: '+str(error))
+                                finally: control.lock.release()
                             if time.monotonic()>=next_players and control.bedrock_key:
                                 next_players=time.monotonic()+2
                                 if control.lock.acquire(blocking=False):
@@ -3881,8 +4076,13 @@ def start_world(arguments: list[str]) -> None:
     else:
         prepared = java_runtime.launch_runtime(root, minecraft_data, target=target, arch=arch,
             setup_mac_builds=BUILDS if target == 'mac' else None)
+    extra = ['--memory-mib', str(args.memory_mib)]
+    if not args.check and (world/'CinterForge/WorldDesign.json').is_file():
+        try: extra.extend(('--story-python', str(story_runtime(target))))
+        except (OSError, ValueError, RuntimeError, KeyError) as error:
+            say('Live Story runtime unavailable; Java remains launchable: '+str(error))
     command = java_runtime.controller_command(binary, data, root, world, 'serve',
-        prepared=prepared, extra=('--memory-mib', str(args.memory_mib)))
+        prepared=prepared, extra=tuple(extra))
     if args.check:
         command.append('--check')
     else:
@@ -4871,11 +5071,23 @@ def dispatch(args: list[str]) -> None:
     if not args or args == ['report']:
         if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
             raise RuntimeError('World report requires a native Minecraft host')
-        binary, _ = validate_staged(native_target())
-        from lifecycle.preview import serve_worlds_report
-        return serve_worlds_report(lambda: discover_java_worlds(binary))
+        # Reuse an already running owner instead of starting a competing host.
+        from http.client import HTTPConnection
+        connection = HTTPConnection('127.0.0.1', 20330, timeout=3)
+        try:
+            connection.request('GET', '/admin/')
+            response = connection.getresponse()
+            if response.status != 200 or b'data-hosted data-management' not in response.read(1024 * 1024):
+                raise RuntimeError('Port 20330 is occupied by a different service')
+        except ConnectionRefusedError:
+            return start_craftmaster(open_browser=True)
+        finally:
+            connection.close()
+        import webbrowser
+        webbrowser.open('http://127.0.0.1:20330/admin/')
+        return
     if args[0] in ('--help', '-h', 'help'):
-        print('Usage: ./Cinter [report]  (local Java worlds report)\n'
+        print('Usage: ./Cinter [report]  (CraftMaster Admin Console)\n'
               '       ./Cinter setup|build|stage|test|all [mac|linux|win|all] [world name]\n'
               '       ./Cinter publish world ["<worldname>" <internal|beta|release|all>]\n'
               '       ./Cinter publish atlas "<worldname>" <internal|beta|release|all>\n'
@@ -4884,6 +5096,7 @@ def dispatch(args: list[str]) -> None:
               '       ./Cinter worlds [internal|beta|release|local]\n'
               '       ./Cinter convert "<worldname>"\n'
               '       ./Cinter test story (offline native Story and conversation smoke)\n'
+              '       ./Cinter npc preview <java|bedrock> <STORY-id> <person-id> <player> [page]\n'
               '       ./Cinter start craftmaster (persistent management report on port 20330)\n'
               '       ./Cinter start java "<worldname>" [--memory-mib MIB] [--check]\n'
               '       ./Cinter start bedrock "<worldname>" (local standalone Endstone display candidate)\n'
@@ -4905,6 +5118,14 @@ def dispatch(args: list[str]) -> None:
               '       ./Cinter all linux publish <configured deployment> <admin_pass>')
         return
     action = args[0]
+    if args[:2] == ['npc', 'preview']:
+        from lifecycle.npc_ui import ID, preview_command
+        if len(args) not in (6, 7) or not ID.fullmatch(args[3]) or not args[3].startswith('STORY-'):
+            raise ValueError('Usage: ./Cinter npc preview <java|bedrock> <STORY-id> <person-id> <player> [page]')
+        project = BUILDS / 'InteractiveFiction/Projects' / args[3]
+        page = int(args[6]) if len(args) == 7 else 1
+        print(preview_command(project, args[4], args[2], args[5], page))
+        return
     if args == ['test','story']:
         if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
             raise RuntimeError('Story acceptance requires the native authoring host')
@@ -4914,6 +5135,31 @@ def dispatch(args: list[str]) -> None:
                             lambda: story_runtime(target))
         try: return smoke(sessions)
         finally: sessions.close()
+    if args[:2] == ['story','attach']:
+        from lifecycle.story_sessions import ID
+        if len(args) not in (4,7) or not ID.fullmatch(args[2]) or not args[2].startswith('STORY-'):
+            raise ValueError('Usage: ./Cinter story attach <STORY-id> <Java-save-folder> [x y z]')
+        name = args[3]
+        if name in ('','.','..') or '/' in name or '\\' in name or ':' in name:
+            raise ValueError('Specify the actual Java save folder name')
+        origin = list(map(int,args[4:])) if len(args)==7 else None
+        from data.craftu_construct import LOBBY_PROJECT, story_project
+        if args[2] == LOBBY_PROJECT:
+            # The standalone attach command uses the same staged snapshot as Java.
+            _, data = validate_staged(native_target())
+            project = story_project(args[2], REPO, data)
+        else:
+            project = story_project(args[2], REPO, build_runtime_data(native_target()), BUILDS/'InteractiveFiction/Projects')
+        target = minecraft_data.attach_story_item_packs(project,java_saves_root()/name,origin)
+        say('World Story resources: '+str(target))
+        return
+    if args[:2] == ['build','story-packs']:
+        from lifecycle.story_sessions import ID
+        if len(args) != 3 or not ID.fullmatch(args[2]) or not args[2].startswith('STORY-'):
+            raise ValueError('Usage: ./Cinter build story-packs <STORY-id>')
+        receipt = minecraft_data.build_story_item_packs(BUILDS/'InteractiveFiction/Projects'/args[2])
+        say('Story item packs: '+str(receipt.parent))
+        return
     if args == ['build','content']:
         return build_content()
     if len(args)==3 and args[:2]==['setup','content']:

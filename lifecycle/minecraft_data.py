@@ -776,11 +776,312 @@ def craftu_offline_assets(data: Path) -> str:
 
 
 PROJECT_PACKS = ('java_object_datapack', 'java_object_resources', 'bedrock_craftu_resources', 'craftu')
+BASE_JAVA_PACKS = PROJECT_PACKS[:2]
+LOBBY_PROJECT = 'STORY-Lets-All-Go-to-the-Lobby'
+
+
+
+# Source-backed story items use the existing item-artwork registry and Java
+# model format. Unlike the fixed CraftU Essentials composition, these packs
+# are exported per Story and never replace global Essentials.
+STORY_ITEM_PACKS = ('java_object_resources', 'bedrock_object_datapack', 'bedrock_object_resources')
+
+
+def java_story_resource_member(name: str) -> bool:
+    """Select native members; leave editable artwork and documentation authored.
+
+    Older attached StoryPacks also contain these authoring-only files. Use the
+    same policy when exporting and merging them; reject other unexpected paths.
+    """
+    try:
+        from lifecycle.world_artifacts import is_filesystem_metadata, safe_member
+    except ModuleNotFoundError:
+        from world_artifacts import is_filesystem_metadata, safe_member
+    if is_filesystem_metadata(name):
+        return False
+    parts = safe_member(name).parts
+    if name == 'README.md' or parts[0] == 'Artwork':
+        return False
+    if name == 'pack.mcmeta':
+        return True
+    if not name.startswith('assets/') or not re.fullmatch(r'[a-z0-9_./-]+', name):
+        raise ValueError('Invalid Story resource member: ' + name)
+    return True
+
+
+def story_item_pack_inputs(project: Path):
+    """Resolve actual pack members and canonical native item bindings.
+
+    No world is opened or modified. Bedrock icons are derived byte-for-byte
+    from the Java texture, and identity is never inferred from display names.
+    """
+    try:
+        from lifecycle.story_sessions import ID, catalog_rows, regular
+        from lifecycle.world_artifacts import is_filesystem_metadata, safe_member
+    except ModuleNotFoundError:
+        # The Build resource closure installs these same owner modules flat.
+        from story_sessions import ID, catalog_rows, regular
+        from world_artifacts import is_filesystem_metadata, safe_member
+    project = Path(project).absolute()
+    if not ID.fullmatch(project.name) or not project.name.startswith('STORY-'):
+        raise ValueError('Expected a stable Story project ID')
+    data = project / 'Data'
+    things = catalog_rows(project, 'things')
+    registry = json_read(regular(project, 'Data/item-artwork.json'))
+    if registry.get('schema') != 'cinterforge.craftu.item-artwork.v1' or not isinstance(registry.get('records'), dict):
+        raise ValueError('Invalid authored item-artwork registry')
+    packs = {}
+    for name in STORY_ITEM_PACKS:
+        folder = data / name
+        if not folder.is_dir() or any(p.is_symlink() for p in (folder,*folder.parents)):
+            raise ValueError('Missing or linked Story pack: '+name)
+        members = {}
+        for path in sorted(folder.rglob('*')):
+            rel = path.relative_to(folder)
+            if is_filesystem_metadata(rel) or '__pycache__' in rel.parts:
+                continue
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                raise ValueError('Unsafe Story pack member: '+str(rel))
+            if path.is_file():
+                safe_member(rel.as_posix())
+                if name == 'java_object_resources' and not java_story_resource_member(rel.as_posix()):
+                    continue
+                members[rel.as_posix()] = path.read_bytes()
+        packs[name] = members
+    java, behavior, resource = (packs[name] for name in STORY_ITEM_PACKS)
+    # Validate native pack metadata before generating anything.
+    if not isinstance(json.loads(java['pack.mcmeta']).get('pack'), dict):
+        raise ValueError('Invalid Java resource pack metadata')
+    manifests = [json.loads(p['manifest.json']) for p in (behavior, resource)]
+    for manifest, kind in zip(manifests, ('data','resources')):
+        if (manifest.get('format_version') != 2 or len(manifest.get('modules', [])) != 1
+                or manifest['modules'][0].get('type') != kind):
+            raise ValueError('Invalid Bedrock Story pack manifest')
+    atlas = json.loads(resource['textures/item_texture.json'])['texture_data']
+    definitions = {}
+    for name, raw in behavior.items():
+        if name.startswith('items/') and name.endswith('.json'):
+            item = json.loads(raw)['minecraft:item']
+            identity = item['description']['identifier']
+            if identity in definitions:
+                raise ValueError('Duplicate Bedrock item: '+identity)
+            definitions[identity] = item
+    java_atlas = json.loads(java['assets/minecraft/atlases/items.json'])['sources']
+    bindings, seen, seen_models, seen_icons = {}, set(), set(), set()
+    for key, row in sorted(registry['records'].items()):
+        if key not in things or not ID.fullmatch(key):
+            raise ValueError('Artwork has no authored Thing: '+key)
+        carrier, model = row['java_item'], row['java_model']
+        native, icon = row['bedrock_item'], row['bedrock_icon']
+        if (not re.fullmatch(r'minecraft:[a-z0-9_]+', carrier)
+                or not re.fullmatch(r'[a-z0-9_.-]+:[a-z0-9_/-]+', model)
+                or '..' in model or '//' in model
+                or not re.fullmatch(r'[a-z0-9_]+:[a-z0-9_]+', native)
+                or native.startswith('minecraft:')
+                or not re.fullmatch(r'[a-z0-9_]+', icon)
+                or native != things[key].get('minecraft_id')
+                or native in seen or model in seen_models or icon in seen_icons):
+            raise ValueError('Invalid or conflicting native item binding: '+key)
+        seen.add(native); seen_models.add(model); seen_icons.add(icon)
+        namespace, slug = model.split(':',1)
+        item_model = json.loads(java[f'assets/{namespace}/items/{slug}.json'])['model']
+        expected_model = f'{namespace}:item/{slug}'
+        if item_model != {'type':'minecraft:model','model':expected_model}:
+            raise ValueError('Unexpected Java item model: '+key)
+        geometry = json.loads(java[f'assets/{namespace}/models/item/{slug}.json'])
+        texture = geometry['textures']['layer0']
+        if not re.fullmatch(r'[a-z0-9_.-]+:[a-z0-9_/-]+', texture) or '..' in texture:
+            raise ValueError('Unsafe texture ID: '+key)
+        tn, ts = texture.split(':',1)
+        texture_path = f'assets/{tn}/textures/{ts}.png'
+        if row['texture'] != 'java_object_resources/'+texture_path:
+            raise ValueError('Java model and registry texture differ: '+key)
+        png = java[texture_path]
+        if not png.startswith(b'\x89PNG\r\n\x1a\n') or {'type':'minecraft:single','resource':texture} not in java_atlas:
+            raise ValueError('Missing Java atlas texture: '+key)
+        definition = definitions[native]['components']
+        if definition['minecraft:icon']['textures']['default'] != icon:
+            raise ValueError('Bedrock definition and registry icon differ: '+key)
+        dest = atlas[icon]['textures']
+        if not re.fullmatch(r'textures/items/[a-z0-9_/-]+',dest) or '..' in dest or '//' in dest:
+            raise ValueError('Unsafe Bedrock texture path: '+key)
+        dest += '.png'
+        if dest in resource and resource[dest] != png:
+            raise ValueError('Conflicting Bedrock artwork: '+key)
+        resource[dest] = png
+        # Match exact authored identity, not the carrier or display name.
+        encode = lambda value: json.dumps(value, ensure_ascii=True, separators=(',',':'))
+        custom = encode({'cinterforge':{'kind':'story_item','story':project.name,'thing':key}})
+        name = encode({'text':things[key]['name'],'italic':False})
+        bindings[key] = {'java':{'give_item':carrier+'[minecraft:item_model='+encode(model)+',minecraft:custom_name='+name+',minecraft:custom_data='+custom+']',
+                                 'match_item':carrier+'[minecraft:custom_data='+custom+']'},
+                         'bedrock':{'item':native}, 'texture':row['texture']}
+    if set(definitions) != seen or set(atlas) != seen_icons or not bindings:
+        raise ValueError('Unbound Bedrock item definition or texture')
+    return packs, bindings
+
+
+def graphic_novel_bedrock_binding(project, record):
+    """A unique native item ID for one authored PDF, reusing the shared icon.
+
+    Bedrock lacks Java's arbitrary item custom_data. Identity therefore lives
+    in the generated item definition, not a generic book or a second artwork.
+    """
+    try:
+        from lifecycle.story_sessions import ID, regular
+    except ModuleNotFoundError:
+        from story_sessions import ID, regular
+    key = record.get('id')
+    if (not isinstance(key,str) or not ID.fullmatch(key) or
+            record.get('content-class') != 'graphic-novel' or record.get('minecraft_id') != 'cinter:graphic_novel'):
+        raise ValueError('Invalid authored Graphic Novel identity')
+    title = record.get('title') or record.get('name')
+    relative = record.get('pdf')
+    if not isinstance(title,str) or not title or len(title)>80 or not isinstance(relative,str) or not relative.lower().endswith('.pdf'):
+        raise ValueError('Invalid Graphic Novel metadata')
+    pdf = regular(project,'Data/'+relative)
+    with pdf.open('rb') as stream:
+        if stream.read(5)!=b'%PDF-': raise ValueError('Graphic Novel content must be a PDF')
+    stable = hashlib.sha256((project.name+'\0'+key).encode()).hexdigest()[:32]
+    identity = 'cinter:novel_'+stable
+    return {'item':identity, 'title':title, 'story':project.name,'thing':key,'pdf':relative,'pdf_sha256':digest(pdf)}
+
+
+def build_story_item_packs(project: Path, *, output=None):
+    """Build standalone native packs under the Story's visible Intermediates.
+
+    Pack UUIDs are deterministic per project. The authored template remains
+    untouched; each exported behavior pack depends on its own resource pack.
+    This is an explicit authoring export, not automatic world installation.
+    """
+    import uuid
+    import zipfile
+    packs, bindings = story_item_pack_inputs(project)
+    project = Path(project).absolute()
+    uid = lambda key: str(uuid.uuid5(uuid.NAMESPACE_URL, 'https://cinterforge.com/story/'+project.name+'/'+key))
+    for kind, name in (('behavior','bedrock_object_datapack'),('resource','bedrock_object_resources')):
+        members = packs[name]
+        manifest = json.loads(members['manifest.json'])
+        manifest['header']['uuid'] = uid(kind)
+        manifest['header']['name'] = project.name+' '+kind
+        manifest['modules'][0]['uuid'] = uid(kind+'-module')
+        if kind == 'behavior':
+            resource = json.loads(packs['bedrock_object_resources']['manifest.json'])
+            manifest['dependencies'] = [{'uuid':uid('resource'),'version':resource['header']['version']}]
+        members['manifest.json'] = (json.dumps(manifest,indent=2)+'\n').encode()
+    try:
+        from lifecycle.story_sessions import catalog_rows
+    except ModuleNotFoundError:
+        from story_sessions import catalog_rows
+    novels = {}
+    for key, record in catalog_rows(project,'things').items():
+        if record.get('content-class') != 'graphic-novel': continue
+        binding = graphic_novel_bedrock_binding(project,record)
+        # One native definition per PDF identity, no duplicated texture/model.
+        filename = 'items/'+binding['item'].split(':',1)[1]+'.json'
+        behavior = packs['bedrock_object_datapack']
+        if filename in behavior: raise ValueError('Conflicting generated Graphic Novel item')
+        definition = {'format_version':'1.21.100','minecraft:item':{
+            'description':{'identifier':binding['item']},'components':{
+            'minecraft:display_name':{'value':binding['title']},
+            'minecraft:icon':{'textures':{'default':'cinter_graphic_novel'}},
+            'minecraft:max_stack_size':16,'minecraft:tags':{'tags':['minecraft:bookshelf_books']}}}}
+        behavior[filename]=(json.dumps(definition,indent=2)+'\n').encode()
+        novels[key]=binding
+    out = Path(output).absolute() if output is not None else project/'Source/Intermediates/Minecraft'
+    if any(p.is_symlink() for p in (out,*out.parents)):
+        raise ValueError('Linked Story pack output path')
+    out.mkdir(parents=True,exist_ok=True)
+    receipt = out/'ItemBindings.json'
+    receipt.unlink(missing_ok=True)
+    archives = {}
+    for name, filename in zip(STORY_ITEM_PACKS,('JavaResources.zip','BedrockBehavior.mcpack','BedrockResources.mcpack')):
+        target = out/filename
+        pending = out/(filename+'.part')
+        try:
+            with zipfile.ZipFile(pending,'w',compression=zipfile.ZIP_DEFLATED) as z:
+                for rel, content in sorted(packs[name].items()):
+                    info = zipfile.ZipInfo(rel,(1980,1,1,0,0,0)); info.compress_type = zipfile.ZIP_DEFLATED
+                    z.writestr(info,content)
+            os.replace(pending,target)
+        finally:
+            pending.unlink(missing_ok=True)
+        archives[filename] = digest(target)
+    result = {'schema':'cinterforge.story.item-bindings.v1','story':project.name,'items':bindings,'graphic_novels':novels,'archives':archives}
+    json_write(receipt,result)
+    return receipt
+
+
+
+def attach_story_item_packs(project: Path, world: Path, origin=None):
+    """Explicit stopped-world authoring operation; never writes terrain or NBT."""
+    import zipfile
+    try:
+        from lifecycle.world_artifacts import require_closed_java_save
+        from data.world_authoring import bind_design, binding_path
+    except ModuleNotFoundError:
+        from world_artifacts import require_closed_java_save
+        from world_authoring import bind_design, binding_path
+    project, world = Path(project).absolute(), Path(world).absolute()
+    if (not world.is_dir() or not (world/'level.dat').is_file() or
+            any(p.is_symlink() for p in (world/'level.dat', world, *world.parents))):
+        raise ValueError('Expected a closed, existing Java save')
+    require_closed_java_save(world)
+    binding = binding_path(world)
+    if binding.exists():
+        current = json_read(binding)
+        if current.get('story_id') != project.name:
+            raise ValueError('World is already associated with another Story')
+        if origin is not None and current.get('origin') is not None and current['origin'] != list(origin):
+            raise ValueError('Origin differs from existing world design binding')
+    target = world/'CinterForge/StoryPacks.zip'
+    if target.is_symlink() or target.parent.is_symlink():
+        raise ValueError('Linked world Story pack destination')
+    target.parent.mkdir(exist_ok=True)
+    pending = target.with_suffix('.zip.part')
+    if pending.is_symlink():
+        raise ValueError('Linked pending Story pack')
+    # Attachment reads authored inputs, including the read-only bundled Lobby.
+    # Export scratch belongs to the save, not a source checkout or app bundle.
+    try:
+        with tempfile.TemporaryDirectory(prefix='StoryPack-',dir=target.parent) as temp:
+            receipt = build_story_item_packs(project,output=Path(temp))
+            result = json_read(receipt)
+            with zipfile.ZipFile(pending,'w',compression=zipfile.ZIP_DEFLATED) as z:
+                for name in ('ItemBindings.json', *sorted(result['archives'])):
+                    info = zipfile.ZipInfo(name,(1980,1,1,0,0,0)); info.compress_type = zipfile.ZIP_DEFLATED
+                    z.writestr(info,(receipt.parent/name).read_bytes())
+        if not binding.exists():
+            bind_design(world, project.name, list(origin) if origin is not None else None, project=project)
+        os.replace(pending,target)
+    finally:
+        pending.unlink(missing_ok=True)
+    return target
 
 
 def project_content_data(authored: Path):
     from data.craftu_construct import project_content_data as resolve
     return resolve(authored.parent, Path(os.environ.get('CINTER_BUILDS_ROOT') or authored.parent.parent/'Builds'))
+
+
+def base_project_pack_sources(authored: Path, builds=None):
+    """Read base Java Essentials from the built-in Lobby authored project."""
+    from data.craftu_construct import canonical_lobby
+    root = canonical_lobby(authored.parent, builds) / 'Data'
+    sources = {}
+    for pack in BASE_JAVA_PACKS:
+        folder = root / pack
+        if folder.is_symlink() or not (folder/'pack.mcmeta').is_file():
+            raise RuntimeError('Missing built-in Lobby pack: ' + str(folder))
+        for path in sorted(folder.rglob('*')):
+            relative = path.relative_to(root)
+            if content_artifacts().is_filesystem_metadata(relative) or '__pycache__' in relative.parts:
+                continue
+            if path.is_symlink():
+                raise RuntimeError('Linked Lobby pack member: ' + str(path))
+            if path.is_file():
+                sources[relative.as_posix()] = path
+    return sources
 
 
 def project_pack_sources(root: Path):
@@ -822,14 +1123,14 @@ def project_pack_sources(root: Path):
     return sources
 
 
-def authored_runtime_sources(authored: Path, names):
+def authored_runtime_sources(authored: Path, names, builds=None):
     """Compose application and project sources; only Build materializes runtime copies."""
-    # data/ is the runtime resource root. Only the mapping authoring workspace
-    # is excluded; adding a module, page, or pack member needs no allowlist edit.
+    # data/ is the runtime resource root. Exclude mapping authoring and any
+    # obsolete repo Projects directory; Build reads the canonical Lobby below.
     sources = {}
     metadata = content_artifacts().is_filesystem_metadata
     def excluded(relative):
-        return (relative.parts[0] == 'mappings' or metadata(relative)
+        return (relative.parts[0] in ('mappings', 'Projects') or metadata(relative)
                 or any(part.startswith('.') or part == '__pycache__' for part in relative.parts))
     for directory, folders, filenames in os.walk(authored):
         folder = Path(directory)
@@ -851,16 +1152,64 @@ def authored_runtime_sources(authored: Path, names):
         if name not in sources:
             raise RuntimeError('Missing application entrypoint: ' + name)
     sources.update({'world_artifacts.py': authored.parent / 'lifecycle/world_artifacts.py',
-                    'minecraft_data.py': authored.parent / 'lifecycle/minecraft_data.py'})
-    sources.update(project_pack_sources(project_content_data(authored)))
+                    'minecraft_data.py': authored.parent / 'lifecycle/minecraft_data.py',
+                    'story_sessions.py': authored.parent / 'lifecycle/story_sessions.py'})
+    # Ship the existing management controller, not a second desktop report.
+    # The same lifecycle modules also serve the standalone/deployed console.
+    for path in sorted((authored.parent / 'lifecycle').glob('*.py')):
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError('Unsafe management controller member: ' + str(path))
+        sources['lifecycle/' + path.name] = path
+    # Build consumes the single canonical editable project. A repo Projects
+    # folder is never an authoring authority, and Stage never reads this tree.
+    from data.craftu_construct import craftu_content_project, canonical_lobby
+    lobby = canonical_lobby(authored.parent, builds)
+    for group in ('Data', 'Source'):
+        folder = lobby / group
+        if folder.is_symlink() or not folder.is_dir():
+            raise RuntimeError('Missing or unsafe Lobby input: ' + str(folder))
+    generated = {'Game', 'Site', 'Play', 'Story', 'Validation', 'Intermediates', 'Build', 'Index'}
+    for path in sorted(lobby.rglob('*')):
+        relative = path.relative_to(lobby)
+        if metadata(relative) or any(part.startswith('.') or part == '__pycache__' for part in relative.parts):
+            continue
+        if relative.parts[0] in generated:
+            continue
+        if relative.parts[0] == 'Source' and any(part in ('Intermediates', 'Build', 'Index') for part in relative.parts[1:]):
+            continue
+        if relative.parts[0] == 'Source' and relative.name in ('Metadata.iFiction', 'Release.blurb', 'manifest.plist'):
+            continue
+        if path.is_symlink():
+            raise RuntimeError('Linked Lobby input: ' + str(path))
+        if path.is_file():
+            sources['Projects/' + LOBBY_PROJECT + '/' + relative.as_posix()] = path
+    # The compiled runtime product is separate from the editable Lobby seed.
+    # A missing/stale compiler product does not block construction or startup;
+    # live Story execution must refuse it rather than run stale gameplay.
+    from lifecycle.story_sessions import compiled_story_sources
+    try:
+        compiled = compiled_story_sources(lobby)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+        print('Lobby live Story product unavailable; run Server Build and Stage: ' + str(error), file=sys.stderr)
+    else:
+        sources.update({'StoryProducts/' + LOBBY_PROJECT + '/' + name: path
+                        for name, path in compiled.items()})
+    # Always require the canonical base packs, even during the legacy CraftU
+    # overlay transition. The overlay must not conceal missing Lobby inputs.
+    sources.update(base_project_pack_sources(authored, builds))
+    legacy = craftu_content_project(authored.parent, builds)
+    if legacy is not None:
+        # Transitional compatibility for the University-specific complete
+        # conversion fixture. No other Story is consulted.
+        sources.update(project_pack_sources(legacy/'Data'))
     return sources
 
 
 
 def craftu_runtime_sources(builds: Path, authored: Path):
     """Verified construction inputs from Setup; no authoring checkout on the host."""
-    from data.craftu_construct import craftu_project, resolve_campus
-    project = craftu_project(authored, builds)
+    from data.craftu_construct import craftu_content_project, resolve_campus
+    project = craftu_content_project(authored, builds)
     models = Path(os.environ.get('CINTER_CRAFTU_MODELS') or builds/'Assets/Mosaicary').resolve()
     if project is None:
         # Unrelated converter-only builds remain supported. A deployment with
@@ -904,6 +1253,16 @@ def _craftu_construction_sources(project: Path, models: Path, structures: Path, 
     for name in ('layout', 'world', 'people', 'places', 'things', 'walkthrough', 'map'):
         add('Project', project, 'Data/' + name + '.json')
     add('Project', project, world['source'])
+    website = project/'Data/website.json'
+    if website.is_file():
+        add('Project', project, 'Data/website.json')
+    audio = json_read(website).get('audio','Sounds/Atlas.mp3') if website.is_file() else 'Sounds/Atlas.mp3'
+    if audio:
+        relative = Path(audio)
+        if relative.is_absolute() or '..' in relative.parts or relative.suffix.lower() != '.mp3' or '\\' in audio or ':' in audio:
+            raise ValueError('Unsafe authored world audio path')
+        if (project/'Data'/relative).is_file():
+            add('Project', project, Path('Data')/relative)
     if resolved is None:
         campus = json_read(project/'ResolvedLayout.json')
         paths, metadata = {}, {}
@@ -1018,7 +1377,7 @@ def verify_content(directory: Path, engine: Path):
     closure = verify_craftu_deployment_sources(data, files)
     expected = set(closure) | set(content_members(data))
     if expected != set(files): raise RuntimeError('Unexpected content file inventory')
-    for name in ('help','give','construct_craftu','construct_testgrounds','cancel'):
+    for name in ('help','give','construct','construct_testgrounds','cancel'):
         path = data/'java_object_datapack/data/cinter/function'/ (name+'.mcfunction')
         if not path.is_file() or not path.stat().st_size: raise RuntimeError('Missing public function: '+name)
     return data
@@ -1077,7 +1436,7 @@ def stage_build_resources(builds: Path, authored: Path, destination: Path, names
     try:
         pending = scratch / 'data'
         pending.mkdir()
-        sources = {**authored_runtime_sources(authored, names),
+        sources = {**authored_runtime_sources(authored, names, builds),
                    **craftu_runtime_sources(builds, authored),
                    **{name: refs / name for name in REFERENCE_NAMES},
                    'ResourcesNew.json': reviewed_overlay(builds, authored)}
@@ -1514,10 +1873,45 @@ def installed_content_setup(engine, state, target, local_directory=None, interse
     return setup_content(state,engine,target,local_directory=local_directory,interserver_url=interserver_url)
 
 
-if __name__=='__main__':
-    # Called only by the existing Terminal command adapter; no authoring imports.
-    if len(sys.argv)!=6 or sys.argv[1]!='setup-content': raise SystemExit('Invalid packaged content command')
+def installed_story_attach(engine: Path, project: Path, world: Path):
+    """Packaged CLI for the same stopped-world `story attach` operation.
+
+    An explicit editable project selected by Terminal is the authoring input;
+    the standalone developer command retains its bundled Lobby default.
+    """
+    manifest_path = engine.parent / 'manifest.json'
+    if manifest_path.is_symlink():
+        raise RuntimeError('Linked CraftMaster Stage manifest')
+    manifest = json_read(manifest_path)
+    if manifest.get('schema') != 'cinterforge.craftmaster.stage.v1':
+        raise RuntimeError('Invalid CraftMaster Stage')
+    for name in ('minecraft_data.py', 'story_sessions.py', 'world_artifacts.py',
+                 'world_authoring.py', 'world_commands.py', 'WorldCommands.json', 'craftu_construct.py'):
+        path = engine / name
+        if path.is_symlink() or not path.is_file() or digest(path) != manifest['files'].get('data/' + name):
+            raise RuntimeError('CraftMaster attach runtime checksum mismatch: ' + name)
     try:
-        installed_content_setup(Path(__file__).resolve().parent,Path(sys.argv[2]).resolve(),sys.argv[3],Path(sys.argv[4]) if sys.argv[4] else None,sys.argv[5] or None)
-    except (OSError,ValueError,RuntimeError,KeyError,TypeError) as exc:
-        raise SystemExit('CraftMaster content setup failed: '+str(exc)) from None
+        from data.craftu_construct import story_project
+    except ModuleNotFoundError:
+        from craftu_construct import story_project
+    project = Path(project).absolute()
+    selected = story_project(project.name, engine.parent, engine, project.parent)
+    if selected != project:
+        raise ValueError('Selected Story differs from attachment source')
+    return attach_story_item_packs(selected, world)
+
+
+if __name__ == '__main__':
+    # Installed application commands delegate to the same owner implementation.
+    try:
+        engine = Path(__file__).resolve().parent
+        if len(sys.argv) == 6 and sys.argv[1] == 'setup-content':
+            installed_content_setup(engine, Path(sys.argv[2]).resolve(), sys.argv[3],
+                                    Path(sys.argv[4]) if sys.argv[4] else None, sys.argv[5] or None)
+        elif len(sys.argv) == 5 and sys.argv[1:3] == ['story', 'attach']:
+            target = installed_story_attach(engine, Path(sys.argv[3]), Path(sys.argv[4]))
+            print('World Story resources: ' + str(target), flush=True)
+        else:
+            raise ValueError('Expected setup-content or story attach <project> <Java-save>')
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+        raise SystemExit('CraftMaster command failed: ' + str(exc)) from None

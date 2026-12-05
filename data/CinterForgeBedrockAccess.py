@@ -206,6 +206,8 @@ def install_world_status_bridge(server_root: Path, target: Path, authored: Path)
         for name in ('entity/cinterforge_visual.entity.json', 'textures/entity/cinter_arcade.png', 'textures/blocks/cinter_arcade_upper.png'):
             if not (resources / name).is_file() or (resources / name).is_symlink():
                 raise RuntimeError('Missing CinterForge Arcade resource: ' + name)
+    if tuple(manifest['header']['version']) >= (1, 0, 35):
+        assets += ('scripts/npc_ui.js',)
     if any(not (authored / name).is_file() or (authored / name).is_symlink() for name in assets):
         raise RuntimeError('Incomplete CinterForge Essentials pack')
     # The behavior pack has more than the original Terminal items. Copy its
@@ -400,8 +402,58 @@ def managed_world_target(server_root: Path, target: Path, *, direct_source: Path
     return source
 
 
+
+def world_story_pack(world: Path):
+    """Resolve one save-owned Story bundle, independent of optional Add-Ons."""
+    world = Path(world)
+    # Converted Bedrock cache may be selected directly; canonical Java save
+    # remains the owner of the Story binding and exported resource archive.
+    if world.parent.name == 'Bedrock' and world.parent.parent.name == 'CinterForge':
+        original = world.parent.parent.parent
+        if (original/'level.dat').is_file():
+            world = original
+    root = world/'CinterForge'
+    bundle, design = root/'StoryPacks.zip', root/'WorldDesign.json'
+    if not bundle.exists() and not bundle.is_symlink():
+        return None
+    if any(p.is_symlink() for p in (bundle, design, root, world, *world.parents)):
+        raise RuntimeError('Linked world Story pack')
+    if not design.is_file() or not bundle.is_file():
+        raise RuntimeError('Story pack requires a world design binding')
+    with zipfile.ZipFile(bundle) as archive:
+        names = ['ItemBindings.json','JavaResources.zip','BedrockBehavior.mcpack','BedrockResources.mcpack']
+        if sorted(archive.namelist()) != sorted(names) or sum(i.file_size for i in archive.infolist()) > 128*1024**2:
+            raise RuntimeError('Invalid world Story pack members')
+        receipt = json.loads(archive.read('ItemBindings.json'))
+        story = receipt.get('story')
+        if (receipt.get('schema') != 'cinterforge.story.item-bindings.v1' or not isinstance(story,str)
+                or not re.fullmatch(r'STORY-[A-Za-z0-9_-]{1,121}',story)
+                or json.loads(design.read_text('utf-8')).get('story_id') != story
+                or set(receipt.get('archives',{})) != set(names[1:])):
+            raise RuntimeError('World Story pack identity mismatch')
+        for name in names[1:]:
+            if hashlib.sha256(archive.read(name)).hexdigest() != receipt['archives'][name]:
+                raise RuntimeError('World Story pack member differs: '+name)
+    return bundle, receipt
+
+
+def install_world_story_pack(server_root, target, source_world, *, report=lambda message: None, direct_source=None):
+    """Register Story packs independently from a player's selected Add-On."""
+    try:
+        resolved = world_story_pack(source_world)
+        record = None
+        bundle = None
+        if resolved:
+            bundle, receipt = resolved
+            record = {'name':receipt['story'], 'sha256':_pack_sha256(bundle),'bytes':bundle.stat().st_size}
+        install_selected_world_pack(server_root,target,record,bundle,report=report,
+                                    direct_source=direct_source,story=True)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, zipfile.BadZipFile) as error:
+        report('Story resources unavailable; starting Bedrock anyway: '+str(error))
+
+
 def install_selected_world_pack(server_root: Path, target: Path, record: dict | None,
-                                source: Path | None = None, *, report=lambda message: None, direct_source: Path | None = None) -> None:
+                                source: Path | None = None, *, report=lambda message: None, direct_source: Path | None = None, story=False) -> None:
     """Install/remove a verified Add-On on a stopped, backed-up managed world.
 
     Retain the existing selection receipt and unrelated world-native packs.
@@ -413,7 +465,7 @@ def install_selected_world_pack(server_root: Path, target: Path, record: dict | 
             or not re.fullmatch(r'[0-9a-f]{64}', str(record.get('sha256', '')))
             or type(record.get('bytes')) is not int or record['bytes'] <= 0):
         raise RuntimeError('Invalid selected world pack record')
-    previous_receipt = target / 'cinterforge-selected-pack.json'
+    previous_receipt = target / ('cinterforge-story-pack.json' if story else 'cinterforge-selected-pack.json')
     if previous_receipt.is_symlink():
         raise RuntimeError('Unsafe Bedrock pack receipt')
     previous = (json.loads(previous_receipt.read_text('utf-8'))
@@ -480,7 +532,14 @@ def install_selected_world_pack(server_root: Path, target: Path, record: dict | 
                                     or any(part in ('', '.', '..') for part in entry.split('/'))
                                     or not (roots[0] / entry).is_file()):
                                 raise RuntimeError('Selected behavior pack is missing declared script: ' + str(entry))
-                    key = 'cinterforge-selected-' + record['sha256'][:12] + '-' + str(index)
+                    other_receipt = target / ('cinterforge-selected-pack.json' if story else 'cinterforge-story-pack.json')
+                    if other_receipt.is_symlink():
+                        raise RuntimeError('Unsafe other pack receipt')
+                    if other_receipt.is_file() and any(row.get('pack_id') == pack_id for row in
+                            json.loads(other_receipt.read_text('utf-8')).get('entries',[])):
+                        raise RuntimeError('Story and optional Add-On share a pack UUID')
+                    key = ('cinterforge-story-' + pack_id.lower() if story else
+                           'cinterforge-selected-' + record['sha256'][:12] + '-' + str(index))
                     root = server_root / (kind + '_packs')
                     if root.is_symlink():
                         raise RuntimeError('Unsafe managed pack root')
@@ -488,7 +547,24 @@ def install_selected_world_pack(server_root: Path, target: Path, record: dict | 
                     destination = root / key
                     if destination.is_symlink():
                         raise RuntimeError('Unsafe managed selected-pack directory')
-                    if not destination.exists():
+                    if story and destination.exists():
+                        # Stable UUID directory: update only our own module,
+                        # avoiding stale duplicate UUIDs on the next launch.
+                        if not destination.is_dir() or any(p.is_symlink() for p in destination.rglob('*')):
+                            raise RuntimeError('Unsafe existing Story pack')
+                        previous_header = json.loads((destination/'manifest.json').read_text('utf-8'))['header']
+                        if previous_header['uuid'] != pack_id:
+                            raise RuntimeError('Story pack directory has another owner')
+                        pending = temp / ('ready-'+str(index))
+                        backup = temp / ('backup-'+str(index))
+                        shutil.copytree(roots[0],pending,symlinks=False)
+                        destination.rename(backup)
+                        try:
+                            pending.rename(destination)
+                        except BaseException:
+                            backup.rename(destination)
+                            raise
+                    elif not destination.exists():
                         shutil.copytree(roots[0], destination, symlinks=False)
                     additions.append((kind, {'pack_id': pack_id, 'version': version}))
     if record and not any(kind == 'behavior' for kind, _ in additions):

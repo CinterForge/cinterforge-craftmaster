@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 
@@ -59,14 +60,79 @@ def binding_path(world):
     return path
 
 
-def bind_design(world, story_id, origin):
+def observed_place(layout, origin, position, dimension):
+    """Resolve a native player observation, never a client-selected Place.
+
+    Horizontal bounds are inclusive Minecraft block coordinates; a player at
+    x=8.9 still occupies block 8. Optional vertical bounds use the same
+    relative block convention. An explicitly authored unbounded Place (e.g.
+    Flatland) is used only when no bounded Place matches. Overlaps are rejected
+    rather than selecting a Place by JSON order. Unconstructed worlds can
+    therefore expose the unbounded starting Place without inventing an origin.
+    """
+    if dimension not in ('overworld', 'minecraft:overworld'):
+        return None
+    if (not isinstance(position, (list, tuple)) or len(position) != 3 or
+            any(type(v) not in (int, float) or not math.isfinite(v) for v in position)):
+        raise ValueError('Invalid native player position')
+    places = layout.get('places', {})
+    if not isinstance(places, dict):
+        raise ValueError('Invalid authored Place layout')
+    fallback = [key for key, row in places.items() if row.get('unbounded') is True]
+    if len(fallback) > 1:
+        raise ValueError('Multiple unbounded Places')
+    if origin is None:
+        return fallback[0] if fallback else None
+    origin = int_vector(origin, 3, 'Construction origin')
+    x, y, z = (math.floor(value) - base for value, base in zip(position, origin))
+    matches = []
+    for key, row in places.items():
+        if row.get('unbounded') is True or 'bounds_xz' not in row:
+            continue
+        x0, z0, x1, z1 = int_vector(row['bounds_xz'], 4, 'Place bounds')
+        if x0 > x1 or z0 > z1:
+            raise ValueError('Inverted Place bounds: ' + key)
+        if 'bounds_y' in row:
+            y0, y1 = int_vector(row['bounds_y'], 2, 'Place vertical bounds')
+            if y0 > y1:
+                raise ValueError('Inverted Place vertical bounds: ' + key)
+            if not y0 <= y <= y1:
+                continue
+        if x0 <= x <= x1 and z0 <= z <= z1:
+            matches.append(key)
+    if len(matches) > 1:
+        raise ValueError('Ambiguous observed Place: ' + ', '.join(matches))
+    return matches[0] if matches else (fallback[0] if fallback else None)
+
+
+def bind_design(world, story_id, origin, *, project=None):
     """Store an explicit association between this save and a design origin."""
-    int_vector(origin, 3, 'Construction origin')
-    if not -64 <= origin[1] <= 319 or max(abs(origin[0]), abs(origin[2])) > 29_999_000:
-        raise ValueError('Construction origin is outside the Java world')
+    if origin is not None:
+        int_vector(origin, 3, 'Construction origin')
+        if not -64 <= origin[1] <= 319 or max(abs(origin[0]), abs(origin[2])) > 29_999_000:
+            raise ValueError('Construction origin is outside the Java world')
     if not isinstance(story_id, str) or not story_id:
         raise ValueError('World design requires a stable story ID')
-    atomic_bytes(binding_path(world), (json.dumps({'story_id': story_id, 'origin': origin}, indent=2) + '\n').encode())
+    record = {'story_id': story_id}
+    if origin is not None:
+        record['origin'] = list(origin)
+    atomic_bytes(binding_path(world), (json.dumps(record, indent=2) + '\n').encode())
+    if project is not None:
+        data = project / 'Data'
+        config = data / 'website.json'
+        ref = json.loads(config.read_text(encoding='utf-8')).get('audio','Sounds/Atlas.mp3') if config.is_file() else 'Sounds/Atlas.mp3'
+        if ref:
+            relative = Path(ref)
+            if relative.is_absolute() or '..' in relative.parts or relative.suffix.lower() != '.mp3' or '\\' in ref or ':' in ref:
+                raise ValueError('Unsafe authored world audio path')
+            track = data / relative
+            if track.is_file() and track.stat().st_size:
+                if track.is_symlink() or not track.resolve().is_relative_to(data.resolve()):
+                    raise ValueError('Unsafe authored world audio')
+                destination = world / 'CinterForge/Sounds/Atlas.mp3'
+                if destination.is_symlink() or destination.parent.is_symlink() or destination.parent.parent.is_symlink():
+                    raise ValueError('Unsafe world soundtrack destination')
+                atomic_bytes(destination, track.read_bytes())
 
 
 def design_binding(world, story_id):
@@ -74,7 +140,7 @@ def design_binding(world, story_id):
     if not path.exists():
         return None
     binding = json.loads(path.read_text(encoding='utf-8'))
-    if binding.get('story_id') != story_id:
+    if binding.get('story_id') != story_id or 'origin' not in binding:
         return None
     return int_vector(binding['origin'], 3, 'Saved design origin')
 
@@ -191,7 +257,7 @@ def edit_design(project, world, builds, edit):
     if operation == 'bind':
         if edit.get('confirm') is not True:
             raise ValueError('Confirm the design and construction origin')
-        bind_design(world, story_id, edit.get('origin'))
+        bind_design(world, story_id, edit.get('origin'), project=project)
         origin = design_binding(world, story_id)
     elif operation == 'save':
         if origin is None:

@@ -89,6 +89,31 @@ class ReferenceDataTest(unittest.TestCase):
                 install.assert_called_with(builds, driver.REPO/'data', 'local')
                 self.assertFalse((root/'Stage').exists())
 
+    def test_multi_story_legacy_content_owner(self):
+        from data import craftu_construct as c
+        with tempfile.TemporaryDirectory() as temp:
+            builds = Path(temp) / 'Builds'
+            projects = builds / 'InteractiveFiction/Projects'
+            owner = projects / 'STORY-CraftMaster-University'
+            lobby = projects / 'STORY-Lets-All-Go-to-the-Lobby'
+            dracula = projects / 'STORY-Dracula'
+            for project in (owner, lobby, dracula):
+                (project / 'Data').mkdir(parents=True)
+                (project / 'Data/layout.json').write_text('{}')
+            with patch.dict(os.environ, {'CINTER_WORLD_PROJECT': '', 'CINTER_CRAFTU_PROJECT': ''}), \
+                    patch.object(driver, 'BUILDS', builds), \
+                    patch.object(c, 'prepare_structures', return_value={'variants': 1}) as prepare:
+                self.assertEqual(c.project_content_data(driver.REPO, builds), owner / 'Data')
+                self.assertEqual(driver.setup_mosaicary_structures(), {'variants': 1})
+                self.assertEqual(prepare.call_args.args[1], owner)
+                with self.assertRaisesRegex(ValueError, 'Multiple world projects'):
+                    c.craftu_project(driver.REPO, builds)
+                with patch.dict(os.environ, {'CINTER_WORLD_PROJECT': str(lobby)}):
+                    self.assertEqual(c.craftu_project(driver.REPO, builds), lobby)
+                    self.assertEqual(c.project_content_data(driver.REPO, builds), owner / 'Data')
+                    self.assertEqual(driver.setup_mosaicary_structures(), {'variants': 1})
+                    self.assertEqual(prepare.call_args.args[1], owner)
+
     def test_project_owned_content_sources(self):
         authored = driver.REPO/'data'
         sources = m.authored_runtime_sources(authored, driver.DATA)
@@ -97,13 +122,47 @@ class ReferenceDataTest(unittest.TestCase):
             self.assertFalse((authored/pack).exists(), 'Authored content must not be duplicated in the repo')
             paths = [path for name,path in sources.items() if name.startswith(pack+'/')]
             self.assertTrue(paths)
-            self.assertTrue(all(path.is_relative_to(project) for path in paths))
+            lobby_data = driver.BUILDS/'InteractiveFiction/Projects'/m.LOBBY_PROJECT/'Data'
+            self.assertTrue(all(path.is_relative_to(project) or path.is_relative_to(lobby_data) for path in paths))
         driver.asset_check(authored, authored=True)
         with tempfile.TemporaryDirectory() as temp:
             missing = Path(temp)/'Data'; missing.mkdir()
             with patch.object(m,'project_content_data',return_value=missing):
                 with self.assertRaisesRegex(RuntimeError,'Missing or linked CraftU project content'):
                     driver.asset_check(authored, authored=True)
+
+        # The canonical Lobby is the only required authored Story. No
+        # second authored project may exist in the CraftMaster checkout.
+        with tempfile.TemporaryDirectory(dir=driver.BUILDS) as directory:
+            builds = Path(directory)
+            projects = builds/'InteractiveFiction/Projects'
+            for story in ('STORY-Dracula','STORY-Candlewood'):
+                (projects/story/'Data').mkdir(parents=True)
+                (projects/story/'Data/layout.json').write_text('{}')
+            lobby = projects/m.LOBBY_PROJECT
+            canonical = driver.BUILDS/'InteractiveFiction/Projects'/m.LOBBY_PROJECT
+            for group in ('Data', 'Source'):
+                shutil.copytree(canonical/group, lobby/group,
+                                ignore=shutil.ignore_patterns('Intermediates', 'Build', 'Index', '.DS_Store', '__MACOSX', '._*'))
+            (lobby/'Source/Intermediates').mkdir()
+            (lobby/'Source/Intermediates/stale.json').write_text('{}')
+            (lobby/'Data/.DS_Store').write_text('noise')
+            self.assertFalse((authored/'Projects').exists())
+            with patch.dict(os.environ,{'CINTER_BUILDS_ROOT':str(builds),'CINTER_CRAFTU_PROJECT':'','CINTER_WORLD_PROJECT':''}), patch.object(driver,'BUILDS',builds):
+                standalone = m.authored_runtime_sources(authored, driver.DATA)
+                self.assertEqual(standalone['java_object_resources/pack.mcmeta'],lobby/'Data/java_object_resources/pack.mcmeta')
+                prefix = 'Projects/'+m.LOBBY_PROJECT+'/'
+                self.assertEqual(standalone[prefix+'Data/bedrock_status_bridge/manifest.json'], lobby/'Data/bedrock_status_bridge/manifest.json')
+                self.assertFalse(any('Intermediates' in name or '.DS_Store' in name for name in standalone))
+                self.assertTrue(all(path.is_relative_to(lobby) for name, path in standalone.items() if name.startswith(prefix)))
+                (lobby/'Data/layout.json').rename(lobby/'Data/layout.missing')
+                with self.assertRaisesRegex(RuntimeError, 'Missing canonical Lobby'):
+                    m.authored_runtime_sources(authored, driver.DATA)
+                (lobby/'Data/layout.missing').rename(lobby/'Data/layout.json')
+                self.assertFalse(any(name.startswith('craftu/') for name in standalone))
+                self.assertEqual(m.craftu_runtime_sources(builds,authored),{})
+                self.assertIsNone(driver.setup_mosaicary_structures())
+                driver.asset_check(authored,authored=True)
 
     def test_new_runtime_resources_discovered_without_allowlist(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -115,7 +174,11 @@ class ReferenceDataTest(unittest.TestCase):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('fixture')
-            with patch.object(m, 'project_content_data'), patch.object(m, 'project_pack_sources', return_value={}):
+            from data import craftu_construct
+            lobby = Path(temp)/'Lobby'
+            (lobby/'Data').mkdir(parents=True)
+            (lobby/'Source').mkdir()
+            with patch.object(craftu_construct, 'canonical_lobby', return_value=lobby), patch.object(craftu_construct, 'craftu_content_project', return_value=None), patch.object(m, 'base_project_pack_sources', return_value={}):
                 sources = m.authored_runtime_sources(root, ())
             self.assertEqual(set(sources), {'NewEditor.js', 'new_module.py', 'BedrockReport/new.html',
                 'new_pack/assets/file.json', 'world_artifacts.py', 'minecraft_data.py'})
@@ -1137,6 +1200,176 @@ print('Pack and plan verified:',count)
             self.assertEqual(default_index['utilities']['path_5']['id'],'mosaicary:_craftu/path_5')
             self.assertEqual(len(c.NBT(directory/default_index['utilities']['path_5']['file']).root()['blocks']),25)
 
+    def test_bound_story_lobby_construction_and_attachment(self):
+        from data import craftu_construct as c, world_authoring as design
+        from data.CinterForgeBedrockAccess import world_story_pack
+        import hashlib, runpy, sys
+        from lifecycle import world_artifacts
+        with patch.dict(sys.modules, {'minecraft_data':m,'world_artifacts':world_artifacts}):
+            runtime=runpy.run_path(str(driver.REPO/'data/java_server.py'))
+        canonical=c.canonical_lobby(driver.REPO,driver.BUILDS)
+        with tempfile.TemporaryDirectory(dir=driver.BUILDS) as directory:
+            root=Path(directory); world=root/'World'; world.mkdir()
+            # Materialize the Build-owned Lobby closure, never a repo duplicate.
+            runtime_data=root/'Runtime/data'
+            sources=m.authored_runtime_sources(driver.REPO/'data',driver.DATA,driver.BUILDS)
+            for relative, source in sources.items():
+                if relative.startswith('Projects/'+canonical.name+'/'):
+                    target=runtime_data/relative
+                    target.parent.mkdir(parents=True,exist_ok=True)
+                    shutil.copy2(source,target)
+            bundled=c.bundled_lobby(runtime_data)
+            # Stopped-save metadata fixture only, not a Minecraft world.
+            (world/'level.dat').write_bytes(b'fixture; no Minecraft data')
+            projects=root/'Custom Projects'; projects.mkdir()
+            project=projects/bundled.name
+            shutil.copytree(bundled,project)
+            # Prove the selected copy wins, not the packaged source or CraftU.
+            layout_path=project/'Data/layout.json'; layout=json.loads(layout_path.read_text())
+            layout['things']['terminal']['anchor']=[-4,1,3]
+            layout_path.write_text(json.dumps(layout))
+            with patch.dict(os.environ,{'CINTER_WORLD_PROJECT':'','CINTER_BUILDS_ROOT':str(root/'Builds')}):
+                self.assertEqual(c.story_project(bundled.name,root,runtime_data),bundled)
+                self.assertIsNone(runtime['bound_construction_project'](world,root,runtime_data,projects))
+                # Test the real installed entry point, without an authoring
+                # checkout on its import path. This is a stopped-save fixture.
+                import subprocess
+                modules=('minecraft_data.py','story_sessions.py','world_artifacts.py',
+                         'world_authoring.py','world_commands.py','WorldCommands.json','craftu_construct.py')
+                for name in modules:
+                    shutil.copy2(sources[name],runtime_data/name)
+                manifest={'schema':'cinterforge.craftmaster.stage.v1', 'files':{
+                    'data/'+name:m.digest(runtime_data/name) for name in modules}}
+                (runtime_data.parent/'manifest.json').write_text(json.dumps(manifest))
+                env=dict(os.environ); env.pop('PYTHONPATH',None)
+                command=[sys.executable,'-B',str(runtime_data/'minecraft_data.py'),
+                         'story','attach',str(project),str(world)]
+                result=subprocess.run(command,cwd=runtime_data,env=env,capture_output=True,text=True,timeout=120)
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+                pack=world/'CinterForge/StoryPacks.zip'
+                self.assertTrue(pack.is_file())
+                self.assertIn('World Story resources:',result.stdout)
+                # Reattachment must refuse an altered owner runtime.
+                with (runtime_data/'story_sessions.py').open('a') as out: out.write('\n# altered\n')
+                rejected=subprocess.run(command,cwd=runtime_data,env=env,capture_output=True,text=True,timeout=120)
+                self.assertNotEqual(rejected.returncode,0)
+                self.assertIn('attach runtime checksum mismatch',rejected.stderr)
+                shutil.copy2(sources['story_sessions.py'],runtime_data/'story_sessions.py')
+                self.assertEqual(json.loads(design.binding_path(world).read_text()),{'story_id':project.name})
+                self.assertIsNone(design.design_binding(world,project.name))
+                self.assertFalse((project/'Source/Intermediates').exists())
+                self.assertEqual(world_story_pack(world)[1]['story'],project.name)
+                self.assertEqual(set(world_story_pack(world)[1]['items']),{'gold-coin','popcorn'})
+                novel=world_story_pack(world)[1]['graphic_novels']['graphic-novel']
+                self.assertTrue(novel['item'].startswith('cinter:novel_'))
+                import io, zipfile
+                with zipfile.ZipFile(pack) as attached, zipfile.ZipFile(io.BytesIO(attached.read('BedrockBehavior.mcpack'))) as behavior:
+                    definition=json.loads(behavior.read('items/'+novel['item'].split(':',1)[1]+'.json'))['minecraft:item']
+                    self.assertEqual(definition['description']['identifier'],novel['item'])
+                    self.assertEqual(definition['components']['minecraft:icon']['textures']['default'],'cinter_graphic_novel')
+                self.assertEqual(runtime['bound_construction_project'](world,root,runtime_data,projects),project)
+                with patch.dict(os.environ,{'CINTER_WORLD_PROJECT':str(projects/'STORY-Other')}):
+                    with self.assertRaisesRegex(ValueError,'differs from bound Story'):
+                        runtime['bound_construction_project'](world,root,runtime_data,projects)
+                warnings=[]; plan=root/'Construct.mcfunction'
+                count=c.create(project,None,(100,64,100),plan,warnings.append,data=project/'Data')
+                commands=[line for line in plan.read_text().splitlines() if not line.startswith('#')]
+                self.assertEqual(len(commands),count)
+                self.assertFalse(any(line.startswith('WARNING:') for line in warnings),warnings)
+                self.assertEqual([line for line in commands if line.startswith('fill ') and not line.endswith('minecraft:air')],['fill 92 63 94 108 63 106 minecraft:smooth_stone', 'fill 92 64 94 108 70 94 minecraft:smooth_stone'])
+                first_build=next(i for i,line in enumerate(commands) if line.endswith('minecraft:smooth_stone'))
+                self.assertTrue(all(line.startswith('kill ') or line.endswith('minecraft:air') for line in commands[:first_build]))
+                self.assertIn('fill 92 64 94 108 70 110 minecraft:air',commands[:first_build])
+                self.assertIn('kill @e[type=!minecraft:player,x=92,y=64,z=94,dx=16,dy=6,dz=16]',commands[:first_build])
+                moved=root/'Moved.mcfunction'
+                c.create(project,None,(0,-60,0),moved,warnings.append,data=project/'Data',previous_origin=(100,64,100))
+                moved_commands=[line for line in moved.read_text().splitlines() if not line.startswith('#')]
+                first_moved_build=next(i for i,line in enumerate(moved_commands) if line.endswith('minecraft:smooth_stone'))
+                clearing=moved_commands[:first_moved_build]
+                self.assertIn('fill 92 64 94 108 70 110 minecraft:air',clearing)
+                self.assertIn('fill 92 63 94 108 63 106 minecraft:air',clearing)
+                self.assertIn('fill -8 -60 -6 -1 -54 -1 minecraft:air',clearing)
+                self.assertIn('fill 0 -60 0 8 -54 10 minecraft:air',clearing)
+                self.assertTrue(all(line.startswith('kill ') or line.endswith('minecraft:air') for line in clearing))
+                # The entry location is outside the slab. Its geometry and sign
+                # are authored independently of the Story achievement rule.
+                self.assertEqual(layout['places']['outside']['bounds_xz'], [-8,7,8,10])
+                self.assertEqual(layout['places']['outside']['anchor'], [0,0,9])
+                self.assertEqual(layout['places']['lobby']['bounds_xz'], [-8,-6,8,6])
+                self.assertTrue(any(line.startswith('setblock 106 64 106 minecraft:oak_sign')
+                                    and 'CINTERFORGE' in line and 'LOBBY' in line for line in commands))
+                self.assertTrue(any('cinterforge.visual.cinterforge' in line and line.startswith('summon ') for line in commands))
+                self.assertTrue(any('minecraft:block_display' in line and '"scale":[5.0f,4.0f,0.0625f]' in line for line in commands))
+                self.assertTrue(any(line.startswith('summon minecraft:item_display 96.5 65.5 103.0') and 'cinterforge.terminal.1' in line for line in commands))
+                self.assertTrue(any('cinterforge.visual.collection' in line and line.startswith('summon ') for line in commands))
+                pdf=project/'Data/Books/Lets-All-Go-to-the-Lobby.pdf'
+                self.assertTrue(any('chiseled_bookshelf' in line and hashlib.sha256(pdf.read_bytes()).hexdigest() in line for line in commands))
+                vendor = next(line for line in commands if 'cinterforge.story_person.cinter' in line and line.startswith('summon minecraft:villager '))
+                self.assertIn('Recipes:[]', vendor)  # Story purchases, never vanilla offers
+                self.assertIn('NoAI:1b', vendor)
+                self.assertIn('cinterforge.stationary_vendor', vendor)
+                self.assertIn('profession:"minecraft:librarian"', vendor)
+                self.assertIn('"minecraft:job_site":{value:{dimension:"minecraft:overworld",pos:[I;94,64,105]}}', vendor)
+                self.assertTrue(any(line.startswith('setblock 94 64 105 minecraft:lectern') for line in commands))
+                self.assertFalse(any('minecraft:emerald' in line or 'place template ' in line for line in commands))
+                # Simulate only the final metadata receipt; construction itself
+                # is verified on the native Java host, never by this fixture.
+                design.bind_design(world,project.name,[100,64,100],project=project)
+                self.assertEqual(design.design_binding(world,project.name),[100,64,100])
+                self.assertEqual(runtime['story_spawn_commands'](project,(100,64,100)), [
+                    'execute in minecraft:overworld run setworldspawn 100 64 109 180 0',
+                    'gamerule respawn_radius 0'])
+                self.assertIn('lobby',runtime['construction_aliases'](project.name))
+                self.assertNotIn('craftu',runtime['construction_aliases'](project.name))
+                self.assertEqual((world/'level.dat').read_bytes(),b'fixture; no Minecraft data')
+                self.assertEqual(m.attach_story_item_packs(project,world),pack)
+                self.assertEqual(design.design_binding(world,project.name),[100,64,100])
+                self.assertFalse((project/'Source/Intermediates').exists())
+
+    def test_lobby_stationary_vendor_and_visual_sync(self):
+        from data import craftu_construct as c
+        project = c.canonical_lobby(driver.REPO, driver.BUILDS)
+        data = project/'Data'
+        with tempfile.TemporaryDirectory() as temp:
+            plan = Path(temp)/'Construct.mcfunction'
+            c.create(project, None, (0,-60,0), plan, data=data)
+            vendor = next(line for line in plan.read_text().splitlines()
+                          if line.startswith('summon minecraft:villager ') and 'cinterforge.story_person.cinter' in line)
+            self.assertTrue(vendor.startswith('summon minecraft:villager -5.5 -60 4.5 '))
+            self.assertIn('NoAI:1b', vendor)
+            self.assertIn('cinterforge.stationary_vendor', vendor)
+            self.assertIn('Offers:{Recipes:[]}', vendor)
+            commands=plan.read_text().splitlines()
+            global_kill='kill @e[type=minecraft:villager,tag=cinterforge.story_person.cinter]'
+            self.assertLess(commands.index(global_kill),commands.index(vendor))
+            self.assertGreater(commands.index('scoreboard players operation #lobby_vendor cf_id = #next cf_id'),commands.index(vendor))
+        from lifecycle.npc_ui import java_event_members, configure_java_volumes
+        from unittest.mock import Mock
+        members=java_event_members(project)
+        prefix='data/cinterforge/function/events/'
+        guard=members[prefix+'lobby_vendor_guard.mcfunction'].decode()
+        for dimension in ('minecraft:overworld','minecraft:the_nether','minecraft:the_end'):
+            self.assertIn(f'execute in {dimension} as @e[type=minecraft:villager,tag=cinterforge.story_person.cinter,distance=0..] unless score @s cf_id = #lobby_vendor cf_id run kill @s',guard)
+        self.assertIn('unless data entity @s {NoAI:1b} run data merge entity @s {NoAI:1b}',guard)
+        self.assertNotIn('run tp @s',guard)
+        self.assertIn(b'NoAI:1b',members[prefix+'characters.mcfunction'])
+        self.assertIn(b'schedule function cinterforge:events/lobby_vendor 1t replace',members[prefix+'init.mcfunction'])
+        server=Mock()
+        with patch('data.world_authoring.design_binding',return_value=[0,-60,0]):
+            configure_java_volumes(server,project,Path('/unused'))
+        server.send.assert_any_call('data modify storage cinterforge:event_config lobby_vendor set value {"x":-5.5,"y":-60,"z":4.5}')
+        funcs = data/'java_object_datapack/data/cinterforge/function/cinter'
+        sync = (funcs/'sync.mcfunction').read_text().splitlines()
+        # The existing tick must not undo construction's stationary policy.
+        self.assertFalse([line for line in sync if 'NoAI:0b' in line])
+        self.assertIn('execute unless data entity @s {NoAI:1b} run data merge entity @s {NoAI:1b}', sync)
+        self.assertIn('NoAI:1b', (funcs/'spawn.mcfunction').read_text())
+        # The legacy University overlay can replace the base pack member.
+        # Verify the actual Build-selected source, not just the Lobby copy.
+        sources = m.authored_runtime_sources(driver.REPO/'data', driver.DATA, driver.BUILDS)
+        self.assertEqual(sources['java_object_datapack/data/cinterforge/function/cinter/sync.mcfunction'].read_text(),
+                         (funcs/'sync.mcfunction').read_text())
+
     def test_ordered_layout_v2_grids_and_air(self):
         from data import craftu_construct as c
         root=driver.ROOT/'Tests'; root.mkdir(parents=True,exist_ok=True)
@@ -1880,7 +2113,11 @@ print('Pack and plan verified:',count)
             m.json_write(draft, {'blocks': [{'minecraft_id': 'minecraft:fixture'}]})
             m.compiled_overlay(authored, print, write=True)
             destination = m.data_root() / 'TestRuntime'
-            sealed=m.stage_build_resources(builds, authored, destination, driver.DATA)
+            actual_sources = m.authored_runtime_sources
+            # The reference-cache fixture deliberately uses a distinct temporary
+            # Builds root, while Story inputs remain the real authoring fixture.
+            with patch.object(m, 'authored_runtime_sources', wraps=lambda root, names, _builds: actual_sources(root, names)):
+                sealed=m.stage_build_resources(builds, authored, destination, driver.DATA)
             self.assertTrue((destination / 'ResourcesNew.json').is_file())
             self.assertNotEqual(m.digest(draft), m.digest(destination / 'ResourcesNew.json'))
             self.assertEqual({p.relative_to(destination).as_posix() for p in destination.rglob('*') if p.is_file()}, set(m.authored_runtime_sources(authored, driver.DATA)) | set(m.REFERENCE_NAMES) | {'ResourcesNew.json'})
@@ -2157,9 +2394,22 @@ print('Pack and plan verified:',count)
             properties = (root/'server.properties').read_text().splitlines()
             self.assertIn('level-name=CinterForge TestGrounds 2', properties)
             self.assertIn('gamemode=survival', properties)
+            self.assertIn('broadcast-console-to-ops=false', properties)
+            self.assertIn('broadcast-rcon-to-ops=false', properties)
             # Hosting preserves a previously authored server configuration.
             runtime['java_properties'](root, args, generating=False)
             self.assertEqual((root/'server.properties').read_text().splitlines(), properties)
+            # A fresh hosting configuration uses the same quiet defaults.
+            path = root/'server.properties'
+            path.unlink()
+            runtime['java_properties'](root, args, generating=False)
+            self.assertIn('broadcast-console-to-ops=false', path.read_text().splitlines())
+            self.assertIn('broadcast-rcon-to-ops=false', path.read_text().splitlines())
+            # Explicit administrator overrides are preserved.
+            existing = path.read_text().replace('broadcast-console-to-ops=false', 'broadcast-console-to-ops=true')
+            path.write_text(existing)
+            runtime['java_properties'](root, args, generating=False)
+            self.assertEqual(path.read_text(), existing)
 
     def test_java_public_essentials_namespace(self):
         import runpy, sys, io
@@ -2168,7 +2418,7 @@ print('Pack and plan verified:',count)
         with patch.dict(sys.modules, {'minecraft_data': m, 'world_artifacts': world_artifacts}):
             runtime = runpy.run_path(str(driver.REPO/'data/java_server.py'))
         public = runtime['PUBLIC_CONSOLE_COMMANDS']
-        self.assertEqual(set(public), {'cinter:help', 'cinter:give item [variant]', 'cinter:construct_craftu x y z',
+        self.assertEqual(set(public), {'cinter:help', 'cinter:give item [variant]', 'cinter:construct x y z', 'cinter:construct_craftu x y z',
                          'cinter:construct_testgrounds x y z', 'cinter:cancel'})
         with patch.dict(runtime['essentials_help'].__globals__, {'log': lambda msg: messages.append(msg)}):
             messages = []
@@ -2198,13 +2448,30 @@ print('Pack and plan verified:',count)
             self.assertIn('cinter:cancel',pack.read(prefix+'help.mcfunction').decode())
         with self.assertRaises(ValueError): runtime['public_give_command']('cinter:give not_a_real_item',data)
         sources=m.authored_runtime_sources(driver.REPO/'data', driver.DATA)
-        for name in ('give', 'help', 'construct_craftu', 'construct_testgrounds', 'cancel'):
+        for name in ('give', 'help', 'construct', 'construct_craftu', 'construct_testgrounds', 'cancel'):
             self.assertIn('java_object_datapack/'+prefix+name+'.mcfunction', sources)
-        for name, action in (('construct_craftu',1),('construct_testgrounds',2),('cancel',3)):
+        for name, action in (('construct_craftu',1),('construct_testgrounds',2),('cancel',3),('construct',4)):
             body=sources['java_object_datapack/'+prefix+name+'.mcfunction'].read_text()
             coords='$(x),$(y),$(z)' if action!=3 else '0,0,0'
-            self.assertIn(f'data modify storage cinterforge:construction requests append value [I;{action},{coords}]',body)
             self.assertNotIn('fill ',body)
+            if action==4:
+                self.assertIn('{aliases:["$(story)"]}',body)
+                self.assertNotIn('$(rotation)',body)
+                self.assertIn('positioned $(x) $(y) $(z) align xyz summon minecraft:marker run function cinterforge:construction/enqueue',body)
+                helper=sources['java_object_datapack/data/cinterforge/function/construction/enqueue.mcfunction'].read_text()
+                self.assertIn('pending set value [I;4,0,0,0]',helper)
+                for index in range(3):
+                    self.assertIn(f'pending[{index+1}] int 1 run data get entity @s Pos[{index}] 1',helper)
+                self.assertIn('requests append from storage cinterforge:construction pending',helper)
+                self.assertIn('kill @s',helper)
+                # Native Java resolves relative tokens; the host only sees absolute block integers.
+                for coordinates in [('100','64','200'),('~','~','~-10')]:
+                    expanded=body.replace('$(story)','lobby')
+                    for name,value in zip('xyz',coordinates):
+                        expanded=expanded.replace('$('+name+')',value)
+                    self.assertIn('positioned '+' '.join(coordinates)+' align xyz',expanded)
+            else:
+                self.assertIn(f'data modify storage cinterforge:construction requests append value [I;{action},{coords}]',body)
 
     def test_java_ingame_construction_bridge(self):
         import runpy, sys, queue
@@ -2230,18 +2497,18 @@ print('Pack and plan verified:',count)
         self.assertFalse(console.consume_construction(prefix+'<Steve> '+reply+'[[I;1,0,64,0]]'))
         self.assertFalse(console.consume_construction(prefix+'other:storage has the following contents: [[I;1,0,64,0]]'))
         self.assertTrue(console.request_pending)
-        console.lines.put(reply+'[[I;1,0,64,0], [I; 2, -32, 70, 16], [I;3,0,0,0]]')
+        console.lines.put(reply+'[[I;1,0,64,0], [I; 2, -32, 70, 16], [I;3,0,0,0], [I;4,100,64,100]]')
         console.lines.put(prefix+'[Server] CINTER_DONE_example')
         result=console.wait(lambda line: console.said(line,'CINTER_DONE_example'),1)
         self.assertEqual(result,[prefix+'[Server] CINTER_DONE_example'])
         self.assertEqual([c.args[0] for c in console.request_handler.call_args_list],
-                         ['cinter:construct_craftu 0 64 0','cinter:construct_testgrounds -32 70 16','cinter:cancel'])
+                         ['cinter:construct_craftu 0 64 0','cinter:construct_testgrounds -32 70 16','cinter:cancel','cinter:construct 100 64 100'])
         self.assertEqual([c.args[0] for c in console.send.call_args_list[1:]],
-                         ['data remove storage cinterforge:construction requests[0]']*3)
+                         ['data remove storage cinterforge:construction requests[0]']*4)
         self.assertFalse(console.consume_construction(reply+'[[I;1,0,64,0]]'))
         console.request_polled_at=-1e10; console.poll_construction()
         self.assertTrue(console.consume_construction(reply+'[]'))
-        self.assertEqual(console.request_handler.call_count,3)
+        self.assertEqual(console.request_handler.call_count,4)
         with self.assertRaisesRegex(RuntimeError,'Invalid Java construction request'):
             runtime['construction_requests'](reply+'[[I;1,0,64]]')
 
@@ -2292,8 +2559,8 @@ print('Pack and plan verified:',count)
                 stock = [line for line in fixture if line.startswith('item replace block ~4 ~ ~-5 container.')]
                 self.assertEqual(len(stock), 16)
                 self.assertTrue(stock[15].endswith("minecraft:emerald 64"))
-                self.assertIn("NoAI:0b", stock[13])
-                self.assertNotIn("NoAI:1b", stock[13])
+                self.assertIn("NoAI:1b", stock[13])
+                self.assertNotIn("NoAI:0b", stock[13])
                 self.assertIn('minecraft:villager_spawn_egg', stock[13])
                 self.assertIn('minecraft:lectern', stock[14])
                 self.assertIn('minecraft:entity_data=', stock[13])
@@ -2308,9 +2575,9 @@ print('Pack and plan verified:',count)
                 self.assertIn('data/cinterforge/advancement/place_magazine_rack.json', archive.namelist())
                 self.assertEqual(json.loads(archive.read('data/cinterforge/advancement/place_magazine_rack.json'))['criteria']['place']['conditions']['location']['type'], 'minecraft:match_tool')
                 function = lambda name: archive.read(f'data/cinterforge/function/{name}.mcfunction').decode()
-                self.assertIn('NoAI:0b', function('cinter/spawn'))
-                self.assertIn('NoAI:0b', offers)
-                self.assertIn('NoAI:0b,Xp:250', function('cinter/sync'))
+                self.assertIn('NoAI:1b', function('cinter/spawn'))
+                self.assertIn('NoAI:1b', offers)
+                self.assertIn('unless data entity @s {NoAI:1b} run data merge entity @s {NoAI:1b}', function('cinter/sync'))
                 self.assertIn('teleport_duration:1', function('cinter/init_visual'))
                 self.assertIn('rotated as @s rotated ~ 0', function('cinter/sync'))
                 self.assertNotIn('rotated ~180', function('cinter/sync'))

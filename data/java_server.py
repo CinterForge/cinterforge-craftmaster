@@ -25,6 +25,12 @@ import threading
 import time
 import uuid
 
+# The installed entrypoint is data/java_server.py. Its sibling lifecycle
+# package and the parent package's data namespace must both be importable
+# in a standalone process (not just in the management process or tests).
+if __package__ in (None, ''):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 import minecraft_data
 from world_artifacts import (is_filesystem_metadata, require_closed_java_save,
                              java_region_inventory)
@@ -91,7 +97,7 @@ PACK_ID = str(uuid.uuid5(uuid.NAMESPACE_URL, 'https://cinterforge.com/minecraft/
 PACK_ROUTE = '/CinterForgeEssentials/'
 
 
-def addon_archive(data, name, subtree, *, revision=None):
+def addon_archive(data, name, subtree, *, revision=None, extra_members=None):
     root = data / name
     metadata = root / 'pack.mcmeta'
     assets = root / subtree
@@ -110,6 +116,11 @@ def addon_archive(data, name, subtree, *, revision=None):
                 info = zipfile.ZipInfo(relative.as_posix(), (1980, 1, 1, 0, 0, 0))
                 info.compress_type = zipfile.ZIP_DEFLATED
                 archive.writestr(info, path.read_bytes())
+        for member, payload in sorted((extra_members or {}).items()):
+            if member in archive.namelist():
+                raise RuntimeError('Conflicting generated NPC pack member: '+member)
+            info = zipfile.ZipInfo(member, (1980,1,1,0,0,0)); info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, payload)
         if revision is not None:
             if name != 'java_object_datapack' or not re.fullmatch(r'[a-f0-9]{64}',revision):
                 raise ValueError('Invalid content revision marker')
@@ -120,8 +131,12 @@ def addon_archive(data, name, subtree, *, revision=None):
     return buffer.getvalue()
 
 
-def install_addon_data(world, data, *, revision=None):
-    payload = addon_archive(data, 'java_object_datapack', 'data', revision=revision)
+def install_addon_data(world, data, *, revision=None, project=None):
+    extra = {}
+    if project is not None:
+        from lifecycle.npc_ui import java_event_members
+        extra = java_event_members(project)
+    payload = addon_archive(data, 'java_object_datapack', 'data', revision=revision, extra_members=extra)
     directory = world / 'datapacks'
     target = directory / PACK_NAME
     if directory.is_symlink() or target.is_symlink():
@@ -189,9 +204,50 @@ def pack_address(path, isolated):
     return '0.0.0.0', address
 
 
+
+def merge_story_resources(payload, world):
+    from CinterForgeBedrockAccess import world_story_pack
+    resolved = world_story_pack(world)
+    if not resolved:
+        return payload
+    bundle, receipt = resolved
+    with zipfile.ZipFile(bundle) as outer:
+        story_bytes = outer.read('JavaResources.zip')
+    with zipfile.ZipFile(io.BytesIO(payload)) as base, zipfile.ZipFile(io.BytesIO(story_bytes)) as story:
+        members = {name:base.read(name) for name in base.namelist()}
+        atlas = 'assets/minecraft/atlases/items.json'
+        if len(story.namelist()) != len(set(story.namelist())):
+            raise ValueError('Duplicate Story resource members')
+        for name in story.namelist():
+            if not minecraft_data.java_story_resource_member(name) or name == 'pack.mcmeta':
+                continue
+            raw = story.read(name)
+            if name == atlas and name in members:
+                merged = json.loads(members[name]); extra = json.loads(raw)
+                for source in extra['sources']:
+                    if source not in merged['sources']: merged['sources'].append(source)
+                members[name] = (json.dumps(merged,indent=2)+'\n').encode()
+            elif name in members and members[name] != raw:
+                raise ValueError('Story resource conflicts with Essentials: '+name)
+            else:
+                members[name] = raw
+    output = io.BytesIO()
+    with zipfile.ZipFile(output,'w',compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, raw in sorted(members.items()):
+            info = zipfile.ZipInfo(name,(1980,1,1,0,0,0)); info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info,raw)
+    log('Merged Story resources: '+receipt['story'])
+    return output.getvalue()
+
+
 @contextmanager
-def java_resource_pack(root, data, *, isolated=False):
+def java_resource_pack(root, data, *, isolated=False, world=None):
     payload = addon_archive(data, 'java_object_resources', 'assets')
+    if world is not None:
+        try:
+            payload = merge_story_resources(payload,world)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, zipfile.BadZipFile) as error:
+            log('Story resources unavailable; serving Essentials anyway: '+str(error))
     digest = hashlib.sha1(payload).hexdigest()
     route = PACK_ROUTE + digest + '.zip'
     class Handler(BaseHTTPRequestHandler):
@@ -269,14 +325,48 @@ def prepare(args, *, generating):
     (root / 'eula.txt').write_text('eula=true\n', encoding='utf-8')
     java_properties(root, args, generating=generating)
     try:
-        install_addon_data(world, getattr(args, "content_data", args.data_dir))
-    except (OSError, ValueError, RuntimeError, KeyError, zipfile.BadZipFile) as error:
+        project = None
+        if not generating and getattr(args, 'story_python', None):
+            try:
+                project = bound_construction_project(world, root, args.data_dir, getattr(args, 'projects_root', None))
+            except (OSError, ValueError, KeyError) as error:
+                log('NPC project unavailable; starting Java anyway: '+str(error))
+        install_addon_data(world, getattr(args, "content_data", args.data_dir), project=project)
+    except (OSError, ValueError, RuntimeError, KeyError, ImportError, zipfile.BadZipFile) as error:
         if generating or args.check:
             raise
         log('Datapack preparation failed; starting Java anyway: ' + str(error))
     command = [java, '-Xmx' + str(args.memory_mib) + 'M', '-jar', str(jar),
                '--universe', str(world.parent), '--world', world.name, 'nogui']
     return world, root, command
+
+
+def dialog_logging(root):
+    import xml.etree.ElementTree as ET
+    config = ET.Element('Configuration',status='WARN')
+    appenders = ET.SubElement(config,'Appenders')
+    console = ET.SubElement(appenders,'Console',name='Console',target='SYSTEM_OUT')
+    ET.SubElement(console,'PatternLayout',pattern='[%d{HH:mm:ss}] [%t/%level]: %msg%n')
+    ET.SubElement(console,'ThresholdFilter',level='INFO',onMatch='ACCEPT',onMismatch='DENY')
+    file = ET.SubElement(appenders,'RollingFile',name='File',fileName='logs/latest.log',filePattern='logs/%d{yyyy-MM-dd}-%i.log.gz')
+    ET.SubElement(file,'PatternLayout',pattern='[%d{HH:mm:ss}] [%t/%level]: %msg%n')
+    ET.SubElement(file,'ThresholdFilter',level='INFO',onMatch='ACCEPT',onMismatch='DENY')
+    policies = ET.SubElement(file,'Policies')
+    ET.SubElement(policies,'OnStartupTriggeringPolicy')
+    ET.SubElement(policies,'SizeBasedTriggeringPolicy',size='10 MB')
+    evidence = ET.SubElement(appenders,'Console',name='Dialog',target='SYSTEM_OUT')
+    ET.SubElement(evidence,'PatternLayout',pattern='[CINTER_DIALOG] "%enc{%msg}{JSON}"%n')
+    ET.SubElement(evidence,'RegexFilter',regex=r'(?s)Received custom click action cinterforge:(?:npc|dialog)/[a-f0-9]{32} with payload .*',onMatch='ACCEPT',onMismatch='DENY',useRawMsg='false')
+    loggers = ET.SubElement(config,'Loggers')
+    logger = ET.SubElement(loggers,'Logger',name='net.minecraft.server.MinecraftServer',level='debug',additivity='true')
+    ET.SubElement(logger,'AppenderRef',ref='Dialog')
+    logger = ET.SubElement(loggers,'Root',level='info')
+    ET.SubElement(logger,'AppenderRef',ref='Console')
+    ET.SubElement(logger,'AppenderRef',ref='File')
+    path = Path(root)/'CinterForge-log4j2.xml'
+    if path.is_symlink(): raise ValueError('Linked Java logging configuration')
+    path.write_bytes(ET.tostring(config,encoding='utf-8',xml_declaration=True))
+    return path.resolve().as_uri()
 
 
 # Only the real console's storage query response is accepted, never player chat.
@@ -301,6 +391,19 @@ def construction_requests(line):
     return [tuple(map(int, entry)) for entry in CONSTRUCTION_ENTRY.findall(value)]
 
 
+# Only internal NPC command receipts are quieted. They are still delivered
+# to the controller's response queue for inventory/transaction verification.
+NPC_RECEIPT = re.compile(r'^\[\d{2}:\d{2}:\d{2}\] \[Server thread/INFO\]: (?:System chat: )?Storage cinterforge:npc_(?:done|check)_[a-f0-9]{32} has the following contents: .*')
+NPC_OBSERVATION = re.compile(r'^\[\d{2}:\d{2}:\d{2}\] \[Server thread/INFO\]: (?:System chat: )?[A-Za-z0-9_]{1,16} has the following entity data: \[.*\]$')
+JAVA_PRESENCE = re.compile(r'^\[\d{2}:\d{2}:\d{2}\] \[Server thread/INFO\]: (?:System chat: )?([A-Za-z0-9_]{1,16}) (joined|left) the game$')
+
+
+def quiet_console_line(line, *, observing=False):
+    match = CONSTRUCTION_RESPONSE.fullmatch(line)
+    return bool((match and (match.group(1).strip() == '[]' or match.group(1).lstrip().startswith('{'))) or NPC_RECEIPT.fullmatch(line)
+                or (observing and NPC_OBSERVATION.fullmatch(line)))
+
+
 class Console:
     """Drive the real server's stdin, and require positive command barriers."""
     def __init__(self, command, root):
@@ -309,14 +412,34 @@ class Console:
                                      text=True, encoding='utf-8', errors='replace', bufsize=1)
         self.lines = queue.Queue()
         self.request_handler = None
+        self.story_events = queue.Queue()
+        self.story_event_enabled = False
+        self.npc_observing = False
+        self.online_players = set()
         self.request_pending = False
         self.request_polled_at = 0.0
         def read():
             try:
                 for line in self.proc.stdout:
-                    # Empty mailbox polls are internal housekeeping, not gameplay logs.
-                    match = CONSTRUCTION_RESPONSE.fullmatch(line.rstrip())
-                    if not (match and match.group(1).strip() == '[]'):
+                    message = line.rstrip()
+                    if message.startswith('[CINTER_DIALOG] '):
+                        from lifecycle.npc_ui import java_dialog_event
+                        try:
+                            event = java_dialog_event(message)
+                            if event is not None: self.story_events.put(event)
+                        except (ValueError,TypeError,KeyError):
+                            log('Rejected malformed native dialog response')
+                        continue  # Never expose dialog bearer IDs or private text in logs.
+                    # Track native presence events (not player chat). The host
+                    # uses these to avoid frequent empty-world observations.
+                    presence = JAVA_PRESENCE.fullmatch(message)
+                    if presence:
+                        if presence[2] == 'joined':
+                            self.online_players.add(presence[1])
+                        else:
+                            self.online_players.discard(presence[1])
+                        self.story_events.put({'type':'player_join' if presence[2]=='joined' else 'player_leave','player':presence[1]})
+                    if not quiet_console_line(message, observing=self.npc_observing):
                         print(line, end='', flush=True)
                     self.lines.put(line.rstrip())
             except Exception as error:
@@ -338,14 +461,39 @@ class Console:
                 and time.monotonic() - self.request_polled_at >= .5):
             self.request_pending = True
             self.request_polled_at = time.monotonic()
-            self.send(f'data get storage {CONSTRUCTION_STORAGE} requests')
+            suffix='' if getattr(self,'story_event_enabled',False) else ' requests'
+            self.send(f'data get storage {CONSTRUCTION_STORAGE}'+suffix)
 
     def consume_construction(self, line):
         if getattr(self, 'request_handler', None) is None or not self.request_pending:
             return False
-        requests = construction_requests(line)
-        if requests is None:
-            return False
+        match=CONSTRUCTION_RESPONSE.fullmatch(line)
+        if match is None:return False
+        value=match[1].strip()
+        if getattr(self,'story_event_enabled',False) and value.startswith('{'):
+            from lifecycle.npc_ui import decode_event_storage
+            try:
+                mailbox=decode_event_storage(value)
+                requests=mailbox.get('requests',[])
+                events=mailbox.get('events',[])
+                if not isinstance(requests,list) or any(not isinstance(row,list) or len(row)!=4 or any(type(i) is not int for i in row) for row in requests):
+                    raise ValueError('Invalid native construction FIFO')
+                if not isinstance(events,list) or len(events)>1024 or any(not isinstance(event,dict) for event in events):
+                    raise ValueError('Invalid native Story event FIFO')
+                self.request_pending=False
+                if mailbox.get('event_overflow'):
+                    log('Story event mailbox overflow: excess native events were dropped')
+                    self.send(f'data remove storage {CONSTRUCTION_STORAGE} event_overflow')
+                for event in events:
+                    self.send(f'data remove storage {CONSTRUCTION_STORAGE} events[0]')
+                    self.story_events.put(event)
+            except (ValueError,TypeError,KeyError) as error:
+                self.request_pending=False
+                log('Invalid native Story mailbox: '+str(error))
+                return True
+        else:
+            requests = construction_requests(line)
+            if requests is None:return False
         self.request_pending = False
         # The functions only append. Removing exactly the entries in this snapshot
         # preserves requests submitted after the query, even during a live build.
@@ -354,8 +502,9 @@ class Console:
         for action, x, y, z in requests:
             if action == 3:
                 self.request_handler('cinter:cancel')
-            elif action in (1, 2):
-                command = 'cinter:construct_craftu' if action == 1 else 'cinter:construct_testgrounds'
+            elif action in (1, 2, 4):
+                command = {1: 'cinter:construct_craftu', 2: 'cinter:construct_testgrounds',
+                           4: 'cinter:construct'}[action]
                 self.request_handler(f'{command} {x} {y} {z}')
             else:
                 log('Rejected unknown Java construction request')
@@ -642,6 +791,22 @@ def lan_payload(name, port):
     return f'[MOTD]{name[:200]}[/MOTD][AD]{port}[/AD]'.encode('utf-8')
 
 
+def lan_listener(startup, properties):
+    """Use the ready server's actual listener, not a required log wording."""
+    for line in startup:
+        match = re.search(r'Starting Minecraft server on (.+):(\d+)\s*$', line)
+        if match and 1 <= int(match[2]) <= 65535:
+            return match[1], int(match[2])
+    # Reuse the Java property reader; escaped IPv6 binds and comments must
+    # retain their native meaning. Never change the server's configured bind.
+    from lifecycle.admin_properties import _read_java, _java_lines
+    values = {key:value for key,value,_ in _java_lines(_read_java(properties)) if key is not None}
+    port = int(values.get('server-port', '25565'))
+    if not 1 <= port <= 65535:
+        raise ValueError('Invalid configured Java LAN port')
+    return values.get('server-ip', '').strip() or '*', port
+
+
 def announce_lan(name, address, port, stopped):
     """Advertise only a ready, non-loopback IPv4-accessible Java server."""
     if address in ('*', '0.0.0.0', '::', '[::]'):
@@ -666,11 +831,14 @@ def announce_lan(name, address, port, stopped):
             local = sock.getsockname()[0]
             if interface is None:
                 log(f'Java Direct Connection: localhost:{port}')
-            log(f'Java LAN connection: {local}:{port}')
             packet = lan_payload(name, port)
-            while not stopped.is_set():
+            if stopped.is_set():
+                return
+            sock.send(packet)
+            log(f'Java LAN announcement active: {local}:{port} (UDP {LAN_GROUP[0]}:{LAN_GROUP[1]})')
+            while not stopped.wait(1.5):
                 sock.send(packet)
-                if stopped.wait(1.5):
+                if stopped.is_set():
                     break
     except OSError as error:
         # Discovery failure must not shut down a working server.
@@ -937,7 +1105,7 @@ def selected_content(root, fallback):
         return fallback
 
 
-def reload_content(server, root, world, data, startup_data):
+def reload_content(server, root, world, data, startup_data, *, project=None):
     """Switch only managed datapacks at a console boundary; verify Java reload.
 
     Resource pack delivery is fixed for a Java hosting session. Refuse to apply
@@ -953,7 +1121,7 @@ def reload_content(server, root, world, data, startup_data):
     if packs.is_symlink() or any(p.is_symlink() for p in targets): raise RuntimeError('Linked content datapack path')
     previous={p:p.read_bytes() if p.is_file() else None for p in targets}
     try:
-        install_addon_data(world,data,revision=revision)
+        install_addon_data(world,data,revision=revision,project=project)
         install_mosaicary_pack(world,root,data)
         pack,index=mosaicary_cache(root,data)
         if not targets[1].is_file() or minecraft_data.digest(targets[1])!=index['pack_sha256']:
@@ -1007,24 +1175,53 @@ def craftu_command_warnings(result, checks, ordered_v2, log):
     return len(failed)
 
 
-def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
+def construct_craftu(server, root, world, origin, cancelled, data_dir=None, *, project=None, before_build=None):
     try:
         from craftu_construct import create, LIMIT
     except ModuleNotFoundError:
         from data.craftu_construct import create, LIMIT
-    project, models = craftu_construction_inputs(root,data_dir)
-    pack,index=mosaicary_cache(root,data_dir)
-    installed=world/'datapacks'/MOSAICARY_PACK
-    if not installed.is_file() or minecraft_data.digest(installed,'sha256')!=index['pack_sha256']:
-        raise RuntimeError('Current Setup structure pack is not installed; restart Java')
-    lines=craftu_batch(server,['datapack list enabled'])
-    if not any('file/'+MOSAICARY_PACK in line for line in lines):
-        raise RuntimeError('Mosaicary structure datapack is not enabled')
-    plan=world/'CinterForge'/'CraftU.mcfunction'
-    if plan.parent.is_symlink() or plan.is_symlink(): raise RuntimeError('Linked CraftU plan path')
+    if len(origin)!=3 or any(type(v) is not int for v in origin) or not -64<=origin[1]<=319 or max(abs(origin[0]),abs(origin[2]))>29_999_000:
+        raise ValueError('Construction origin outside the Java world')
+    compact = project is not None and (project/'Data/item-artwork.json').is_file()
+    label=world.name if compact else 'CraftU'
+    if compact:
+        models=None; structures=None; authoring=False
+        plan=world/'CinterForge'/'Construct.mcfunction'
+        # Built-in pack is the shared physical implementation. The save-owned
+        # Story pack supplies custom items, independently of the University.
+        try:
+            from CinterForgeBedrockAccess import world_story_pack
+        except ModuleNotFoundError:
+            from data.CinterForgeBedrockAccess import world_story_pack
+        if not world_story_pack(world):
+            raise RuntimeError('Attach the selected Story resources to the stopped world before starting Java')
+        lines=craftu_batch(server,['datapack list enabled'])
+        if not any('file/'+PACK_NAME in line for line in lines):
+            raise RuntimeError('CinterForge Essentials datapack is not enabled')
+    else:
+        legacy_project, models = craftu_construction_inputs(root,data_dir)
+        if project is not None:
+            world_id=json.loads((project/'Data/world.json').read_text(encoding='utf-8'))['story_id']
+            legacy_id=json.loads((legacy_project/'Data/world.json').read_text(encoding='utf-8'))['story_id']
+            if world_id != legacy_id:
+                raise RuntimeError('Bound Story has no prepared construction closure: '+world_id)
+        project=legacy_project
+        pack,index=mosaicary_cache(root,data_dir)
+        installed=world/'datapacks'/MOSAICARY_PACK
+        if not installed.is_file() or minecraft_data.digest(installed,'sha256')!=index['pack_sha256']:
+            raise RuntimeError('Current Setup structure pack is not installed; restart Java')
+        lines=craftu_batch(server,['datapack list enabled'])
+        if not any('file/'+MOSAICARY_PACK in line for line in lines):
+            raise RuntimeError('Mosaicary structure datapack is not enabled')
+        plan=world/'CinterForge'/'CraftU.mcfunction'
+        authoring=data_dir is None or not (Path(data_dir)/'craftu_construction').is_dir()
+        structures=pack.parent/'Structures'
+    if plan.parent.is_symlink() or plan.is_symlink(): raise RuntimeError('Linked construction plan path')
     plan.parent.mkdir(exist_ok=True)
-    authoring=data_dir is None or not (Path(data_dir)/'craftu_construction').is_dir()
-    total=create(project, models, origin, plan, log, structures=pack.parent/'Structures', data=data_dir, authoring=authoring)
+    from data.world_authoring import design_binding
+    previous_origin = design_binding(world, project.name) if compact else None
+    total=create(project, models, origin, plan, log, structures=structures, data=data_dir, authoring=authoring, previous_origin=previous_origin)
+    if before_build is not None: before_build()
     with plan.open(encoding="utf-8") as stream: ordered_v2=stream.readline().strip()=="# semantics ordered-v2"
     phases={0:'Clear existing campus entities',1:'Foundation',4:'Ground and moat walls',5:'Fill moat',6:'Buildings',7:'Outdoor lanterns and departmental furnishings',8:'Workstations',9:'Faculty and merchandise',10:'Clear hostile mobs and dropped items',11:'Campus and building signs'}
     ox,gy,oz=origin
@@ -1078,14 +1275,14 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
                 # Native template commands have explicit success evidence.
                 # v2 reports individual failures and keeps the authored sequence running.
                 hooks={i for i,c in enumerate(group) if phase>=100 and ' run function cinter:campus/' in c}
-                checks={i:c for i,c in enumerate(group) if i in hooks or c.startswith('place template ') or (ordered_v2 and c.startswith(("setblock ","fill ","summon "))) or (' if data entity ' in c and ' Offers.Recipes[' in c and ' unless data entity ' in c)}
+                checks={i:c for i,c in enumerate(group) if i in hooks or c.startswith('place template ') or (ordered_v2 and c.startswith(("setblock ","fill ","summon "))) or (compact and (c.startswith("scoreboard ") or (c.startswith("execute positioned ") and (" run scoreboard " in c or " run tag " in c)))) or (' if data entity ' in c and ' Offers.Recipes[' in c and ' unless data entity ' in c)}
                 batch=['data modify storage cinterforge:craftu placed set value {}'] if checks else []
                 batch += [('execute in minecraft:overworld store '+('result' if i in hooks else 'success')+' storage cinterforge:craftu placed.t'+str(i)+(' int 1 run ' if i in hooks else ' byte 1 run ') if i in checks else 'execute in minecraft:overworld run ')+c for i,c in enumerate(group)]
                 if checks: batch.append('data get storage cinterforge:craftu placed')
                 now=time.monotonic()
                 if now-last_sound>=1.25:
                     sound='water.ambient' if phase==5 else 'piston.extend' if phase in (1,4) else 'stone.place' if phase in (6,7) else 'wood.place'
-                    batch+=experience(f'CraftU: {phases.get(phase,"Project construction step")} — {done:,}/{total:,}',sound)
+                    batch+=experience(f'{label}: {phases.get(phase,"Project construction step")} — {done:,}/{total:,}',sound)
                     last_sound=now
                 result=craftu_batch(server,batch)
                 failed_commands+=craftu_command_warnings(result,checks,ordered_v2,log)
@@ -1095,7 +1292,7 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
                 removal=([f'forceload remove {x} {z} {x1} {z1}'] if len(owned)==len(chunks) else [f'forceload remove {xx} {zz}' for xx,zz in owned])
                 craftu_batch(server,['execute in minecraft:overworld run '+c for c in removal])
     done=0; failed_commands=0; last_sound=0; previous=None; bounds=None; commands=[]; phase=None
-    log(f'CraftU construction started at {origin}; {total:,} commands')
+    log(f'{label} construction started at {origin}; {total:,} commands')
     original_limit = None
     try:
         # Only change the actual Java 26.x rule after reading its current value.
@@ -1109,27 +1306,32 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None):
         with plan.open(encoding='utf-8') as source:
             for line in source:
                 if line.startswith('# stage '):
-                    _,_,number,label=line.strip().split(' ',3)
-                    phases[int(number)]=label
+                    _,_,number,stage_label=line.strip().split(' ',3)
+                    phases[int(number)]=stage_label
                 elif line.startswith('# window '):
                     if bounds is not None: window(bounds,commands,phase)
                     phase,order,x,z,x1,z1=map(int,line.split()[2:])
                     bounds=(x,z,x1,z1); commands=[]
                     if phase!=previous:
-                        log(f'CraftU: {phases.get(phase,"Project construction step")} ({done:,}/{total:,})')
-                        craftu_batch(server,experience('CraftU: '+phases.get(phase,'Project construction step')))
+                        log(f'{label}: {phases.get(phase,"Project construction step")} ({done:,}/{total:,})')
+                        craftu_batch(server,experience(label+': '+phases.get(phase,'Project construction step')))
                         previous=phase
                 elif line.strip() and not line.startswith('#'):
                     commands.append(line.strip())
             if bounds is not None: window(bounds,commands,phase)
-        craftu_batch(server,['save-all flush']+experience('CraftU construction commands complete','anvil.use'),300)
+        if compact:
+            spawn_commands = story_spawn_commands(project, origin)
+            if spawn_commands:
+                craftu_batch(server, spawn_commands)
+        craftu_batch(server,['save-all flush']+experience(label+' construction commands complete','anvil.use'),300)
         try:
             from world_authoring import bind_design
         except ModuleNotFoundError:
             from data.world_authoring import bind_design
         authored_world = json.loads((project / 'Data/world.json').read_text(encoding='utf-8'))
-        bind_design(world, authored_world['story_id'], list(origin))
-        log(f'CraftU command stream completed: {done:,}/{total:,} attempted; {failed_commands:,} command warnings; native gameplay and merchandise acceptance still required')
+        bind_design(world, authored_world['story_id'], list(origin), project=project)
+        publish_construction_binding(server, world)
+        log(f'{label} command stream completed: {done:,}/{total:,} attempted; {failed_commands:,} command warnings; native gameplay and merchandise acceptance still required')
     except BaseException:
         if server.proc.poll() is None:
             try: craftu_batch(server,['save-all flush'],300)
@@ -1185,7 +1387,8 @@ def apply_atlas_edit(server, text):
 PUBLIC_CONSOLE_COMMANDS = {
     'cinter:help': 'List the public Java Essentials commands',
     'cinter:give item [variant]': 'Give an item to the nearest player',
-    'cinter:construct_craftu x y z': 'Construct the University',
+    'cinter:construct x y z': 'Construct the bound Story',
+    'cinter:construct_craftu x y z': 'Construct the bound Story (legacy University command if unbound)',
     'cinter:construct_testgrounds x y z': 'Construct the fixture area',
     'cinter:cancel': 'Cancel active construction',
 }
@@ -1284,20 +1487,88 @@ def essentials_help():
     log('cinter:reload_content — Reload published Java datapacks (console only)')
     log('Terminal sizes: 1, 2, 3, 4, sm, med, lg, xl. Example: cinter:give terminal sm')
     log('In Minecraft chat (operator): /function cinter:give {item:"terminal sm"}; /function cinter:help')
-    log('In Minecraft chat (operator): /function cinter:construct_craftu {x:0,y:64,z:0}; '
+    log('In Minecraft chat (operator): /function cinter:construct {story:"lobby",x:0,y:64,z:0}; '
         '/function cinter:construct_testgrounds {x:0,y:64,z:0}; /function cinter:cancel')
+    log('Relative: /function cinter:construct {story:"lobby",x:"~",y:"~",z:"~-10"}')
     log('cinterforge: functions are internal implementation; vanilla autocomplete still lists them.')
 
 
 def public_give_command(text, data):
     name = ' '.join(text.split()[1:]).removeprefix('cinter:').lower()
-    registry = json.loads((data/'craftu/item-artwork.json').read_text(encoding='utf-8'))['public_give']
+    catalog = data/'craftu/item-artwork.json'
+    if catalog.is_file():
+        registry = json.loads(catalog.read_text(encoding='utf-8'))['public_give']
+    else:
+        load = data/'java_object_datapack/data/cinterforge/function/load.mcfunction'
+        registry = set(re.findall(r'^data modify storage cinterforge:public_give items\."([^"]+)" set value ',
+                                  load.read_text(encoding='utf-8'), re.MULTILINE))
     if name not in registry:
-        raise ValueError('Unknown item: '+name+'; use the short name in the CraftU directory.')
+        raise ValueError('Unknown item: '+name+'; use cinter:help.')
     return 'execute as @p run function cinter:give '+json.dumps({'item': name},separators=(',', ':'))
 
 
-def host_foreground(command,root,name,*,managed_console=False,data_dir=None,world=None,startup_data=None,native_cli=None):
+def bound_construction_project(world, root, data_dir, projects_root=None):
+    try:
+        from world_authoring import binding_path
+        from craftu_construct import story_project
+    except ModuleNotFoundError:
+        from data.world_authoring import binding_path
+        from data.craftu_construct import story_project
+    path=binding_path(world)
+    if not path.exists(): return None
+    binding=json.loads(path.read_text(encoding='utf-8'))
+    return story_project(binding['story_id'], root, data_dir, projects_root)
+
+
+def construction_aliases(story_id):
+    """Short names are convenience aliases for the single bound Story ID."""
+    if not isinstance(story_id, str) or not re.fullmatch(r'STORY-[A-Za-z0-9_-]{1,121}', story_id):
+        raise ValueError('Invalid bound Story ID')
+    aliases = [story_id, story_id.removeprefix('STORY-').lower()]
+    short = {'STORY-Lets-All-Go-to-the-Lobby': 'lobby',
+             'STORY-CraftMaster-University': 'craftu'}.get(story_id)
+    if short:
+        aliases.append(short)
+    return list(dict.fromkeys(aliases))
+
+
+def publish_construction_binding(server, world):
+    """Expose only the attached Story's IDs to the native function macro.
+
+    The request FIFO still contains integer coordinates and an operation code.
+    No player-supplied string enters the host's command dispatcher.
+    """
+    try:
+        from world_authoring import binding_path
+    except ModuleNotFoundError:
+        from data.world_authoring import binding_path
+    aliases = []
+    path = binding_path(world)
+    if path.is_file():
+        aliases = construction_aliases(json.loads(path.read_text(encoding='utf-8'))['story_id'])
+    server.send(f'data modify storage {CONSTRUCTION_STORAGE} aliases set value ' + json.dumps(aliases))
+
+
+def story_spawn_commands(project, origin):
+    """Translate the authored starting Place into native spawn commands."""
+    world = json.loads((project / 'Data/world.json').read_text(encoding='utf-8'))
+    layout = json.loads((project / 'Data/layout.json').read_text(encoding='utf-8'))
+    place = layout.get('places', {}).get(world.get('start_location_id'))
+    if not isinstance(place, dict) or not isinstance(place.get('anchor'), list):
+        return []
+    anchor = place['anchor']
+    if len(anchor) != 3 or any(type(v) is not int for v in anchor):
+        raise ValueError('Invalid authored spawn anchor')
+    x, y, z = (a + b for a, b in zip(origin, anchor))
+    facing = place.get('facing', 'south')
+    yaw = {'south': 0, 'west': 90, 'north': 180, 'east': -90}.get(facing)
+    if yaw is None:
+        raise ValueError('Invalid authored spawn facing')
+    return [f'execute in minecraft:overworld run setworldspawn {x} {y} {z} {yaw} 0',
+            'gamerule respawn_radius 0']
+
+
+def host_foreground(command,root,name,*,managed_console=False,data_dir=None,world=None,startup_data=None,native_cli=None,projects_root=None,story_python=None):
     """One consumer of Console responses; the player can watch a live build."""
     startup_data=startup_data or data_dir
     applied_data=startup_data
@@ -1305,23 +1576,35 @@ def host_foreground(command,root,name,*,managed_console=False,data_dir=None,worl
         install_mosaicary_pack(world,root,startup_data,verify=False)
     except (OSError, ValueError, RuntimeError, KeyError, zipfile.BadZipFile) as error:
         log('Mosaicary pack preparation failed; starting Java anyway: ' + str(error))
+    if story_python is not None:
+        try:
+            command = [command[0], '-Dlog4j.configurationFile='+dialog_logging(root), *command[1:]]
+        except (OSError,ValueError) as error:
+            log('Dialog logging unavailable; Java remains launchable: '+str(error))
     server=Console(command,root)
     stopped=threading.Event(); cancelled=threading.Event(); closing=threading.Event()
     jobs=queue.Queue(); announcer=None
     constructing=threading.Event(); submission_lock=threading.Lock()
     active_scan=None; scan_cancelled=threading.Event()
+    npc = None
     try:
         startup=server.wait(lambda line: 'Done (' in line and 'For help' in line,600)
         if any(any(f'Failed to {action} function {namespace}:' in line for action in ('load','parse') for namespace in ('cinterforge','cinter')) for line in startup):
             log('CinterForge Essentials function loading failed; Java remains running')
-        for line in startup:
-            match=re.search(r'Starting Minecraft server on (.+):(\d+)\s*$',line)
-            if match and 1<=int(match.group(2))<=65535:
-                announcer=threading.Thread(target=announce_lan,args=(name,match.group(1),int(match.group(2)),stopped),daemon=True)
-                announcer.start(); break
+        try:
+            address, port = lan_listener(startup, root/'server.properties')
+            announcer = threading.Thread(target=announce_lan,args=(name,address,port,stopped),daemon=True)
+            announcer.start()
+        except (OSError, ValueError, RuntimeError) as error:
+            log('LAN announcement unavailable: '+str(error))
         # Discard requests saved by an earlier host session. No construction is
         # replayed on startup. Only operator functions can append new requests.
         server.send(f'data modify storage {CONSTRUCTION_STORAGE} requests set value []')
+        try:
+            publish_construction_binding(server, world)
+        except (OSError, ValueError, KeyError) as error:
+            server.send(f'data modify storage {CONSTRUCTION_STORAGE} aliases set value []')
+            log('Story binding unavailable; Java remains running: ' + str(error))
         def submit(text):
             nonlocal active_scan
             with submission_lock:
@@ -1343,6 +1626,9 @@ def host_foreground(command,root,name,*,managed_console=False,data_dir=None,worl
                     return
                 if not text or closing.is_set(): return
                 if constructing.is_set():
+                    if re.fullmatch(r'cinter:reload_api [a-f0-9]{32}',text):
+                        log('CINTER_JAVA_API_RELOAD '+text.split()[1]+' ERROR Construction active; retry')
+                        return
                     if text.startswith('cinter:atlas_edit '):
                         fields = text.split()
                         if len(fields) == 3 and re.fullmatch(r'[a-f0-9]{32}', fields[1]):
@@ -1351,7 +1637,7 @@ def host_foreground(command,root,name,*,managed_console=False,data_dir=None,worl
                     log('Construction active; use cinter:cancel or Stop before submitting another console command.')
                     return
                 command_name=text.split()[0]
-                if command_name in ('cinter:construct_craftu','cinter:construct_testgrounds'):
+                if command_name in ('cinter:construct','cinter:construct_craftu','cinter:construct_testgrounds'):
                     fields=text.split()[1:]
                     if len(fields)!=3 or any(not re.fullmatch(r'-?\d+',v) for v in fields):
                         log('Usage: '+command_name+' x y z (absolute integer coordinates)'); return
@@ -1359,6 +1645,19 @@ def host_foreground(command,root,name,*,managed_console=False,data_dir=None,worl
                     constructing.set()
                 jobs.put(text)
         server.request_handler=submit
+        if story_python is not None:
+            try:
+                from lifecycle.npc_ui import NativeNpcHost, JavaNpcAdapter, configure_java_volumes, java_npc_batch
+                project = bound_construction_project(world, root, data_dir, projects_root)
+                if project is not None:
+                    npc = NativeNpcHost(world, project, data_dir, story_python, 'java', JavaNpcAdapter(server, data_dir))
+                    configure_java_volumes(server,project,world)
+                    java_npc_batch(server,['function cinterforge:events/init'])
+                    server.story_event_enabled=True
+                    npc.emit('server_started')
+                    npc.refresh_scoreboard('Started')
+            except (OSError, ValueError, RuntimeError, KeyError, ImportError) as error:
+                log('Live NPCs unavailable; Java remains running: '+str(error))
         essentials_help()
         def relay():
             try:
@@ -1379,31 +1678,92 @@ def host_foreground(command,root,name,*,managed_console=False,data_dir=None,worl
                     if isinstance(line,Exception): raise RuntimeError(str(line))
                     server.consume_construction(line)
             except queue.Empty: pass
+            if npc is not None and not constructing.is_set() and active_scan is None:
+                from lifecycle.npc_ui import java_dispatch_event
+                # Drain bounded native events rather than query every player or
+                # every character. Leave command transactions on the same owner.
+                for _ in range(32):
+                    try:event=server.story_events.get_nowait()
+                    except queue.Empty:break
+                    try:java_dispatch_event(server,npc,event)
+                    except (OSError,ValueError,RuntimeError,KeyError,TypeError) as error:
+                        log('Story event failed: '+str(error))
             try: text=jobs.get(timeout=.15)
             except queue.Empty: continue
             if text == 'cinter:help':
                 essentials_help()
                 continue
+            if re.fullmatch(r'cinter:reload_api [a-f0-9]{32}',text):
+                request=text.split()[1]
+                try:
+                    if npc is None:raise RuntimeError('No live bound Story SDK')
+                    result=npc.reload_api()
+                    log('CINTER_JAVA_API_RELOAD '+request+' OK '+result['revision'])
+                except (OSError,ValueError,RuntimeError,KeyError,ImportError) as error:
+                    log('CINTER_JAVA_API_RELOAD '+request+' ERROR '+str(error).replace('\n',' ')[:800])
+                continue
             if text == 'cinter:reload_content':
                 try:
                     content=selected_content(root,data_dir)
-                    reload_content(server,root,world,content,startup_data)
+                    reload_content(server,root,world,content,startup_data,project=npc.project if npc is not None else None)
                     applied_data=content
                 except Exception as error: log('Content reload stopped: '+str(error))
                 continue
-            if text.split()[0] in ('cinter:construct_craftu','cinter:construct_testgrounds'):
+            if text.split()[0] in ('cinter:construct','cinter:construct_craftu','cinter:construct_testgrounds'):
                 fields=text.split()[1:]
                 if closing.is_set(): cancelled.set()
                 try:
                     if cancelled.is_set(): raise RuntimeError('Construction cancelled before starting')
                     origin=tuple(map(int,fields))
                     with construction_feedback(server):
-                        if text.split()[0]=='cinter:construct_craftu':
-                            content=selected_content(root,data_dir)
-                            reload_content(server,root,world,content,startup_data)
-                            applied_data=content
-                            construct_craftu(server,root,world,origin,cancelled,content)
+                        if text.split()[0] in ('cinter:construct','cinter:construct_craftu'):
+                            project=bound_construction_project(world,root,data_dir,projects_root)
+                            if project is None and text.split()[0]=='cinter:construct':
+                                raise ValueError('Bind this world to a Story before construction')
+                            if project is not None and (project/'Data/item-artwork.json').is_file():
+                                from lifecycle.npc_ui import LOBBY_STORY, reset_lobby_sessions
+                                if project.name == LOBBY_STORY:
+                                    if story_python is None:
+                                        raise RuntimeError('Lobby reset requires the installed Story runtime')
+                                    def reset_before_build():
+                                        nonlocal npc
+                                        if npc is not None:
+                                            for player in sorted(npc.active_players):
+                                                server.send('dialog clear '+player)
+                                            npc.close(); npc=None
+                                        reset_lobby_sessions(world,project)
+                                        # Suspend the persistent vendor guard while the replacement is built.
+                                        # It resumes against the new design origin after construction.
+                                        craftu_batch(server,['data remove storage cinterforge:event_config lobby_vendor',
+                                                             'scoreboard players reset * cf_story', 'scoreboard players reset * cf_hud'])
+                                        log('Lobby session reset: starting a fresh game')
+                                    construct_craftu(server,root,world,origin,cancelled,startup_data,project=project,before_build=reset_before_build)
+                                    from lifecycle.npc_ui import NativeNpcHost, JavaNpcAdapter, configure_java_volumes, java_npc_batch
+                                    npc=NativeNpcHost(world,project,data_dir,story_python,'java',JavaNpcAdapter(server,data_dir))
+                                    configure_java_volumes(server,project,world)
+                                    java_npc_batch(server,['function cinterforge:events/init'])
+                                    server.story_event_enabled=True
+                                    # Discard events emitted against the previous construction.
+                                    while True:
+                                        try: server.story_events.get_nowait()
+                                        except queue.Empty: break
+                                    npc.emit('server_started')
+                                    for player in sorted(server.online_players):
+                                        try: npc.join(player)
+                                        except (OSError,ValueError,RuntimeError,KeyError,ImportError) as error:
+                                            log('Lobby player initialization failed: '+str(error))
+                                    npc.refresh_scoreboard('Constructed')
+                                else:
+                                    construct_craftu(server,root,world,origin,cancelled,startup_data,project=project)
+                            else:
+                                content=selected_content(root,data_dir)
+                                reload_content(server,root,world,content,startup_data,project=npc.project if npc is not None else None)
+                                applied_data=content
+                                construct_craftu(server,root,world,origin,cancelled,content,project=project)
                         else: prepare_testgrounds(server,world,data_dir,origin,cancelled)
+                        if npc is not None:
+                            from lifecycle.npc_ui import configure_java_volumes
+                            configure_java_volumes(server,npc.project,world)
                 except Exception as error: log('Construction stopped: '+str(error))
                 finally:
                     with submission_lock: constructing.clear()
@@ -1426,6 +1786,9 @@ def host_foreground(command,root,name,*,managed_console=False,data_dir=None,worl
                 server.send(text)
         return server.proc.poll() or 0
     finally:
+        if npc is not None:
+            if server.proc.poll() is None:npc.emit('server_stopping')
+            npc.close()
         stopped.set()
         if announcer is not None: announcer.join(timeout=3)
         server.stop()
@@ -1455,6 +1818,8 @@ def main(argv=None):
     parser.add_argument('--size', type=int, default=1024)
     parser.add_argument('--seed', default='')
     parser.add_argument('--commands', type=Path)
+    parser.add_argument('--projects-root', type=Path, help='Explicit configured Story projects folder')
+    parser.add_argument('--story-python', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     # Standalone lifecycle acceptance remains Mac-only. Terminal supplies
     # a verified native runtime and explicit paths for its other platforms.
@@ -1479,10 +1844,19 @@ def main(argv=None):
             generate(args)
         else:
             args.content_data = args.data_dir if args.check else selected_content(args.server_root,args.data_dir)
+            # Bound Stories use the current Build-owned base resources, not a stale
+            # independently published University overlay.
+            binding = args.world / 'CinterForge' / 'WorldDesign.json'
+            if binding.is_file():
+                try:
+                    if json.loads(binding.read_text(encoding='utf-8')).get('story_id') != 'STORY-CraftMaster-University':
+                        args.content_data = args.data_dir
+                except (OSError, ValueError):
+                    log('Unreadable Story binding; starting Java with existing content')
             world,root,command=prepare(args,generating=False)
             with ExitStack() as stack:
                 try:
-                    stack.enter_context(java_resource_pack(root, args.content_data, isolated=args.check))
+                    stack.enter_context(java_resource_pack(root, args.content_data, isolated=args.check, world=world))
                 except (OSError, ValueError, RuntimeError, KeyError, zipfile.BadZipFile) as error:
                     if args.check:
                         raise
@@ -1520,7 +1894,7 @@ def main(argv=None):
                     # live server output, rather than a second control service.
                     return host_foreground(command, root, world.name, managed_console=args.managed_console,
                                            data_dir=args.data_dir, world=world,startup_data=args.content_data,
-                                           native_cli=args.native_cli)
+                                           native_cli=args.native_cli,projects_root=args.projects_root,story_python=args.story_python)
     except KeyboardInterrupt:
         log('Cancelled')
         return 130

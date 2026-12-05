@@ -43,6 +43,7 @@ def hosting_properties_defaults(port=25565):
     # property catalog when it starts. Do not guess version-specific defaults.
     return {'server-port': str(port), 'server-ip': '', 'online-mode': 'true',
             'white-list': 'false', 'enable-rcon': 'false', 'enable-query': 'false',
+            'broadcast-console-to-ops': 'false', 'broadcast-rcon-to-ops': 'false',
             'motd': 'CinterForge', 'level-type': 'minecraft:normal', 'level-seed': '',
             'generate-structures': 'true', 'gamemode': 'survival', 'difficulty': 'normal',
             'pause-when-empty-seconds': '-1', 'region-file-compression': 'deflate',
@@ -335,6 +336,7 @@ def main(argv=None):
     parser.add_argument('--size',type=int,default=1024)
     parser.add_argument('--seed',default='')
     parser.add_argument('--cached-jar',type=Path)
+    parser.add_argument('--projects-root',type=Path)
     args=parser.parse_args(argv)
     try:
         if args.action!='install' and args.world is None: raise ValueError('World path required')
@@ -344,7 +346,9 @@ def main(argv=None):
         cm = provider(args.data, staged=False)
         target, arch = native_target()
         prepared = launch_runtime(args.root, cm, target=target, arch=arch)
-        command=controller_command(args.binary,args.data,args.root,args.world,args.action,prepared=prepared,extra=('--size',str(args.size),'--seed',args.seed) if args.action=='generate' else ())
+        extra=('--size',str(args.size),'--seed',args.seed) if args.action=='generate' else ()
+        if args.projects_root is not None: extra+=('--projects-root',str(args.projects_root))
+        command=controller_command(args.binary,args.data,args.root,args.world,args.action,prepared=prepared,extra=extra)
         if os.name != 'nt':
             os.execv(sys.executable,command)
         return subprocess.call(command)

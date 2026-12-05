@@ -799,6 +799,20 @@ bool MCEncodeBedrockEntities(MCNodeList* blocks,MCNodeList* actors,int chunkX,in
             FloatList(n,"Pos",pos); FloatList(n,"Motion",motion); FloatList(n,"Rotation",rotation);
             n.byte("OnGround",int(MCNBTNumber(fields["OnGround"]))); n.byte("Persistent",custom?1:int(MCNBTNumber(fields["PersistenceRequired"])));
             const auto name=PlainText(BookText(fields["CustomName"])); if(!name.empty()) n.string("CustomName",name);
+            // Preserve authored Person identity through the existing native
+            // conversion; Bedrock's interaction hook must not guess by name.
+            if(id=="villager") {
+                std::vector<std::string> tags;
+                auto* sourceTags=fields["Tags"];
+                if(sourceTags&&sourceTags->GetType()==TAG_LIST) {
+                    for(auto* value:static_cast<MCListNode*>(sourceTags)->GetValue()) {
+                        const auto tag=MCNBTString(value);
+                        if(tag.rfind("cinterforge.story_person.",0)==0 && tag.size()<=152)
+                            tags.push_back(tag);
+                    }
+                }
+                if(!tags.empty()) { n.list("Tags",8,tags.size()); for(const auto& tag:tags) n.name(tag); }
+            }
             n.compound("internalComponents"); n.compound("EntityStorageKeyComponent"); n.string("StorageKey",storageKey); n.end(); n.end();
             if(id=="item") {
                 auto* item=CompoundFields(fields["Item"]?fields["Item"]:fields["item"]);
