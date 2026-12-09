@@ -64,9 +64,10 @@ def build_members(builds):
     from data.craftu_construct import canonical_lobby
     source = REPO/'RuntimeSDK'
     lobby = canonical_lobby(REPO, builds)
-    for name in json.loads((source/'Examples/StoryStarterMembers.json').read_text('utf-8')):
-        path = lobby/'Source'/name
-        if not path.is_file() or path.is_symlink(): raise ValueError('Missing starter input: '+name)
+    for name, origin in json.loads((source/'Examples/StoryStarterMembers.json').read_text('utf-8')).items():
+        path = lobby/'Source'/origin
+        if not path.is_file() or any(p.is_symlink() for p in (path, *path.parents)):
+            raise ValueError('Missing or linked starter input: '+origin)
         target = 'Examples/StoryStarter/Source/'+name
         if target in members: raise ValueError('Duplicate starter input: '+name)
         members[target] = path.read_bytes()
