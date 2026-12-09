@@ -4658,7 +4658,12 @@ def build_content() -> Path:
     closure = minecraft_data.craftu_runtime_sources(BUILDS, authored)
     if not closure: raise RuntimeError('Current CraftU construction inputs required')
     files = {'data/'+name:path for name,path in closure.items()}
-    files.update(minecraft_data.content_members(minecraft_data.project_content_data(authored)))
+    project_data = minecraft_data.project_content_data(authored)
+    # An active content revision replaces the installed packs. Publish the same
+    # native pack composition as Build, including the shared SDK entrypoints.
+    minecraft_data.content_members(project_data)
+    packs = minecraft_data.combined_project_pack_sources(authored, project_data, BUILDS)
+    files.update({'data/'+name:path for name,path in packs.items()})
     destination = BUILDS/'Assets/CraftUContent'
     destination.mkdir(parents=True,exist_ok=True)
     scratch_root = ROOT/'Intermediates'; scratch_root.mkdir(parents=True,exist_ok=True)

@@ -1233,6 +1233,33 @@ def project_pack_sources(root: Path):
     return sources
 
 
+def combined_project_pack_sources(authored: Path, project_data: Path, builds=None):
+    """Compose the same shared Java and CraftU project packs for Build and Content."""
+    base = base_project_pack_sources(authored, builds)
+    sources = dict(base)
+    # Keep the University-specific compatibility objects and expanded item
+    # registry. Character control is platform-owned, not a Story override:
+    # the old overlay re-enabled villager AI and undid the shared SDK policy.
+    overlay = project_pack_sources(project_data)
+    # The legacy catalog still has a superset atlas and extra models. It
+    # must not replace shared object artwork (notably the Arcade screen).
+    atlas = 'java_object_resources/assets/minecraft/atlases/items.json'
+    if atlas in overlay:
+        shared_sprites = json_read(base[atlas])['sources']
+        legacy_sprites = json_read(overlay[atlas])['sources']
+        if any(sprite not in legacy_sprites for sprite in shared_sprites):
+            raise ValueError('Legacy Java atlas omits shared object sprites')
+    for name in base:
+        if name.startswith('java_object_resources/') and name != atlas:
+            overlay.pop(name, None)
+    sources.update(overlay)
+    for operation in ('init', 'spawn', 'sync'):
+        name = 'java_object_datapack/data/cinterforge/function/cinter/'+operation+'.mcfunction'
+        if name in base:
+            sources[name] = base[name]
+    return sources
+
+
 def authored_runtime_sources(authored: Path, names, builds=None, *, runtime_sdk=None):
     """Compose application and project sources; only Build materializes runtime copies."""
     # data/ is the runtime resource root. Exclude mapping authoring and any
@@ -1329,30 +1356,11 @@ def authored_runtime_sources(authored: Path, names, builds=None, *, runtime_sdk=
                         for name, path in compiled.items()})
     # Always require the canonical base packs, even during the legacy CraftU
     # overlay transition. The overlay must not conceal missing Lobby inputs.
-    base = base_project_pack_sources(authored, builds)
-    sources.update(base)
     legacy = craftu_content_project(authored.parent, builds)
-    if legacy is not None:
-        # Keep the University-specific compatibility objects and expanded item
-        # registry. Character control is platform-owned, not a Story override:
-        # the old overlay re-enabled villager AI and undid the shared SDK policy.
-        overlay = project_pack_sources(authored_root(legacy))
-        # The legacy catalog still has a superset atlas and extra models. It
-        # must not replace shared object artwork (notably the Arcade screen).
-        atlas = 'java_object_resources/assets/minecraft/atlases/items.json'
-        if atlas in overlay:
-            shared_sprites = json_read(base[atlas])['sources']
-            legacy_sprites = json_read(overlay[atlas])['sources']
-            if any(sprite not in legacy_sprites for sprite in shared_sprites):
-                raise ValueError('Legacy Java atlas omits shared object sprites')
-        for name in base:
-            if name.startswith('java_object_resources/') and name != atlas:
-                overlay.pop(name, None)
-        sources.update(overlay)
-        for operation in ('init', 'spawn', 'sync'):
-            name = 'java_object_datapack/data/cinterforge/function/cinter/'+operation+'.mcfunction'
-            if name in base:
-                sources[name] = base[name]
+    if legacy is None:
+        sources.update(base_project_pack_sources(authored, builds))
+    else:
+        sources.update(combined_project_pack_sources(authored, authored_root(legacy), builds))
     return sources
 
 

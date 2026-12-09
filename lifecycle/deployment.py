@@ -561,6 +561,15 @@ def package_controller(driver, archive):
     files={p.relative_to(driver.REPO).as_posix():p for p in (driver.REPO/'lifecycle').glob('*.py')}
     files.update({p.relative_to(driver.REPO).as_posix():p for p in (driver.REPO/'data').glob('*.py')})
     files['data/PublishedWorlds.json']=driver.REPO/'data/PublishedWorlds.json'
+    # The checkout entrypoint delegates to ServerSDK source, which does not
+    # exist on a deployed host. Package the verified owner-staged implementation,
+    # exactly as the native application resource producer does.
+    from lifecycle.runtime_api import server_sdk_members, server_sdk_root
+    sdk = server_sdk_members(server_sdk_root(driver.BUILDS))
+    member = 'Bedrock/CinterForgeBedrockAccess.py'
+    if member not in sdk:
+        raise RuntimeError('Missing required ServerSDK deployment member: '+member)
+    files['data/CinterForgeBedrockAccess.py'] = sdk[member]
     zip_files(files, archive, driver.say)
     return {'filename': archive.name, 'bytes': archive.stat().st_size,
             'sha256': digest(archive), 'version': driver.VERSION}
