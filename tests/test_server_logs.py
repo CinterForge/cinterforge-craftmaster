@@ -126,3 +126,49 @@ def test_log_append_preserves_native_output_and_rejects_symlink(tmp_path):
     assert not server_logs.tail(path, since=offset)['truncated']
     alias = tmp_path/'alias.log'; alias.symlink_to(path)
     with pytest.raises(OSError, match='Linked'): server_logs.append(alias, 'no')
+
+
+def test_installed_bedrock_start_uses_installed_runtime(tmp_path, monkeypatch):
+    """Installed Start must never consult developer Setup or extract a ZIP."""
+    state = tmp_path/'InstalledState'
+    monkeypatch.setattr(driver, 'BUILDS', state)
+    monkeypatch.setattr(driver, 'ROOT', state/'CinterForgeCraftMaster')
+    monkeypatch.setattr(driver, 'INSTALLED_SERVERS', tmp_path/'Servers')
+    monkeypatch.setattr(driver, '_runtime_env_arch', lambda target: 'x64')
+    for name in ('read_setup_receipt', 'verified_runtime_env', 'cached_host_runtime'):
+        monkeypatch.setattr(driver, name, Mock(side_effect=AssertionError(name)))
+    env = state/'CinterForgeServer/Installed/linux/x64/RuntimeEnv'
+    launcher = env/'python/bin/cinter-python'
+    launcher.parent.mkdir(parents=True); launcher.touch(); launcher.chmod(0o755)
+    engine = env/'python/iftoolchain/CinterForgeServer/cf/ifserver/engine'
+    engine.mkdir(parents=True)
+    for name in ('story_session.py','conversation.py'): (engine/name).touch()
+    (env/'python/iftoolchain/Tools').mkdir()
+    (env/'manifest.json').write_text('{}')
+    (env/'terminal-install.json').write_text(json.dumps({
+        'schema':'cinterforge.terminal.server-environment.v1',
+        'artifact':{'platform':'linux','arch':'x64'}}))
+    manager = Mock(); manager._world_settings.return_value = {}
+    manager.status.return_value = {'running':False}
+    manager._log_path.return_value = tmp_path/'bedrock.log'
+    manager.run_root = tmp_path/'Run'
+    host = manager.run_root/'.cinter/display-runtime/host-runtime'
+    host.mkdir(parents=True)
+    control = driver.CraftMasterManagement('linux', tmp_path/'bin', tmp_path, manager)
+    control.players = Mock()
+    monkeypatch.setattr(driver,'bedrock_startup_commands',lambda source: ())
+    monkeypatch.setattr(driver,'prepare_bedrock_world',lambda *a,**k:{'converted_terminals':[]})
+    monkeypatch.setattr(driver,'enforce_bedrock_startup',lambda *a:None)
+    process = Mock(); process.poll.return_value = None; process.pid = 12345
+    def launch(command, *, stdout, **kwargs):
+        assert command[0] == str(launcher)
+        assert command[3] == str(host/'display_host.py')
+        stdout.write(b'CINTERFORGE_HOST_DISPLAY_READY\n'); stdout.flush()
+        return process
+    monkeypatch.setattr(driver.subprocess,'Popen',launch)
+    row={'id':'world','name':'Lobby','edition':'bedrock','path':str(tmp_path)}
+    control.start_bedrock(row)
+    manager.start.assert_called_once()
+    assert control.display.process is process
+    assert not (driver.ROOT/'Setup').exists()
+    assert 'Setup was not run' not in manager._log_path.return_value.read_text()

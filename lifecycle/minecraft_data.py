@@ -8,15 +8,15 @@ saves/CinterForge/ReferenceData. Offline compiler guests receive only that
 reference directory, independently of their native Java world discovery.
 """
 from __future__ import annotations
-
 import csv
 import errno
 import hashlib
 import json
 import os
 import platform
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -24,12 +24,23 @@ import tempfile
 import time
 import urllib.request
 
-JAVA_VERSION = '26.3'
+# This module is also loaded by filename from Terminal's interpreter, where
+# the generic "data" package can belong to Terminal, not CraftMaster. Resolve
+# the owner helper from the source or packaged layout without changing sys.path.
+_here = Path(__file__).resolve().parent
+_story_paths = (_here / 'story_paths.py', _here.parent / 'story_paths.py',
+                _here.parent / 'data' / 'story_paths.py')
+_story_paths_file = next((path for path in _story_paths if path.is_file()), None)
+if _story_paths_file is None:
+    raise RuntimeError('Missing CraftMaster story_paths.py beside the owning runtime: ' + str(_here))
+authored_root = runpy.run_path(str(_story_paths_file))['authored_root']
+
+JAVA_VERSION = '26.4'
 # Version-specific official Mojang metadata and server identity. Datagen reports
 # are generated locally from this verified JAR, then sealed in the cache receipt.
-VERSION_SHA1 = '61fff1316bd50312624a858bbb5eb18fa45208ed'
+VERSION_SHA1 = 'f28593f100192e4ff35c66734d29aad86fc7afd8'
 VERSION_URL = f'https://piston-meta.mojang.com/v1/packages/{VERSION_SHA1}/{JAVA_VERSION}.json'
-SERVER_SHA1 = '33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c'
+SERVER_SHA1 = '61082a6d523bb729ae1e775a0c3c74bdee576c27'
 REPORT_NAMES = ('blocks.json', 'registries.json')
 REFERENCE_NAMES = ('AuxValueToBlockStateMap.md', 'IntrinsicBlockStatesList.md',
                    'BlockStateAndTraitListings.md')
@@ -825,9 +836,9 @@ def story_item_pack_inputs(project: Path):
     project = Path(project).absolute()
     if not ID.fullmatch(project.name) or not project.name.startswith('STORY-'):
         raise ValueError('Expected a stable Story project ID')
-    data = project / 'Data'
+    data = authored_root(project)
     things = catalog_rows(project, 'things')
-    registry = json_read(regular(project, 'Data/item-artwork.json'))
+    registry = json_read(regular(project, authored_root(project).name+'/item-artwork.json'))
     if registry.get('schema') != 'cinterforge.craftu.item-artwork.v1' or not isinstance(registry.get('records'), dict):
         raise ValueError('Invalid authored item-artwork registry')
     packs = {}
@@ -939,7 +950,7 @@ def graphic_novel_bedrock_binding(project, record):
     relative = record.get('pdf')
     if not isinstance(title,str) or not title or len(title)>80 or not isinstance(relative,str) or not relative.lower().endswith('.pdf'):
         raise ValueError('Invalid Graphic Novel metadata')
-    pdf = regular(project,'Data/'+relative)
+    pdf = regular(project,authored_root(project).name+'/'+relative)
     with pdf.open('rb') as stream:
         if stream.read(5)!=b'%PDF-': raise ValueError('Graphic Novel content must be a PDF')
     stable = hashlib.sha256((project.name+'\0'+key).encode()).hexdigest()[:32]
@@ -966,6 +977,10 @@ def build_story_item_packs(project: Path, *, output=None):
         manifest['header']['name'] = project.name+' '+kind
         manifest['modules'][0]['uuid'] = uid(kind+'-module')
         if kind == 'behavior':
+            # Export the same native version as the legacy-install migration.
+            version = manifest['header']['version']
+            manifest['header']['version'] = [version[0],version[1],version[2]+1]
+            manifest['modules'][0]['version'] = manifest['header']['version']
             resource = json.loads(packs['bedrock_object_resources']['manifest.json'])
             manifest['dependencies'] = [{'uuid':uid('resource'),'version':resource['header']['version']}]
         members['manifest.json'] = (json.dumps(manifest,indent=2)+'\n').encode()
@@ -988,6 +1003,14 @@ def build_story_item_packs(project: Path, *, output=None):
             'minecraft:max_stack_size':16,'minecraft:tags':{'tags':['minecraft:bookshelf_books']}}}}
         behavior[filename]=(json.dumps(definition,indent=2)+'\n').encode()
         novels[key]=binding
+    # ServerSDK owns the native command-visibility compatibility policy.
+    try:
+        from data.CinterForgeBedrockAccess import command_story_item
+    except ModuleNotFoundError:
+        from CinterForgeBedrockAccess import command_story_item
+    for name, raw in list(packs['bedrock_object_datapack'].items()):
+        if name.startswith('items/') and name.endswith('.json'):
+            packs['bedrock_object_datapack'][name] = command_story_item(raw)
     out = Path(output).absolute() if output is not None else project/'Source/Intermediates/Minecraft'
     if any(p.is_symlink() for p in (out,*out.parents)):
         raise ValueError('Linked Story pack output path')
@@ -1065,20 +1088,20 @@ def project_content_data(authored: Path):
 
 
 def base_project_pack_sources(authored: Path, builds=None):
-    """Read base Java Essentials from the built-in Lobby authored project."""
-    from data.craftu_construct import canonical_lobby
-    root = canonical_lobby(authored.parent, builds) / 'Data'
+    """Resolve shared Java definitions and artwork independently of Stories."""
+    from data.craftu_construct import shared_java_data
     sources = {}
+    root = shared_java_data(authored.parent, builds)
     for pack in BASE_JAVA_PACKS:
         folder = root / pack
         if folder.is_symlink() or not (folder/'pack.mcmeta').is_file():
-            raise RuntimeError('Missing built-in Lobby pack: ' + str(folder))
+            raise RuntimeError('Missing shared Java pack: ' + str(folder))
         for path in sorted(folder.rglob('*')):
             relative = path.relative_to(root)
             if content_artifacts().is_filesystem_metadata(relative) or '__pycache__' in relative.parts:
                 continue
             if path.is_symlink():
-                raise RuntimeError('Linked Lobby pack member: ' + str(path))
+                raise RuntimeError('Linked shared Java pack member: ' + str(path))
             if path.is_file():
                 sources[relative.as_posix()] = path
     return sources
@@ -1123,14 +1146,14 @@ def project_pack_sources(root: Path):
     return sources
 
 
-def authored_runtime_sources(authored: Path, names, builds=None):
+def authored_runtime_sources(authored: Path, names, builds=None, *, runtime_sdk=None):
     """Compose application and project sources; only Build materializes runtime copies."""
     # data/ is the runtime resource root. Exclude mapping authoring and any
     # obsolete repo Projects directory; Build reads the canonical Lobby below.
     sources = {}
     metadata = content_artifacts().is_filesystem_metadata
     def excluded(relative):
-        return (relative.parts[0] in ('mappings', 'Projects') or metadata(relative)
+        return (relative.parts[0] in ('mappings', 'Projects', 'bedrock_terminal_resources') or metadata(relative)
                 or any(part.startswith('.') or part == '__pycache__' for part in relative.parts))
     for directory, folders, filenames in os.walk(authored):
         folder = Path(directory)
@@ -1146,6 +1169,9 @@ def authored_runtime_sources(authored: Path, names, builds=None):
             if path.is_symlink() or not path.is_file():
                 raise RuntimeError('Unsafe application resource: ' + str(path))
             sources[relative.as_posix()] = path
+    # Both producers consume one shared inventory (including native ServerSDK JS).
+    from data.CinterForgeBedrockAccess import authored_essentials_sources
+    sources.update(authored_essentials_sources(authored, builds, runtime_sdk=runtime_sdk))
     # The existing list is now only a minimum entrypoint contract, not an
     # exhaustive file inventory. Build generates the actual package inventory.
     for name in names:
@@ -1154,17 +1180,36 @@ def authored_runtime_sources(authored: Path, names, builds=None):
     sources.update({'world_artifacts.py': authored.parent / 'lifecycle/world_artifacts.py',
                     'minecraft_data.py': authored.parent / 'lifecycle/minecraft_data.py',
                     'story_sessions.py': authored.parent / 'lifecycle/story_sessions.py'})
+    # CraftMaster owns one shared SDK. Build seals a runtime copy
+    # alongside the built-in Lobby; Stage only copies the resulting closure.
+    sdk = Path(runtime_sdk) if runtime_sdk is not None else (
+        Path(builds or authored.parent.parent/'Builds')/'CinterForgeCraftMaster/RuntimeSDK/Stage/RuntimeSDK')
+    manifest = json_read(sdk / 'Manifest.json')
+    if manifest.get('schema') != 'cinterforge.runtime-sdk.v1':
+        raise ValueError('Invalid shared RuntimeSDK manifest')
+    for name, expected in manifest['files'].items():
+        relative = PurePosixPath(name)
+        if relative.is_absolute() or '..' in relative.parts or '\\' in name or ':' in name:
+            raise ValueError('Unsafe RuntimeSDK member: '+name)
+        path = sdk.joinpath(*relative.parts)
+        if not path.is_file() or any(p.is_symlink() for p in (path,*path.parents)) or digest(path) != expected:
+            raise ValueError('Invalid RuntimeSDK release member: '+name)
+        sources['Projects/RuntimeSDK/'+name] = path
+    sources['Projects/RuntimeSDK/Manifest.json'] = sdk/'Manifest.json'
+    from lifecycle.runtime_api import server_sdk_members, server_sdk_root
+    for name, path in server_sdk_members(server_sdk_root(builds)).items():
+        sources['ServerSDK/'+name] = path
+    sources['CinterForgeBedrockAccess.py'] = server_sdk_root(builds)/'Bedrock/CinterForgeBedrockAccess.py'
     # Ship the existing management controller, not a second desktop report.
     # The same lifecycle modules also serve the standalone/deployed console.
     for path in sorted((authored.parent / 'lifecycle').glob('*.py')):
         if path.is_symlink() or not path.is_file():
             raise RuntimeError('Unsafe management controller member: ' + str(path))
         sources['lifecycle/' + path.name] = path
-    # Build consumes the single canonical editable project. A repo Projects
-    # folder is never an authoring authority, and Stage never reads this tree.
+    # Build consumes the configured editable Lobby. Stage copies the sealed output.
     from data.craftu_construct import craftu_content_project, canonical_lobby
     lobby = canonical_lobby(authored.parent, builds)
-    for group in ('Data', 'Source'):
+    for group in sorted({authored_root(lobby).name, 'Source'}):
         folder = lobby / group
         if folder.is_symlink() or not folder.is_dir():
             raise RuntimeError('Missing or unsafe Lobby input: ' + str(folder))
@@ -1173,7 +1218,7 @@ def authored_runtime_sources(authored: Path, names, builds=None):
         relative = path.relative_to(lobby)
         if metadata(relative) or any(part.startswith('.') or part == '__pycache__' for part in relative.parts):
             continue
-        if relative.parts[0] in generated:
+        if relative.parts[0] not in ('Data','Source') or relative.parts[0] in generated:
             continue
         if relative.parts[0] == 'Source' and any(part in ('Intermediates', 'Build', 'Index') for part in relative.parts[1:]):
             continue
@@ -1188,6 +1233,7 @@ def authored_runtime_sources(authored: Path, names, builds=None):
     # live Story execution must refuse it rather than run stale gameplay.
     from lifecycle.story_sessions import compiled_story_sources
     try:
+        # Verify compiler output directly against this same editable Story.
         compiled = compiled_story_sources(lobby)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
         print('Lobby live Story product unavailable; run Server Build and Stage: ' + str(error), file=sys.stderr)
@@ -1196,12 +1242,30 @@ def authored_runtime_sources(authored: Path, names, builds=None):
                         for name, path in compiled.items()})
     # Always require the canonical base packs, even during the legacy CraftU
     # overlay transition. The overlay must not conceal missing Lobby inputs.
-    sources.update(base_project_pack_sources(authored, builds))
+    base = base_project_pack_sources(authored, builds)
+    sources.update(base)
     legacy = craftu_content_project(authored.parent, builds)
     if legacy is not None:
-        # Transitional compatibility for the University-specific complete
-        # conversion fixture. No other Story is consulted.
-        sources.update(project_pack_sources(legacy/'Data'))
+        # Keep the University-specific compatibility objects and expanded item
+        # registry. Character control is platform-owned, not a Story override:
+        # the old overlay re-enabled villager AI and undid the shared SDK policy.
+        overlay = project_pack_sources(authored_root(legacy))
+        # The legacy catalog still has a superset atlas and extra models. It
+        # must not replace shared object artwork (notably the Arcade screen).
+        atlas = 'java_object_resources/assets/minecraft/atlases/items.json'
+        if atlas in overlay:
+            shared_sprites = json_read(base[atlas])['sources']
+            legacy_sprites = json_read(overlay[atlas])['sources']
+            if any(sprite not in legacy_sprites for sprite in shared_sprites):
+                raise ValueError('Legacy Java atlas omits shared object sprites')
+        for name in base:
+            if name.startswith('java_object_resources/') and name != atlas:
+                overlay.pop(name, None)
+        sources.update(overlay)
+        for operation in ('init', 'spawn', 'sync'):
+            name = 'java_object_datapack/data/cinterforge/function/cinter/'+operation+'.mcfunction'
+            if name in base:
+                sources[name] = base[name]
     return sources
 
 
@@ -1249,20 +1313,20 @@ def _craftu_construction_sources(project: Path, models: Path, structures: Path, 
         if not path.is_file() or path.read_bytes()!=payload:
             atomic_bytes(path,payload)
         return path
-    world = json_read(project/'Data/world.json')
+    world = json_read(authored_root(project)/'world.json')
     for name in ('layout', 'world', 'people', 'places', 'things', 'walkthrough', 'map'):
-        add('Project', project, 'Data/' + name + '.json')
+        add('Project', project, authored_root(project).name+'/' + name + '.json')
     add('Project', project, world['source'])
-    website = project/'Data/website.json'
+    website = authored_root(project)/'website.json'
     if website.is_file():
-        add('Project', project, 'Data/website.json')
+        add('Project', project, authored_root(project).name+'/website.json')
     audio = json_read(website).get('audio','Sounds/Atlas.mp3') if website.is_file() else 'Sounds/Atlas.mp3'
     if audio:
         relative = Path(audio)
         if relative.is_absolute() or '..' in relative.parts or relative.suffix.lower() != '.mp3' or '\\' in audio or ':' in audio:
             raise ValueError('Unsafe authored world audio path')
-        if (project/'Data'/relative).is_file():
-            add('Project', project, Path('Data')/relative)
+        if (authored_root(project)/relative).is_file():
+            add('Project', project, Path(authored_root(project).name)/relative)
     if resolved is None:
         campus = json_read(project/'ResolvedLayout.json')
         paths, metadata = {}, {}
@@ -1424,7 +1488,7 @@ def cleanup_build_resource_scratch(scratch: Path) -> None:
             return
 
 
-def stage_build_resources(builds: Path, authored: Path, destination: Path, names):
+def stage_build_resources(builds: Path, authored: Path, destination: Path, names, *, runtime_sdk=None):
     """Assemble a Build-owned closure. Stage only copies this exact closure."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
@@ -1436,7 +1500,8 @@ def stage_build_resources(builds: Path, authored: Path, destination: Path, names
     try:
         pending = scratch / 'data'
         pending.mkdir()
-        sources = {**authored_runtime_sources(authored, names, builds),
+        sources = {**(authored_runtime_sources(authored, names, builds, runtime_sdk=runtime_sdk)
+                       if runtime_sdk is not None else authored_runtime_sources(authored, names, builds)),
                    **craftu_runtime_sources(builds, authored),
                    **{name: refs / name for name in REFERENCE_NAMES},
                    'ResourcesNew.json': reviewed_overlay(builds, authored)}
@@ -1886,7 +1951,7 @@ def installed_story_attach(engine: Path, project: Path, world: Path):
     if manifest.get('schema') != 'cinterforge.craftmaster.stage.v1':
         raise RuntimeError('Invalid CraftMaster Stage')
     for name in ('minecraft_data.py', 'story_sessions.py', 'world_artifacts.py',
-                 'world_authoring.py', 'world_commands.py', 'WorldCommands.json', 'craftu_construct.py'):
+                 'world_authoring.py', 'world_commands.py', 'craftu_construct.py'):
         path = engine / name
         if path.is_symlink() or not path.is_file() or digest(path) != manifest['files'].get('data/' + name):
             raise RuntimeError('CraftMaster attach runtime checksum mismatch: ' + name)

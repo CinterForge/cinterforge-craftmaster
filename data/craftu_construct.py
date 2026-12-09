@@ -5,6 +5,10 @@ Coordinates in the function are absolute; comments delimit loading windows.
 No save files are opened or modified by this generator.
 """
 from __future__ import annotations
+try:
+    from data.story_paths import authored_root
+except ImportError:
+    from story_paths import authored_root
 
 import argparse
 from collections import defaultdict, deque
@@ -57,11 +61,11 @@ def craftu_project(runtime_root, builds=None):
     override = os.environ.get('CINTER_WORLD_PROJECT') or os.environ.get('CINTER_CRAFTU_PROJECT')
     if override:
         project = Path(override).resolve()
-        if not (project / 'Data/layout.json').is_file():
-            raise ValueError('Configured CraftU project missing Data/layout.json: ' + str(project))
+        if not (authored_root(project)/'layout.json').is_file():
+            raise ValueError('Configured CraftU project missing authored layout.json: ' + str(project))
         return project
-    projects = builds_root(runtime_root, builds) / 'InteractiveFiction' / 'Projects'
-    candidates = sorted(project for project in projects.glob('*') if (project / 'Data/layout.json').is_file())
+    projects = authored_projects_root(runtime_root, builds)
+    candidates = sorted(project for project in projects.glob('*') if (authored_root(project)/'layout.json').is_file())
     if len(candidates) > 1:
         raise ValueError('Multiple world projects: set CINTER_WORLD_PROJECT to the selected project')
     return candidates[0] if candidates else None
@@ -78,11 +82,11 @@ def craftu_content_project(runtime_root, builds=None):
     override = os.environ.get('CINTER_CRAFTU_PROJECT')
     if override:
         owner = Path(override).resolve()
-        if not (owner / 'Data/layout.json').is_file():
-            raise ValueError('Configured CraftU project missing Data/layout.json: ' + str(owner))
+        if not (authored_root(owner)/'layout.json').is_file():
+            raise ValueError('Configured CraftU project missing authored layout.json: ' + str(owner))
         return owner
-    owner = builds_root(runtime_root, builds) / 'InteractiveFiction/Projects/STORY-CraftMaster-University'
-    if (owner / 'Data/layout.json').is_file():
+    owner = authored_projects_root(runtime_root, builds)/'STORY-CraftMaster-University'
+    if (authored_root(owner)/'layout.json').is_file():
         return owner
     return None
 
@@ -93,16 +97,45 @@ LOBBY_PROJECT = 'STORY-Lets-All-Go-to-the-Lobby'
 def bundled_lobby(data_root):
     """Resolve the built product’s packaged Lobby, never the authoring tree."""
     project = Path(data_root) / 'Projects' / LOBBY_PROJECT
-    if not (project / 'Data/world.json').is_file() or not (project / 'Data/layout.json').is_file():
+    if not (authored_root(project)/'world.json').is_file() or not (authored_root(project)/'layout.json').is_file():
         raise RuntimeError('Missing built-in Lobby project: ' + str(project))
     return project
 
 
+def craftmaster_assets(runtime_root, builds=None):
+    """Repository-owned SDK resources; external Assets are unrelated."""
+    return Path(__file__).resolve().parent.parent/'RuntimeSDK'
+
+
+def shared_java_data(runtime_root, builds=None):
+    """Source of shared native Java definitions; independent of any Story."""
+    owner = Path(__file__).resolve().parent
+    data = owner if (owner/'java_object_datapack/pack.mcmeta').is_file() else craftmaster_assets(runtime_root, builds)/'Java'
+    for pack in ('java_object_datapack', 'java_object_resources'):
+        meta = data/pack/'pack.mcmeta'
+        if not meta.is_file() or any(p.is_symlink() for p in (meta, *meta.parents)):
+            raise RuntimeError('Missing or linked shared Java pack: ' + str(meta))
+    return data
+
+
+def authored_projects_root(runtime_root, builds=None):
+    """One explicit developer Projects collection, otherwise the standard location."""
+    configured = os.environ.get('CINTERFORGE_PROJECTS_ROOT')
+    root = Path(configured).expanduser() if configured else builds_root(runtime_root, builds)/'InteractiveFiction/Projects'
+    if not root.is_absolute() or any(p.is_symlink() for p in (root, *root.parents)):
+        raise ValueError('Unsafe Projects root: '+str(root))
+    return root
+
+
 def canonical_lobby(runtime_root, builds=None):
-    """The single editable Lobby input used by the owner Build lifecycle."""
-    project = builds_root(runtime_root, builds) / "InteractiveFiction/Projects" / LOBBY_PROJECT
-    if project.is_symlink() or not (project / "Data/world.json").is_file() or not (project / "Data/layout.json").is_file():
-        raise RuntimeError("Missing canonical Lobby project: " + str(project))
+    """Build input: the editable Lobby, never a repository or installed seed copy."""
+    project = authored_projects_root(runtime_root, builds)/LOBBY_PROJECT
+    if (any(p.is_symlink() for p in (project, *project.parents))
+            or not (authored_root(project)/'world.json').is_file()
+            or not (authored_root(project)/'layout.json').is_file()):
+        raise RuntimeError('Missing canonical Lobby project: ' + str(project))
+    if json.loads((authored_root(project)/'world.json').read_text('utf-8')).get('story_id') != LOBBY_PROJECT:
+        raise ValueError('Canonical Lobby identity mismatch: ' + str(project))
     return project
 
 
@@ -121,18 +154,18 @@ def story_project(story_id, runtime_root, data_root, projects_root=None):
             raise ValueError('Configured project differs from bound Story: '+story_id)
     elif projects_root is not None:
         project = Path(projects_root).absolute()/story_id
+    elif os.environ.get('CINTERFORGE_PROJECTS_ROOT'):
+        project = authored_projects_root(runtime_root)/story_id
     elif story_id == LOBBY_PROJECT:
         # The standalone CraftMaster runtime consumes its Build-owned snapshot.
         # Explicit authoring selections remain available through projects_root.
         project = bundled_lobby(data_root)
     else:
         project = builds_root(runtime_root)/'InteractiveFiction/Projects'/story_id
-    if not project.exists() and not override and story_id == LOBBY_PROJECT:
-        project = bundled_lobby(data_root)
     if (not project.is_dir() or any(p.is_symlink() for p in (project,*project.parents))
-            or not (project/'Data/world.json').is_file() or not (project/'Data/layout.json').is_file()):
+            or not (authored_root(project)/'world.json').is_file() or not (authored_root(project)/'layout.json').is_file()):
         raise ValueError('Bound Story project unavailable: '+str(project))
-    if json.loads((project/'Data/world.json').read_text(encoding='utf-8')).get('story_id') != story_id:
+    if json.loads((authored_root(project)/'world.json').read_text(encoding='utf-8')).get('story_id') != story_id:
         raise ValueError('Bound Story identity mismatch: '+str(project))
     return project
 
@@ -141,7 +174,7 @@ def project_content_data(runtime_root, builds=None):
     project = craftu_content_project(runtime_root, builds)
     if project is None:
         raise RuntimeError('Configure the shared CraftU content project under Builds/InteractiveFiction/Projects or set CINTER_CRAFTU_PROJECT')
-    return project / 'Data'
+    return authored_root(project)
 
 
 def inputs(runtime_root):
@@ -347,7 +380,7 @@ def read_layout(project, *, resolved=True):
     generated = project / 'ResolvedLayout.json'
     if resolved and generated.is_file():
         return json.loads(generated.read_text(encoding='utf-8'))
-    layout = json.loads((project / 'Data/layout.json').read_text(encoding='utf-8'))
+    layout = json.loads((authored_root(project)/'layout.json').read_text(encoding='utf-8'))
     return normalize_layout(layout)
 
 
@@ -986,7 +1019,7 @@ def prepare_structures(models,project,builds,log=print,*,pack_meta=None):
              if p.is_file() and not filesystem_metadata(p.relative_to(models_dir))}
     scales={relative:{(1,1,1)} for relative in sources}
     campus_placements=[]
-    if project is not None and (project/'Data/layout.json').is_file():
+    if project is not None and (authored_root(project)/'layout.json').is_file():
         campus,paths,_=resolve_campus(project,models,Path(builds)/'Assets')
         campus_placements=campus['placements']
         for p in campus_placements:
@@ -1057,18 +1090,18 @@ def prepare_structures(models,project,builds,log=print,*,pack_meta=None):
             if external:
                 log(f'Standalone schematic {path}: {len(entry["sections"])} native .nbt templates at {directory/Path(relative).with_suffix("")/("x".join(map(str,scale)))}')
     light_placements=[p for p in campus_placements if p.get('lighting',True)]
-    if project is not None and (project/'Data/layout.json').is_file():
+    if project is not None and (authored_root(project)/'layout.json').is_file():
         config=campus.get('construction',{})
         if not config.get('building_lighting',True) or 'furnishings' not in config.get('steps',list(CAMPUS_PHASES)):
             light_placements=[]
     post=None
-    if project is not None and (project/'Data/layout.json').is_file() and 'resolved_light_post' in campus:
+    if project is not None and (authored_root(project)/'layout.json').is_file() and 'resolved_light_post' in campus:
         info=campus['resolved_light_post']
         actual,cells,version=light_post_model(light_post_asset(Path(builds)/'Assets',config),info['spacing'])
         if {**actual,'path':info['path']}!=info:
             raise ValueError('Light post schematic changed during Setup')
         post=(info,cells,version)
-    utilities={} if project is not None and (project/'Data/layout.json').is_file() and is_layout_v2(campus) else utility_templates(directory,models,light_placements,paths=paths,light_post=post)
+    utilities={} if project is not None and (authored_root(project)/'layout.json').is_file() and is_layout_v2(campus) else utility_templates(directory,models,light_placements,paths=paths,light_post=post)
     for p in campus_placements:
         if sha(paths[p['source_name']])!=p['source_sha256']:
             raise ValueError('CraftU schematic changed during Setup: '+p['id'])
@@ -1077,7 +1110,11 @@ def prepare_structures(models,project,builds,log=print,*,pack_meta=None):
     variants=json.loads(json.dumps(variants)); utilities=json.loads(json.dumps(utilities))
     # Pack contains only currently indexed variants, never stale removed sections.
     pack=directory.parent/'MosaicaryStructures.zip'
-    meta_path = Path(pack_meta) if pack_meta is not None else (project/'Data' if project is not None else canonical_lobby(Path(__file__).parent)/'Data')/'java_object_datapack/pack.mcmeta'
+    # An explicit project pack remains supported for the legacy University overlay.
+    local_meta = authored_root(project)/'java_object_datapack/pack.mcmeta' if project is not None else None
+    meta_path = (Path(pack_meta) if pack_meta is not None else local_meta
+                 if local_meta is not None and local_meta.is_file() else
+                 shared_java_data(Path(__file__).parent, builds)/'java_object_datapack/pack.mcmeta')
     meta=json.loads(meta_path.read_text())
     meta['pack']['description']='CinterForge Mosaicary structures'
     meta_bytes=json.dumps(meta).encode()
@@ -1306,7 +1343,7 @@ def entities(project, kind, layout=None, records=None):
     algorithm still consumes Inform-style east/north/up hints.
     """
     group = ENTITY_FILES[kind]
-    path = project / 'Data' / (group + '.json')
+    path = authored_root(project) / (group + '.json')
     if path.is_symlink() or not path.is_file():
         raise ValueError('Missing or unsafe entity file: ' + str(path))
     records = json.loads(path.read_text(encoding='utf-8')) if records is None else records[group]
@@ -1398,7 +1435,7 @@ def graphic_novel_components(project, record, data):
             or not isinstance(relative, str) or '\\' in relative or ':' in relative):
         raise ValueError('Invalid authored Graphic Novel binding')
     rel = Path(relative)
-    root = Path(project) / 'Data'
+    root = authored_root(Path(project))
     if rel.is_absolute() or '..' in rel.parts or rel.suffix.lower() != '.pdf':
         raise ValueError('Unsafe Graphic Novel PDF path')
     pdf = root / rel
@@ -1923,23 +1960,42 @@ def create_layout_v2(campus,origin,output,structures,data,people,items,art,offer
         if name=='arcade':
             setblock(phase,pos,f'minecraft:lectern[facing={facing}]','{components:{"minecraft:custom_data":{cinterforge:{kind:"cinterforge"}},"minecraft:item_model":"cinterforge:cinterforge"}}')
             payload=mount_payload(funcs/'visual/attach_cinterforge.mcfunction',yaw)
-            visual(phase,pos,payload,offset=(.5,1.5,.5),story_key=key); return
+            visual(phase,pos,payload,offset=(.5,1.5,.5),story_key=key)
+            # A display entity cannot receive right clicks. The invisible native
+            # interaction volume owns the cabinet's two-block hit surface.
+            if story_mode:
+                tag='cinterforge.story_arcade.'+key
+                if not re.fullmatch(r'[a-z0-9_.-]+',tag): raise ValueError('Invalid Arcade identity')
+                coords=f'{x+.5} {y} {z+.5}'
+                target=f'@e[type=minecraft:interaction,tag={tag},distance=..0.25]'
+                emit(phase,pos,f'execute positioned {coords} if entity {target} run kill {target}')
+                emit(phase,pos,f'summon minecraft:interaction {coords} {{Tags:["{tag}"],width:1.02f,height:2.0f,response:1b}}')
+            return
         if name=='map':
             width,height=row.get('width'),row.get('height')
             if any(type(v) is not int or not 1<=v<=16 for v in (width,height)) or row.get('scope','world')!='world':
                 raise ValueError('Invalid world Map dimensions or scope')
             # A distinct native display, not a Terminal or a CraftU inventory icon.
             # Static grass-green placeholder until the Atlas renderer supplies the texture.
-            # Block displays are corner-anchored; center the screen on the authored anchor.
+            # Block displays are corner-anchored. A wall Map has a native
+            # rectangular static surface AND one independently tagged display
+            # for later Atlas imagery. The backing makes the default grass-green
+            # screen visible even before a client renders the display entity.
             dx,dz=DIRECTIONS[facing]
             px=x+.5-width/2 if dz else x+.5-.03125
             pz=z+.5-width/2 if dx else z+.5-.03125
-            # A wall-mounted Map sits just outside the front face of its authored support block.
             if row.get('wall_mounted', False):
-                px += dx * .532
-                pz += dz * .532
+                # Use whole backing blocks, not a half-block overlap with the
+                # wall. Leave a full 1/16 block air gap in front of the backing.
+                left=x-width//2 if dz else x
+                front=z-width//2 if dx else z
+                right=left+(width-1 if dz else 0)
+                back=front+(width-1 if dx else 0)
+                emit(phase,pos,f'fill {left} {y} {front} {right} {y+height-1} {back} minecraft:green_concrete')
+                px=left if dz else x+(1.0625 if dx>0 else -.125)
+                pz=front if dx else z+(1.0625 if dz>0 else -.125)
             scale=[width,height,.0625] if dz else [.0625,height,width]
-            payload={'Tags':['cinterforge.map','cinterforge.story_map.'+key], 'block_state':{'Name':'minecraft:green_concrete'}, 'billboard':'fixed', 'transformation':{'translation':[0.0,0.0,0.0],'left_rotation':[0.0,0.0,0.0,1.0],'right_rotation':[0.0,0.0,0.0,1.0],'scale':scale},'view_range':4.0}
+            payload={'Tags':['cinterforge.map','cinterforge.story_map.'+key], 'block_state':{'Name':'minecraft:green_concrete'}, 'billboard':'fixed', 'width':float(width*2), 'height':float(height), 'transformation':{'translation':[0.0,0.0,0.0],'left_rotation':[0.0,0.0,0.0,1.0],'right_rotation':[0.0,0.0,0.0,1.0],'scale':scale},'view_range':4.0}
             # Exact SNBT floating-point scale (including integer-valued dimensions).
             payload['transformation']['scale']=[float(v) for v in scale]
             snbt=re.sub(r'(?<![\w"])(-?\d+\.\d+)(?=[,}\]])',r'\1f',quote(payload))
@@ -2153,7 +2209,7 @@ def create(project,models,origin,output,log=print,*,structures=None,data=None,au
     else:
         campus=read_layout(project)
         paths={}; metadata={}
-    world=json.loads((project/'Data/world.json').read_text(encoding='utf-8'))
+    world=json.loads((authored_root(project)/'world.json').read_text(encoding='utf-8'))
     outer,land=(int_vector(campus['overall_xz'],4,'overall_xz'),int_vector(campus['land_xz'],4,'land_xz')) if is_layout_v2(campus) else campus_bounds(campus)
     x0,z0,x1,z1=ox+outer[0],oz+outer[1],ox+outer[2],oz+outer[3]
     if not is_layout_v2(campus) and max(abs(x0),abs(x1),abs(z0),abs(z1))>29_999_000:
@@ -2163,14 +2219,18 @@ def create(project,models,origin,output,log=print,*,structures=None,data=None,au
         log('CraftU Inform source differs from historical world.json provenance; verify story/Data consistency separately')
     if data is None:
         runtime = Path(__file__).resolve().parent
-        data = runtime if project.resolve() == (runtime/'craftu_construction/Project').resolve() else project/'Data'
+        data = runtime if project.resolve() == (runtime/'craftu_construction/Project').resolve() else authored_root(project)
     data=Path(data)
-    if (project/'Data/item-artwork.json').is_file():
+    if (authored_root(project)/'item-artwork.json').is_file():
         if not is_layout_v2(campus):
             raise ValueError('Story construction requires layout v2')
         if campus['placements']:
             raise ValueError('Story schematic placement needs the existing prepared structure closure')
-        art=json.loads((project/'Data/item-artwork.json').read_text(encoding='utf-8'))['records']
+        art=json.loads((authored_root(project)/'item-artwork.json').read_text(encoding='utf-8'))['records']
+        # Authoring uses the shared native definitions. Deployed construction
+        # receives its packaged runtime data root explicitly and never reads Assets.
+        if data.resolve() == (authored_root(project)).resolve() and not (data/'java_object_datapack').exists():
+            data = shared_java_data(Path(__file__).parent)
         return create_layout_v2(campus,origin,output,None,data,people,items,art,{},log,project=project,story_mode=True,previous_origin=previous_origin)
     art=json.loads((data/'craftu/item-artwork.json').read_text(encoding='utf-8'))['records']
     if set(art)!=set(items):

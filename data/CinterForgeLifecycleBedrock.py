@@ -60,9 +60,10 @@ def _safe_extract(archive: Path, target: Path) -> None:
 
 
 class CinterForgeLifecycleBedrock:
-    def __init__(self, builds: Path, system: str, *, app: str | None = None, installed_servers: Path | None = None):
+    def __init__(self, builds: Path, system: str, *, app: str | None = None, installed_servers: Path | None = None, resources: Path | None = None):
         """Bind the developer or explicitly installed server state, never the app payload."""
         self.builds = builds.resolve(strict=True)
+        self.resources = resources.resolve(strict=True) if resources is not None else self.builds
         self.platform = system
         self.target = 'linux' if system == 'mac' else system
         self.app = app or os.environ.get('CPH_APP_ID', 'CinterForgeTerminal')
@@ -87,6 +88,7 @@ class CinterForgeLifecycleBedrock:
         self._terminal_session = None  # Direct, visible Session PTY owns the Bedrock process.
         self._watchdog: subprocess.Popen | None = None
         self._ready = False
+        self._last_console_write = 0.0
         self._launch_offset = 0
         self._startup_error = ''
         self._log_stream = None
@@ -113,7 +115,8 @@ class CinterForgeLifecycleBedrock:
              str(pid), str(native_owner)],
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
             stderr=self._log_stream, close_fds=True, start_new_session=True,
-            env=dict(os.environ, CPH_APP_ID=self.app))
+            env=dict(os.environ, CPH_APP_ID=self.app,
+                     CINTER_CRAFTMASTER_INSTALLED_RESOURCES=str(self.resources)))
 
     def _close_watchdog(self) -> None:
         watcher = self._watchdog
@@ -562,7 +565,7 @@ class CinterForgeLifecycleBedrock:
             command = result.stdout.strip() if result.returncode == 0 else ''
             if 'run-mac-bds.sh' in command and str(self.run_root) in command:
                 return True
-            launcher = str(self.builds / 'CinterForgeTerminal/Dependencies/LinuxKit/mac/arm64/CinterBDSVM')
+            launcher = str(self.resources / 'CinterForgeServer/Dependencies/LinuxKit/mac/arm64/CinterBDSVM')
             if launcher not in command:
                 return False
             # lsof is built into macOS. Verify process cwd rather than assuming
@@ -730,14 +733,15 @@ class CinterForgeLifecycleBedrock:
         entry = self._manifest()
         self.package_dir.mkdir(parents=True, exist_ok=True)
         self.run_root.mkdir(parents=True, exist_ok=True)
-        # Retain acquisitions and failed extraction diagnostics under Builds.
-        root = Path(tempfile.mkdtemp(prefix='bedrock-stage-', dir=self.package_dir))
-        archive = root / 'server.zip'
-        source_url = _checked_url(entry['url'])
-        report('Downloading official Minecraft Bedrock server: ' + source_url)
-        download_official_bedrock(source_url, archive, progress=report)
-        report(f'Archive ready ({archive.stat().st_size / 1048576:.1f} MiB); verifying SHA-256...')
-        self._install_archive_payload(archive, root, entry, report)
+        # Temporary download/extraction is removed on success or failure.
+        with tempfile.TemporaryDirectory(prefix='bedrock-stage-', dir=self.package_dir) as temp:
+            root = Path(temp)
+            archive = root / 'server.zip'
+            source_url = _checked_url(entry['url'])
+            report('Downloading official Minecraft Bedrock server: ' + source_url)
+            download_official_bedrock(source_url, archive, progress=report)
+            report(f'Archive ready ({archive.stat().st_size / 1048576:.1f} MiB); verifying SHA-256...')
+            self._install_archive_payload(archive, root, entry, report)
         # The immutable receipt inside the installed tree pins these bytes;
         # there is no separate package manifest for users to create or maintain.
         report('Bedrock installed at ' + str(self.package))
@@ -764,7 +768,7 @@ class CinterForgeLifecycleBedrock:
             # LinuxKit runs Bedrock under Rosetta using the same guest
             # runtime closure already staged by `./Cinter stage mac`.
             # Do not copy LinuxKit source or invent another guest installer.
-            guest = self.builds / 'CinterForgeTerminal/Dependencies/LinuxKit/mac/arm64'
+            guest = self.resources / 'CinterForgeServer/Dependencies/LinuxKit/mac/arm64'
             tools = guest / 'GuestRuntime'
             for required in ('CinterBDSVM', 'cinter-bds-kernel',
                              'cinter-bds-initrd.img', 'cinter-bds-cmdline'):
@@ -794,10 +798,44 @@ class CinterForgeLifecycleBedrock:
             raise
         if previous.exists(): shutil.rmtree(previous)
 
+    def install_for_hosting(self) -> None:
+        """Installed desktop: reuse the pinned official package or acquire it after consent.
+
+        No developer Setup archive, receipt, or source checkout is required.
+        The shared official package is reused by both desktop launch paths.
+        """
+        if not self.accepted():
+            raise PermissionError('Bedrock EULA acceptance required before installation')
+        with self._lock:
+            if self._live_session_locked()[0] is not None:
+                raise RuntimeError('Stop Bedrock before preparing hosting')
+            if any(p.is_symlink() for p in (self.package, self.package_dir, *self.package_dir.parents)):
+                raise RuntimeError('Refusing linked official Bedrock package')
+            entry = compatible_bds_entry(self.target)
+            if self.installed():
+                try:
+                    receipt = self.package / 'receipt.json'
+                    executable = self.package / ('bedrock_server.exe' if self.target == 'win' else 'bedrock_server')
+                    if receipt.is_symlink() or executable.is_symlink():
+                        raise ValueError('Linked official package member')
+                    verified_bds_receipt(json.loads(receipt.read_text('utf-8')), self.target)
+                    if self.platform != 'mac' or all((self.package / '.cinter' / name).is_file()
+                            for name in ('glibc-x86_64/ld-linux-x86-64.so.2', 'cinter-nethernet-probe')):
+                        return
+                except (OSError, ValueError, TypeError) as exc:
+                    self._append_log('Bedrock package update required: ' + str(exc))
+            self.package_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='bedrock-stage-', dir=self.package_dir) as temp:
+                root = Path(temp)
+                archive = root / 'server.zip'
+                self._append_log('Installing display-compatible official Bedrock ' + entry['version'])
+                download_official_bedrock(_checked_url(entry['url']), archive, progress=self._append_log)
+                self._install_archive_payload(archive, root, entry, self._append_log)
+
     def install_from_setup(self) -> None:
         """Offline pinned installation for standalone CraftMaster; no network fallback."""
         if not self.accepted():
-            raise PermissionError(f'Bedrock EULA acceptance required; run ./Cinter setup {self.platform}')
+            raise PermissionError('Bedrock EULA acceptance required before installation')
         with self._lock:
             if self._live_session_locked()[0] is not None:
                 raise RuntimeError('Stop Bedrock before preparing standalone hosting')
@@ -827,7 +865,7 @@ class CinterForgeLifecycleBedrock:
 
     def _run_command(self) -> tuple[list[str], dict[str,str]]:
         if self.platform == 'mac':
-            return mac_bedrock_run_command(self.builds, self.run_root)
+            return mac_bedrock_run_command(self.resources, self.run_root)
         executable = self.run_root / ('bedrock_server.exe' if self.platform == 'win' else 'bedrock_server')
         return [str(executable)], {}
 
@@ -955,7 +993,15 @@ class CinterForgeLifecycleBedrock:
             if pid is None:
                 raise RuntimeError('Bedrock server is not running; use bedrock run <save name>')
             try:
+                # BDS receives console input through a bounded serial/PTY path
+                # on macOS. Pace host-generated commands across server ticks;
+                # receipt-bearing script events also wait for native execution.
+                if self.platform == 'mac':
+                    remaining = 0.12 - (time.monotonic() - self._last_console_write)
+                    if remaining > 0:
+                        time.sleep(remaining)
                 self._send_console_locked(command, pid=pid, own=owned, attachable=attachable)
+                self._last_console_write = time.monotonic()
             except (BrokenPipeError, OSError, ValueError) as exc:
                 raise RuntimeError('Bedrock console input is no longer connected: ' + str(exc)) from exc
             return {'sent': True, 'command': command, 'pid': pid,
@@ -1092,7 +1138,9 @@ def _vm_watchdog_main(argv: list[str]) -> int:
     if pid <= 1 or native_owner <= 1 or system != 'mac':
         raise ValueError('Invalid Bedrock watchdog identity')
     installed = os.environ.get('CINTER_CRAFTMASTER_INSTALLED_SERVERS')
-    manager = CinterForgeLifecycleBedrock(Path(builds), system, installed_servers=Path(installed) if installed else None)
+    resources = os.environ.get('CINTER_CRAFTMASTER_INSTALLED_RESOURCES')
+    manager = CinterForgeLifecycleBedrock(Path(builds), system, installed_servers=Path(installed) if installed else None,
+                                         resources=Path(resources) if resources else None)
     while True:
         if not manager._launcher_pid_matches(pid):
             return 0
@@ -1116,7 +1164,7 @@ def _vm_watchdog_main(argv: list[str]) -> int:
 def require_bedrock_eula(builds: Path, platform_name: str = 'mac', *,
                           input_fn: Callable[[str], str] | None = None,
                           interactive: bool | None = None,
-                          app: str | None = None) -> None:
+                          app: str | None = None, installed_servers: Path | None = None) -> None:
     """Require recorded consent before the existing Bedrock installer runs.
 
     The prompt is intended for developers using ./Cinter setup all in a real
@@ -1124,7 +1172,7 @@ def require_bedrock_eula(builds: Path, platform_name: str = 'mac', *,
     receipt (for example, one collected in the trusted app WebView).
     """
     builds = Path(builds).resolve()
-    manager = CinterForgeLifecycleBedrock(builds, platform_name, app=app)
+    manager = CinterForgeLifecycleBedrock(builds, platform_name, app=app, installed_servers=installed_servers)
     if manager.accepted():
         return
 
@@ -1150,7 +1198,7 @@ def require_bedrock_eula(builds: Path, platform_name: str = 'mac', *,
     if answer.strip().lower() != 'accept':
         raise RuntimeError('Bedrock EULA not accepted; no server download is permitted')
     manager.accept(True)  # Same acceptance receipt as the trusted WebView.
-    print(f'[{manager.app}] Bedrock EULA acceptance recorded under Builds.', flush=True)
+    print(f'[{manager.app}] Bedrock EULA acceptance recorded: {manager.receipt}', flush=True)
 
 
 def bedrock_archive_path(builds: Path, target: str) -> Path:

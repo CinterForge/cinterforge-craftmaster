@@ -8,6 +8,16 @@ from data import CinterForgeJava
 from lifecycle import driver
 
 
+def describe_sdk_event(project, payload):
+    """Inspect the actual SDK's route table using the existing Node test runner."""
+    import shutil, subprocess
+    from lifecycle.story_sessions import sdk_bootstrap
+    node=shutil.which('node')
+    if not node: pytest.skip('JavaScript test runner unavailable')
+    return json.loads(subprocess.check_output([node,'-e',sdk_bootstrap(project)+
+        '\nconsole.log(JSON.stringify(__CinterForgeDescribeEvent('+json.dumps(payload)+')));'],text=True))
+
+
 def owner(tmp_path, monkeypatch):
     monkeypatch.setattr(driver,'ROOT',tmp_path/'Builds/CinterForgeCraftMaster')
     monkeypatch.delenv('CINTER_DEPLOY_PUBLIC_HOST',raising=False)
@@ -20,6 +30,28 @@ def owner(tmp_path, monkeypatch):
     world=tmp_path/'Candlewood';world.mkdir();(world/'level.dat').touch()
     control.selected='a'*24;control.rows={control.selected:{'id':control.selected,'edition':'java','path':str(world),'name':'Candlewood'}}
     return control,manager,world
+
+
+def test_bedrock_start_requests_explicit_consent(tmp_path, monkeypatch):
+    control, manager, world = owner(tmp_path, monkeypatch)
+    manager.accepted.return_value = False
+    manager.accept.side_effect = lambda confirmed: setattr(manager.accepted, 'return_value', confirmed is True)
+    control.start_bedrock = Mock()
+    control.inventory = Mock(return_value={'selected': control.selected})
+    monkeypatch.setattr(driver, 'published_world_inventory', lambda: {})
+    request = {'world': control.selected, 'edition': 'bedrock'}
+    result = control.action('start', request)
+    assert result['bedrock_eula']['eula'].startswith('https://')
+    assert result['bedrock_eula']['privacy'].startswith('https://')
+    assert 'bedrock_eula' in control.action('start', {**request, 'accept_bedrock_eula': False})
+    control.start_bedrock.assert_not_called()
+    manager.accept.assert_not_called()
+    control.action('start', {**request, 'accept_bedrock_eula': True})
+    manager.accept.assert_called_once_with(True)
+    control.start_bedrock.assert_called_once()
+    control.action('start', request)
+    manager.accept.assert_called_once_with(True)
+    assert control.start_bedrock.call_count == 2
 
 
 def test_atlas_cached_player_profile_readonly(tmp_path):
@@ -123,6 +155,35 @@ def test_admin_http_console_and_property_routes(tmp_path,monkeypatch):
     c.java=Mock();c.java.poll.return_value=None;c.java_ready=True;c.java_key=c.selected;c.java_log=tmp_path/'java.log';c.java_log.write_text('Java ready\n')
     monkeypatch.setattr(c,'bedrock_status',lambda:'running');c.bedrock_key=c.selected;m.status.return_value={'running':True}
     m._log_path.return_value=tmp_path/'bedrock.log';m._log_path.return_value.write_text('Bedrock ready\n')
+    # Only a locally approved exact Python source may register Story REST routes.
+    import hashlib
+    extension_file = tmp_path/'Example.py'
+    approval_file = tmp_path/'ApprovedExtensions.json'
+    def write_extension(message):
+        extension_file.write_text('def configure(extension):\n'
+            '    @extension.get("/hello", summary="Approved greeting")\n'
+            '    def hello(payload): return {"message": '+repr(message)+'}\n')
+    def approve():
+        approval_file.write_text(json.dumps({'schema':'cinterforge.rest-extensions.v1','extensions':[
+            {'world':c.selected,'name':'example','path':str(extension_file),
+             'sha256':hashlib.sha256(extension_file.read_bytes()).hexdigest()}]}))
+    # The generic router must load from a verified release, not the author SDK.
+    from lifecycle.runtime_api import server_sdk_root, server_sdk_members, load_server_sdk
+    import shutil
+    from pathlib import Path
+    release = server_sdk_root()
+    package = tmp_path/'ServerSDK'
+    shutil.copytree(release, package)
+    assert 'Common/Endpoints/Commands.py' in server_sdk_members(package)
+    assert load_server_sdk(package).RestAPI(None,None).openapi()['paths']['/commands']['post']['responses'].get('202')
+    endpoint = package/'Common/Endpoints/Commands.py'
+    original = endpoint.read_bytes()
+    endpoint.write_bytes(original+b'\n# unverified change\n')
+    with pytest.raises(ValueError, match='manifest mismatch'):
+        load_server_sdk(package)
+    endpoint.write_bytes(original)
+    write_extension('first');approve()
+    monkeypatch.setenv('CINTERFORGE_REST_EXTENSIONS',str(approval_file))
     with Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=c) as view:
         port=view.server.server_port;conn=http.client.HTTPConnection('127.0.0.1',port,timeout=3)
         def post(action,payload,origin=None):
@@ -134,7 +195,10 @@ def test_admin_http_console_and_property_routes(tmp_path,monkeypatch):
         assert response.status==200 and b'id="current-world-thumb"' in html
         assert response.getheader('Cache-Control')=='no-store'
         assert all(f'data-workspace="{name}"'.encode() in html for name in ['worlds','java','bedrock'])
-        assert b'id="property-update"' in html and b'id="property-load"' in html and b'id="server-actions"' in html
+        assert b'id="property-update"' in html and b'id="property-load"' in html
+        # The uploaded UI constructs server-actions in its JavaScript, not static HTML.
+        conn.request('GET','/client/minecraft/CinterForgeBedrockReport.js')
+        response=conn.getresponse(); assert response.status==200 and b"serverActions.id='server-actions'" in response.read()
         assert post('properties-load',{'edition':'java'})[0]==200
         assert post('command',{'edition':'java','world':c.selected,'command':'/list'})[0]==200
         c.java.stdin.write.assert_called_once_with(b'list\n')
@@ -144,6 +208,57 @@ def test_admin_http_console_and_property_routes(tmp_path,monkeypatch):
             assert post('command',{'edition':'java','world':c.selected,'command':command})[0]==409
         assert post('command',{'edition':'java','world':'different','command':'list'})[0]==409
         assert post('command',{'edition':'java','world':c.selected,'command':'list'},'http://elsewhere.example')[0]==403
+        conn.request('GET','/api/v1/capabilities')
+        response=conn.getresponse(); caps=json.loads(response.read())
+        assert response.status==200 and caps['world']==c.selected and caps['editions']=={'java':'running','bedrock':'running'}
+        def rest_post(payload,origin):
+            conn.request('POST','/api/v1/commands',json.dumps(payload),{'Content-Type':'application/json','Origin':origin})
+            response=conn.getresponse(); return response.status,json.loads(response.read())
+        payload={'edition':'java','world':c.selected,'command':'list','language':'java'}
+        assert rest_post(payload,'http://elsewhere.example')[0]==403
+        assert rest_post(payload,f'http://127.0.0.1:{port}')[0]==202
+        c.java.stdin.write.assert_called_with(b'list\n')
+        assert rest_post({**payload,'edition':'bedrock'},f'http://127.0.0.1:{port}')[0]==202
+        m.console_command.assert_called_with('list')
+        assert rest_post({**payload,'world':'wrong'},f'http://127.0.0.1:{port}')[0]==409
+        assert rest_post({**payload,'command':'list\nstop'},f'http://127.0.0.1:{port}')[0]==400
+        extension=view.runtime_api.extension('lobby')
+        @extension.get('/hello',summary='Example greeting')
+        def hello(payload): return {'message':'Welcome to the Lobby!'}
+        view.runtime_api.register(extension)
+        conn.request('GET','/api/v1/extensions/lobby/hello')
+        response=conn.getresponse();assert response.status==200 and json.loads(response.read())=={'message':'Welcome to the Lobby!'}
+        conn.request('GET','/api/v1/openapi.json')
+        response=conn.getresponse();assert response.status==200 and '/extensions/lobby/hello' in json.loads(response.read())['paths']
+        def api_request(method,path,payload=None,origin=None):
+            headers = {'Content-Type':'application/json','Origin':origin or f'http://127.0.0.1:{port}'}
+            conn.request(method,'/api/v1'+path,None if payload is None else json.dumps(payload),headers)
+            response=conn.getresponse();return response.status,json.loads(response.read())
+        route='/extensions/example/hello'; reload='/extensions/reload'
+        assert caps['approved_extension_reload'] is True
+        assert api_request('GET',route)==(200,{'message':'first'})
+        assert route in api_request('GET','/openapi.json')[1]['paths']
+        write_extension('unapproved')
+        assert api_request('POST',reload,{})[0]==400
+        assert api_request('GET',route)==(200,{'message':'first'})
+        approve()
+        assert api_request('POST',reload,{},'http://elsewhere.example')[0]==403
+        assert api_request('POST',reload,{'path':str(extension_file)})[0]==400
+        assert api_request('POST',reload,{})==(200,{'loaded':1})
+        assert api_request('GET',route)==(200,{'message':'unapproved'})
+        extension_file.write_text('def configure(extension): raise RuntimeError("broken")')
+        approve()
+        assert api_request('POST',reload,{})[0]==409
+        assert api_request('GET',route)==(200,{'message':'unapproved'})
+        original=c.selected;c.selected='b'*24
+        assert api_request('GET',route)[0]==404
+        assert route not in api_request('GET','/openapi.json')[1]['paths']
+        c.selected=original
+        approval_file.write_text(json.dumps({'schema':'cinterforge.rest-extensions.v1','extensions':[]}))
+        assert api_request('POST',reload,{})==(200,{'loaded':0})
+        assert api_request('GET',route)[0]==404
+        conn.request('GET','/api/v1/capabilities',headers={'Host':'example.org'})
+        response=conn.getresponse();assert response.status==403;response.read()
         conn.close()
 
 
@@ -258,7 +373,7 @@ def test_installed_java_controller_process(tmp_path, monkeypatch):
     data = package/'data'
     for name, source in sources.items():
         if (name.endswith('.py') or name == 'PublishedWorlds.json' or
-                name.startswith(('java_object_datapack/', 'java_object_resources/',
+                name.startswith(('ServerSDK/', 'java_object_datapack/', 'java_object_resources/',
                                  'Projects/STORY-Lets-All-Go-to-the-Lobby/Data/'))):
             target = data/name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -342,7 +457,8 @@ def test_admin_console_start_routes_selected_edition(tmp_path, missing_server_ac
     playwright = pytest.importorskip('playwright.sync_api')
     report = Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=Mock())
     html = report.hosted_report().decode('utf-8')
-    html = re.sub(r'<link rel="stylesheet"[^>]*>', '', html)
+    css = report.hosted_report_asset('css/card-frames.css').decode('utf-8')
+    html = re.sub(r'<link rel="stylesheet"[^>]*>', lambda _: '<style>'+css+'</style>', html)
     html = re.sub(r'<script src="[^"]*" defer></script>', '', html)
     js = report.hosted_report_asset('client/minecraft/CinterForgeBedrockReport.js').decode('utf-8')
     with playwright.sync_playwright() as pw:
@@ -356,13 +472,15 @@ def test_admin_console_start_routes_selected_edition(tmp_path, missing_server_ac
             page.on('pageerror', lambda error: errors.append(str(error)))
             page.evaluate("""() => {
               const world={id:'a'.repeat(24),name:'Lobby',command_name:'Lobby',edition:'java',current:true};
+              const second={...world,id:'b'.repeat(24),name:'University',command_name:'University',current:false};
               const inventory={authorized:true,owner_access:true,selected:world.id,current_world:world.name,
-                java_status:'stopped',bedrock_status:'stopped',java_worlds:[world],worlds:[],running:false};
-              window.startRequests=[]; window.stopRequests=[]; window.fixtureInventory=inventory;
+                java_status:'stopped',bedrock_status:'stopped',java_worlds:[world,second],worlds:[],running:false};
+              window.selectRequests=[];window.startRequests=[]; window.stopRequests=[]; window.fixtureInventory=inventory;
               window.fetch=async (url, opts={})=>{
                 let result={};
                 if(url==='/api/bedrock/report')result=inventory;
-                else if(url.endsWith('/properties-load'))result={world:world.id,edition:JSON.parse(opts.body).edition,properties:[]};
+                else if(url.endsWith('/properties-load'))result={world:inventory.selected,edition:JSON.parse(opts.body).edition,properties:[]};
+                else if(url.endsWith('/select')){const payload=JSON.parse(opts.body);window.selectRequests.push(payload);inventory.selected=payload.id;for(const w of inventory.java_worlds)w.current=w.id===payload.id;inventory.current_world=inventory.java_worlds.find(w=>w.current).name;}
                 else if(url.endsWith('/start')){
                   const payload=JSON.parse(opts.body);window.startRequests.push(payload);
                   result={error:'Start '+payload.edition+' fixture'};
@@ -398,6 +516,44 @@ def test_admin_console_start_routes_selected_edition(tmp_path, missing_server_ac
             page.locator('#bedrock-server').click()
             page.wait_for_function('window.stopRequests.length === 2')
             assert page.evaluate('window.stopRequests[1].edition') == 'bedrock'
+            page.wait_for_function("!document.getElementById('bedrock-server').disabled")
+            page.evaluate("window.fixtureInventory.java_status='stopped'; window.fixtureInventory.bedrock_status='stopped'")
+            page.wait_for_function("document.getElementById('java-server').textContent === 'Start Java'",timeout=10000)
+            page.set_viewport_size({'width':390,'height':844})
+            page.locator('[data-workspace="worlds"]').click()
+            assert page.locator('#mobile-manage-tab').count()==0
+            cards=page.locator('#worlds > article.cf-card.cf-card--world.world-slot-card')
+            assert cards.count()==2
+            for width in (1280, 390, 320):
+                page.set_viewport_size({'width':width,'height':844})
+                card=cards.first
+                assert 'WorldCard.png' in card.evaluate('(node)=>getComputedStyle(node).backgroundImage')
+                box=card.bounding_box();assert abs(box['width']/box['height']-219/340)<.02
+                for slot in ['map','top','java','bedrock','brand','details']:
+                    assert card.locator('.slot-'+slot).is_visible()
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            page.set_viewport_size({'width':390,'height':844})
+            page.locator('.world-selection',has_text='University').click()
+            page.wait_for_function("window.selectRequests.length===1 && document.getElementById('current-world').textContent==='University' && !document.getElementById('java-server').disabled")
+            assert page.locator('.world-selection[aria-pressed="true"] strong').inner_text()=='University'
+            for id in ['java-server','bedrock-server','world-update','save-world','world-download']:
+                control=page.locator('#'+id);assert control.is_visible();assert control.bounding_box()['height']>=44
+            page.locator('#java-server').click()
+            page.wait_for_function('window.startRequests.length === 3')
+            assert page.evaluate('window.startRequests[2].world') == 'b'*24
+            page.wait_for_function("!document.getElementById('bedrock-server').disabled")
+            page.locator('#bedrock-server').click()
+            page.wait_for_function('window.startRequests.length === 4')
+            assert page.evaluate('window.startRequests[3].world') == 'b'*24
+            page.wait_for_function("!document.getElementById('bedrock-server').disabled")
+            page.evaluate("window.fixtureInventory.java_status='running';window.fixtureInventory.bedrock_status='running';window.fixtureInventory.running=true")
+            page.wait_for_function("document.getElementById('java-server').textContent==='Stop Java'",timeout=10000)
+            assert page.locator('.world-selection',has_text='Lobby').is_disabled()
+            page.locator('#java-server').click();page.wait_for_function('window.stopRequests.length===3')
+            assert page.evaluate('window.stopRequests[2].world')=='b'*24
+            page.wait_for_function("!document.getElementById('bedrock-server').disabled")
+            page.locator('#bedrock-server').click();page.wait_for_function('window.stopRequests.length===4')
+            assert page.evaluate('window.stopRequests[3].world')=='b'*24
             assert errors == []
         finally:
             browser.close()
@@ -436,17 +592,17 @@ def test_admin_property_panel_browser_scroll(tmp_path):
             assert panel.evaluate('(p) => p.scrollHeight > p.clientHeight && getComputedStyle(p).overflowY === "auto"')
             panel.evaluate('(p) => p.scrollTop = p.scrollHeight')
             assert last.evaluate('(r) => {const p=r.closest(".property-panel").getBoundingClientRect(); const b=r.getBoundingClientRect(); return b.bottom <= p.bottom && b.top >= p.top;}')
-            assert page.locator('#server-actions').evaluate('(b) => {const p=b.closest(".property-panel").getBoundingClientRect();const r=b.getBoundingClientRect();return r.top >= p.top && r.bottom <= p.bottom;}')
+            assert page.locator('#server-actions').evaluate('(b) => !!b.closest(".admin-panel")')
             panel.evaluate('(p) => p.scrollTop = 0')
-            assert page.locator('#server-actions').evaluate('(b) => {const p=b.closest(".property-panel").getBoundingClientRect();const r=b.getBoundingClientRect();return r.top >= p.top && r.bottom <= p.bottom;}')
-            # The existing mobile Manage workspace expands properties in the
-            # document scroll region instead of nesting another scroller.
-            page.set_viewport_size({'width':390,'height':600})
-            page.locator('#admin-layout').evaluate('(p) => p.dataset.mobilePane="manage"')
-            panel.evaluate('(p) => p.classList.add("mobile-properties-open")')
-            last.scroll_into_view_if_needed()
-            assert panel.evaluate('(p) => getComputedStyle(p).overflowY === "visible"')
-            assert last.evaluate('(r) => {const b=r.getBoundingClientRect();return b.top >= 0 && b.bottom <= innerHeight;}')
+            for width in (320,390,768):
+                page.set_viewport_size({'width':width,'height':600})
+                assert page.locator('#server-actions').is_visible()
+                assert page.locator('#server-actions > button').first.bounding_box()['height']>=44
+                assert page.locator('#workspace-tabs').is_visible()
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+                last.scroll_into_view_if_needed()
+                assert panel.evaluate('(p) => getComputedStyle(p).overflowY === "visible"')
+                assert last.evaluate('(r) => {const b=r.getBoundingClientRect();return b.top >= 0 && b.bottom <= innerHeight;}')
         finally:
             browser.close()
 
@@ -493,6 +649,27 @@ def test_saved_java_spawn_and_native_bedrock_startup(tmp_path):
     manager=Mock();manager.status.return_value={'running':True,'server_ready':True}
     driver.enforce_bedrock_startup(manager,driver.bedrock_startup_commands(tmp_path));assert [x.args[0] for x in manager.console_command.call_args_list]==['setworldspawn -123 65 456','gamerule spawnradius 0']
     assert driver.bedrock_startup_commands()==('gamerule spawnradius 0',)
+    # SavedData from 26.1+ takes precedence over old embedded rules.
+    from data.CinterForgeBedrockProperties import read_java_bedrock_rules
+    legacy_rules=b'\x0a'+name(b'GameRules')+b'\x08'+name(b'doMobSpawning')+name(b'false')+b'\x00'
+    path.write_bytes(gzip.compress(data[:-2]+legacy_rules+b'\x04'+name(b'DayTime')+struct.pack('>q',6000)+b'\x00\x00'))
+    assert read_java_bedrock_rules(path)==({'domobspawning':'false'},6000)
+    saved=tmp_path/'data/minecraft/game_rules.dat';saved.parent.mkdir(parents=True)
+    rules=b''.join(b'\x01'+name(k)+bytes([v]) for k,v in [(b'minecraft:advance_time',0),(b'minecraft:spawn_mobs',0),(b'minecraft:spawn_phantoms',0),(b'minecraft:keep_inventory',1),(b'minecraft:spawn_patrols',0)])
+    saved.write_bytes(gzip.compress(b'\x0a\x00\x00\x0a'+name(b'data')+rules+b'\x00\x00'))
+    expected={'dodaylightcycle':'false','domobspawning':'false','doinsomnia':'false','keepinventory':'true'}
+    assert read_java_bedrock_rules(path)==(expected,6000)
+    commands=driver.bedrock_startup_commands(tmp_path)
+    assert commands==('setworldspawn -123 65 456',*(f'gamerule {k} {v}' for k,v in expected.items()),'time set 6000','gamerule spawnradius 0')
+    assert not any('patrol' in c for c in commands)
+    saved.write_bytes(b'invalid gamerule metadata')
+    assert driver.bedrock_startup_commands(tmp_path)==('setworldspawn -123 65 456','gamerule spawnradius 0')
+    # Native score display is edition-specific; the accepted Java HUD is untouched.
+    from lifecycle.npc_ui import BedrockNpcAdapter
+    adapter=BedrockNpcAdapter(Mock(),tmp_path)
+    assert [c.args[0] for c in adapter.manager.console_command.call_args_list]==[
+        'scoreboard objectives remove cf_story','scoreboard objectives add cf_story dummy "Story Score"',
+        'scoreboard objectives setdisplay sidebar cf_story descending']
     manager.status.return_value={'running':False}
     with pytest.raises(RuntimeError,match='exited'): driver.enforce_bedrock_startup(manager,('gamerule spawnradius 0',))
 
@@ -557,6 +734,10 @@ def test_lookup_retry_replaces_pending_world_identity(tmp_path,monkeypatch):
     assert not pending['resolved'] and pending['lookup_error'] is None
     assert '503' in p.profile(pending['key'],True)['lookup_error']
     assert '429' in p.snapshot()['players'][0]['lookup_error']
+    # Legacy alias keys for the same unresolved gamertag are not separate accounts.
+    records=p.persisted();records['bedrock:legacy-example']={**records[pending['key']],'name':'EXAMPLE PLAYER'}
+    ap.write_json(p.registry,records)
+    assert [r['key'] for r in p.snapshot()['players']]==[pending['key']]
     monkeypatch.setattr(ap,'lookup',lambda edition,name:('12345',name))
     monkeypatch.setattr(ap,'texture_profile',lambda edition,key:(None,None))
     resolved=p.profile(pending['key'],True)
@@ -593,7 +774,7 @@ def test_bedrock_name_only_access_and_automatic_first_login(tmp_path,monkeypatch
     # Spoofed chat or old connection logs cannot authorize a pending account.
     with log.open('a') as f: f.write('[2026-11-28 13:00:01 INFO] Chat: Player connected: Example Player, xuid: 77777\n')
     p.tick();assert p._policy(row,'bedrock')['pending']['example player']['permission']=='OP'
-    with log.open('a') as f: f.write('[2026-11-28 13:00:02 INFO] Player connected: Example Player, xuid: 12345\n')
+    with log.open('a') as f: f.write('\x1b[32m[2026-11-28 13:00:02 INFO]: Player connected: Example Player, xuid: 12345\x1b[0m\n')
     p.tick()
     assert p._policy(row,'bedrock')['pending']=={}
     assert json.loads((m.run_root/'permissions.json').read_text())==[{'xuid':'12345','permission':'operator'}]
@@ -606,6 +787,17 @@ def test_bedrock_name_only_access_and_automatic_first_login(tmp_path,monkeypatch
     other_path=tmp_path/'Other';other_path.mkdir();(other_path/'level.dat').touch()
     other={'id':'b'*24,'edition':'java','name':'Other','path':str(other_path)};c.rows[other['id']]=other
     assert p._policy(other,'bedrock')['lists']['permissions.json']==[]
+    # Offline records stay removed across scans, but a real new connection restores them.
+    with pytest.raises(RuntimeError,match='Disconnect'): p.remove_from_inventory('bedrock:12345')
+    with log.open('a') as f: f.write('[13:00:03 INFO]: Player disconnected: Example Player, xuid: 12345\n')
+    p.tick()
+    before=p._policy(row,'bedrock')
+    c.action('players-remove',{'key':'bedrock:12345','world':c.selected})
+    assert not any(r['key']=='bedrock:12345' for r in p.snapshot()['players'])
+    assert p._policy(row,'bedrock')==before
+    with log.open('a') as f: f.write('[13:00:04 INFO]: Player connected: Example Player, xuid: 12345\n')
+    p.tick()
+    assert next(r for r in p.snapshot()['players'] if r['key']=='bedrock:12345')['online']
 
 
 def test_bedrock_pending_disallow_and_manual_xuid(tmp_path,monkeypatch):
@@ -1016,6 +1208,24 @@ def test_story_currency_and_workstation_catalog(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match='Unsafe'):
         world_currency(tmp_path)
 
+    # Packaged Python SDK is a verified owner copy, not project-authored code.
+    from lifecycle.story_sessions import load_python_sdk
+    import os, shutil
+    from pathlib import Path
+    from lifecycle.runtime_sdk import distribution
+    release = distribution(driver.BUILDS)
+    if release.is_dir():
+        sdk = tmp_path/'Packaged/Projects/RuntimeSDK'
+        shutil.copytree(release, sdk)
+        with monkeypatch.context() as env:
+            env.delenv('CINTERFORGE_ASSETS_ROOT')
+            service = load_python_sdk('CinterForgeStoryData', tmp_path/'Packaged')
+            assert service.merchandise_catalog(people,things,places,currency)[0]['price']==6
+            member=sdk/'Python/Services/CinterForgeStoryData.py'
+            member.write_text('raise RuntimeError("unverified code")')
+            with pytest.raises(ValueError,match='manifest mismatch'):
+                load_python_sdk('CinterForgeStoryData', tmp_path/'Packaged')
+
     # A shared Graphic Novel uses the existing book model and stable Card
     # identity; a PDF revision must not create a second Card. Validate using
     # controlled authored inputs, then the actual project is exercised separately.
@@ -1165,8 +1375,8 @@ def test_bound_story_website_http(tmp_path, monkeypatch):
         conn.close()
 
 
-@pytest.mark.parametrize("edition", ["java", "bedrock"])
-def test_live_npc_transactions_and_native_dialogs(tmp_path, monkeypatch, edition):
+@pytest.mark.parametrize("edition,enhanced", [("java",False),("java",True),("bedrock",False),("bedrock",True)])
+def test_live_npc_transactions_and_native_dialogs(tmp_path, monkeypatch, edition, enhanced):
     """Exercise the actual authored Lobby rules through the shared session.
 
     Physical I/O is a controlled adapter fixture, not a claim of Minecraft
@@ -1203,6 +1413,18 @@ def test_live_npc_transactions_and_native_dialogs(tmp_path, monkeypatch, edition
     menu=session.open('cinter'); assert scores[-1]==4
     assert [item['id'] for item in menu['items']]==['popcorn','graphic-novel']
     assert all(item['currency']=='Gold Coin' and item['price']==1 for item in menu['items'])
+    from lifecycle.npc_ui import dialog_service, actions, BedrockNpcAdapter
+    view=dialog_service().bedrock_view(menu, reply='Welcome!')
+    assert view['schema']=='cinterforge.npc-view.v1' and view['body'].endswith('Welcome!')
+    assert [button['action'] for button in view['buttons'][:-1]]==[{k:v for k,v in row.items() if k!='label'} for row in actions(menu)]
+    assert next(button for button in view['buttons'] if button['action'] and button['action']['kind']=='talk')['input']['maxLength']==160
+    preview=dialog_service().bedrock_view(menu, preview=True)
+    assert all('input' not in button for button in preview['buttons']) and 'UI preview' in preview['body']
+    manager=Mock(); adapter=BedrockNpcAdapter(manager,None)
+    adapter.show('Alice',menu,'a'*32,'x'*800)
+    command=manager.console_command.call_args.args[0]
+    assert len(command.encode())<=2048
+    assert json.loads(command.split(' ',2)[2])['menu']['buttons']==view['buttons']
     ticket='a'*32; dialog=java_live_dialog(menu,ticket,'Welcome!')
     assert dialog['inputs'][0]['key']=='message'
     assert any(button['action'].get('id')=='cinterforge:npc/'+ticket and button['action'].get('additions',{}).get('kind')=='talk' for button in dialog['actions'])
@@ -1215,12 +1437,13 @@ def test_live_npc_transactions_and_native_dialogs(tmp_path, monkeypatch, edition
     assert bedrock_script_event(line,'CINTERFORGE_NPC_REQUEST',nonce)==record
     assert bedrock_script_event('<Alice> '+line,'CINTERFORGE_NPC_REQUEST',nonce) is None
     assert bedrock_script_event(line,'CINTERFORGE_NPC_REQUEST','wrong') is None
-    shared=project/'Data'
+    from data.craftu_construct import shared_java_data
+    shared=shared_java_data(driver.REPO,driver.BUILDS)
     session.dispatch('cinter',{'kind':'buy','item':'popcorn'},shared_data=shared)
     assert physical['gold-coin']==1 and physical['popcorn']==1 and scores[-1]==5
     session.dispatch('cinter',{'kind':'buy','item':'popcorn'},shared_data=shared)
     assert physical['gold-coin']==1 and scores[-1]==5
-    session.dispatch('cinter',{'kind':'buy','item':'graphic-novel'},shared_data=shared)
+    session.dispatch('cinter',{'kind':'buy','item':'graphic-novel'},shared_data=shared if edition=='java' else tmp_path/'NoJavaResources')
     assert physical['gold-coin']==0 and physical['graphic-novel']==1 and scores[-1]==6
     assert len(worker.request('state',{})['earned_cards'])==7
     worker.close()
@@ -1246,7 +1469,9 @@ def test_live_npc_transactions_and_native_dialogs(tmp_path, monkeypatch, edition
     from cf.ifserver.engine.story_session import StoryProduct
     from copy import deepcopy
     import shutil
-    old = StoryProduct.from_project(project)
+    compiled_project = driver.BUILDS/'InteractiveFiction/Projects'/project.name
+    old = StoryProduct.from_project(compiled_project)
+    assert (compiled_project/old.receipt['source_entry']).read_bytes() == (project/old.receipt['source_entry']).read_bytes()
     pinned = tmp_path/'sdk-previous'/'Product'
     pinned.mkdir(parents=True)
     for name in ('candidate.json', *old.receipt['files']):
@@ -1285,52 +1510,160 @@ def test_live_npc_transactions_and_native_dialogs(tmp_path, monkeypatch, edition
     def reject(_): raise NativeInventoryRejected('Not enough physical coins')
     other.apply_inventory=reject
     with pytest.raises(NativeInventoryRejected): other.dispatch('cinter',{'kind':'buy','item':'popcorn'},shared_data=shared)
-    assert not other.pending.exists() and worker.request('state',{})['inventory_counts']['gold-coin']==2
+    assert worker.request('state',{})['inventory_counts']['gold-coin']==2
+    saved=other.path.read_bytes()
     def uncertain(_): raise RuntimeError('Lost receipt')
     other.apply_inventory=uncertain
-    with pytest.raises(RuntimeError,match='Lost receipt'): other.dispatch('cinter',{'kind':'buy','item':'popcorn'},shared_data=shared)
-    assert other.pending.is_file()
-    with pytest.raises(RuntimeError,match='Unresolved'): other.dispatch('cinter',{'kind':'buy','item':'popcorn'},shared_data=shared)
+    for _ in range(2):
+        with pytest.raises(RuntimeError,match='Lost receipt'):
+            other.dispatch('cinter',{'kind':'buy','item':'popcorn'},shared_data=shared)
+        assert other.path.read_bytes()==saved
+        assert worker.request('state',{})['inventory_counts']['gold-coin']==2
+    # An unrelated logical transition can still execute after the failed operation.
+    other.transition('prepare-action',{'action':'examining','args':{'noun':'workstation'}})
+    assert not other.path.with_suffix('.pending.json').exists()
     worker.close()
 
 
-    # The real Lobby's authored JavaScript, not a hardcoded Python policy,
-    # selects each native transition. Node is a test runner only; installed
-    # execution is the existing embedded V8 worker.
+    # Drive the same Inform rules with and without authored experience scripts.
+    # Node is a test runner only; native I/O is mocked.
     import hashlib, shutil, subprocess
     from lifecycle.npc_ui import NativeNpcHost
-    from lifecycle.story_sessions import SDK_BRIDGE, SDK_HANDLERS, sdk_sources, sdk_event
+    from lifecycle.story_sessions import sdk_bootstrap, sdk_sources
     node=shutil.which('node')
     if not node:return
-    defaults='\n'.join('var '+name+' = {'+','.join(h+':function(Event){}' for h in handlers)+'};' for name,handlers in SDK_HANDLERS.items())
-    scripts=defaults+'\n'+'\n'.join(sdk_sources(project).values())+'\n'+SDK_BRIDGE+'\n'
+    scripts=sdk_bootstrap(project)+'\n'+('\n'.join(sdk_sources(project).values()) if enhanced else '')+'\n'
     expected={'place_enter':'EnterPlace','conversation_started':'PerformAction','player_talk':'Talk',
-              'player_trade':'Purchase','custom':'PerformAction'}
+              'player_trade':'Purchase','custom':'PerformAction','arcade_interact':'PerformAction'}
+    events=[]
     class ScriptFixture:
         def request(self, action, payload):
+            assert action!='native-event', 'Baseline gameplay must never request an authored action'
+            if action=='event':events.append(payload)
             if action=='dialog-definition':
                 return json.loads((project/'Source/Dialogs'/(payload['name']+'.json')).read_text())
-            event,routes=sdk_event({k:v for k,v in payload.items() if k!='_snapshot'})
             kind=expected[payload['type']] if action=='native-event' else None
-            expression='__CinterForgeDispatch('+json.dumps(event)+','+json.dumps(routes)+','+json.dumps(payload.get('_snapshot'))+','+json.dumps(kind)+')'
+            expression='__CinterForgeDispatch('+json.dumps({k:v for k,v in payload.items() if k!='_snapshot'})+','+json.dumps(payload.get('_snapshot'))+','+json.dumps(kind)+')'
             return json.loads(subprocess.check_output([node,'-e',scripts+'console.log('+expression+');'],text=True))
     physical.clear();scores.clear()
     worker=LiveStoryWorker.__new__(LiveStoryWorker)
     worker.session=StorySession(product,player_id='Carol',session_id='Carol',provisional=True)
     request=worker.request
     talk=Mock(return_value={'reply':'Fixture reply'})
-    worker.request=lambda op,payload:talk(payload) if op=='talk' else request(op,payload)
+    arcade=Mock(side_effect=lambda op,payload:{'output':'Games' if op=='arcade-open' else 'Game response','mode':'if','finished':False})
+    worker.request=lambda op,payload:talk(payload) if op=='talk' else arcade(op,payload) if op.startswith('arcade-') else request(op,payload)
     session=LiveNpcSession(project,worker,tmp_path/'Carol.json',apply,lambda state:scores.append(state['score']),edition=edition)
     host=NativeNpcHost.__new__(NativeNpcHost)
-    host.project=project;host.edition=edition;host.data=project.parent.parent;host.adapter=Mock()
+    host.project=project;host.edition=edition;host.data=shared;host.adapter=Mock()
     host.adapter.near_person.return_value=True
     host.sessions={hashlib.sha256((edition+'\0carol').encode()).hexdigest():session}
     host.tickets={};host.active_places={};host.active_players=set();host.native_names={};host.dialog_views={};host.dialog_depth=0;host.character_depth=0
+    host.room_status={};host.next_room_status=0.0
     host.adapter.character_operation.return_value=False
     host.sdk_worker=Mock(return_value=ScriptFixture())
     host.session=Mock(return_value=session);host.position=Mock(return_value=session)
-    host.place_enter('Carol','lobby');assert scores[-1]==2
-    host.custom('Carol',{'name':'ExamineArcade'});assert scores[-1]==3
+    # First native observation, text round trip, repeated native event and
+    # rejected teleport all share the same persisted Story worker.
+    from data.world_authoring import bind_design
+    host.world=tmp_path/'StoryWorld'
+    bind_design(host.world,project.name,[100,64,200])
+    host.place_enter('Carol','outside');assert scores[-1]==1
+    assert worker.request('room-presentation',{})['first_visit'] is False
+    assert host.room_status['Carol']=='Flatland'
+    if edition=='java':
+        assert host.dialog_views['Carol']['story_mode']=='room'
+        token=next(k for k,v in host.dialog_views['Carol']['tokens'].items() if v['action']=='cinterforge:story/open')
+        host.sdk_dialog_response(token,{})
+        assert host.dialog_views['Carol']['story_mode']=='terminal'
+    else:
+        ticket=host.tickets['Carol'][0]
+        host.bedrock_story_action('Carol',ticket,'open')
+        assert host.tickets['Carol'][1]=='story-terminal'
+    if edition=='bedrock':
+        # First physical entry must earn the Place Card and point, before
+        # any text movement or other achievement can conceal a missing award.
+        from lifecycle.npc_ui import bedrock_poll_npcs
+        host.adapter.nonce='b'*48
+        log=tmp_path/'FirstEntry.log'
+        observation={'kind':'event','type':'place_enter','player':'Carol','place':'lobby',
+                     'position':[100.5,64,200.5],'dimension':'minecraft:overworld',
+                     'nonce':host.adapter.nonce}
+        log.write_text('[Scripting] CINTERFORGE_NPC_REQUEST:'+json.dumps(observation)+'\n')
+        assert bedrock_poll_npcs(host,log,0)==log.stat().st_size
+        state=worker.request('state',{})
+        assert state['score']==2 and scores[-1]==2
+        assert {(c['category'],c['entity_id']) for c in state['earned_cards']}=={('things','gold-coin'),('places','lobby')}
+        assert json.loads(session.path.read_text())['score']==2
+        assert host.room_status['Carol']=='Lobby'
+        assert any(e['type']=='score_changed' and e['score']==2 and e['delta']==1 for e in events)
+        if enhanced:
+            host.adapter.scoreboard_operation.assert_any_call({'ScoreboardOperation':'SetPlayerScore','Arguments':{'Player':'Carol','Score':2}})
+        # Walk out using the shared logical session, then test text re-entry.
+        host.story_command('Carol','outside')
+        assert scores[-1]==2
+    host.story_command('Carol','enter lobby')
+    host.adapter.teleport_story_player.assert_called_with('Carol',[100.5,64,200.5],'lobby')
+    assert worker.request('state',{})['room']=='lobby' and scores[-1]==2
+    host.place_exit('Carol','outside');host.place_enter('Carol','lobby')
+    assert scores[-1]==2 and host.active_places['Carol']=='lobby'
+    snapshot=worker.request('snapshot',{})
+    host.adapter.teleport_story_player.side_effect=RuntimeError('Native teleport refused')
+    with pytest.raises(RuntimeError,match='Native teleport refused'):
+        host.story_command('Carol','outside')
+    assert worker.request('snapshot',{})==snapshot and json.loads(session.path.read_text())==snapshot
+    host.adapter.teleport_story_player.side_effect=None
+    host.story_command('Carol','outside')
+    host.adapter.teleport_story_player.assert_called_with('Carol',[100.5,64,209.5],'outside')
+    assert worker.request('state',{})['room']=='outside' and scores[-1]==2
+    host.story_command('Carol','enter lobby');assert scores[-1]==2
+    assert worker.request('snapshot',{})['native']['state']['visited_rooms']==['outside','lobby']
+    if edition=='bedrock':
+        # Feed normal walking observations through the actual content-log
+        # transport and the actual authored Story engine, without a click or
+        # text command. Native entry is one atomic destination event.
+        from lifecycle.npc_ui import bedrock_poll_npcs
+        host.adapter.nonce='b'*48
+        log=tmp_path/'Walk.log'
+        rows=[{'kind':'event','type':'place_enter','player':'Carol','place':place,
+               'position':position,'dimension':'minecraft:overworld','nonce':host.adapter.nonce}
+              for place,position in [('outside',[100.5,64,209.5]),('lobby',[100.5,64,200.5])]]
+        log.write_text(''.join('[Scripting] CINTERFORGE_NPC_REQUEST:'+json.dumps(row)+'\n' for row in rows[:1]))
+        offset=bedrock_poll_npcs(host,log,0)
+        assert host.active_places['Carol']=='outside' and worker.request('state',{})['room']=='outside'
+        assert host.room_status['Carol']=='Flatland' and scores[-1]==2
+        with log.open('a') as stream:stream.write('[Scripting] CINTERFORGE_NPC_REQUEST:'+json.dumps(rows[1])+'\n')
+        assert bedrock_poll_npcs(host,log,offset)==log.stat().st_size
+        assert host.active_places['Carol']=='lobby' and worker.request('state',{})['room']=='lobby'
+        assert host.room_status['Carol']=='Lobby' and scores[-1]==2
+        # A failed engine transition leaves committed room membership intact.
+        original_enter=session.enter
+        session.enter=Mock(side_effect=RuntimeError('Fixture rejected movement'))
+        with pytest.raises(RuntimeError,match='Fixture rejected movement'):host.place_enter('Carol','outside')
+        assert host.active_places['Carol']=='lobby' and host.room_status['Carol']=='Lobby'
+        session.enter=original_enter
+    if edition=='java':
+        host.close_sdk_dialog('Carol','Test',clear=True)
+    else:
+        host.bedrock_story_action('Carol',host.tickets['Carol'][0],'close')
+    if edition=='java':
+        host.adapter.near_arcade.return_value=True
+        host.open_arcade('Carol','workstation',None);assert scores[-1]==3
+        token=next(k for k,v in host.dialog_views['Carol']['tokens'].items() if v['action']=='cinterforge:arcade/submit')
+        host.sdk_dialog_response(token,{'command':'play zork1'})
+        host.sdk_dialog_response(token,{'command':'play zork1'})
+        assert arcade.call_count==2 and scores[-1]==3
+        assert arcade.call_args.args==('arcade-command',{'command':'play zork1'})
+        assert host.dialog_views['Carol']['result']['output']=='Game response'
+    else:
+        host.adapter.near_arcade.return_value=True
+        host.open_arcade('Carol','workstation',None);assert scores[-1]==3
+        ticket=host.tickets['Carol'][0]
+        host.bedrock_arcade_action('Carol','workstation',ticket,'play zork1')
+        with pytest.raises(ValueError,match='Expired Arcade interaction'):
+            host.bedrock_arcade_action('Carol','workstation',ticket,'play zork1')
+        assert arcade.call_count==2 and scores[-1]==3
+        assert arcade.call_args.args==('arcade-command',{'command':'play zork1'})
+        assert host.adapter.show_arcade.call_args.args[-1]=='Game response'
     host.open('Carol','cinter',None,'overworld');assert scores[-1]==4
     def choose(action):
         if edition=='bedrock':
@@ -1344,26 +1677,29 @@ def test_live_npc_transactions_and_native_dialogs(tmp_path, monkeypatch, edition
     choose({'kind':'talk','message':'Hello Cinter'})
     talk.assert_called_once_with({'character':'cinter','message':'Hello Cinter'})
     if edition=='java':
-        assert host.dialog_views['Carol']['name']=='talk'
+        assert host.dialog_views['Carol']['name']==('talk' if enhanced else 'default/talk')
         assert host.dialog_views['Carol']['reply']=='Fixture reply'
         token=next(k for k,v in host.dialog_views['Carol']['tokens'].items() if v['action']=='cinterforge:dialog/trade')
-        host.sdk_dialog_response(token,{'message':''})
-        assert host.dialog_views['Carol']['name']=='trade'
+        host.sdk_dialog_response(token,{'message':''} if enhanced else {})
+        assert host.dialog_views['Carol']['name']==('trade' if enhanced else 'default/trade')
         command=host.adapter.server.send.call_args.args[0]
-        assert 'Your balance: 2 Gold Coin' in command and 'cinterforge:story/popcorn' in command
+        if enhanced:assert 'Your balance: 2 Gold Coin' in command and 'cinterforge:story/popcorn' in command
+        else:assert 'Buy Popcorn' in command and 'Gold Coin' in command
     original_scripts=scripts
-    # An authored omission must not run the old automatic purchase policy.
-    scripts=original_scripts+'\nCinterForgeTrade.OnItemSelected = function(Event) {};\n'
-    choose({'kind':'buy','item':'popcorn'})
-    assert scores[-1]==4 and physical['gold-coin']==2
-    scripts=original_scripts
+    # Legacy opt-in and an empty callback cannot suppress the default purchase.
+    scripts=original_scripts+'\nCinterForgeStory.AuthorControlsActions=true; CinterForgeTrade.OnItemSelected=function(Event) {};\n'
     choose({'kind':'buy','item':'popcorn'})
     assert scores[-1]==5 and physical['gold-coin']==1
+    scripts=original_scripts
     choose({'kind':'buy','item':'popcorn'})
     assert scores[-1]==5 and physical['gold-coin']==1
     choose({'kind':'buy','item':'graphic-novel'})
     assert scores[-1]==6 and physical['gold-coin']==0
     assert len(worker.request('state',{})['earned_cards'])==7
+    changes=[event for event in events if event['type']=='score_changed']
+    assert [e['score'] for e in changes]==[2,3,4,5,6]
+    assert all(e['delta']==1 and e['maximum_score']==6 and e['_snapshot']['Score']==e['score'] for e in changes)
+    assert len([e for e in events if e['type']=='story_completed'])==1
     if edition=='java':
         # A destructive Lobby reconstruction is a different operation from
         # reloading the SDK: retire the incompatible session and rejoin fresh.
@@ -1408,10 +1744,10 @@ def test_live_npc_transactions_and_native_dialogs(tmp_path, monkeypatch, edition
         assert physical=={'gold-coin':2} and scores[-1]==1
         host.place_enter('Carol','lobby')
         host.open('Carol','cinter',None,'overworld')
-        assert host.dialog_views['Carol']['name']=='talk'
+        assert host.dialog_views['Carol']['name']==('talk' if enhanced else 'default/talk')
         token=next(k for k,v in host.dialog_views['Carol']['tokens'].items() if v['action']=='cinterforge:dialog/trade')
-        host.sdk_dialog_response(token,{'message':''})
-        assert host.dialog_views['Carol']['name']=='trade'
+        host.sdk_dialog_response(token,{'message':''} if enhanced else {})
+        assert host.dialog_views['Carol']['name']==('trade' if enhanced else 'default/trade')
         token=next(k for k,v in host.dialog_views['Carol']['tokens'].items() if v['action']=='cinterforge:npc/buy' and v['data']['item']=='popcorn')
         host.sdk_dialog_response(token,{})
         assert physical=={'gold-coin':1,'popcorn':1}
@@ -1445,10 +1781,10 @@ def test_bound_java_pack_replaces_obsolete_advancement_and_reads_legacy_artwork(
     import io
     import zipfile
     from data import java_server
-    from data.craftu_construct import canonical_lobby
+    from data.craftu_construct import canonical_lobby, shared_java_data
     from lifecycle import minecraft_data
     project = canonical_lobby(driver.REPO, driver.BUILDS)
-    data = project/'Data'
+    data = shared_java_data(driver.REPO, driver.BUILDS)
     world = tmp_path/'Lobby'
     world.mkdir()
     (world/'CinterForge').mkdir()
@@ -1469,7 +1805,9 @@ def test_bound_java_pack_replaces_obsolete_advancement_and_reads_legacy_artwork(
                 'predicate':{'minecraft:entity_type':'minecraft:villager',
                              'minecraft:entity_tags':{'all_of':['cinterforge.story_person.cinter']}}}}}
         assert advance['rewards']['function'] == 'cinterforge:npc/cinter'
-        assert b'tag @s add cinterforge.npc_request.cinter' in pack.read('data/cinterforge/function/npc/cinter.mcfunction')
+        handler = pack.read('data/cinterforge/function/npc/cinter.mcfunction')
+        assert b'{"type":"entity_interact","person":"cinter"}' in handler
+        assert b'function cinterforge:events/enqueue' in handler
     assert target.read_bytes() != stale and unrelated.read_bytes() == b'unchanged'
     receipt_path = minecraft_data.build_story_item_packs(project, output=tmp_path/'Export')
     receipt = json.loads(receipt_path.read_text())
@@ -1498,7 +1836,13 @@ def test_bound_java_pack_replaces_obsolete_advancement_and_reads_legacy_artwork(
     assert bundle.read_bytes() == original
     with zipfile.ZipFile(io.BytesIO(modern)) as merged:
         assert all(n == 'pack.mcmeta' or n.startswith('assets/') for n in merged.namelist())
-        assert 'assets/minecraft/atlases/items.json' in merged.namelist()
+        atlas = json.loads(merged.read('assets/minecraft/atlases/items.json'))['sources']
+        assert len(atlas) == 40  # 38 shared + two Story item registrations
+        screen = 'assets/cinterforge/textures/object/arcade_screen.png'
+        assert merged.read(screen) == (data/'java_object_resources'/screen).read_bytes()
+        for slug in ('gold_coin','popcorn'):
+            name = 'assets/cinterforge/textures/item/story/'+slug+'.png'
+            assert merged.read(name) == (project/'Data/java_object_resources'/name).read_bytes()
     for unsafe in ('Artwork/../bad.png','../bad.png','unexpected/file.png'):
         with pytest.raises(ValueError): minecraft_data.java_story_resource_member(unsafe)
 
@@ -1521,7 +1865,7 @@ def test_java_dialog_routes_only_active_ticket_holder():
     assert npc_ui.java_dialog_event('[12:00:00] [Server thread/INFO]: <Bob> '+message) is None
 
 
-def test_java_npc_receipts_quiet_but_preserve_errors_and_console_queue():
+def test_java_npc_receipts_quiet_but_preserve_errors_and_console_queue(tmp_path):
     from data import java_server
     prefix = '[08:14:00] [Server thread/INFO]: System chat: '
     receipt = prefix+'Storage cinterforge:npc_done_'+('a'*32)+' has the following contents: {}'
@@ -1536,6 +1880,101 @@ def test_java_npc_receipts_quiet_but_preserve_errors_and_console_queue():
     assert not java_server.quiet_console_line('[08:14:00] [Server thread/ERROR]: '+receipt, observing=True)
     assert java_server.JAVA_PRESENCE.fullmatch('[08:14:00] [Server thread/INFO]: Alice joined the game')
     assert not java_server.JAVA_PRESENCE.fullmatch('[08:14:00] [Server thread/INFO]: <Bob> Alice joined the game')
+    # Exercise the relocated implementations through the owner-staged SDK.
+    from lifecycle.runtime_api import native_module
+    events = native_module('Java/Events.py')
+    transport = native_module('Bedrock/Transport.py')
+    mailbox, requests, queued = events.decode_mailbox('{requests:[[I;1,2,3,4]],events:[{type:"custom"}]}')
+    assert requests == [[1,2,3,4]] and queued == [{'type':'custom'}]
+    for malformed in ('[]','{requests:[[I;1,2]],events:[]}', '{events:[1]}', '{events:[],events:[]}', '{events:[{x:1e999}]}'):
+        with pytest.raises(ValueError): events.decode_mailbox(malformed)
+    assert events.construction_requests(prefix+'Storage cinterforge:construction has the following contents: [[I;1,2,3,4]]') == [(1,2,3,4)]
+    assert events.construction_requests(prefix+'<Alice> Storage cinterforge:construction has the following contents: []') is None
+    names = {}; server = Mock(); batch = Mock(return_value=[position])
+    event = {'player_uuid':[0,0,0,1]}
+    assert events.observe_player(server,names,event,batch=batch,position_needed=True) == ('Alice',(1.,64.,-2.))
+    assert events.observe_player(server,names,event,batch=batch) == ('Alice',None)
+    assert batch.call_count == 1 and server.npc_observing is False
+    with pytest.raises(ValueError): events.observe_player(server,names,{'player_uuid':[True,0,0,0]},batch=batch)
+    # Bedrock partial UTF-8 line, spoofed chat, stale nonce and receipt correlation.
+    marker='CINTERFORGE_NPC_RECEIPT'; nonce='private'; record={'nonce':nonce,'token':'current','status':'ok'}
+    line=('[Scripting] '+marker+':'+json.dumps(record)+'\n').encode()
+    log=tmp_path/'content.log'
+    log.write_bytes(b'<Alice> '+line + line.replace(b'private',b'expired') + line[:-1])
+    records, offset = transport.read_events(log,0,marker,nonce)
+    assert records == [] and offset == log.stat().st_size-len(line)+1
+    with log.open('ab') as stream: stream.write(b'\n')
+    assert transport.read_events(log,offset,marker,nonce) == ([record],log.stat().st_size)
+    assert transport.wait_receipt(log,offset,marker,nonce,'current',timeout=.1) == record
+    # Actual native stdout and latest.log prefixes from the installed server.
+    payload='[Scripting] '+marker+':'+json.dumps(record)
+    for envelope in ('[15:01:48 WARNING]: ', '[15:01:48] [Server/WARNING]: ', '[15:01:48] [Main/WARNING]: '):
+        assert transport.decode_event(envelope+payload,marker,nonce)==record
+        assert transport.decode_event(envelope+'<Alice> '+payload,marker,nonce) is None
+    # Drive the actual host adapter with a native console receipt producer.
+    from lifecycle.npc_ui import BedrockNpcAdapter
+    manager=Mock(); manager._log_path.return_value=log
+    adapter=BedrockNpcAdapter(manager,None)
+    sent=[]
+    def native_reply(command):
+        _,channel,body=command.split(' ',2); request=json.loads(body)
+        sent.append(channel)
+        response={'nonce':request['nonce'],'token':request['_receipt'],'action':channel,'status':'ok'}
+        if channel.endswith('_people'): response.update(status='failed',error='invalid catalog')
+        with log.open('a') as stream:
+            stream.write('[15:01:48 WARNING]: [Scripting] CINTERFORGE_NPC_COMMAND_RECEIPT:'+json.dumps(response)+'\n')
+    manager.console_command.side_effect=native_reply
+    adapter.send('config',{'story':'STORY-Test','people':[]})
+    adapter.send('ready',{'volume_count':0})
+    adapter.scoreboard_operation({'ScoreboardOperation':'Show','Arguments':{}})
+    assert sent==['cinter:npc_ui_config','cinter:npc_ui_ready','cinter:npc_ui_scoreboard']
+    with pytest.raises(RuntimeError,match='people rejected: invalid catalog'):
+        adapter.send('people',{'people':['cinter']})
+    # Native Place evidence must resolve against authored coordinates, not merely
+    # the claimed ID. Feed the actual log reader and actual SDK bounds resolver.
+    from lifecycle.npc_ui import bedrock_poll_npcs
+    from data.world_authoring import bind_design
+    from data.craftu_construct import canonical_lobby
+    host=Mock();host.adapter.nonce=nonce;host.world=tmp_path/'SpatialWorld'
+    host.project=canonical_lobby(driver.REPO,driver.BUILDS)
+    bind_design(host.world,host.project.name,[100,64,200])
+    event={'kind':'event','type':'place_enter','player':'Alice','place':'lobby','position':[100.5,64,200.5],'dimension':'minecraft:overworld','nonce':nonce}
+    offset=log.stat().st_size
+    with log.open('a') as stream:
+        for row in (event,{**event,'position':[100.5,64,209.5]}):
+            stream.write('[Scripting] CINTERFORGE_NPC_REQUEST:'+json.dumps(row)+'\n')
+    assert bedrock_poll_npcs(host,log,offset)==log.stat().st_size
+    host.place_enter.assert_called_once_with('Alice','lobby')
+    host.adapter.error.assert_not_called()
+    # Missing receipts fail closed for Story operations; the host must not
+    # treat a successful console write as a successful native action.
+    from unittest.mock import patch
+    manager.console_command.side_effect=None
+    with patch.object(transport,'wait_receipt',side_effect=RuntimeError('receipt timed out')):
+        with pytest.raises(RuntimeError,match='config was not acknowledged'):
+            adapter.send('config',{'story':'STORY-Test','people':[]})
+    assert transport.encode_event('cinter:npc_ui_show',{'text':'x\ny','nonce':'forged'},nonce).endswith('{"text":"x\\ny","nonce":"private"}')
+    with pytest.raises(ValueError): transport.encode_event('cinter:npc_ui_show',{'text':'a'*2048},nonce)
+    # An obsolete pending file must not gate initialization or cause replay
+    # of its contents. Normal initial inventory validation is still required.
+    from lifecycle.npc_ui import LiveNpcSession
+    snapshot={'candidate':'fixture','native':{'model':'initial'},'inventory':['gold-coin'],'inventory_counts':{'gold-coin':2}}
+    worker=Mock();worker.request.side_effect=lambda op,payload:snapshot
+    state_path=tmp_path/'Initial.json'
+    pending=state_path.with_suffix('.pending.json')
+    pending.write_text('obsolete journal is not executable state')
+    apply=Mock(side_effect=RuntimeError('Native item is not registered: cinter:gold_coin'))
+    with pytest.raises(RuntimeError,match='Native item is not registered: cinter:gold_coin'):
+        LiveNpcSession(None,worker,state_path,apply,Mock(),edition='bedrock')
+    assert not state_path.exists()
+    apply.assert_called_once_with([{'entity_id':'gold-coin','before':0,'after':2}])
+    assert pending.read_text()=='obsolete journal is not executable state'
+    # A separate explicit initialization, after the native defect is fixed.
+    apply.reset_mock(side_effect=True)
+    LiveNpcSession(None,worker,state_path,apply,Mock(),edition='bedrock')
+    apply.assert_called_once_with([{'entity_id':'gold-coin','before':0,'after':2}])
+    assert json.loads(state_path.read_text())==snapshot
+
 
 
 def test_java_lan_listener_fallback_and_send(tmp_path, monkeypatch, capsys):
@@ -1561,7 +2000,7 @@ def test_java_lan_listener_fallback_and_send(tmp_path, monkeypatch, capsys):
 
 
 def test_sdk_shared_context_and_failed_reload(tmp_path):
-    from lifecycle.story_sessions import StoryEventWorker, SDK_HANDLERS
+    from lifecycle.story_sessions import StoryEventWorker
     pytest.importorskip('py_mini_racer')
     data = tmp_path/'Source/JavaScript'; data.mkdir(parents=True)
     script = data/'CinterMinecraftAPI.js'
@@ -1570,7 +2009,7 @@ def test_sdk_shared_context_and_failed_reload(tmp_path):
     worker = StoryEventWorker(tmp_path)
     try:
         event = {'type':'player_join','player':'Alice','edition':'java','story':'test'}
-        assert len(SDK_HANDLERS)==18
+        assert len(worker.view()['event_handlers'])==11
         assert worker.request('event',event)==['say hello']
         old = worker.revision
         script.write_text('var = invalid')
@@ -1584,12 +2023,13 @@ def test_sdk_shared_context_and_failed_reload(tmp_path):
         worker.close()
 
 
-def test_sdk_dispatch_and_script_scope(tmp_path):
+def test_sdk_dispatch_and_script_scope(tmp_path, monkeypatch):
     import shutil, subprocess
-    from lifecycle.story_sessions import SDK_BRIDGE, SDK_HANDLERS, sdk_sources, sdk_event
-    assert len(SDK_HANDLERS)==18 and len(SDK_HANDLERS['CinterMinecraftAPI'])==11
-    assert SDK_HANDLERS['CinterForgeCamera']==['OnView','OnExit','OnScreenshot']
-    assert SDK_HANDLERS['CinterForgePortfolio']==['OnOpen','OnClose','OnPhotoAdded','OnPhotoRemoved','OnPhotoViewed','OnNovelAdded','OnNovelRemoved','OnNovelViewed']
+    from lifecycle.story_sessions import sdk_bootstrap, sdk_sources
+    # A standalone test Story must have the same collection SDK as an installed one.
+    from lifecycle.runtime_sdk import distribution
+    shutil.copytree(distribution(driver.BUILDS), tmp_path/'RuntimeSDK')
+    tmp_path = tmp_path/'STORY-Dispatch'
     (tmp_path/'Source/JavaScript/Sub').mkdir(parents=True)
     (tmp_path/'Data/Website').mkdir(parents=True)
     for name in ['Source/JavaScript/A.js','Source/JavaScript/Sub/B.js','Data/Website/NotGameplay.js','Source/JavaScript/._ignore.js','Source/Other.js']:
@@ -1600,37 +2040,107 @@ def test_sdk_dispatch_and_script_scope(tmp_path):
     with pytest.raises(ValueError,match='Source/JavaScript'):
         sdk_sources(tmp_path)
     legacy.unlink()
-    event,routes=sdk_event({'type':'player_talk','direction':'PlayerToCharacter','player':'Alice','text':'hi'})
-    assert event['Type']=='PlayerTalk' and event['Player']=='Alice'
-    assert routes==[('CinterMinecraftAPI','PlayerTalk'),('CinterForgeConversation','OnPlayerSpoke')]
+    event={'type':'player_talk','direction':'PlayerToCharacter','player':'Alice','text':'hi'}
+    routed=describe_sdk_event(tmp_path,event)
+    assert routed['Event']['Type']=='PlayerTalk' and routed['Event']['Player']=='Alice'
+    assert routed['Routes']==[['CinterMinecraftAPI','PlayerTalk'],['CinterForgeConversation','OnPlayerSpoke']]
+    assert describe_sdk_event(tmp_path,{**event,'direction':'CharacterToPlayer'})['Routes'][-1]==['CinterForgeConversation','OnCharacterSpoke']
+    for phase,handler in [('Started','OnStarted'),('Selected','OnItemSelected'),('Completed','OnCompleted'),('Cancelled','OnCancelled')]:
+        assert describe_sdk_event(tmp_path,{'type':'player_trade','phase':phase})['Routes']==[['CinterMinecraftAPI','PlayerTrade'],['CinterForgeTrade',handler]]
     node=shutil.which('node')
     if not node: pytest.skip('JavaScript test runner unavailable')
-    defaults='\n'.join('var '+name+' = {'+','.join(h+':function(Event){}' for h in handlers)+'};' for name,handlers in SDK_HANDLERS.items())
-    script=defaults+'\n'+SDK_BRIDGE+"""
+    script=sdk_bootstrap(tmp_path)+"""
     var Helper = { Talk: function(Event) { CinterMinecraftAPI.RunCommand('say '+Event.Text); } };
     CinterMinecraftAPI.PlayerTalk = function(Event) { Helper.Talk(Event); };
     CinterForgeConversation.OnPlayerSpoke = function(Event) { CinterMinecraftAPI.RunCommand('say score '+CinterForgePlayer.GetScore(Event.Player)); };
-    """+ 'console.log(__CinterForgeDispatch('+json.dumps(event)+','+json.dumps(routes)+',{Score:4,Inventory:{}}));'
+    """+ 'console.log(__CinterForgeDispatch('+json.dumps(event)+',{Score:4,Inventory:{}}));'
     assert json.loads(subprocess.check_output([node,'-e',script],text=True))==['say hi','say score 4']
+    # Every native event admitted by the host has an SDK route, and every
+    # required callback is validated before a context is installed.
+    from lifecycle.story_sessions import STORY_EVENTS
+    probe=(sdk_bootstrap(tmp_path)+'\nconsole.log(JSON.stringify('+json.dumps(sorted(STORY_EVENTS))+
+        '.map(function(kind){return __CinterForgeDescribeEvent({type:kind}).Routes.length;})));')
+    assert all(json.loads(subprocess.check_output([node,'-e',probe],text=True)))
+    assert len(json.loads(subprocess.check_output([node,'-e',sdk_bootstrap(tmp_path)+
+        '\nconsole.log(__CinterForgeValidateSDK());'],text=True)))==11
+    for invalid in ['unknown','constructor','__proto__']:
+        with pytest.raises(subprocess.CalledProcessError):describe_sdk_event(tmp_path,{'type':invalid})
+    with pytest.raises(subprocess.CalledProcessError):
+        subprocess.check_output([node,'-e',sdk_bootstrap(tmp_path)+
+            '\nCinterForgeCamera.OnView=null; __CinterForgeValidateSDK();'],text=True)
+
+    # Test the real portable worker's host protocol separately from V8 itself.
+    # The real JavaScript routing is exercised above in Node; this mock checks
+    # admission, context ownership and reload failures even without MiniRacer.
+    import sys
+    from types import SimpleNamespace
+    from lifecycle.story_sessions import StoryEventWorker
+    engines=[]
+    def create_engine():
+        engine=Mock(); context=Mock()
+        engine.__enter__=Mock(return_value=context)
+        engine.__exit__=Mock(return_value=False)
+        def evaluate(expression, *, timeout_sec):
+            assert timeout_sec==2
+            if expression.startswith('typeof CinterMinecraftAPI.'):
+                return True
+            if expression=='__CinterForgeValidateSDK()':
+                return '["PlayerJoin"]'
+            if expression.startswith('__CinterForgeDispatch('):
+                return '["say hello"]'
+            if 'INVALID FIXTURE' in expression:
+                raise ValueError('invalid source fixture')
+        context.eval.side_effect=evaluate
+        engines.append((engine, context))
+        return engine
+    monkeypatch.setitem(sys.modules,'py_mini_racer',SimpleNamespace(mini_racer=create_engine))
+    worker=StoryEventWorker(tmp_path)
+    try:
+        before=worker.revision
+        assert worker.request('reload',{})=={'revision':before,'changed':False}
+        assert len(engines)==1
+        join={'type':'player_join','player':'Alice','edition':'java'}
+        assert worker.request('event',join)==['say hello']
+        calls=engines[0][1].eval.call_count
+        for invalid in ({'type':'constructor'}, {**join,'text':'x'*65537}):
+            with pytest.raises(ValueError): worker.request('event',invalid)
+        with pytest.raises(ValueError): worker.request('native-event',join)
+        assert engines[0][1].eval.call_count==calls
+        source=tmp_path/'Source/JavaScript/A.js'
+        source.write_text('// INVALID FIXTURE')
+        with pytest.raises(RuntimeError,match='invalid source fixture'): worker.request('reload',{})
+        assert worker.revision==before
+        engines[1][0].__exit__.assert_called_once()
+        engines[0][0].__exit__.assert_not_called()
+        assert worker.request('event',join)==['say hello']
+        source.write_text('// valid replacement fixture')
+        assert worker.request('reload',{})['changed']
+        assert worker.revision!=before
+        engines[0][0].__exit__.assert_called_once()
+    finally:
+        worker.close()
+    engines[-1][0].__exit__.assert_called_once()
 
 
-def test_sdk_scoreboard_and_lobby_hud(monkeypatch):
+def test_sdk_scoreboard_and_lobby_hud(monkeypatch, tmp_path):
     import shutil, subprocess
     from pathlib import Path
-    from lifecycle.story_sessions import SDK_BRIDGE, SDK_HANDLERS, sdk_sources, sdk_event
+    from lifecycle.story_sessions import sdk_bootstrap, sdk_sources, shared_sdk_root
     from lifecycle.npc_ui import NativeNpcHost, JavaNpcAdapter
-    assert SDK_HANDLERS['CinterForgeDialog']==['OnOpen','OnClose','OnAction','OnSubmit','OnCancel']
-    assert SDK_HANDLERS['CinterForgeScoreboard']==['OnRefresh']
     node=shutil.which('node')
     if not node: pytest.skip('JavaScript test runner unavailable')
-    project=driver.REPO.parent/'STORY-Lets-All-Go-to-the-Lobby'
-    defaults='\n'.join('var '+name+' = {'+','.join(h+':function(Event){}' for h in handlers)+'};' for name,handlers in SDK_HANDLERS.items())
-    scripts=defaults+'\n'+'\n'.join(sdk_sources(project).values())+'\n'+SDK_BRIDGE+'\n'
+    from data.craftu_construct import canonical_lobby
+    project=canonical_lobby(driver.REPO, driver.BUILDS)
+    shadow=tmp_path/'RuntimeSDK'; shadow.mkdir(); (shadow/'Manifest.json').write_text('{}')
+    assert shared_sdk_root(tmp_path/'STORY-Test') == shared_sdk_root(project)
+    assert sdk_bootstrap(tmp_path/'STORY-Test') == sdk_bootstrap(project)
+    scripts=sdk_bootstrap(project)+'\n'+'\n'.join(sdk_sources(project).values())+'\n'
     def invoke(payload, extra='', snapshot=None):
-        event,routes=sdk_event(payload)
-        expression='__CinterForgeDispatch('+json.dumps(event)+','+json.dumps(routes)+','+json.dumps(snapshot)+',null)'
+        expression='__CinterForgeDispatch('+json.dumps(payload)+','+json.dumps(snapshot)+',null)'
         return json.loads(subprocess.check_output([node,'-e',scripts+extra+'\nconsole.log('+expression+');'],text=True))
     payload={'type':'scoreboard_refresh','edition':'java','story':project.name,'player':None,'reason':'Reload','players':[{'Player':'Alice','Score':4},{'Player':'Bob','Score':2}]}
+    baseline=json.loads(subprocess.check_output([node,'-e',sdk_bootstrap(project)+'\nconsole.log(__CinterForgeDispatch('+json.dumps(payload)+',null));'],text=True))
+    assert baseline==[]
     commands=invoke(payload)
     assert commands[0]=='scoreboard players reset * cf_hud'
     assert 'scoreboard objectives modify cf_hud displayname {"text":"THE LOBBY","color":"gold","bold":true}' in commands
@@ -1641,7 +2151,26 @@ def test_sdk_scoreboard_and_lobby_hud(monkeypatch):
     assert 'scoreboard players set Bob cf_hud 2' in commands
     assert commands[-1]=='scoreboard objectives setdisplay sidebar cf_hud'
     assert not any('cf_story' in cmd for cmd in commands)
-    assert invoke({**payload,'edition':'bedrock'})==[]
+    bedrock=invoke({**payload,'edition':'bedrock'})
+    assert bedrock[0]=={'ScoreboardOperation':'Clear','Arguments':{}}
+    assert bedrock[1]['Arguments']['Text']=='§r§6§lTHE LOBBY'
+    assert bedrock[6]['Arguments']['Value']=='§r§61 Coin'
+    assert bedrock[-3:]==[
+        {'ScoreboardOperation':'SetPlayerScore','Arguments':{'Player':'Alice','Score':4}},
+        {'ScoreboardOperation':'SetPlayerScore','Arguments':{'Player':'Bob','Score':2}},
+        {'ScoreboardOperation':'Show','Arguments':{}}]
+    assert invoke({'type':'player_join','player':'Alice Xbox','edition':'bedrock'},snapshot={'Score':3,'Inventory':{}})==[{'ScoreboardOperation':'SetPlayerScore','Arguments':{'Player':'Alice Xbox','Score':3}}]
+    assert invoke({'type':'score_changed','player':'Alice Xbox','edition':'bedrock','score':5})==[{'ScoreboardOperation':'SetPlayerScore','Arguments':{'Player':'Alice Xbox','Score':5}}]
+    assert invoke({'type':'player_leave','player':'Alice Xbox','edition':'bedrock'})==[{'ScoreboardOperation':'RemovePlayerScore','Arguments':{'Player':'Alice Xbox'}}]
+    from lifecycle.npc_ui import BedrockNpcAdapter
+    bedrock_adapter=BedrockNpcAdapter(Mock(),Path('.'))
+    bedrock_adapter.send=Mock()
+    host=NativeNpcHost.__new__(NativeNpcHost);host.edition='bedrock';host.adapter=bedrock_adapter
+    host.send_commands(host.translated_commands(bedrock))
+    assert bedrock_adapter.send.call_count==len(bedrock)
+    bedrock_adapter.send.assert_called_with('scoreboard',bedrock[-1])
+    bedrock_adapter.reset_scoreboard();bedrock_adapter.send.assert_called_with('scoreboard_reset',{})
+    with pytest.raises(ValueError):host.translated_commands([{'ScoreboardOperation':'SetPlayerScore','Arguments':{'Player':'@a','Score':1}}])
     assert invoke({'type':'player_join','player':'Alice','edition':'java'},snapshot={'Score':3,'Inventory':{}})==['scoreboard players set Alice cf_hud 3']
     assert invoke({'type':'score_changed','player':'Alice','edition':'java','score':5})==['scoreboard players set Alice cf_hud 5']
     assert invoke({'type':'player_leave','player':'Bob','edition':'java'})==['scoreboard players reset Bob cf_hud']
@@ -1653,11 +2182,36 @@ def test_sdk_scoreboard_and_lobby_hud(monkeypatch):
         'CinterForgeScoreboard.OnRefresh=function(Event){CinterForgeScoreboard.SetPlayerScore("@a",5);};',
     ]:
         with pytest.raises(subprocess.CalledProcessError):invoke(payload,extra)
-    with pytest.raises(subprocess.CalledProcessError):
-        invoke({**payload,'edition':'bedrock'},'CinterForgeScoreboard.OnRefresh=function(Event){CinterForgeScoreboard.Show();};')
+    assert invoke({**payload,'edition':'bedrock'},'CinterForgeScoreboard.OnRefresh=function(Event){CinterForgeScoreboard.Show();};')==[{'ScoreboardOperation':'Show','Arguments':{}}]
+    # Execute the actual native renderer against the Script API's scoreboard contract.
+    native=driver.REPO.parent/'CinterForgeServer/ServerSDK/Bedrock/Packs/bedrock_status_bridge/scripts/Scoreboard.js'
+    fixture = """
+const objectives=new Map(), jobs=[]; let displayed;
+const board={getObjective:id=>objectives.get(id),getObjectiveAtDisplaySlot:()=>displayed?{objective:displayed}:undefined,
+addObjective:(id,displayName)=>{const scores=new Map();const obj={id,displayName,scores,setScore:(name,rank)=>scores.set(name,rank),removeParticipant:name=>scores.delete(name)};objectives.set(id,obj);return obj;},
+removeObjective:id=>objectives.delete(id),setObjectiveAtDisplaySlot:(slot,options)=>{displayed=options.objective;},clearObjectiveAtDisplaySlot:()=>{displayed=undefined;}};
+const story=board.addObjective('cf_story','Story Score');story.setScore('Alice Xbox',3);displayed=story;
+const renderer=createScoreboardRenderer(()=>board,{run:fn=>jobs.push(fn)},'Sidebar','Descending');
+const flush=()=>{while(jobs.length)jobs.shift()();};
+const assert=(ok)=>{if(!ok)throw Error('native scoreboard fixture failed');};
+renderer.reset();flush();assert(displayed===story);
+for(const op of OPERATIONS)renderer.apply(op.ScoreboardOperation,op.Arguments);flush();
+const hud=()=>board.getObjective('cf_hud');
+assert(displayed===hud() && hud().displayName.includes('THE LOBBY'));
+assert(hud().scores.size===10 && [...hud().scores.keys()].some(k=>k.includes('Popcorn')&&k.includes('1 Coin')));
+assert([...hud().scores.keys()].some(k=>k.includes('Alice')&&k.includes('4')));
+renderer.apply('SetPlayerScore',{Player:'Alice',Score:5});flush();
+assert([...hud().scores.keys()].some(k=>k.includes('Alice')&&k.includes('5')) && ![...hud().scores.keys()].some(k=>k.includes('Alice')&&k.includes('4')));
+renderer.apply('RemovePlayerScore',{Player:'Bob'});flush();assert(hud().scores.size===9);
+renderer.apply('SetLine',{Row:5,Text:'Popcorn',Value:'2 Coins'});flush();assert([...hud().scores.keys()].some(k=>k.includes('2 Coins')) && ![...hud().scores.keys()].some(k=>k.includes('1 Coin')&&k.includes('Popcorn')));
+renderer.reset();flush();assert(displayed===story && !hud() && story.scores.get('Alice Xbox')===3);
+let receipt;renderer.apply('Show',{},error=>{receipt=error===null?'ok':'failed';});assert(receipt===undefined);flush();assert(receipt==='ok');
+"""
+    subprocess.check_call([node,'-e',native.read_text().replace('export function','function')+'\nconst OPERATIONS='+json.dumps(bedrock)+';\n'+fixture])
     # Existing score projection never displaces an authored HUD.
     server=Mock();monkeypatch.setattr('lifecycle.npc_ui.java_npc_batch',Mock())
     adapter=JavaNpcAdapter(server,Path('.'))
+    assert not any('setdisplay' in cmd for call in __import__('lifecycle.npc_ui',fromlist=['java_npc_batch']).java_npc_batch.call_args_list for cmd in call.args[1])
     adapter.project_state('Alice',{'score':5})
     server.send.assert_called_once_with('scoreboard players set Alice cf_story 5')
     # Host reload renders active committed public scores, not private inventory.
@@ -1694,11 +2248,19 @@ def test_sdk_live_reload_preserves_native_owner(tmp_path, monkeypatch):
 
 def test_generic_dialog_binding_and_dialogue_runtime_path(tmp_path,monkeypatch):
     from pathlib import Path
-    from lifecycle.npc_ui import (bind_dialog,checked_dialog_inputs,dialog_sources,java_dialog_event,render_dialog)
-    from lifecycle.story_sessions import LiveStoryWorker, sdk_event
-    project=driver.REPO.parent/'STORY-Lets-All-Go-to-the-Lobby'
-    definitions=dialog_sources(project)
+    from lifecycle.npc_ui import bind_dialog, java_dialog_event, dialog_service
+    from lifecycle.story_sessions import LiveStoryWorker, regular
+    dialogs = dialog_service()
+    checked_dialog_inputs = dialogs.checked_dialog_inputs
+    from data.craftu_construct import canonical_lobby
+    project=canonical_lobby(driver.REPO, driver.BUILDS)
+    definitions=dialogs.dialog_sources(project, regular=regular)
     assert set(definitions)=={'Source/Dialogs/talk.json','Source/Dialogs/trade.json'}
+    for invalid in ('../talk', '/talk', 'talk.json', 'a/../talk'):
+        with pytest.raises(ValueError): dialogs.dialog_path(invalid)
+    bad=tmp_path/'Source/Dialogs'; bad.mkdir(parents=True)
+    (bad/'invalid.json').write_text('{"title":"Invalid","type":"unknown"}')
+    with pytest.raises(ValueError): dialogs.dialog_sources(tmp_path, regular=regular)
     source=json.loads(definitions['Source/Dialogs/talk.json'])
     dialog,tokens=bind_dialog(source,{'Name':'Cinter','Description':'Hello','Reply':'Player \"text\" ${Name}'})
     assert dialog['body'][1]['contents']['text']=='Player \"text\" ${Name}'
@@ -1732,8 +2294,8 @@ def test_generic_dialog_binding_and_dialogue_runtime_path(tmp_path,monkeypatch):
     exit_token=next(k for k,v in tokens.items() if v['exit'])
     assert java_dialog_event('[CINTER_DIALOG] '+json.dumps('Received custom click action cinterforge:dialog/'+exit_token+' with payload null'))['inputs']=={}
     for event,handler in [('dialog_open','OnOpen'),('dialog_close','OnClose'),('dialog_action','OnAction'),('dialog_submit','OnSubmit'),('dialog_cancel','OnCancel')]:
-        payload,routes=sdk_event({'type':event,'player':'Alice','dialog':'talk'})
-        assert routes==[('CinterForgeDialog',handler)] and payload['Dialog']=='talk'
+        routed=describe_sdk_event(project,{'type':event,'player':'Alice','dialog':'talk'})
+        assert routed['Routes']==[['CinterForgeDialog',handler]] and routed['Event']['Dialog']=='talk'
     # All five controls: text, multiline, boolean, selection, range (including
     # typed payload validation). Validate native static data is never substituted.
     generic={'type':'minecraft:multi_action','title':'Control gallery','inputs':[
@@ -1757,9 +2319,10 @@ def test_generic_dialog_binding_and_dialogue_runtime_path(tmp_path,monkeypatch):
 
 def test_character_sdk_and_dialog_navigation(tmp_path):
     from lifecycle import npc_ui
-    from lifecycle.story_sessions import SDK_HANDLERS, SDK_BRIDGE, sdk_event
+    from lifecycle.story_sessions import sdk_bootstrap
     import shutil, subprocess
-    project=driver.REPO.parent/'STORY-Lets-All-Go-to-the-Lobby'
+    from data.craftu_construct import canonical_lobby
+    project=canonical_lobby(driver.REPO, driver.BUILDS)
     members=npc_ui.java_event_members(project)
     base='data/cinterforge/function/events/'
     assert b'NoAI:1b' in members[base+'characters.mcfunction']
@@ -1769,22 +2332,21 @@ def test_character_sdk_and_dialog_navigation(tmp_path):
     assert b'character_idle' in members[base+'character/cinter/pulse.mcfunction']
     assert b'character_tick' in members[base+'character/cinter/pulse.mcfunction']
     for event,method in [('spawn','OnSpawn'),('idle','OnIdle'),('approach','OnPlayerApproach'),('depart','OnPlayerDepart'),('interact','OnInteract'),('talk','OnTalk'),('trade','OnTrade'),('move_completed','OnMoveCompleted'),('tick','OnTick')]:
-        data,routes=sdk_event({'type':'character_'+event,'person':'cinter','edition':'java','player':'Alice'})
-        assert routes==[('CinterForgeCharacter',method)] and data['Person']=='cinter'
+        routed=describe_sdk_event(project,{'type':'character_'+event,'person':'cinter','edition':'java','player':'Alice'})
+        assert routed['Routes']==[['CinterForgeCharacter',method]] and routed['Event']['Person']=='cinter'
     adapter=npc_ui.JavaNpcAdapter.__new__(npc_ui.JavaNpcAdapter);adapter.server=Mock()
     adapter.character_operation({'CharacterOperation':'LookAtNearestPlayer','Character':'cinter','Arguments':{}})
     assert 'rotate @s facing entity @p' in adapter.server.send.call_args.args[0]
     node=shutil.which('node')
     if not node:pytest.skip('JavaScript test runner unavailable')
-    defaults='\n'.join('var '+n+' = {'+','.join(h+':function(Event){}' for h in hs)+'};' for n,hs in SDK_HANDLERS.items())
-    source=(project/'Source/JavaScript/CinterForgeCharacter.js').read_text()
-    event,routes=sdk_event({'type':'character_idle','person':'cinter','edition':'java'})
-    result=json.loads(subprocess.check_output([node,'-e',defaults+'\n'+source+'\n'+SDK_BRIDGE+'\nconsole.log(__CinterForgeDispatch('+json.dumps(event)+','+json.dumps(routes)+',null));'],text=True))
+    source=(project/'Source/JavaScript/Lobby.js').read_text()
+    event={'type':'character_idle','person':'cinter','edition':'java'}
+    result=json.loads(subprocess.check_output([node,'-e',sdk_bootstrap(project)+'\n'+source+'\nconsole.log(__CinterForgeDispatch('+json.dumps(event)+',null));'],text=True))
     assert result==[{'CharacterOperation':'LookAtNearestPlayer','Character':'cinter','Arguments':{}}]
     # Navigation and cancel remain available even if the character moves; no purchase or conversation bypass.
     host=npc_ui.NativeNpcHost.__new__(npc_ui.NativeNpcHost);host.adapter=Mock();host.adapter.near_person.return_value=False
     host.active_players={'Alice'};host.emit=Mock();host.close_sdk_dialog=Mock()
     def view(action,exit=False):
-        host.dialog_views={'Alice':{'person':'cinter','name':'talk','expiry':__import__('time').monotonic()+100,'tokens':{'token':{'inputs':{},'action':action,'data':{},'exit':exit}}}}
-    view('cinterforge:dialog/trade');host.sdk_dialog_response('token',{});host.close_sdk_dialog.assert_not_called()
+        host.dialog_views={'Alice':{'person':'cinter','name':'talk','reply':'','expiry':__import__('time').monotonic()+100,'tokens':{'token':{'inputs':{},'action':action,'data':{},'exit':exit}}}}
+    view('cinterforge:dialog/trade');host.present_npc=Mock();host.sdk_dialog_response('token',{});host.close_sdk_dialog.assert_not_called();host.present_npc.assert_called_once_with('Alice','cinter','trade','')
     view('cinterforge:npc/buy');host.sdk_dialog_response('token',{});host.close_sdk_dialog.assert_called_once_with('Alice','OutOfRange',clear=True)

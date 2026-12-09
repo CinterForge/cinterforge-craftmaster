@@ -44,3 +44,15 @@ This command is an explicit stopped-world operation; automatic construction, NPC
 ## December 4, 2026 — CraftMaster Runtime SDK
 
 The installed Terminal documentation `CinterForge CraftMaster Runtime SDK.md` supersedes the previous nine-file event draft. See that reference for the eleven public events, thirteen object templates, vanilla custom-dialog DEBUG return path, command events, supported runtime operations and live JavaScript reload. Build and Run targets the exact bound Java owner without restart, with a single success message. Native object coverage and full live acceptance remain outstanding. Content refresh and construction remain separate operations; never reset a save for a script edit.
+
+## Bedrock baseline acceptance
+
+CraftMaster-hosted Bedrock conversions use the saved Java gamerules at server
+startup (including the Java 26.1+ `data/minecraft/game_rules.dat` file). Only
+shared native gamerules are transferred; missing values are not invented. Java
+structure generation and individual Java-only spawning rules require separate
+conversion support. Legacy frozen daylight time is transferred when available;
+modern world-clock time and the exported archive metadata still require parity.
+The Bedrock native Story score sidebar displays the committed score, not the
+formatted Java SDK HUD. Player game reset and native object presentation remain
+separate acceptance items.

@@ -308,8 +308,8 @@ def _level_tags(data: bytes) -> tuple[dict, int]:
     return _named_root(data,8,'<')
 
 
-def read_java_spawn(path: Path) -> tuple[int,int,int]:
-    """Read the saved overworld spawn without modifying Java or Bedrock NBT."""
+def _read_java_nbt(path: Path):
+    """Read bounded Java level metadata without modifying a save."""
     import gzip
     path=Path(path)
     if any(p.is_symlink() for p in (path,*path.parents)) or not path.is_file():
@@ -319,11 +319,25 @@ def read_java_spawn(path: Path) -> tuple[int,int,int]:
     with gzip.open(path,'rb') as stream: raw=stream.read(limit+1)
     if len(raw)>limit: raise ValueError('Java level.dat exceeds NBT size limit')
     root,_=_named_root(raw,0,'>')
+    return raw,root
+
+
+def _read_java_level(path: Path):
+    raw,root=_read_java_nbt(path)
     def children(tags,name):
         item=tags.get(name)
         if item is None or item[0]!=10: raise ValueError('Missing Java spawn compound: '+name.decode())
         return _compound_tags(raw,item[1],item[2],'>')[0]
-    data=children(root,b'Data')
+    return raw, children(root,b'Data')
+
+
+def read_java_spawn(path: Path) -> tuple[int,int,int]:
+    """Read the saved overworld spawn without modifying Java or Bedrock NBT."""
+    raw,data=_read_java_level(path)
+    def children(tags,name):
+        item=tags.get(name)
+        if item is None or item[0]!=10: raise ValueError('Missing Java spawn compound: '+name.decode())
+        return _compound_tags(raw,item[1],item[2],'>')[0]
     if b'spawn' in data:
         spawn=children(data,b'spawn'); pos=spawn.get(b'pos'); dimension=spawn.get(b'dimension')
         if not pos or pos[0]!=11 or pos[2]-pos[1]!=16 or struct.unpack_from('>i',raw,pos[1])[0]!=3 or not dimension or dimension[0]!=8 or raw[dimension[1]+2:dimension[2]]!=b'minecraft:overworld':
@@ -335,6 +349,100 @@ def read_java_spawn(path: Path) -> tuple[int,int,int]:
         if not item or item[0]!=3: raise ValueError('Java overworld spawn unavailable')
         xyz.append(struct.unpack_from('>i',raw,item[1])[0])
     return tuple(xyz)
+
+
+# Only rules with a native Bedrock equivalent. Java-only generation, patrol,
+# trader and raid controls must not be fabricated as Bedrock gamerules.
+JAVA_BEDROCK_RULES = {
+    'dodaylightcycle': ('doDaylightCycle','advance_time','do_daylight_cycle'),
+    'doweathercycle': ('doWeatherCycle','advance_weather','do_weather_cycle'),
+    'domobspawning': ('doMobSpawning','spawn_mobs','do_mob_spawning'),
+    'doinsomnia': ('doInsomnia','spawn_phantoms','do_insomnia'),
+    'domobloot': ('doMobLoot','mob_drops','do_mob_loot'),
+    'dotiledrops': ('doTileDrops','block_drops','do_tile_drops'),
+    'doentitydrops': ('doEntityDrops','entity_drops','do_entity_drops'),
+    'dofiretick': ('doFireTick',),
+    'mobgriefing': ('mobGriefing','mob_griefing'),
+    'keepinventory': ('keepInventory','keep_inventory'),
+    'naturalregeneration': ('naturalRegeneration','natural_health_regeneration','natural_regeneration'),
+    'doimmediaterespawn': ('doImmediateRespawn','immediate_respawn','do_immediate_respawn'),
+    'drowningdamage': ('drowningDamage','drowning_damage'),
+    'falldamage': ('fallDamage','fall_damage'),
+    'firedamage': ('fireDamage','fire_damage'),
+    'freezedamage': ('freezeDamage','freeze_damage'),
+    'showdeathmessages': ('showDeathMessages','show_death_messages'),
+    'sendcommandfeedback': ('sendCommandFeedback','send_command_feedback'),
+    'commandblockoutput': ('commandBlockOutput','command_block_output'),
+    'commandblocksenabled': ('commandBlocksEnabled','command_blocks_work'),
+    'dolimitedcrafting': ('doLimitedCrafting','limited_crafting'),
+    'projectilescanbreakblocks': ('projectilesCanBreakBlocks','projectiles_can_break_blocks'),
+    'tntexplodes': ('tntExplodes','tnt_explodes'),
+    'tntexplosiondropdecay': ('tntExplosionDropDecay','tnt_explosion_drop_decay'),
+    'pvp': ('pvp',),
+    'randomtickspeed': ('randomTickSpeed','random_tick_speed'),
+    'playerssleepingpercentage': ('playersSleepingPercentage','players_sleeping_percentage'),
+    'maxcommandchainlength': ('maxCommandChainLength','max_command_sequence_length'),
+}
+
+
+def read_java_bedrock_rules(path: Path) -> tuple[dict, int | None]:
+    """Translate saved, explicitly present Java rules; leave absent rules alone.
+
+    Support legacy string values and modern namespaced numeric gamerules.
+    Return time of day separately for a frozen daylight cycle.
+    """
+    raw,data=_read_java_level(path)
+    rules={}
+    def read_entries(blob, tags):
+        for key,(kind,start,end) in tags.items():
+            key=key.decode('utf-8').removeprefix('minecraft:')
+            if kind==8: value=blob[start+2:end].decode('utf-8')
+            elif kind in (1,3): value=str(struct.unpack_from('>b' if kind==1 else '>i',blob,start)[0])
+            else: continue
+            rules[key]=value
+    for name in (b'GameRules',b'game_rules'):
+        entry=data.get(name)
+        if entry is None: continue
+        if entry[0]!=10: raise ValueError('Invalid Java gamerule compound')
+        read_entries(raw,_compound_tags(raw,entry[1],entry[2],'>')[0])
+    # Java 26.1+ stores rules separately as SavedData. The new file is
+    # authoritative; never silently reuse a stale legacy level.dat compound.
+    saved=Path(path).parent/'data/minecraft/game_rules.dat'
+    if saved.exists() or saved.is_symlink():
+        blob,tags=_read_java_nbt(saved)
+        rules.clear()
+        entry=tags.get(b'data')
+        if entry is not None:
+            if entry[0]!=10: raise ValueError('Invalid saved Java gamerules data')
+            tags=_compound_tags(blob,entry[1],entry[2],'>')[0]
+        for name in (b'game_rules',b'rules'):
+            entry=tags.get(name)
+            if entry is not None:
+                if entry[0]!=10: raise ValueError('Invalid saved Java gamerules map')
+                tags=_compound_tags(blob,entry[1],entry[2],'>')[0]
+                break
+        read_entries(blob,tags)
+    result={}
+    for target,aliases in JAVA_BEDROCK_RULES.items():
+        for alias in aliases:
+            if alias not in rules: continue
+            value=rules[alias]
+            if WORLD_PROPERTIES[target][0]==1:
+                value={'0':'false','1':'true'}.get(value,value)
+                if value not in ('true','false'): continue
+            elif not re.fullmatch(r'[0-9]+',value) or int(value)>2147483647: continue
+            result[target]=value
+            break
+    # Java's modern numeric fire radius has no exact Bedrock equivalent;
+    # zero unambiguously disables spread, so transfer only that setting.
+    if rules.get('fire_spread_radius_around_player')=='0': result['dofiretick']='false'
+    day=None
+    for key in (b'DayTime',b'day_time'):
+        entry=data.get(key)
+        if entry and entry[0]==4:
+            day=struct.unpack_from('>q',raw,entry[1])[0]%24000
+            break
+    return result,day
 
 def read_world_settings(path: Path) -> dict:
     if path.is_symlink() or path.parent.is_symlink(): raise RuntimeError('Refusing linked level.dat')

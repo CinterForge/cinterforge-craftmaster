@@ -566,6 +566,27 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     const managePanel = document.createElement('div'); managePanel.hidden = true; managePanel.style.cssText = 'display:flex;flex-wrap:wrap;gap:5px;align-items:center';
     const manageStatus = document.createElement('span'); managePanel.append(manageStatus);
     let managing = false;
+    function requestBedrockConsent(terms) {
+    return new Promise((resolve, reject) => {
+      const dialog = document.createElement('dialog');
+      dialog.style.cssText = 'max-width:min(90vw,520px);padding:24px;color:#e6eef8;background:#172639;border:1px solid #6687a9;border-radius:8px';
+      dialog.setAttribute('aria-label','Minecraft Bedrock Dedicated Server license');
+      const heading=document.createElement('h2');heading.textContent='Minecraft Bedrock Dedicated Server license';
+      const note=document.createElement('p');note.textContent='Review the official EULA and Privacy Policy before accepting. Bedrock will start only after you explicitly accept both terms.';
+      const links=document.createElement('div');links.style.cssText='display:grid;gap:12px;margin:16px 0;overflow-wrap:anywhere';
+      for (const [label,url] of [['Minecraft EULA',terms.eula],['Microsoft Privacy Policy',terms.privacy]]) {
+        const link=document.createElement('a');link.textContent=label+' — '+url;link.href=url;link.target='_blank';link.rel='noopener noreferrer';link.style.color='#a8d5ff';links.append(link);
+      }
+      const controls=document.createElement('div');controls.style.cssText='display:flex;justify-content:flex-end;gap:12px;margin-top:24px';
+      const cancel=document.createElement('button');cancel.type='button';cancel.textContent='Cancel';cancel.autofocus=true;
+      const accept=document.createElement('button');accept.type='button';accept.textContent='Accept and start';
+      cancel.onclick=()=>dialog.close('cancel');accept.onclick=()=>dialog.close('accept');
+      dialog.addEventListener('close',()=>{const accepted=dialog.returnValue==='accept';dialog.remove();resolve(accepted);},{once:true});
+      controls.append(cancel,accept);dialog.append(heading,note,links,controls);document.body.append(dialog);
+      try {dialog.showModal();cancel.focus();} catch(error) {dialog.remove();reject(error);}
+    });
+  }
+
     async function manageAPI(action, payload) {
         const response = await fetch(action ? '/api/craftmaster/manage/' + action : '/api/bedrock/report', { cache: 'no-store', method: action ? 'POST' : 'GET', headers: action ? { 'Content-Type': 'application/json' } : {}, ...(action ? { body: JSON.stringify(payload) } : {}) });
         const result = await response.json().catch(() => null); if (!response.ok || !result) throw Error(result?.error || 'Management request failed (HTTP ' + response.status + ')'); return result;
@@ -576,10 +597,10 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             const result = await manageAPI(); if (!result.authorized) return;
             const id = location.pathname.split('/')[2], current = result.java_worlds.some(w => w.id === id && w.current);
             managePanel.replaceChildren(manageStatus); manageStatus.textContent = 'Java: ' + result.java_status + ' · Bedrock: ' + result.bedrock_status;
-            const add = (label, action, payload, disabled = false) => { const b = document.createElement('button'); b.textContent = label; b.disabled = disabled; b.onclick = async () => { if (managing) return; managing = true; for (const node of managePanel.querySelectorAll('button')) node.disabled = true; try { const request = payload(); if (request === null) return; const r = await manageAPI(action, request); showStatus(r.message || label + ' completed'); } catch (e) { showStatus(e.message); } finally { managing = false; void renderManagement(); } }; managePanel.append(b); };
+            const add = (label, action, payload, disabled = false) => { const b = document.createElement('button'); b.textContent = label; b.disabled = disabled; b.onclick = async () => { if (managing) return; managing = true; for (const node of managePanel.querySelectorAll('button')) node.disabled = true; try { const request = await payload(); if (request === null) return; let r = await manageAPI(action, {...request, world:id}); if(action==='start' && r.bedrock_eula){const terms=r.bedrock_eula;if(!await requestBedrockConsent(terms)){showStatus('Start cancelled; Bedrock EULA not accepted.');return;}r=await manageAPI(action,{...request,world:id,accept_bedrock_eula:true});} if(r.bedrock_eula)throw Error('Bedrock consent was not recorded; retry Start.'); if(r.publication){showStatus('Review the world revision in the Admin Console before starting.');return;} showStatus(r.message || label + ' completed'); } catch (e) { showStatus(e.message); } finally { managing = false; void renderManagement(); } }; managePanel.append(b); };
             if (!current) add('Set Current', 'select', () => ({ id }), result.running);
             add('Update Map', 'scan-map', () => ({ id }));
-            add('Update for Bedrock', 'convert', () => { if (!confirm('Update this Java world for Bedrock now, regardless of server load? Java players remain connected. A running automatic update will bypass load limits.')) return null; return { id, replace_gameplay: confirm(result.direct_bedrock ? 'Also deploy to the playable Bedrock save? Only the affected Bedrock server will restart, if running. The previous save is moved to Backups, not merged or copied. Cancel keeps the existing playable save.' : 'Replace the playable Bedrock save with this Java conversion? Only the affected Bedrock server will restart, if running. Cancel only updates the conversion.') }; });
+            add('Update for Bedrock', 'convert', () => ({id}));
             for (const edition of ['java', 'bedrock', 'both']) { const running = edition === 'both' ? result.running : ['running', 'starting', 'external'].includes(result[edition + '_status']); add((running ? 'Stop ' : 'Start ') + (edition === 'both' ? 'Server' : edition === 'java' ? 'Java' : 'Bedrock'), running ? 'stop' : 'start', () => ({ edition }), !running && !current); }
         } catch (e) { manageStatus.textContent = e.message; }
     }

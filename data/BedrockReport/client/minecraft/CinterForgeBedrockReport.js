@@ -6,6 +6,27 @@
   const hosted = document.documentElement.hasAttribute('data-hosted');
   const managed = document.documentElement.hasAttribute('data-management');
   const management = (action, data={}) => api('/api/craftmaster/manage/'+action,data);
+  function requestBedrockConsent(terms) {
+    return new Promise((resolve, reject) => {
+      const dialog = document.createElement('dialog');
+      dialog.style.cssText = 'max-width:min(90vw,520px);padding:24px;color:#e6eef8;background:#172639;border:1px solid #6687a9;border-radius:8px';
+      dialog.setAttribute('aria-label','Minecraft Bedrock Dedicated Server license');
+      const heading=document.createElement('h2');heading.textContent='Minecraft Bedrock Dedicated Server license';
+      const note=document.createElement('p');note.textContent='Review the official EULA and Privacy Policy before accepting. Bedrock will start only after you explicitly accept both terms.';
+      const links=document.createElement('div');links.style.cssText='display:grid;gap:12px;margin:16px 0;overflow-wrap:anywhere';
+      for (const [label,url] of [['Minecraft EULA',terms.eula],['Microsoft Privacy Policy',terms.privacy]]) {
+        const link=document.createElement('a');link.textContent=label+' — '+url;link.href=url;link.target='_blank';link.rel='noopener noreferrer';link.style.color='#a8d5ff';links.append(link);
+      }
+      const controls=document.createElement('div');controls.style.cssText='display:flex;justify-content:flex-end;gap:12px;margin-top:24px';
+      const cancel=document.createElement('button');cancel.type='button';cancel.textContent='Cancel';cancel.autofocus=true;
+      const accept=document.createElement('button');accept.type='button';accept.textContent='Accept and start';
+      cancel.onclick=()=>dialog.close('cancel');accept.onclick=()=>dialog.close('accept');
+      dialog.addEventListener('close',()=>{const accepted=dialog.returnValue==='accept';dialog.remove();resolve(accepted);},{once:true});
+      controls.append(cancel,accept);dialog.append(heading,note,links,controls);document.body.append(dialog);
+      try {dialog.showModal();cancel.focus();} catch(error) {dialog.remove();reject(error);}
+    });
+  }
+
   let inventory;
   let busy = false;
   let refreshSequence = 0;
@@ -39,16 +60,22 @@
   let logPolling=false;
   const commandSending={java:false,bedrock:false};
   const currentId=()=>inventory?.selected || null;
-  let inspectedWorldId=null;
-  const inspectedWorld=()=>[...(inventory?.java_worlds||[]),...(inventory?.worlds||[])].find(w=>w.id===(inspectedWorldId||currentId()))||selectedWorld();
-  function selectCard(world){if(binding&&!binding.pending&&!binding.complete)binding.error=false;inspectedWorldId=world.id;for(const card of $('worlds').querySelectorAll('.world-slot-card')){card.classList.toggle('selected',card.dataset.worldId===world.id);}renderWorldActions();if(matchMedia('(max-width:900px), (max-width:1100px) and (any-pointer:coarse)').matches)showMobileManage();}
+  const inspectedWorld=()=>selectedWorld();
+  async function selectCard(world){
+    if(busy||!inventory?.authorized)return;
+    if(!world.current){
+      if(inventory.running){report('Stop both servers before switching worlds.',true);return;}
+      if((hasDraft('java')||hasDraft('bedrock'))&&!confirm('Discard unsaved server property edits?'))return;
+      await operation('Selecting '+world.command_name+'…',async()=>{await management('select',{id:world.id});return 'Current World: '+world.command_name;});
+    }
+    if(binding&&!binding.pending&&!binding.complete)binding.error=false;
+  }
   function downloadSave(world){if(world?.last_save?.url){const link=document.createElement('a');link.href=world.last_save.url;link.download='';document.body.append(link);link.click();link.remove();report('Downloading the last complete save for '+world.command_name+'…');}}
   function renderWorldActions(){
     if(!adminWorkspace||!$('world-management'))return;
     const world=inspectedWorld(),allowed=!!inventory?.authorized,java=world?.edition==='java',local=hostingAllowed();
     $('selected-world-name').textContent=world?.command_name||'Select a world';
-    if ($('bound-story-name')) $('bound-story-name').textContent = world?.story_id ? 'Bound Story: '+world.story_id.slice(6).replaceAll('-',' ') : 'No Story bound';
-    $('set-current').disabled=!allowed||busy||!world||world.current||!!inventory.running;
+    if ($('bound-story-name')) { const description=world?.story_id ? 'Bound Story: '+world.story_id.slice(6).replaceAll('-',' ') : 'No Story bound'; $('bound-story-name').textContent=description; $('selected-world-name').title=description; }
     if (binding) {
       $('bind-story').hidden = false;
       $('bind-story-status').hidden = false;
@@ -58,8 +85,7 @@
         $('bind-story-status').textContent = !allowed || !inventory.owner_access ? 'Binding requires local owner access.' : !java ? 'Select a Java world to attach this Story.' : inventory.running ? 'Stop both Minecraft servers before binding '+world.command_name+'.' : busy ? 'Another world operation is in progress.' : 'Attach this Story to '+world.command_name+'.';
       }
     }
-    if ($('world-discord')) $('world-discord').disabled = !allowed || busy || !world;
-    $('world-scan').disabled=!allowed||busy||!java;
+    if ($('world-discord')) $('world-discord').disabled = !allowed || busy || !selectedWorld();
     $('world-update').disabled=!allowed||busy||!java;
     const update=inventory.bedrock_update;
     if($('auto-bedrock-update')){
@@ -78,7 +104,6 @@
   }
   function setupWorldActions(){
     if(!adminWorkspace||!$('world-management'))return;
-    $('set-current').onclick=()=>{const world=inspectedWorld();if(world)void act(['select',world]);};
     if (binding) {
       $('bind-story').onclick = () => {
         const world = inspectedWorld();
@@ -100,7 +125,6 @@
       });
     }
     setupDiscordEditor();
-    $('world-scan').onclick=()=>{const world=inspectedWorld();if(world)void operation('Updating Atlas…',async()=>{const result=await management('scan-map',{id:world.id});return result.message;});};
     $('world-update').onclick=()=>{const world=inspectedWorld();if(world)void act(['update',world]);};
     if($('auto-map-update'))$('auto-map-update').onchange=()=>{
       const enabled=$('auto-map-update').checked;
@@ -143,7 +167,7 @@
     const save = $('discord-save');
     let editedWorldId = null;
     button.onclick = async () => {
-      const world = inspectedWorld();
+      const world = selectedWorld();
       if (!world) return;
       editedWorldId = world.id;
       $('discord-world').textContent = world.command_name;
@@ -183,16 +207,8 @@
   const runningEdition=e=>['running','starting','external'].includes(inventory?.[e+'_status']);
   const hasDraft=e=>!!editors[e] && Object.keys(editors[e].changes).length>0;
 
-  function showMobileManage(){
-    const layout=$('admin-layout'),tab=$('mobile-manage-tab');if(!layout||!tab)return;
-    layout.dataset.mobilePane='manage';tab.setAttribute('aria-selected','true');
-    for(const other of document.querySelectorAll('[data-workspace]'))other.setAttribute('aria-selected','false');
-    if(matchMedia('(max-width:900px), (max-width:1100px) and (any-pointer:coarse)').matches)window.scrollTo(0,0);
-  }
   function switchWorkspace(name){
     workspace=name;
-    $('admin-layout')?.removeAttribute('data-mobile-pane');
-    $('mobile-manage-tab')?.setAttribute('aria-selected','false');
     for(const tab of document.querySelectorAll('[data-workspace]')){
       tab.setAttribute('aria-selected',String(tab.dataset.workspace===name));
       $(tab.dataset.workspace+'-workspace').hidden=tab.dataset.workspace!==name;
@@ -271,14 +287,16 @@
     for(const row of list.querySelectorAll('.property-row'))row.hidden=!!filter&&!row.dataset.name.toLowerCase().includes(filter);
     for(const input of list.querySelectorAll('input,select'))input.disabled=!allowed||!valid||busy||loading||input.dataset.editable!=='true';
     const count=state?Object.keys(state.changes).length:0;
-    note.textContent=editorErrors[edition]||(!selected?'Select a world first.':!valid?'Select a Java world to view Java settings.':!allowed?'Read-only.':loading?'Loading saved properties…':count?`${count} unsaved ${count===1?'change':'changes'}. ${active?'Stop '+edition+' before Update.':'Update saves; Load discards edits.'}`:!state?'Click Load to inspect saved properties.':!state.native_catalog?'Initial settings shown; the complete native catalog appears after the first successful start.':active?'Saved properties · stop '+edition+' before Update.':'Saved properties · edit and click Update.');
+    note.textContent=editorErrors[edition]||(!selected?'Select a world first.':!valid?'Select a Java world to view Java settings.':!allowed?'Read-only.':loading?'Loading saved properties…':count?`${count} unsaved ${count===1?'change':'changes'}. ${active?'Stop '+edition+' before Save.':'Save writes changes; Load reloads saved settings.'}`:!state?'Click Load to inspect saved properties.':!state.native_catalog?'Initial settings shown; the complete native catalog appears after the first successful start.':active?'Saved properties · stop '+edition+' before Save.':'Saved properties · edit and click Save.');
     note.classList.toggle('error',!!editorErrors[edition]);
   }
   function refreshWorkspace(){
     if(!adminWorkspace||!inventory)return;
     renderJoinPanel();
     const world=selectedWorld(),thumb=$('current-world-thumb');
-    const thumbnailWorld=world||inventory.java_worlds?.[0]||inventory.worlds?.[0];
+    const thumbnailWorld=world;
+    thumb.onclick=()=>{if(world?.atlas_ready)navigateWorld(world.atlas_url);};
+    thumb.title=world?.atlas_ready?'Open Atlas':'';
     if(thumbnailWorld?.thumbnail){
       thumb.hidden=false;thumb.alt=thumbnailWorld.name+' map thumbnail';
       thumb.src='/api/bedrock/world/icon?id='+encodeURIComponent(thumbnailWorld.id);
@@ -341,6 +359,19 @@
     }catch(error){playerProfiles.set(key,{skin:null});if(refresh)report(error.message,true);}
     finally{profileLoading=false;}
   }
+  function playerRecordDialog(p, remove=false){
+    const dialog=document.createElement('dialog');dialog.style.cssText='width:min(90vw,520px);box-sizing:border-box;padding:24px;color:#e6eef8;background:#172639;border:1px solid #6687a9;border-radius:8px';
+    const form=document.createElement('form');form.method='dialog';form.style.cssText='display:grid;gap:12px';
+    const heading=document.createElement('h2');heading.textContent=remove?'Remove from Players list?':'Enter verified Xbox XUID';
+    const note=document.createElement('p');note.textContent=remove?'Remove '+(p.name||p.id)+' from the management inventory. Existing access permissions and saved gameplay are unchanged. The account will appear again when it reconnects or is explicitly added.':'Enter the verified XUID for '+p.name+'. You can also connect to the server to resolve the XUID automatically.';
+    const xuid=document.createElement('input');xuid.type='text';xuid.inputMode='numeric';xuid.pattern='[1-9][0-9]{0,19}';xuid.required=true;xuid.placeholder='Xbox XUID';xuid.setAttribute('aria-label','Xbox XUID');
+    const controls=document.createElement('div');controls.style.cssText='display:flex;justify-content:flex-end;gap:12px';
+    const cancel=document.createElement('button');cancel.type='button';cancel.textContent='Cancel';cancel.onclick=()=>dialog.close();
+    const save=document.createElement('button');save.type='submit';save.textContent=remove?'Remove from list':'Save XUID';controls.append(cancel,save);
+    form.append(heading,note);if(!remove)form.append(xuid);form.append(controls);
+    form.onsubmit=event=>{event.preventDefault();dialog.close();void mutatePlayer(remove?'players-remove':'players-xuid',remove?{key:p.key}:{key:p.key,xuid:xuid.value.trim()});};
+    dialog.append(form);dialog.addEventListener('close',()=>dialog.remove(),{once:true});document.body.append(dialog);dialog.showModal();(remove?cancel:xuid).focus();
+  }
   function renderPlayers(){
     if(workspace!=='players'||!adminWorkspace)return;
     const data=playerState,allowed=!!inventory?.authorized&&!busy&&!playerMutation;
@@ -365,7 +396,8 @@
       if(p.last_seen)meta.title='Last seen '+date(p.last_seen);visits.textContent=(p.worlds||[]).join(', ')||'No recorded visits';
       const refresh=document.createElement('button');refresh.type='button';refresh.className='player-profile';refresh.textContent=p.id?'Refresh skin':p.edition==='bedrock'?'Look up XUID (optional)':'Resolve identity';refresh.disabled=!allowed;refresh.onclick=()=>void loadProfile(p.key,true);
       const lookupError=profile?.lookup_error||p.lookup_error;
-      if(!p.id&&lookupError){const diagnostic=document.createElement('span');diagnostic.className='player-meta';diagnostic.textContent=(p.edition==='bedrock'?'Optional lookup: ':'')+lookupError;info.append(label,meta,visits,diagnostic,refresh);}else info.append(label,meta,visits,refresh);if(p.edition==='bedrock'&&(!p.id||p.pending_permission)){const manual=document.createElement('button');manual.type='button';manual.className='player-profile';manual.textContent='Enter XUID';manual.disabled=!allowed||!currentId();manual.onclick=()=>{const xuid=window.prompt('Enter verified Xbox XUID for '+p.name+':');if(xuid?.trim())void mutatePlayer('players-xuid',{key:p.key,xuid:xuid.trim()});};info.append(manual);}wrap.append(info);name.append(wrap);row.append(name);drawPlayer(canvas,profile);
+      if(p.edition==='bedrock'&&p.pending_permission==='OP')meta.title='OP will be applied when the native server reports an authenticated connection with an XUID, or when an administrator enters a verified XUID.';
+      if(!p.id&&lookupError){const diagnostic=document.createElement('span');diagnostic.className='player-meta';diagnostic.textContent=(p.edition==='bedrock'?'Optional lookup: ':'')+lookupError;info.append(label,meta,visits,diagnostic,refresh);}else info.append(label,meta,visits,refresh);if(p.edition==='bedrock'&&(!p.id||p.pending_permission)){const manual=document.createElement('button');manual.type='button';manual.className='player-profile';manual.textContent='Enter XUID';manual.disabled=!allowed||!currentId();manual.onclick=()=>playerRecordDialog(p);info.append(manual);}if(!p.online){const remove=document.createElement('button');remove.type='button';remove.className='player-profile';remove.textContent='Remove from list';remove.disabled=!allowed||!currentId();remove.onclick=()=>playerRecordDialog(p,true);info.append(remove);}wrap.append(info);name.append(wrap);row.append(name);drawPlayer(canvas,profile);
       for(const edition of ['java','bedrock']){
         const cell=document.createElement('td');row.append(cell);if(edition!==p.edition){cell.textContent='—';continue;}
         const select=document.createElement('select');select.setAttribute('aria-label',(p.name||p.id||'Player')+' '+edition+' permission');
@@ -511,15 +543,12 @@
     setupHosting();
     setupWorldActions();
     for(const tab of document.querySelectorAll('[data-workspace]'))tab.onclick=()=>switchWorkspace(tab.dataset.workspace);
-    if($('mobile-manage-tab'))$('mobile-manage-tab').onclick=showMobileManage;
-    if($('mobile-properties-toggle'))$('mobile-properties-toggle').onclick=()=>{const button=$('mobile-properties-toggle'),open=button.closest('.property-panel').classList.toggle('mobile-properties-open');button.setAttribute('aria-expanded',String(open));button.textContent=open?'Server properties ▴':'Server properties ▾';};
-    matchMedia('(max-width:900px), (max-width:1100px) and (any-pointer:coarse)').addEventListener('change',event=>{if(!event.matches&&$('admin-layout')?.dataset.mobilePane==='manage')switchWorkspace(workspace);});
     for(const tab of document.querySelectorAll('[data-properties]'))tab.onclick=()=>switchProperties(tab.dataset.properties);
-    $('property-load').onclick=()=>void loadProperties(propertyEdition);
+    $('property-load').onclick=()=>{if(!hasDraft(propertyEdition)||confirm('Discard unsaved property edits and load saved settings?'))void loadProperties(propertyEdition);};
     $('property-filter').oninput=()=>renderPropertyPanel();
     $('property-update').onclick=()=>{
       const edition=propertyEdition,state=editors[edition];if(!state||!hasDraft(edition))return;
-      void operation('Updating '+edition+' properties…',async()=>{
+      void operation('Saving '+edition+' properties…',async()=>{
         const result=await management('properties-update',{edition,world:state.world,revision:state.revision,changes:state.changes});
         editors[edition]={...result,changes:Object.create(null)};editorStatus[edition]=inventory?.[edition+'_status'];editorErrors[edition]='';
         return edition[0].toUpperCase()+edition.slice(1)+' properties saved.';
@@ -612,32 +641,13 @@
       if(progress.phase==='ready')return;
     }
   }
-  async function managedConvert(world, replace_gameplay) {
-    // The same live Atlas preview used by native Test, on the existing 20330 service.
-    const prefix='/atlas/'+encodeURIComponent(world.id)+'/live/';
-    const tab=window.open('about:blank','_blank');
-    if(tab){tab.document.title='CraftMaster Live Map';tab.document.body.textContent='Preparing live map…';}
-    let pending=true, opened=false;
-    const poll=async()=>{
-      while(pending && !opened){
-        try{
-          const state=await api(prefix+'test-state');
-          if(pending && state.phase==='live'){
-            if(tab && !tab.closed){tab.location.replace(prefix);opened=true;}
-            else report('Live map available. Open Map from the report after conversion.');
-          }
-        }catch(_){}
-        if(pending&&!opened)await new Promise(resolve=>setTimeout(resolve,1000));
-      }
-    };
-    const request=management('convert',{id:world.id,replace_gameplay});
-    void poll();
-    try{
-      const result=await request;
-      if(tab && !tab.closed && !opened)tab.location.replace(prefix);
-      return result.message;
-    }catch(e){if(tab && !tab.closed && !opened)tab.close();throw e;}
-    finally{pending=false;}
+  async function managedConvert(world) {
+    // Submit directly from the existing Admin page. Opening a browser popup
+    // is optional navigation, never part of starting a conversion.
+    report('Updating Atlas and Bedrock for '+world.command_name+'…');
+    const result=await management('convert',{id:world.id});
+    if(!result.message)throw new Error('CraftMaster did not report a conversion result.');
+    return result.message;
   }
   async function runServer() {
     const current = [...inventory.worlds, ...inventory.java_worlds].find(w=>w.current);
@@ -670,7 +680,7 @@
     await operation(type === 'update' ? 'Updating '+world.command_name+'…' : 'Working…', async () => {
       if(managed){
         if(type==='select') {if(adminWorkspace&&(hasDraft('java')||hasDraft('bedrock'))&&!confirm('Switch worlds and discard unsaved server property edits?'))return 'Cancelled';await management('select',{id:world.id});return 'Current World: '+world.command_name;}
-        if(type==='update') {if(!confirm('Update this Java world for Bedrock now, regardless of server load? Java players remain connected. A running automatic update will bypass load limits.'))return 'Cancelled';const replace_gameplay=confirm(inventory.direct_bedrock?'Also deploy the conversion to the playable Bedrock save? Only the affected Bedrock server will restart, if running. The previous save is moved to Backups, not merged or copied. Cancel keeps the existing playable save.':'Also replace the playable Bedrock save with the new Java conversion? Only the affected Bedrock server will restart, if running. This permanently replaces the old Bedrock gameplay after a successful update; it is not merged or archived. Cancel keeps the existing Bedrock gameplay.');return await managedConvert(world,replace_gameplay);}
+        if(type==='update') return await managedConvert(world);
       }
       if(type==='select'){
         await api('/api/bedrock/world/select',{name:world.id});
@@ -693,9 +703,9 @@
   function managedWorldCard(world){
     const card=document.createElement('article');card.className='cf-card cf-card--world world-slot-card';card.dataset.worldId=world.id;
     if(world.current)card.classList.add('current-world');
-    if(inspectedWorld()?.id===world.id)card.classList.add('selected');
-    card.tabIndex=0;card.setAttribute('aria-label','Select '+world.command_name);
-    card.addEventListener('click',()=>selectCard(world));card.addEventListener('keydown',event=>{if(event.target===card&&(event.key==='Enter'||event.key===' ')){event.preventDefault();selectCard(world);}});
+    if(world.current)card.classList.add('selected');
+    const canSelect=!busy&&!!inventory.authorized&&(world.current||!inventory.running);
+    card.addEventListener('click',()=>{if(canSelect)void selectCard(world);});
     const slot=(tag,name,action=false)=>{const node=document.createElement(tag);node.className='slot slot-'+name+(action?' slot-action':'');card.append(node);if(tag==='button')node.type='button';if(action)node.addEventListener('click',e=>e.stopPropagation());return node;};
     const current=slot('div','current');if(world.current){current.textContent='✓ Current';current.title='Current world';}
     const top=slot('button','top',true),bedrock=connection('bedrock');
@@ -706,8 +716,10 @@
     const map=slot('button','map',true);map.disabled=!world.atlas_ready;map.setAttribute('aria-label','Open Atlas of '+world.command_name);
     if(world.thumbnail){const img=document.createElement('img');img.src='/api/bedrock/world/icon?id='+encodeURIComponent(world.id);img.alt='';map.append(img);}
     const label=document.createElement('span');label.textContent='Map';map.append(label);map.onclick=()=>{if(world.atlas_url)navigateWorld(world.atlas_url);};
-    const details=slot('div','details'),title=document.createElement('strong'),state=document.createElement('small');title.textContent=world.command_name;
-    state.textContent=(world.edition==='java'?'Java':'Bedrock')+' · '+(world.atlas_ready?'Atlas available':'No Atlas')+(world.public_atlas_url?' · Shared Atlas':'');details.append(title,state);details.title=state.textContent;
+    const details=slot('button','details'),title=document.createElement('strong'),state=document.createElement('small');title.textContent=world.command_name;
+    details.classList.add('world-selection');details.dataset.worldId=world.id;details.setAttribute('aria-pressed',String(!!world.current));details.setAttribute('aria-label','Select '+world.command_name);details.disabled=!canSelect;
+    details.addEventListener('click',event=>{event.stopPropagation();if(canSelect)void selectCard(world);});
+    state.textContent=(world.edition==='java'?'Java':'Bedrock')+' · '+(world.atlas_ready?'Atlas available':'No Atlas')+(world.public_atlas_url?' · Shared Atlas':'');details.append(title,state);details.title=!canSelect&&inventory.running?'Stop both servers to switch worlds':state.textContent;
     for(const edition of ['java','bedrock']){const node=slot('button',edition,true),conn=connection(edition),status=document.createElement('small'),name=edition==='java'?'Java':'Bedrock';node.textContent=name;status.className='slot-edition-state';status.textContent=(online(edition)?'Online':'Offline')+' · Copy';node.classList.toggle('online',online(edition));node.append(status);node.disabled=!conn||!world.current||(edition==='java'&&world.edition!=='java');node.title=node.disabled?'Set this world current to connect':'Copy '+name+' server address';node.onclick=()=>{if(!conn)return;if(copyServerAddress(conn.address,name))report(edition==='java'?'Copied '+conn.address+'. Open Minecraft Java → Multiplayer → Add Server and paste the address.':'Copied '+conn.address+'. Open Minecraft Bedrock → Play → Servers → Add Server; enter '+conn.host+' and port '+conn.port+'.');};}
     slot('div','brand').textContent='CRAFTMASTER · CINTERFORGE';
     return card;
@@ -797,13 +809,10 @@
     const panel=$('join-panel');if(!panel)return;
     panel.hidden=false;
     const world=selectedWorld(),fallback=world||inventory.java_worlds?.[0]||inventory.worlds?.[0];
-    const thumb=$('join-thumb');thumb.hidden=!fallback?.thumbnail;
-    if(fallback?.thumbnail){thumb.src='/api/bedrock/world/icon?id='+encodeURIComponent(fallback.id);thumb.alt=(fallback.name||fallback.command_name)+' map';}else thumb.removeAttribute('src');
-    $('join-world').textContent=world?(world.name||world.command_name):'No current world';
     const bedrock=connection('bedrock'),java=connection('java');
     const online=!!world&&inventory.bedrock_status==='running'&&(!inventory.bedrock_world_id||inventory.bedrock_world_id===world.id);
     const status=$('join-bedrock-status');status.textContent='Bedrock '+(online?'Online':inventory.bedrock_status==='starting'?'Starting':'Offline');status.classList.toggle('online',online);
-    $('join-bedrock-address').textContent=world&&bedrock?bedrock.address:'';
+    $('join-bedrock-address').textContent=world&&bedrock?'Bedrock: '+bedrock.address:'';
     $('join-java-address').textContent=world?.edition==='java'&&java?'Java: '+java.address:'';
     const play=$('join-play'),add=$('join-add');play.hidden=add.hidden=!bedrockClient||!world||!bedrock;
     for(const link of [play,add]){link.removeAttribute('href');link.setAttribute('aria-disabled','true');}
@@ -811,8 +820,8 @@
       if(online){play.href='minecraft://connect?serverUrl='+encodeURIComponent(bedrock.host)+'&serverPort='+bedrock.port;play.setAttribute('aria-disabled','false');}
       add.href='minecraft://?addExternalServer='+encodeURIComponent((world.name||world.command_name).replace(/\|/g,' '))+'|'+encodeURIComponent(bedrock.host)+':'+bedrock.port;add.setAttribute('aria-disabled','false');
     }
-    $('join-copy-bedrock').disabled=!world||!bedrock;$('join-copy-bedrock').onclick=()=>{if(bedrock&&copyServerAddress(bedrock.address,'Bedrock'))report('Copied Bedrock: '+bedrock.address);};
-    $('join-copy-java').hidden=world?.edition!=='java';$('join-copy-java').disabled=!java;$('join-copy-java').onclick=()=>{if(java&&copyServerAddress(java.address,'Java'))report('Copied Java: '+java.address);};
+    $('join-copy-bedrock').title=bedrock?'Copy Bedrock address: '+bedrock.address:'Bedrock address unavailable';$('join-copy-bedrock').disabled=!world||!bedrock;$('join-copy-bedrock').onclick=()=>{if(bedrock&&copyServerAddress(bedrock.address,'Bedrock'))report('Copied Bedrock: '+bedrock.address);};
+    $('join-copy-java').title=java?'Copy Java address: '+java.address:'Java address unavailable';$('join-copy-java').hidden=world?.edition!=='java';$('join-copy-java').disabled=!java;$('join-copy-java').onclick=()=>{if(java&&copyServerAddress(java.address,'Java'))report('Copied Java: '+java.address);};
     $('join-map').disabled=!fallback?.atlas_ready;$('join-map').onclick=()=>{if(fallback?.atlas_ready)navigateWorld(fallback.atlas_url);};
     const website=$('join-website');
     if(website){
@@ -820,9 +829,6 @@
       website.title=fallback?.website_url?'Open the bound Story website':fallback?.website_status||'Select a world with a built Story website';
       website.onclick=()=>{if(fallback?.website_url)navigateWorld(fallback.website_url);};
     }
-  }
-  if(adminWorkspace){
-    const toggle=$('mobile-admin-toggle');toggle.onclick=()=>{const expanded=$('admin-layout').classList.toggle('mobile-expanded');toggle.setAttribute('aria-expanded',String(expanded));toggle.textContent=expanded?'Administration ▴':'Administration ▾';};
   }
   function serverCopyButton(edition,address) {
     address=connection(edition)?.address||address;
@@ -841,7 +847,7 @@
       const allowed=inventory.authorized;
       $('manage-status').textContent='Java: '+inventory.java_status+' · Bedrock: '+inventory.bedrock_status+(allowed?'':' · Read-only');
       $('packs').disabled=!allowed||busy||!inventory.current_world;
-      // Do not revert a user selection during the operation's initial redraw.
+      // The server's selected world is the only selection authority.
       $('test-comms').disabled=!allowed||busy||inventory.bedrock_status!=='running';
       $('op-player').disabled=!allowed||busy||inventory.bedrock_status!=='running';
       $('op-java-player').disabled=!allowed||busy||inventory.java_status!=='running';
@@ -861,7 +867,9 @@
       $('manage-status').textContent='Bedrock: '+(inventory.running?'running':'stopped');
     }
     const worlds=[...inventory.java_worlds,...inventory.worlds];
-    const root=$('worlds');root.replaceChildren(...worlds.map(worldCard));
+    const root=$('worlds'),focusedWorld=root.contains(document.activeElement)?document.activeElement.dataset.worldId:null;
+    root.replaceChildren(...worlds.map(worldCard));
+    if(focusedWorld){const choice=[...root.querySelectorAll('.world-selection')].find(node=>node.dataset.worldId===focusedWorld);if(choice&&!choice.disabled)choice.focus({preventScroll:true});}
     if(!worlds.length){const p=document.createElement('p');p.textContent='No worlds found';root.append(p);}
     const errors=[inventory.java_error,inventory.bedrock_error].filter(Boolean);
     $('inventory-status').textContent=errors.join(' · ');
@@ -889,10 +897,9 @@
       serverActions.id='server-actions';serverActions.className='server-actions';
       serverActions.setAttribute('role','group');
       serverActions.setAttribute('aria-label','Server start and stop');
-      const panel=$('property-list').closest('.property-panel');
-      (panel||serverControls).prepend(serverActions);
+      serverControls.append(serverActions);
     }
-    for(const [id,label] of [['java-server','Start Java'],['bedrock-server','Start Bedrock'],...(!adminWorkspace?[['save-world','Save World']]:[]),['pull-publish','Pull and Publish']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;(adminWorkspace&&['java-server','bedrock-server'].includes(id)?serverActions:serverControls).append(b);}
+    for(const [id,label] of [['java-server','Start Java'],['bedrock-server','Start Bedrock'],...(!adminWorkspace?[['save-world','Save World']]:[]),['pull-publish','Pull and Publish']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;(adminWorkspace&&['java-server','bedrock-server'].includes(id)?serverActions:(adminWorkspace?operatorControls:serverControls)).append(b);}
     for(const [id,label] of [['test-comms','Test Communications'],['op-player','Op Bedrock Player'],['op-java-player','Op Java Player']]){const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;b.disabled=true;operatorControls.append(b);}
     $('test-comms').onclick=()=>void operation('Testing Essentials communications…',async()=>{const result=await management('comms');return result.message;});
     $('op-player').onclick=()=>{const player=window.prompt('Bedrock gamertag (join the server first):');if(player?.trim())void operation('Granting Bedrock operator permission…',async()=>{const result=await management('op',{player:player.trim()});return result.message;});};
@@ -914,13 +921,19 @@
     const change=(edition,stop)=>{
       if(!stop&&adminWorkspace&&hasDraft(edition)&&!confirm('Start using saved '+edition+' properties? Unsaved edits will not be applied.'))return;
       return operation('Changing '+edition+' server state…',async()=>{
-        const world=currentId();let r=await management(stop?'stop':'start',{edition,world});
+        const world=currentId();let request={edition,world};let r=await management(stop?'stop':'start',request);
+        if(!stop&&r.bedrock_eula){
+          const terms=r.bedrock_eula;
+          if(!await requestBedrockConsent(terms))return 'Start cancelled; Bedrock EULA not accepted.';
+          request={...request,accept_bedrock_eula:true};r=await management('start',request);
+        }
+        if(r.bedrock_eula)throw new Error('Bedrock consent was not recorded; retry Start.');
         for(let attempt=0;r.publication&&attempt<3;attempt++){
           const p=r.publication;let choice;
           if(p.status==='update'&&!inventory.running&&confirm('A different Cloudflare '+p.channel+' revision is available. Update and Start? The previous local world will be backed up. Cancel to choose whether to use local.'))choice='update';
           else if(confirm((p.message||'Cloudflare revision differs from local.')+'\nStart using the existing local world without downloading?'))choice='local';
           else return 'Start cancelled.';
-          r=await management('start',{edition,world,publication_choice:choice,revision:p.revision});
+          r=await management('start',{...request,publication_choice:choice,revision:p.revision});
         }
         if(r.publication)throw new Error('Cloudflare revision changed during confirmation; retry Start.');
         return 'Server request completed.';

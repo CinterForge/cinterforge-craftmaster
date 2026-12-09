@@ -1,0 +1,1 @@
+summon minecraft:villager ~ ~ ~ {Tags:["cinterforge.cinter"],CustomName:{text:"Cinter",color:"gold",italic:false},CustomNameVisible:1b,NoAI:1b,PersistenceRequired:1b,Xp:250,VillagerData:{type:"minecraft:plains",profession:"minecraft:librarian",level:5}}

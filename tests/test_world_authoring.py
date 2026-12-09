@@ -14,6 +14,10 @@ class WorldAuthoringTest(unittest.TestCase):
     def test_command_translation(self):
         self.assertEqual(world_commands.translate_java('/tp Alex 10 64 -5', 'bedrock'), 'tp Alex 10 64 -5')
         self.assertEqual(world_commands.translate_java('weather clear', 'bedrock'), 'weather clear')
+        self.assertEqual(world_commands.translate_java('op CinterForgePete', 'bedrock'), 'op CinterForgePete')
+        self.assertEqual(world_commands.translate_java('deop CinterForgePete', 'bedrock'), 'deop CinterForgePete')
+        with self.assertRaises(ValueError):
+            world_commands.translate_java('op @a', 'bedrock')
         with self.assertRaisesRegex(ValueError, 'not supported'):
             world_commands.translate_java('data modify block 0 64 0 value set value 1', 'bedrock')
         with self.assertRaises(ValueError):

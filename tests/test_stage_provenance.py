@@ -284,6 +284,129 @@ class StageProvenanceTest(unittest.TestCase):
             with patch.dict(os.environ, {'CINTER_CRAFTMASTER_REFERENCE_ROOT': '/fixture'}):
                 self.assertIsNone(driver.setup_runtime_env('linux', offline=True))
 
+    def test_sdk_freshness_blocks_old_native_build(self):
+        from lifecycle import runtime_sdk
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # The ordinary sibling Builds layout needs no Assets override.
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(runtime_sdk.distribution(root/'Builds'),
+                                 root/'Builds/CinterForgeCraftMaster/RuntimeSDK/Stage/RuntimeSDK')
+            source = root/'README.md'
+            source.write_bytes(b'old')
+            with (patch.object(runtime_sdk, 'build_members', return_value={'README.md': b'new'}),
+                  patch.object(runtime_sdk, 'release_members', return_value={'README.md': source})):
+                with self.assertRaisesRegex(ValueError, 'RuntimeSDK Stage is stale'):
+                    runtime_sdk.require_current(root)
+                source.write_bytes(b'new')
+                self.assertEqual(runtime_sdk.require_current(root), {'README.md': source})
+            receipt = root/'Build/linux/receipt.json'
+            driver.write_json(receipt, {'schema': 'cinterforge.craftmaster.build.v2'})
+            with (patch.object(driver, 'ROOT', root),
+                  patch.object(driver, 'validate_setup', return_value={}),
+                  patch.object(runtime_sdk, 'build', side_effect=ValueError('ServerSDK Stage is stale'))):
+                with self.assertRaisesRegex(ValueError, 'ServerSDK Stage is stale'):
+                    driver.build('linux')
+                self.assertFalse(receipt.exists())
+
+    def test_normal_build_and_stage_use_sealed_sdk_without_manual_stage(self):
+        from lifecycle import runtime_sdk
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            builds = root/'Builds'
+            # Use the actual owner SDK sources, but no pre-existing RuntimeSDK
+            # distribution in this fixture. The Server owner is already staged.
+            server = driver.BUILDS/'CinterForgeServer/ServerSDK/Stage/ServerSDK'
+            shutil.copytree(server, builds/'CinterForgeServer/ServerSDK/Stage/ServerSDK')
+            from data.craftu_construct import canonical_lobby
+            projects = canonical_lobby(driver.REPO, driver.BUILDS).parent
+            with (patch.dict(os.environ, {'CINTERFORGE_PROJECTS_ROOT': str(projects)}),
+                  patch.object(driver, 'ROOT', root/'CraftMaster'),
+                  patch.object(driver, 'BUILDS', builds),
+                  patch.object(driver, 'validate_setup', return_value={}),
+                  patch.object(driver.minecraft_data, 'build_data'),
+                  patch.object(driver.minecraft_data, 'stage_build_resources',
+                               side_effect=RuntimeError('stop before native compiler')) as assemble):
+                for target in ('mac', 'linux', 'win'):
+                    with self.assertRaisesRegex(RuntimeError, 'stop before native compiler'):
+                        driver.build(target)
+                artifact = runtime_sdk.artifact(builds)
+                self.assertEqual(assemble.call_args.kwargs['runtime_sdk'], artifact)
+                members = runtime_sdk.release_members(builds, root=artifact)
+                self.assertFalse(runtime_sdk.distribution(builds).exists())
+                # Stage may publish the sealed native copy even when standalone
+                # Build has subsequently changed. No authored-source reads.
+                sealed = root/'sealed'
+                shutil.copytree(artifact, sealed)
+                shutil.rmtree(artifact)
+                with patch.object(runtime_sdk, 'source_members', side_effect=AssertionError('source read during Stage')):
+                    runtime_sdk.stage(builds, source=sealed)
+                self.assertEqual((runtime_sdk.distribution(builds)/'Manifest.json').read_bytes(),
+                                 (sealed/'Manifest.json').read_bytes())
+                self.assertGreater(len(members), 20)
+
+    def test_runtime_sdk_stage_cleans_replaced_copy_and_rolls_back(self):
+        from lifecycle import runtime_sdk
+        import hashlib
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sealed = root/'sealed'
+            sealed.mkdir()
+            def write_release(data):
+                (sealed/'README.md').write_bytes(data)
+                (sealed/'Manifest.json').write_text(json.dumps({
+                    'schema': 'cinterforge.runtime-sdk.v1',
+                    'files': {'README.md': hashlib.sha256(data).hexdigest()}}))
+            builds = root/'Builds'
+            dest = runtime_sdk.distribution(builds)
+            write_release(b'first')
+            self.assertTrue(runtime_sdk.stage(builds, source=sealed)['changed'])
+            write_release(b'second')
+            real_replace = os.replace
+            def fail_promotion(src, dst):
+                if Path(src).name == 'RuntimeSDK' and Path(dst) == dest.absolute():
+                    raise OSError('simulated failed SDK promotion')
+                return real_replace(src, dst)
+            with patch.object(runtime_sdk.os, 'replace', side_effect=fail_promotion):
+                with self.assertRaisesRegex(OSError, 'simulated failed SDK promotion'):
+                    runtime_sdk.stage(builds, source=sealed)
+            self.assertEqual((dest/'README.md').read_bytes(), b'first')
+            self.assertTrue(runtime_sdk.stage(builds, source=sealed)['changed'])
+            self.assertEqual((dest/'README.md').read_bytes(), b'second')
+            self.assertEqual(list(dest.parent.iterdir()), [dest])
+            self.assertFalse(runtime_sdk.stage(builds, source=sealed)['changed'])
+
+    def test_restage_retires_old_product_before_cleanup(self):
+        from lifecycle import runtime_sdk
+        import errno
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root/'native'
+            binary.write_bytes(b'new product')
+            old = root/'Stage/mac'
+            old.mkdir(parents=True)
+            (old/'old.txt').write_text('previous product')
+            receipt = {'sha256': driver.sha(binary), 'resources': {}, 'converter_linked': True}
+            real_rmtree = shutil.rmtree
+            attempts = []
+            def busy_retired_tree(path, *args, **kwargs):
+                if Path(path).parent == old.parent and Path(path) != old:
+                    attempts.append(Path(path))
+                    raise OSError(errno.ENOTEMPTY, 'simulated Finder interference')
+                return real_rmtree(path, *args, **kwargs)
+            with (patch.object(driver, 'ROOT', root), patch.object(driver, 'BUILDS', root),
+                  patch.object(driver, 'valid_build', return_value=(binary, receipt)),
+                  patch.object(driver, 'asset_check'), patch.object(runtime_sdk, 'stage'),
+                  patch.object(driver, 'acceptance_root', return_value=root/'Acceptance'),
+                  patch.object(driver.shutil, 'rmtree', side_effect=busy_retired_tree),
+                  patch.object(driver.time, 'sleep')):
+                driver.stage('mac')
+            self.assertEqual((old/'bin/native').read_bytes(), b'new product')
+            self.assertFalse((old/'old.txt').exists())
+            self.assertEqual(len(attempts), 6)
+            self.assertTrue((attempts[0]/'Previous/old.txt').is_file())
+
     def test_failed_build_invalidates_previous_success_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -598,11 +721,11 @@ class HostingDispatchTest(unittest.TestCase):
             archive.parent.mkdir(parents=True); archive.touch()
             manager.list_worlds = lambda: {'worlds': []}
             with (patch.object(driver, 'select_java_world', return_value=(world, ['overworld'], 'Candlewood')),
-                  patch.object(driver, 'verify_converted_world', return_value={'mcworld': str(archive)}) as verify,
+                  patch.object(driver, 'verify_converted_world', side_effect=AssertionError('Playback must not validate Atlas')) as verify,
                   patch.object(driver, 'convert_selected_world') as convert,
                   patch.object(driver, 'install_converted_bedrock_world', return_value=world/'CinterForge/Bedrock/Candlewood') as install):
                 record = driver.select_bedrock_source(manager, 'Candlewood', Path('/bin'), Path('/data'))
-                verify.assert_called_once(); convert.assert_not_called()
+                verify.assert_not_called(); convert.assert_not_called()
                 install.assert_called_once_with(archive, 'Candlewood')
                 self.assertEqual(record['folder'], 'Candlewood')
 
@@ -986,8 +1109,9 @@ def test_published_standalone_host_without_owner_checkout(tmp_path, monkeypatch)
     import hashlib, io, json
     from zipfile import ZipFile, ZipInfo
     from types import SimpleNamespace
-    from data.CinterForgeBedrockAccess import BDS_ARCHIVE_SHA256
+    from data.CinterForgeBedrockAccess import BDS_ARCHIVE_SHA256, authored_essentials_roots
     authored_data = driver.REPO / 'data'
+    authored_packs = authored_essentials_roots(authored_data, driver.BUILDS)
     repo = tmp_path / 'craftmaster'; repo.mkdir()
     builds = tmp_path / 'Builds'; builds.mkdir()
     monkeypatch.setattr(driver, 'REPO', repo)
@@ -1000,11 +1124,11 @@ def test_published_standalone_host_without_owner_checkout(tmp_path, monkeypatch)
         def digest(data): return hashlib.sha256(data).hexdigest()
         deployment = {'endstone_cinterforge_runtime-0.1.0-py3-none-any.whl': b'wheel fixture',
                       'prepare.py': b'prepare', 'terminal_mount.py': b'mount', 'CinterForgeBedrockAccess.py': b'access',
-                      **{name + '/manifest.json': (authored_data / name / 'manifest.json').read_bytes() for name in ('bedrock_status_bridge','bedrock_terminal_resources','bedrock_testgrounds')}}
+                      **{name + '/manifest.json': (source / 'manifest.json').read_bytes() for name, source in authored_packs.items()}}
         pins = {'endstone_and_mediaplayer': {target: ['platform', 'a'*64, 'provider', 'b'*64, 'plugin']},
-                'sdk_archive': ['sdk', 'c'*64], 'bds_archive_sha256': BDS_ARCHIVE_SHA256}
+                'sdk_archive': ['sdk', 'c'*64], 'endweave': {target: ['wheel', 'e'*64]}, 'bds_archive_sha256': BDS_ARCHIVE_SHA256}
         manifest = {'schema':'cinterforge.runtime.deployment.v1','version':'0.1.0','bds':'1.26.65.1',
-                    'endstone':'0.11.16','mediaplayer':'2.3.1','sdk':'0.1.0','provider_pins':pins,
+                    'endstone':'0.11.17.dev128','mediaplayer':'2.3.1','endweave':'0.7.0','sdk':'0.1.0','provider_pins':pins,
                     'files':{name:digest(data) for name,data in deployment.items()}}
         buffer = io.BytesIO()
         with ZipFile(buffer,'w') as z:
@@ -1012,13 +1136,18 @@ def test_published_standalone_host_without_owner_checkout(tmp_path, monkeypatch)
             z.writestr('manifest.json',json.dumps(manifest))
         provider = {('endstone_mediaplayer.dll' if target=='win' else 'endstone_mediaplayer.so'): b'plugin',
                     ('python/python.exe' if target=='win' else 'python/bin/python3'): b'python',
-                    'site/endstone.py': b'fixture'}
+                    'site/endstone.py': b'fixture',
+                    'site/endweave/__init__.py': b'fixture',
+                    'site/endweave/_pipeline'+('.pyd' if target=='win' else '.so'): b'fixture',
+                    'site/endstone_endweave-0.7.0.dist-info/METADATA': b'fixture',
+                    'site/endstone_endweave-0.7.0.dist-info/entry_points.txt': b'fixture'}
         if host == 'mac':
             # Real legacy producer receipt included nested Finder sidecars.
             provider.update({'python/.DS_Store': b'producer metadata',
                              'python/lib/.DS_Store': b'other producer metadata'})
-        meta = {'schema':'cinterforge.terminal.bedrock-display.v1','target':target,'endstone':'0.11.16',
-                'mediaplayer':'2.3.1','wheel_sha256':'a'*64,'provider_sha256':'b'*64,'sdk_sha256':'c'*64,
+        meta = {'schema':'cinterforge.terminal.bedrock-display.v1','target':target,'endstone':'0.11.17.dev128',
+                'mediaplayer':'2.3.1','endstone_artifact_sha256':'a'*64,'wheel_sha256':'f'*64,'provider_sha256':'b'*64,'sdk_sha256':'c'*64,
+                'endweave':'0.7.0','endweave_wheel_sha256':'e'*64,
                 'files':{name:digest(data) for name,data in provider.items()}}
         payload = {'deployment.zip':buffer.getvalue(),'launch.py':b'launcher',
                    'provider/receipt.json':json.dumps(meta).encode(),
@@ -1086,9 +1215,31 @@ def test_published_standalone_host_without_owner_checkout(tmp_path, monkeypatch)
         assert launcher.read_bytes()==b'launcher' and evidence['origin']=='published-beta'
         assert (deployed/'prepare.py').read_bytes()==b'prepare'
         assert (source/'site/endstone.py').read_bytes()==b'fixture'
+        # Installed desktop must use its sealed resource closure, with neither
+        # a developer source checkout nor a Setup receipt in writable state.
+        resources = tmp_path / ('application-'+host) / 'Builds'
+        server = resources / 'CinterForgeServer'
+        candidate = server/'Staged/0.1.0/CinterForgeRuntime-0.1.0.zip'
+        candidate.parent.mkdir(parents=True); candidate.write_bytes(payload['deployment.zip'])
+        launch = server/'ServerSDK/Stage/ServerSDK/Bedrock/Display/launch.py'
+        launch.parent.mkdir(parents=True); launch.write_bytes(payload['launch.py'])
+        installed_provider = server/'Dependencies/BedrockDisplay'/target
+        for name,data in payload.items():
+            if name.startswith('provider/'):
+                path = installed_provider/name.removeprefix('provider/')
+                path.parent.mkdir(parents=True,exist_ok=True); path.write_bytes(data)
+        installed_scratch = tmp_path/('installed-start-'+host); installed_scratch.mkdir()
+        with patch.object(driver, 'INSTALLED_SERVERS', tmp_path/'Servers'), \
+             patch.object(driver, 'INSTALLED_RESOURCES', resources), \
+             patch.object(driver, 'read_setup_receipt', side_effect=AssertionError('developer Setup consulted')):
+            deployed, installed_source, installed_launcher, evidence = driver.prepare_standalone_inputs(
+                SimpleNamespace(platform=host,target=target),installed_scratch)
+            assert evidence['origin']=='installed-application'
+            assert installed_source==installed_provider and installed_launcher.read_bytes()==b'launcher'
+            assert (deployed/'prepare.py').read_bytes()==b'prepare'
         archive,cache=driver._hosting_paths(host,arch,entry['sha256'])
         if host=='mac':
-            guest=builds/'CinterForgeTerminal/Dependencies/LinuxKit/mac/arm64'
+            guest=builds/'CinterForgeServer/Dependencies/LinuxKit/mac/arm64'
             assert (guest/'CinterBDSVM').stat().st_mode & 0o777 == 0o755
             assert (guest/'CinterBDSVM').read_bytes()==b'CinterBDSVM'
             assert (cache/'guest/.DS_Store').is_file()
@@ -1182,6 +1333,15 @@ class CraftMasterManagementTest(unittest.TestCase):
                 message = control.convert_and_resume(row, replace_gameplay=True)
             self.assertEqual(events, ['convert','stop Bedrock','deploy','refresh','start Bedrock'])
             stop_java.assert_not_called(); self.assertIn('Bedrock restart requested', message)
+            with (patch.object(control, 'bedrock_status', return_value='running'),
+                  patch.object(control, 'convert_archive', return_value={'mcworld':'archive'}),
+                  patch.object(control, 'deploy_conversion', side_effect=RuntimeError('Story reset failed')),
+                  patch.object(control, 'stop_bedrock') as stop_bedrock,
+                  patch.object(control, 'start_bedrock') as start_bedrock):
+                with self.assertRaisesRegex(RuntimeError, 'Story reset failed'):
+                    control.convert_and_resume(row, replace_gameplay=True)
+                stop_bedrock.assert_called_once()
+                start_bedrock.assert_not_called()
 
     def test_update_conversion_failure_never_stops_servers(self):
         from unittest.mock import Mock
@@ -1208,6 +1368,14 @@ class CraftMasterManagementTest(unittest.TestCase):
             world = root/'Java World'; world.mkdir(); (world/'level.dat').touch()
             archive = world/'CinterForge/Worlds/Export/Export.mcworld'
             archive.parent.mkdir(parents=True)
+            story = 'STORY-Lets-All-Go-to-the-Lobby'
+            driver.write_json(world/'CinterForge/WorldDesign.json', {'story_id':story})
+            sessions = world/'CinterForge/StorySessions'
+            bedrock = sessions/story/'bedrock'
+            for directory in (bedrock, sessions/story/'java', sessions/'STORY-Unrelated'/'bedrock'):
+                directory.mkdir(parents=True)
+                (directory/'player.json').write_text('saved score')
+            (bedrock/'offline.json').write_text('offline score')
             def conversion(payload):
                 with ZipFile(archive, 'w') as z:
                     z.writestr('level.dat', payload)
@@ -1232,10 +1400,16 @@ class CraftMasterManagementTest(unittest.TestCase):
                 control.convert(row, replace_gameplay=False)
                 self.assertEqual((cache/'level.dat').read_text(),'second')
                 self.assertEqual((playable/'level.dat').read_text(),'independent gameplay')
+                self.assertTrue((bedrock/'offline.json').is_file())
                 self.assertFalse(list(cache.parent.glob('world-backup-*')))
                 conversion('third')
                 control.convert(row, replace_gameplay=True)
                 self.assertEqual((playable/'level.dat').read_text(),'third')
+                self.assertFalse(bedrock.exists())
+                self.assertTrue((sessions/story/'java/player.json').is_file())
+                self.assertTrue((sessions/'STORY-Unrelated/bedrock/player.json').is_file())
+                bedrock.mkdir()
+                (bedrock/'player.json').write_text('new score')
                 self.assertFalse(list(playable.parent.glob('world-backup-*')))
                 self.assertFalse(list(cache.parent.glob('world-backup-*')))
                 conversion('fourth')
@@ -1248,11 +1422,24 @@ class CraftMasterManagementTest(unittest.TestCase):
                     control.convert(row, replace_gameplay=True)
                 self.assertEqual((playable/'level.dat').read_text(),'third')
                 self.assertEqual((cache/'level.dat').read_text(),'fourth')
+                self.assertEqual((bedrock/'player.json').read_text(),'new score')
                 self.assertFalse(list(playable.parent.glob('world-backup-*')))
                 self.assertFalse(list(cache.parent.glob('world-backup-*')))
                 manager._safe_world_copy.side_effect = copy_managed_world
                 control.convert(row, replace_gameplay=True)
                 self.assertEqual((playable/'level.dat').read_text(),'fourth')
+                self.assertFalse(bedrock.exists())
+                # The matching archive receipt is not proof of pristine native contents.
+                (cache/'db/old-player-state').write_text('stale player data')
+                (cache/'level.dat').write_text('dirty cache')
+                (playable/'db/old-player-state').write_text('old gameplay')
+                bedrock.mkdir(); (bedrock/'offline.json').write_text('old score')
+                control.convert(row, replace_gameplay=True)
+                self.assertEqual((playable/'level.dat').read_text(),'fourth')
+                self.assertEqual((cache/'level.dat').read_text(),'fourth')
+                self.assertFalse((playable/'db/old-player-state').exists())
+                self.assertFalse((cache/'db/old-player-state').exists())
+                self.assertFalse(bedrock.exists())
                 self.assertFalse(list(playable.parent.glob('world-backup-*')))
                 self.assertEqual((unrelated/'level.dat').read_text(),'unrelated')
 
@@ -1602,7 +1789,9 @@ def test_managed_guest_test_mounts_only_fixture_and_runs_target_interpreter(tmp_
         cross = SimpleNamespace(docker='managed-docker', image='verified-amd64-image',
                                 path=lambda p: '/builds/' + p.relative_to(builds).as_posix(),
                                 _require_wine_volume=lambda: 'existing-wine-volume')
-        with patch.object(integration, '_source_roots', return_value=(source, leveldb)), \
+        assets = tmp_path / 'External Assets'; assets.mkdir()
+        with patch.dict(os.environ, {'CINTERFORGE_ASSETS_ROOT': str(assets)}), \
+             patch.object(integration, '_source_roots', return_value=(source, leveldb)), \
              patch.object(integration, '_host_saves_root', return_value=saves), \
              patch.object(amd64_backend, 'docker_bind_source', side_effect=lambda path: str(path)), \
              patch.object(integration.subprocess, 'run') as run:
@@ -1617,6 +1806,8 @@ def test_managed_guest_test_mounts_only_fixture_and_runs_target_interpreter(tmp_
                 assert f'type=bind,src={acceptance},dst=/craftmaster-saves/CinterForge/Acceptance/{target}' in cmd
                 assert not any(arg.startswith(f'type=bind,src={saves},') for arg in cmd)
                 assert f'type=bind,src={source},dst=/craftmaster,readonly' in cmd
+                assert f'type=bind,src={assets},dst=/craftmaster-assets,readonly' in cmd
+                assert ('CINTERFORGE_ASSETS_ROOT=' + (r'Z:\craftmaster-assets' if target == 'win' else '/craftmaster-assets')) in cmd
                 if target == 'win':
                     assert cmd[-7:] == ['wine', '/builds/python/python.exe', '-B', '-u',
                                         r'Z:\craftmaster\Cinter', 'test', 'win']
@@ -1649,6 +1840,16 @@ def test_current_essentials_deployment_rejects_stale_verified_pack(tmp_path):
     seal(files)
     driver._verify_local_essentials(candidate, data)
     changed = dict(files)
+    changed['bedrock_status_bridge/scripts/Events.js'] = '0' * 64
+    seal(changed)
+    with pytest.raises(RuntimeError, match='Stale local Server Essentials deployment.*Events.js'):
+        driver._verify_local_essentials(candidate, data)
+    changed = dict(files)
+    changed['bedrock_terminal_resources/ui/server_form.json'] = '0' * 64
+    seal(changed)
+    with pytest.raises(RuntimeError, match='Stale local Server Essentials deployment.*server_form.json'):
+        driver._verify_local_essentials(candidate, data)
+    changed = dict(files)
     changed['bedrock_status_bridge/entities/cinter.json'] = '0' * 64
     seal(changed)
     with pytest.raises(RuntimeError, match='Stale local Server Essentials deployment.*entities/cinter.json'):
@@ -1662,8 +1863,12 @@ def test_current_essentials_deployment_rejects_stale_verified_pack(tmp_path):
 def test_installed_essentials_rejects_active_cinter_conflict(tmp_path, capsys):
     import json
     import pytest
-    from data.CinterForgeBedrockAccess import install_world_status_bridge
-    data = driver.REPO / 'data'
+    from data.CinterForgeBedrockAccess import install_world_status_bridge, authored_essentials_sources
+    data = tmp_path / 'deployment'
+    for name, source in authored_essentials_sources(driver.REPO/'data', driver.BUILDS).items():
+        target = data/name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
     world = tmp_path / 'worlds/fixture'; world.mkdir(parents=True)
     install_world_status_bridge(tmp_path, world, data / 'bedrock_status_bridge')
     driver.verify_installed_essentials(tmp_path, world, data)

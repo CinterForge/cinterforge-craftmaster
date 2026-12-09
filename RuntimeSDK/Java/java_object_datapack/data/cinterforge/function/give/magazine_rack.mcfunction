@@ -1,0 +1,1 @@
+give @s minecraft:chiseled_bookshelf[minecraft:item_model="cinterforge:magazine_rack",minecraft:custom_name={text:"CinterForge Magazine Rack",italic:false},minecraft:custom_data={cinterforge:{kind:"magazine_rack"}}] 1

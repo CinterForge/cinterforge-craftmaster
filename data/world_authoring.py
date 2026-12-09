@@ -6,6 +6,10 @@ are translated into a small set of guarded Java commands. Published content
 revisions remain immutable; applying a design is the existing content lifecycle.
 """
 from __future__ import annotations
+try:
+    from data.story_paths import authored_root
+except ImportError:
+    from story_paths import authored_root
 
 import copy
 import hashlib
@@ -42,7 +46,7 @@ def compact_json(value, depth=0):
 def read_design(project):
     """Read the six authored files with revision tokens for conflict detection."""
     files, revisions = {}, {}
-    root = project / 'Data'
+    root = authored_root(project)
     for name in DESIGN_FILES:
         path = root / (name + '.json')
         if not path.is_file() or path.is_symlink() or root.is_symlink() or path.stat().st_size > 8 * 1024 * 1024:
@@ -61,48 +65,9 @@ def binding_path(world):
 
 
 def observed_place(layout, origin, position, dimension):
-    """Resolve a native player observation, never a client-selected Place.
-
-    Horizontal bounds are inclusive Minecraft block coordinates; a player at
-    x=8.9 still occupies block 8. Optional vertical bounds use the same
-    relative block convention. An explicitly authored unbounded Place (e.g.
-    Flatland) is used only when no bounded Place matches. Overlaps are rejected
-    rather than selecting a Place by JSON order. Unconstructed worlds can
-    therefore expose the unbounded starting Place without inventing an origin.
-    """
-    if dimension not in ('overworld', 'minecraft:overworld'):
-        return None
-    if (not isinstance(position, (list, tuple)) or len(position) != 3 or
-            any(type(v) not in (int, float) or not math.isfinite(v) for v in position)):
-        raise ValueError('Invalid native player position')
-    places = layout.get('places', {})
-    if not isinstance(places, dict):
-        raise ValueError('Invalid authored Place layout')
-    fallback = [key for key, row in places.items() if row.get('unbounded') is True]
-    if len(fallback) > 1:
-        raise ValueError('Multiple unbounded Places')
-    if origin is None:
-        return fallback[0] if fallback else None
-    origin = int_vector(origin, 3, 'Construction origin')
-    x, y, z = (math.floor(value) - base for value, base in zip(position, origin))
-    matches = []
-    for key, row in places.items():
-        if row.get('unbounded') is True or 'bounds_xz' not in row:
-            continue
-        x0, z0, x1, z1 = int_vector(row['bounds_xz'], 4, 'Place bounds')
-        if x0 > x1 or z0 > z1:
-            raise ValueError('Inverted Place bounds: ' + key)
-        if 'bounds_y' in row:
-            y0, y1 = int_vector(row['bounds_y'], 2, 'Place vertical bounds')
-            if y0 > y1:
-                raise ValueError('Inverted Place vertical bounds: ' + key)
-            if not y0 <= y <= y1:
-                continue
-        if x0 <= x <= x1 and z0 <= z <= z1:
-            matches.append(key)
-    if len(matches) > 1:
-        raise ValueError('Ambiguous observed Place: ' + ', '.join(matches))
-    return matches[0] if matches else (fallback[0] if fallback else None)
+    from lifecycle.story_sessions import load_python_sdk
+    return load_python_sdk('CinterForgeSpatialEvents').observed_place(
+        layout, origin, position, dimension, int_vector=int_vector)
 
 
 def bind_design(world, story_id, origin, *, project=None):
@@ -118,7 +83,7 @@ def bind_design(world, story_id, origin, *, project=None):
         record['origin'] = list(origin)
     atomic_bytes(binding_path(world), (json.dumps(record, indent=2) + '\n').encode())
     if project is not None:
-        data = project / 'Data'
+        data = authored_root(project)
         config = data / 'website.json'
         ref = json.loads(config.read_text(encoding='utf-8')).get('audio','Sounds/Atlas.mp3') if config.is_file() else 'Sounds/Atlas.mp3'
         if ref:
@@ -236,7 +201,7 @@ def validate_design(project, files, origin, builds):
             if 'quantity' in row and (type(row['quantity']) is not int or not 1 <= row['quantity'] <= 64):
                 raise ValueError('Quantity must be 1–64')
     validate_project_records(project, files['world'], layout, records=files)
-    construction_plan(layout, project / 'Data', origin)
+    construction_plan(layout, authored_root(project), origin)
     if not isinstance(files['walkthrough'], list) or not all(isinstance(step, str) for step in files['walkthrough']):
         raise ValueError('Walkthrough must be ordered text instructions')
 
@@ -271,7 +236,7 @@ def edit_design(project, world, builds, edit):
             if files['world'].get(identity) != previous_world.get(identity):
                 raise ValueError('World identity and source are not editable here')
         validate_design(project, files, origin, builds)
-        path = project / 'Data' / (name + '.json')
+        path = authored_root(project) / (name + '.json')
         if hashlib.sha256(path.read_bytes()).hexdigest() != revisions[name]:
             raise ValueError('Design changed on disk. Reload before saving.')
         atomic_bytes(path, (compact_json(files[name]) + '\n').encode('utf-8'))

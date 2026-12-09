@@ -39,6 +39,13 @@ def main():
     from lifecycle import driver
     driver.REPO = package
     driver.INSTALLED_SERVERS = servers
+    # Installed controller lives at Builds/CinterForgeCraftMaster/<target>/data.
+    # Keep immutable application resources separate from writable TerminalState.
+    resources = package.parent.parent
+    if package.parent.name != 'CinterForgeCraftMaster' or resources.name != 'Builds':
+        raise RuntimeError('Invalid installed CraftMaster resource layout: ' + str(package))
+    driver.INSTALLED_RESOURCES = resources
+    os.environ['CINTER_CRAFTMASTER_INSTALLED_RESOURCES'] = str(resources)
     target = driver.native_target()
     binary = package / 'bin' / driver.target_exe(target)
     stop = threading.Event()

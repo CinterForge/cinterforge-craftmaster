@@ -1,0 +1,156 @@
+{
+  "sources": [
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/binder_cover"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/binder_spine"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/blue"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/card_face"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/dark_metal"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/metal"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/novel_cover"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/orange"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/paper"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/ring"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/terminal_1"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/terminal_1_display"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/terminal_2"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/terminal_2_display"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/terminal_3"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/terminal_3_display"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/terminal_4"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/terminal_4_display"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/terminal_lg"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/terminal_lg_display"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/terminal_med"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/terminal_med_display"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/terminal_sm"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/terminal_sm_display"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/terminal_xl"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/terminal_xl_display"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/wood"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/wood_brand"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/wood_dark"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/cinter_boot"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/cinter_eyes"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/cinter_skin"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/cinter_spawn_egg"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/arcade_screen"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/arcade_marquee"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/cinter_robe"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/cinter_robe_trim"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "cinterforge:object/cinter_robe_belt"
+    }
+  ]
+}

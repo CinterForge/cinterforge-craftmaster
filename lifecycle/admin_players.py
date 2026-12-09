@@ -26,9 +26,15 @@ MAX_JSON = 16 * 1024 * 1024
 JAVA_NAME = re.compile(r'[A-Za-z0-9_]{1,16}\Z')
 BEDROCK_NAME = re.compile(r'[^\x00-\x1f\x7f"\\@]{1,16}\Z')
 TEXTURE = re.compile(r'[a-f0-9]{32,64}\Z')
-BDS_EVENT = re.compile(r'^(?:\[[^\]\r\n]* INFO\]\s*)?Player (connected|disconnected|Spawned):\s*(.+?),\s*xuid:\s*(\d+)(?:,\s*pfid:\s*[^\r\n]*)?\s*$', re.I)
+BDS_EVENT = re.compile(r'^(?:\[[^\]\r\n]* INFO\]:?\s*)?Player (connected|disconnected|Spawned):\s*(.+?),\s*xuid:\s*(\d+)(?:,\s*pfid:\s*[^\r\n]*)?\s*$', re.I)
 JAVA_UUID = re.compile(r'UUID of player ([A-Za-z0-9_]{1,16}) is ([a-fA-F0-9-]{36})')
 JAVA_EVENT = re.compile(r'\b([A-Za-z0-9_]{1,16}) (joined|left) the game\b')
+
+
+def _bedrock_message(line):
+    # Endstone uses [time INFO]:, while stock BDS may omit the colon.
+    # Strip only terminal formatting; never strip player/chat prefixes.
+    return re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]|§[0-9a-fk-orA-FK-OR]', '', line).rstrip('\r\n')
 
 
 def safe(path):
@@ -345,7 +351,8 @@ class Players:
                         if kind=='joined': state['names'].add(name)
                         else: state['names'].discard(name)
                 else:
-                    if re.fullmatch(r'(?:\[[^\]\r\n]* INFO\]\s*)?Server started\.',line):
+                    line=_bedrock_message(line)
+                    if re.fullmatch(r'(?:\[[^\]\r\n]* INFO\]:?\s*)?Server started\.',line):
                         state['started']=True
                     match=BDS_EVENT.fullmatch(line)
                     if match:
@@ -430,7 +437,20 @@ class Players:
     def persisted(self):
         raw=read_json(self.registry,{})
         if not isinstance(raw,dict): raise ValueError('Invalid saved player registry')
-        return raw
+        # Older registry versions could persist multiple keys for the same
+        # unresolved gamertag. Canonicalize those only; never merge distinct XUIDs.
+        normalized={}
+        for token,entry in raw.items():
+            if entry.get('edition')=='bedrock' and not identity('bedrock',entry.get('id')) and valid_name('bedrock',entry.get('name')):
+                token='bedrock:name:'+entry['name'].casefold()
+                entry={**entry,'id':None}
+            old=normalized.get(token)
+            if old is not None:
+                entry={**old,**entry,'worlds':list(dict.fromkeys(old.get('worlds',[])+entry.get('worlds',[]))),
+                       'last_seen':max(old.get('last_seen',0),entry.get('last_seen',0))}
+                if old.get('hidden_from_inventory'): entry['hidden_from_inventory']=True
+            normalized[token]=entry
+        return normalized
 
     def _remember(self, records, edition, key, name=None, world=None, seen=None):
         if not key and not valid_name(edition,name): return None
@@ -519,7 +539,7 @@ class Players:
                 active=bool(world_id and here>=start)
                 world=c.rows.get(world_id,{}).get('name') if active else None
                 if edition=='bedrock':
-                    match=BDS_EVENT.search(line)
+                    match=BDS_EVENT.fullmatch(_bedrock_message(line))
                     if not match: continue
                     kind,name,key=match.groups();name=name.strip();key=identity(edition,key)
                     if not key or not valid_name(edition,name): continue
@@ -542,6 +562,8 @@ class Players:
                     else:
                         r=records[token];self._remember(records,edition,r.get('id'),name,world,int(path.stat().st_mtime))
                 if active and token:
+                    if kind.lower() in ('connected','spawned','joined'):
+                        records[token].pop('hidden_from_inventory',None)
                     if kind.lower() in ('left','disconnected'): self.online[edition].discard(token)
                     else: self.online[edition].add(token)
         if own and json.dumps(records,sort_keys=True)!=before: write_json(self.registry,records)
@@ -719,7 +741,7 @@ class Players:
         return 'OP' if role=='operator' else 'Allow'
 
     def snapshot(self):
-        records=self.persisted();before=json.dumps(records,sort_keys=True)
+        records=self.persisted();before=json.dumps(read_json(self.registry,{}),sort_keys=True)
         for row in self.control.rows.values():
             if row['edition']=='java': self._scan_java(records,row)
             saved=read_json(self._directory(row)/'Players.json',{})
@@ -740,6 +762,7 @@ class Players:
         pending_bedrock=self._policy(row,'bedrock')['pending'] if row else {}
         out=[]
         for token,p in records.items():
+            if p.get('hidden_from_inventory'): continue
             edition=p['edition'];state=states[edition]
             if p.get('id') and token!=edition+':'+identity(edition,p['id']): continue
             online=token in self.online.get(edition,set()) if state=='running' and getattr(c,edition+'_key')==c.selected else False
@@ -783,6 +806,7 @@ class Players:
             key,actual,error=(known[0]['id'],known[0]['name'],None) if known else (None,name,None)
         else: key,actual,error=self._resolve(records,edition,name)
         token=self._save_resolution(records,edition,name,key,actual,error)
+        if records[token].pop('hidden_from_inventory',None): write_json(self.registry,records)
         if edition=='bedrock':
             row=self.control.rows.get(self.control.selected)
             if row:
@@ -794,6 +818,28 @@ class Players:
             return {'key':token,'resolved':bool(key),'lookup_error':records[token].get('lookup_error'),'message':'Player saved. '+('XUID known.' if key else 'Gamertag usable now; XUID will be learned on authenticated connection.')}
         return {'key':token,'resolved':bool(key),'lookup_error':error,
                 'message':('Resolved '+actual+'.' if key else 'Player saved unresolved: '+error)}
+
+    def remove_from_inventory(self, token):
+        """Hide an offline entry across scans. Never erase native saves or access policy.
+
+        The marker lives in the existing registry, not a growing backup directory.
+        An actual subsequent connection or explicit Add Player restores visibility.
+        """
+        if not isinstance(token,str): raise ValueError('Player key required')
+        records=self.persisted()
+        if any(getattr(self.control,e+'_status')()=='running' for e in ('java','bedrock')): self.observe(records)
+        p=records.get(token)
+        if not p: raise ValueError('Unknown player; refresh Players')
+        edition=p['edition']; c=self.control
+        if getattr(c,edition+'_status')()=='running':
+            online=self.online.get(edition,set())
+            if token in online or (not p.get('id') and any(
+                    (records.get(t,{}).get('name') or '').casefold()==(p.get('name') or '').casefold()
+                    for t in online)):
+                raise RuntimeError('Disconnect this player before removing the record')
+        p['hidden_from_inventory']=True
+        write_json(self.registry,records)
+        return {'message':'Removed from Players list. Existing access permissions and saved gameplay are unchanged.'}
 
     def manual_xuid(self,token,value):
         row=self.control.world()
@@ -933,7 +979,18 @@ class Players:
         if not isinstance(token,str): raise ValueError('Player key required')
         c=self.control;row=c.world();p=self.persisted().get(token)
         if not p or not valid_name(p['edition'],p.get('name')): raise ValueError('Resolve the player identity and name first')
-        if p['edition']=='bedrock': return self._change_bedrock(row,p,permission)
+        if p['edition']=='bedrock':
+            # Catch up native identities before granting access. A name-only
+            # request may have been resolved since this row was rendered.
+            if self._live_bedrock(row): self.observe()
+            records=self.persisted(); current=records.get(token)
+            if current is None and not p.get('id'):
+                known=[r for r in records.values() if r.get('edition')=='bedrock' and identity('bedrock',r.get('id')) and
+                       (r.get('name') or '').casefold()==p['name'].casefold() and
+                       (r.get('confirmed_name') or '').casefold()==p['name'].casefold()]
+                if len(known)==1: current=known[0]
+            if current is None: raise ValueError('Player identity changed; refresh Players')
+            return self._change_bedrock(row,current,permission)
         if not p.get('id'): raise ValueError('Resolve the player identity and name first')
         edition,key,name=p['edition'],p['id'],p['name']
         if identity(edition,key)!=key: raise ValueError('Invalid player ID')

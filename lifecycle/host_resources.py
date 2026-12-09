@@ -181,6 +181,8 @@ _PANEL=b'''<style>
 #host-resources .resource-track{height:5px;background:#354b60;border-radius:4px;margin:5px 0 2px;overflow:hidden}
 #host-resources .resource-fill{height:100%;width:0;background:#65ba91}#host-resources .resource-fill.warn{background:#eab66d}#host-resources .resource-fill.high{background:#ed8383}
 #host-resources[data-stale] .resource-fill{background:#8293a3}
+.resource-strip #host-resources{margin:3px 0;gap:4px 16px;align-items:center}.resource-strip #host-resources .resource-title{display:none}.resource-strip #host-resources small{display:none}.resource-strip #host-resources .resource-track{height:3px;margin:2px 0 0}.resource-strip #host-resources .resource-line{font-size:.72rem;white-space:nowrap}.resource-strip #host-resources .resource-line+ .resource-line{margin-top:1px!important}
+.admin-panel .resource-strip #host-resources{margin:4px 0;padding:0;border:0;grid-template-columns:1fr;gap:3px}.admin-panel .resource-strip #host-resources .resource-line{font-size:.68rem;gap:3px;white-space:normal}.admin-panel .resource-strip #host-resources .resource-track{height:2px;margin:1px 0}
 </style><section id="host-resources" aria-label="Server resources">
 <div class="resource-title"><strong>Server resources</strong><small id="resource-state">Connecting...</small></div>
 <div><div class="resource-line"><strong>RAM</strong><span id="resource-ram">--</span></div><div class="resource-track"><div id="resource-ram-bar" class="resource-fill"></div></div><small id="resource-ram-detail">Available: --</small></div>
@@ -192,12 +194,12 @@ _SCRIPT=b'''<script>(()=>{'use strict';const $=id=>document.getElementById('reso
 const finite=n=>typeof n==='number'&&Number.isFinite(n)&&n>=0;
 const size=n=>!finite(n)?'Unavailable':n>=1073741824?(n/1073741824).toFixed(1)+' GiB':(n/1048576).toFixed(0)+' MiB';
 function bar(id,p){const el=$(id+'-bar');el.style.width=(finite(p)?Math.min(100,p):0)+'%';el.classList.toggle('warn',finite(p)&&p>=75&&p<90);el.classList.toggle('high',finite(p)&&p>=90);}
-function capacity(id,value){$(id).textContent=value?size(value.used)+' / '+size(value.total):'Unavailable';$(id+'-detail').textContent='Available: '+(value?size(value.available):'Unavailable')+(value?.estimated?' (estimate)':'');bar(id,value&&value.total>0?100*value.used/value.total:null);}
+function capacity(id,value){$(id).textContent=value?size(value.used)+' / '+size(value.total):'Unavailable';$(id+'-detail').textContent='Available: '+(value?size(value.available):'Unavailable')+(value?.estimated?' (estimate)':'');bar(id,value&&value.total>0?100*value.used/value.total:null);$(id).parentElement.parentElement.title=$(id+'-detail').textContent;}
 let pending=false;async function refresh(){if(pending)return;pending=true;const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),10000);
-try{const res=await fetch('/api/craftmaster/resources',{cache:'no-store',credentials:'same-origin',signal:controller.signal});if(!res.ok)throw Error('HTTP '+res.status);const data=await res.json();if(!finite(data.sampled_at))throw Error('Invalid sample');capacity('ram',data.memory);capacity('disk',data.storage);const cpu=data.cpu||{};$('cpu').textContent=finite(cpu.percent)?cpu.percent.toFixed(1)+'%':'Measuring / unavailable';$('cpu-detail').textContent='Logical cores: '+(finite(cpu.cores)?cpu.cores:'Unavailable');bar('cpu',cpu.percent);
+try{const res=await fetch('/api/craftmaster/resources',{cache:'no-store',credentials:'same-origin',signal:controller.signal});if(!res.ok)throw Error('HTTP '+res.status);const data=await res.json();if(!finite(data.sampled_at))throw Error('Invalid sample');capacity('ram',data.memory);capacity('disk',data.storage);const cpu=data.cpu||{};$('cpu').textContent=finite(cpu.percent)?cpu.percent.toFixed(1)+'%':'Measuring / unavailable';$('cpu-detail').textContent='Logical cores: '+(finite(cpu.cores)?cpu.cores:'Unavailable');bar('cpu',cpu.percent);$('cpu').parentElement.parentElement.title=$('cpu-detail').textContent;
 for(const edition of ['java','bedrock']){const item=data.servers?.[edition];$(edition).textContent=item?.state==='stopped'?'Stopped':size(item?.resident);}
-panel.removeAttribute('data-stale');$('state').textContent='Live - '+new Date(data.sampled_at*1000).toLocaleTimeString();}
-catch(e){panel.setAttribute('data-stale','');$('state').textContent='Resource data unavailable - retrying';}finally{clearTimeout(timer);pending=false;}}
+panel.removeAttribute('data-stale');$('state').textContent='Live - '+new Date(data.sampled_at*1000).toLocaleTimeString();panel.title=$('state').textContent;}
+catch(e){panel.setAttribute('data-stale','');$('state').textContent='Resource data unavailable - retrying';panel.title=$('state').textContent;}finally{clearTimeout(timer);pending=false;}}
 void refresh();setInterval(refresh,5000);})();</script>'''
 
 

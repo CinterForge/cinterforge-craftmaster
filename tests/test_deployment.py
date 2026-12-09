@@ -206,6 +206,8 @@ def test_direct_reconversion_preserves_or_moves_played_save(tmp_path,monkeypatch
     from data.CinterForgeBedrockAccess import managed_world_target
     saves=tmp_path/'Worlds';world=saves/'Java World';world.mkdir(parents=True);(world/'level.dat').touch()
     archive=world/'CinterForge/Worlds/Export/Export.mcworld';archive.parent.mkdir(parents=True)
+    story='STORY-Lets-All-Go-to-the-Lobby';driver.write_json(world/'CinterForge/WorldDesign.json',{'story_id':story})
+    state=world/'CinterForge/StorySessions'/story/'bedrock';state.mkdir(parents=True);(state/'offline.json').write_text('score')
     def conversion(payload):
         with ZipFile(archive,'w') as z:
             z.writestr('level.dat',payload);z.writestr('db/CURRENT','MANIFEST-000001');z.writestr('db/MANIFEST-000001',payload)
@@ -219,11 +221,14 @@ def test_direct_reconversion_preserves_or_moves_played_save(tmp_path,monkeypatch
     row={'edition':'java','export':'Export','path':str(world),'dimensions':['overworld']}
     conversion('second');control.convert(row,replace_gameplay=False)
     assert driver.direct_converted_world(archive,'Export')==cache and (cache/'played.txt').read_text()=='old gameplay'
+    assert (state/'offline.json').read_text()=='score'
     old_inode=cache.stat().st_ino
     with patch.object(driver,'install_converted_bedrock_world',side_effect=RuntimeError('install failed')):
         with pytest.raises(RuntimeError,match='install failed'):control.convert(row,replace_gameplay=True)
     assert cache.stat().st_ino==old_inode and (cache/'played.txt').read_text()=='old gameplay'
+    assert (state/'offline.json').read_text()=='score'
     control.convert(row,replace_gameplay=True)
+    assert not state.exists()
     backups=list((saves/'CinterForge/Backups').iterdir());assert len(backups)==1 and backups[0].stat().st_ino==old_inode
     assert (backups[0]/'played.txt').read_text()=='old gameplay' and (alias/'level.dat').read_text()=='second'
     assert managed_world_target(manager.run_root,alias,direct_source=cache)==cache;copy.assert_not_called()
@@ -985,7 +990,7 @@ def test_current_atlas_is_entry_for_local_and_remote(tmp_path,monkeypatch):
             conn.request('GET',path,headers=headers); res=conn.getresponse()
             result=(res.status,res.read(),res.getheader('Cache-Control'));conn.close();return result
         status,admin,cache=admin_response('/admin/')
-        assert status==200 and cache=='no-store' and b'id="mobile-manage-tab"' in admin
+        assert status==200 and cache=='no-store' and b'id="workspace-tabs"' in admin and b'id="mobile-manage-tab"' not in admin
         for path in (b'/client/minecraft/CinterForgeBedrockReport.js',b'/css/card-frames.css'):
             match=re.search(re.escape(path)+rb'\?v=([a-f0-9]{16})',admin)
             assert match, path

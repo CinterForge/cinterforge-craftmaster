@@ -31,9 +31,18 @@ import uuid
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import minecraft_data
-from world_artifacts import (is_filesystem_metadata, require_closed_java_save,
-                             java_region_inventory)
+try:
+    import minecraft_data
+except ModuleNotFoundError:
+    from lifecycle import minecraft_data
+try:
+    from data.story_paths import authored_root
+except ImportError:
+    from story_paths import authored_root
+try:
+    from world_artifacts import (is_filesystem_metadata, require_closed_java_save, java_region_inventory)
+except ModuleNotFoundError:
+    from lifecycle.world_artifacts import (is_filesystem_metadata, require_closed_java_save, java_region_inventory)
 try:
     from CinterForgeJava import hosting_directory, hosting_properties_defaults
 except ModuleNotFoundError:
@@ -341,76 +350,30 @@ def prepare(args, *, generating):
     return world, root, command
 
 
+from lifecycle.runtime_api import native_module
+
+
 def dialog_logging(root):
-    import xml.etree.ElementTree as ET
-    config = ET.Element('Configuration',status='WARN')
-    appenders = ET.SubElement(config,'Appenders')
-    console = ET.SubElement(appenders,'Console',name='Console',target='SYSTEM_OUT')
-    ET.SubElement(console,'PatternLayout',pattern='[%d{HH:mm:ss}] [%t/%level]: %msg%n')
-    ET.SubElement(console,'ThresholdFilter',level='INFO',onMatch='ACCEPT',onMismatch='DENY')
-    file = ET.SubElement(appenders,'RollingFile',name='File',fileName='logs/latest.log',filePattern='logs/%d{yyyy-MM-dd}-%i.log.gz')
-    ET.SubElement(file,'PatternLayout',pattern='[%d{HH:mm:ss}] [%t/%level]: %msg%n')
-    ET.SubElement(file,'ThresholdFilter',level='INFO',onMatch='ACCEPT',onMismatch='DENY')
-    policies = ET.SubElement(file,'Policies')
-    ET.SubElement(policies,'OnStartupTriggeringPolicy')
-    ET.SubElement(policies,'SizeBasedTriggeringPolicy',size='10 MB')
-    evidence = ET.SubElement(appenders,'Console',name='Dialog',target='SYSTEM_OUT')
-    ET.SubElement(evidence,'PatternLayout',pattern='[CINTER_DIALOG] "%enc{%msg}{JSON}"%n')
-    ET.SubElement(evidence,'RegexFilter',regex=r'(?s)Received custom click action cinterforge:(?:npc|dialog)/[a-f0-9]{32} with payload .*',onMatch='ACCEPT',onMismatch='DENY',useRawMsg='false')
-    loggers = ET.SubElement(config,'Loggers')
-    logger = ET.SubElement(loggers,'Logger',name='net.minecraft.server.MinecraftServer',level='debug',additivity='true')
-    ET.SubElement(logger,'AppenderRef',ref='Dialog')
-    logger = ET.SubElement(loggers,'Root',level='info')
-    ET.SubElement(logger,'AppenderRef',ref='Console')
-    ET.SubElement(logger,'AppenderRef',ref='File')
-    path = Path(root)/'CinterForge-log4j2.xml'
-    if path.is_symlink(): raise ValueError('Linked Java logging configuration')
-    path.write_bytes(ET.tostring(config,encoding='utf-8',xml_declaration=True))
-    return path.resolve().as_uri()
+    return native_module('Java/Dialogs.py').dialog_logging(root)
 
 
-# Only the real console's storage query response is accepted, never player chat.
-CONSTRUCTION_STORAGE = 'cinterforge:construction'
-CONSTRUCTION_RESPONSE = re.compile(
-    r'^\[\d{2}:\d{2}:\d{2}\] \[Server thread/INFO\]: (?:System chat: )?(?:Storage )?'
-    + re.escape(CONSTRUCTION_STORAGE) + r' has the following contents: (.*)$')
-CONSTRUCTION_ENTRY = re.compile(r'\[I;\s*(-?\d+),\s*(-?\d+),\s*(-?\d+),\s*(-?\d+)\s*\]')
+# Keep the existing controller API while native console parsing lives in ServerSDK.
+_native_events = native_module('Java/Events.py')
+CONSTRUCTION_STORAGE = _native_events.CONSTRUCTION_STORAGE
+CONSTRUCTION_RESPONSE = _native_events.CONSTRUCTION_RESPONSE
+JAVA_PRESENCE = _native_events.JAVA_PRESENCE
+construction_requests = _native_events.construction_requests
+quiet_console_line = _native_events.quiet_console_line
 
 
-def construction_requests(line):
-    """Decode a vanilla data-get response containing the FIFO of integer arrays."""
-    match = CONSTRUCTION_RESPONSE.fullmatch(line)
-    if match is None:
-        return None
-    value = match.group(1).strip()
-    if value == '[]':
-        return []
-    if not re.fullmatch(r'\[\s*' + CONSTRUCTION_ENTRY.pattern +
-                        r'(?:\s*,\s*' + CONSTRUCTION_ENTRY.pattern + r')*\s*\]', value):
-        raise RuntimeError('Invalid Java construction request storage')
-    return [tuple(map(int, entry)) for entry in CONSTRUCTION_ENTRY.findall(value)]
+JavaConsole = native_module("Java/Console.py").JavaConsole
 
 
-# Only internal NPC command receipts are quieted. They are still delivered
-# to the controller's response queue for inventory/transaction verification.
-NPC_RECEIPT = re.compile(r'^\[\d{2}:\d{2}:\d{2}\] \[Server thread/INFO\]: (?:System chat: )?Storage cinterforge:npc_(?:done|check)_[a-f0-9]{32} has the following contents: .*')
-NPC_OBSERVATION = re.compile(r'^\[\d{2}:\d{2}:\d{2}\] \[Server thread/INFO\]: (?:System chat: )?[A-Za-z0-9_]{1,16} has the following entity data: \[.*\]$')
-JAVA_PRESENCE = re.compile(r'^\[\d{2}:\d{2}:\d{2}\] \[Server thread/INFO\]: (?:System chat: )?([A-Za-z0-9_]{1,16}) (joined|left) the game$')
+class Console(JavaConsole):
+    """CraftMaster mailbox and private dialog hooks for the generic native console."""
+    log = staticmethod(log)
 
-
-def quiet_console_line(line, *, observing=False):
-    match = CONSTRUCTION_RESPONSE.fullmatch(line)
-    return bool((match and (match.group(1).strip() == '[]' or match.group(1).lstrip().startswith('{'))) or NPC_RECEIPT.fullmatch(line)
-                or (observing and NPC_OBSERVATION.fullmatch(line)))
-
-
-class Console:
-    """Drive the real server's stdin, and require positive command barriers."""
     def __init__(self, command, root):
-        self.proc = subprocess.Popen(command, cwd=root, stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     text=True, encoding='utf-8', errors='replace', bufsize=1)
-        self.lines = queue.Queue()
         self.request_handler = None
         self.story_events = queue.Queue()
         self.story_event_enabled = False
@@ -418,43 +381,35 @@ class Console:
         self.online_players = set()
         self.request_pending = False
         self.request_polled_at = 0.0
-        def read():
-            try:
-                for line in self.proc.stdout:
-                    message = line.rstrip()
-                    if message.startswith('[CINTER_DIALOG] '):
-                        from lifecycle.npc_ui import java_dialog_event
-                        try:
-                            event = java_dialog_event(message)
-                            if event is not None: self.story_events.put(event)
-                        except (ValueError,TypeError,KeyError):
-                            log('Rejected malformed native dialog response')
-                        continue  # Never expose dialog bearer IDs or private text in logs.
-                    # Track native presence events (not player chat). The host
-                    # uses these to avoid frequent empty-world observations.
-                    presence = JAVA_PRESENCE.fullmatch(message)
-                    if presence:
-                        if presence[2] == 'joined':
-                            self.online_players.add(presence[1])
-                        else:
-                            self.online_players.discard(presence[1])
-                        self.story_events.put({'type':'player_join' if presence[2]=='joined' else 'player_leave','player':presence[1]})
-                    if not quiet_console_line(message, observing=self.npc_observing):
-                        print(line, end='', flush=True)
-                    self.lines.put(line.rstrip())
-            except Exception as error:
-                # Report a failed reader to the waiting caller immediately.
-                self.lines.put(error)
-            finally:
-                self.lines.put(None)
-        self.reader = threading.Thread(target=read, daemon=True)
-        self.reader.start()
+        super().__init__(command, root)
 
-    def send(self, command):
-        if self.proc.poll() is not None:
-            raise RuntimeError(f'Java server exited: {self.proc.returncode}')
-        self.proc.stdin.write(command + '\n')
-        self.proc.stdin.flush()
+    def handle_line(self, line, message):
+        if message.startswith('[CINTER_DIALOG] '):
+            from lifecycle.npc_ui import java_dialog_event
+            try:
+                event = java_dialog_event(message)
+                if event is not None: self.story_events.put(event)
+            except (ValueError,TypeError,KeyError):
+                log('Rejected malformed native dialog response')
+            return False  # Never expose dialog bearer IDs or private text in logs.
+        # Track native presence events (not player chat). The host
+        # uses these to avoid frequent empty-world observations.
+        presence = JAVA_PRESENCE.fullmatch(message)
+        if presence:
+            if presence[2] == 'joined':
+                self.online_players.add(presence[1])
+            else:
+                self.online_players.discard(presence[1])
+            self.story_events.put({'type':'player_join' if presence[2]=='joined' else 'player_leave','player':presence[1]})
+        if not quiet_console_line(message, observing=self.npc_observing):
+            print(line, end='', flush=True)
+        return True
+
+    def poll_requests(self):
+        self.poll_construction()
+
+    def consume_request(self, line):
+        return self.consume_construction(line)
 
     def poll_construction(self):
         if (getattr(self, 'request_handler', None) is not None and not self.request_pending
@@ -471,15 +426,8 @@ class Console:
         if match is None:return False
         value=match[1].strip()
         if getattr(self,'story_event_enabled',False) and value.startswith('{'):
-            from lifecycle.npc_ui import decode_event_storage
             try:
-                mailbox=decode_event_storage(value)
-                requests=mailbox.get('requests',[])
-                events=mailbox.get('events',[])
-                if not isinstance(requests,list) or any(not isinstance(row,list) or len(row)!=4 or any(type(i) is not int for i in row) for row in requests):
-                    raise ValueError('Invalid native construction FIFO')
-                if not isinstance(events,list) or len(events)>1024 or any(not isinstance(event,dict) for event in events):
-                    raise ValueError('Invalid native Story event FIFO')
+                mailbox, requests, events = _native_events.decode_mailbox(value)
                 self.request_pending=False
                 if mailbox.get('event_overflow'):
                     log('Story event mailbox overflow: excess native events were dropped')
@@ -509,69 +457,6 @@ class Console:
             else:
                 log('Rejected unknown Java construction request')
         return True
-
-    def wait(self, predicate, timeout, *, reject_errors=True):
-        end = time.monotonic() + timeout
-        result = []
-        heartbeat = time.monotonic() + 15
-        while time.monotonic() < end:
-            self.poll_construction()
-            try:
-                line = self.lines.get(timeout=min(1, max(.01, end - time.monotonic())))
-            except queue.Empty:
-                if time.monotonic() >= heartbeat:
-                    log('Waiting for server response...')
-                    heartbeat = time.monotonic() + 15
-                continue
-            if isinstance(line, Exception):
-                raise RuntimeError(f'Java server output reader failed: {line}') from line
-            if line is None:
-                raise RuntimeError('Java server exited before completing the requested operation')
-            if self.consume_construction(line):
-                continue
-            result.append(line)
-            if reject_errors and any(s in line for s in ('Unknown or incomplete command', 'Incorrect argument for command', 'Incomplete (expected', '<--[HERE]', 'That position is not loaded', 'Too many blocks', 'No chunk was marked')):
-                raise RuntimeError('Java command failed: ' + line)
-            if predicate(line):
-                return result
-        raise RuntimeError('Timed out waiting for Java server response')
-
-    @staticmethod
-    def said(line, token):
-        return bool(re.search(r'\[Server\] ' + re.escape(token) + r'\s*$', line))
-
-    def batch(self, commands, timeout=120):
-        token = 'CINTER_DONE_' + uuid.uuid4().hex
-        for command in commands:
-            self.send(command)
-        self.send('say ' + token)
-        return self.wait(lambda line: self.said(line, token), timeout)
-
-    def loaded(self, chunks):
-        # Check every target chunk, not just a corner or elapsed sleep.
-        deadline = time.monotonic() + 600
-        while time.monotonic() < deadline:
-            token = 'CINTER_LOADED_' + uuid.uuid4().hex
-            checks = ' '.join(f'if loaded {x*16} 64 {z*16}' for x,z in chunks)
-            lines = self.batch([f'execute in minecraft:overworld {checks} run say {token}'])
-            if any(self.said(line, token) for line in lines):
-                return
-            time.sleep(1)
-        raise RuntimeError('Requested Java chunks did not become fully loaded')
-
-    def stop(self):
-        if self.proc.poll() is None:
-            try:
-                self.send('stop')
-                self.proc.wait(timeout=180)
-            except (OSError, subprocess.TimeoutExpired, RuntimeError):
-                self.proc.kill()
-                self.proc.wait(timeout=20)
-                raise RuntimeError('Java server failed to stop cleanly')
-        self.reader.join(timeout=5)
-        if self.proc.returncode:
-            raise RuntimeError(f'Java server stopped with exit {self.proc.returncode}')
-
 
 def batches(size):
     # Centered, region-aligned square. Bound individual forceload transactions.
@@ -1182,7 +1067,7 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None, *, p
         from data.craftu_construct import create, LIMIT
     if len(origin)!=3 or any(type(v) is not int for v in origin) or not -64<=origin[1]<=319 or max(abs(origin[0]),abs(origin[2]))>29_999_000:
         raise ValueError('Construction origin outside the Java world')
-    compact = project is not None and (project/'Data/item-artwork.json').is_file()
+    compact = project is not None and (authored_root(project)/'item-artwork.json').is_file()
     label=world.name if compact else 'CraftU'
     if compact:
         models=None; structures=None; authoring=False
@@ -1201,8 +1086,8 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None, *, p
     else:
         legacy_project, models = craftu_construction_inputs(root,data_dir)
         if project is not None:
-            world_id=json.loads((project/'Data/world.json').read_text(encoding='utf-8'))['story_id']
-            legacy_id=json.loads((legacy_project/'Data/world.json').read_text(encoding='utf-8'))['story_id']
+            world_id=json.loads((authored_root(project)/'world.json').read_text(encoding='utf-8'))['story_id']
+            legacy_id=json.loads((authored_root(legacy_project)/'world.json').read_text(encoding='utf-8'))['story_id']
             if world_id != legacy_id:
                 raise RuntimeError('Bound Story has no prepared construction closure: '+world_id)
         project=legacy_project
@@ -1328,7 +1213,7 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None, *, p
             from world_authoring import bind_design
         except ModuleNotFoundError:
             from data.world_authoring import bind_design
-        authored_world = json.loads((project / 'Data/world.json').read_text(encoding='utf-8'))
+        authored_world = json.loads((authored_root(project)/'world.json').read_text(encoding='utf-8'))
         bind_design(world, authored_world['story_id'], list(origin), project=project)
         publish_construction_binding(server, world)
         log(f'{label} command stream completed: {done:,}/{total:,} attempted; {failed_commands:,} command warnings; native gameplay and merchandise acceptance still required')
@@ -1551,8 +1436,8 @@ def publish_construction_binding(server, world):
 
 def story_spawn_commands(project, origin):
     """Translate the authored starting Place into native spawn commands."""
-    world = json.loads((project / 'Data/world.json').read_text(encoding='utf-8'))
-    layout = json.loads((project / 'Data/layout.json').read_text(encoding='utf-8'))
+    world = json.loads((authored_root(project)/'world.json').read_text(encoding='utf-8'))
+    layout = json.loads((authored_root(project)/'layout.json').read_text(encoding='utf-8'))
     place = layout.get('places', {}).get(world.get('start_location_id'))
     if not isinstance(place, dict) or not isinstance(place.get('anchor'), list):
         return []
@@ -1688,6 +1573,7 @@ def host_foreground(command,root,name,*,managed_console=False,data_dir=None,worl
                     try:java_dispatch_event(server,npc,event)
                     except (OSError,ValueError,RuntimeError,KeyError,TypeError) as error:
                         log('Story event failed: '+str(error))
+                npc.tick_room_views()
             try: text=jobs.get(timeout=.15)
             except queue.Empty: continue
             if text == 'cinter:help':
@@ -1720,7 +1606,7 @@ def host_foreground(command,root,name,*,managed_console=False,data_dir=None,worl
                             project=bound_construction_project(world,root,data_dir,projects_root)
                             if project is None and text.split()[0]=='cinter:construct':
                                 raise ValueError('Bind this world to a Story before construction')
-                            if project is not None and (project/'Data/item-artwork.json').is_file():
+                            if project is not None and (authored_root(project)/'item-artwork.json').is_file():
                                 from lifecycle.npc_ui import LOBBY_STORY, reset_lobby_sessions
                                 if project.name == LOBBY_STORY:
                                     if story_python is None:
@@ -1740,13 +1626,14 @@ def host_foreground(command,root,name,*,managed_console=False,data_dir=None,worl
                                     construct_craftu(server,root,world,origin,cancelled,startup_data,project=project,before_build=reset_before_build)
                                     from lifecycle.npc_ui import NativeNpcHost, JavaNpcAdapter, configure_java_volumes, java_npc_batch
                                     npc=NativeNpcHost(world,project,data_dir,story_python,'java',JavaNpcAdapter(server,data_dir))
-                                    configure_java_volumes(server,project,world)
-                                    java_npc_batch(server,['function cinterforge:events/init'])
-                                    server.story_event_enabled=True
-                                    # Discard events emitted against the previous construction.
+                                    # Drain only the OLD host queue. Init starts the new
+                                    # native scan; never discard its first place transition.
                                     while True:
                                         try: server.story_events.get_nowait()
                                         except queue.Empty: break
+                                    configure_java_volumes(server,project,world)
+                                    java_npc_batch(server,['function cinterforge:events/init'])
+                                    server.story_event_enabled=True
                                     npc.emit('server_started')
                                     for player in sorted(server.online_players):
                                         try: npc.join(player)

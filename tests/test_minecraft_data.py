@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 from lifecycle import minecraft_data as m
 from lifecycle import driver
+from data.CinterForgeBedrockAccess import authored_essentials_roots, authored_essentials_sources
 
 
 class ReferenceDataTest(unittest.TestCase):
@@ -115,73 +116,84 @@ class ReferenceDataTest(unittest.TestCase):
                     self.assertEqual(prepare.call_args.args[1], owner)
 
     def test_project_owned_content_sources(self):
+        from data import craftu_construct as owner
+        from lifecycle.runtime_api import server_sdk_root
+        from lifecycle.runtime_sdk import distribution
         authored = driver.REPO/'data'
-        sources = m.authored_runtime_sources(authored, driver.DATA)
-        project = self.project_data
-        for pack in m.PROJECT_PACKS:
-            self.assertFalse((authored/pack).exists(), 'Authored content must not be duplicated in the repo')
-            paths = [path for name,path in sources.items() if name.startswith(pack+'/')]
-            self.assertTrue(paths)
-            lobby_data = driver.BUILDS/'InteractiveFiction/Projects'/m.LOBBY_PROJECT/'Data'
-            self.assertTrue(all(path.is_relative_to(project) or path.is_relative_to(lobby_data) for path in paths))
-        driver.asset_check(authored, authored=True)
-        with tempfile.TemporaryDirectory() as temp:
-            missing = Path(temp)/'Data'; missing.mkdir()
-            with patch.object(m,'project_content_data',return_value=missing):
-                with self.assertRaisesRegex(RuntimeError,'Missing or linked CraftU project content'):
-                    driver.asset_check(authored, authored=True)
-
-        # The canonical Lobby is the only required authored Story. No
-        # second authored project may exist in the CraftMaster checkout.
+        canonical = owner.canonical_lobby(driver.REPO,driver.BUILDS)
+        sdk = driver.REPO/'RuntimeSDK'
         with tempfile.TemporaryDirectory(dir=driver.BUILDS) as directory:
             builds = Path(directory)
-            projects = builds/'InteractiveFiction/Projects'
+            local = builds/'OwnerSDK'
+            shutil.copytree(sdk,local,ignore=shutil.ignore_patterns('__pycache__','.DS_Store','._*','Intermediates','Build','Index'))
+            lobby = builds/'InteractiveFiction/Projects'/canonical.name
+            shutil.copytree(canonical,lobby,ignore=shutil.ignore_patterns('__pycache__','.DS_Store','._*','Intermediates','Build','Index','Game','Site'))
+            staged = builds/'CinterForgeServer/ServerSDK/Stage/ServerSDK'
+            shutil.copytree(server_sdk_root(driver.BUILDS),staged)
+            shutil.copytree(distribution(driver.BUILDS),distribution(builds))
             for story in ('STORY-Dracula','STORY-Candlewood'):
-                (projects/story/'Data').mkdir(parents=True)
-                (projects/story/'Data/layout.json').write_text('{}')
-            lobby = projects/m.LOBBY_PROJECT
-            canonical = driver.BUILDS/'InteractiveFiction/Projects'/m.LOBBY_PROJECT
-            for group in ('Data', 'Source'):
-                shutil.copytree(canonical/group, lobby/group,
-                                ignore=shutil.ignore_patterns('Intermediates', 'Build', 'Index', '.DS_Store', '__MACOSX', '._*'))
+                path=builds/'InteractiveFiction/Projects'/story/'Data'
+                path.mkdir(parents=True); (path/'layout.json').write_text('{}')
             (lobby/'Source/Intermediates').mkdir()
             (lobby/'Source/Intermediates/stale.json').write_text('{}')
-            (lobby/'Data/.DS_Store').write_text('noise')
-            self.assertFalse((authored/'Projects').exists())
-            with patch.dict(os.environ,{'CINTER_BUILDS_ROOT':str(builds),'CINTER_CRAFTU_PROJECT':'','CINTER_WORLD_PROJECT':''}), patch.object(driver,'BUILDS',builds):
-                standalone = m.authored_runtime_sources(authored, driver.DATA)
-                self.assertEqual(standalone['java_object_resources/pack.mcmeta'],lobby/'Data/java_object_resources/pack.mcmeta')
-                prefix = 'Projects/'+m.LOBBY_PROJECT+'/'
-                self.assertEqual(standalone[prefix+'Data/bedrock_status_bridge/manifest.json'], lobby/'Data/bedrock_status_bridge/manifest.json')
-                self.assertFalse(any('Intermediates' in name or '.DS_Store' in name for name in standalone))
-                self.assertTrue(all(path.is_relative_to(lobby) for name, path in standalone.items() if name.startswith(prefix)))
-                (lobby/'Data/layout.json').rename(lobby/'Data/layout.missing')
-                with self.assertRaisesRegex(RuntimeError, 'Missing canonical Lobby'):
-                    m.authored_runtime_sources(authored, driver.DATA)
-                (lobby/'Data/layout.missing').rename(lobby/'Data/layout.json')
-                self.assertFalse(any(name.startswith('craftu/') for name in standalone))
+            (lobby/'Source/.DS_Store').write_text('noise')
+            with patch.dict(os.environ,{'CINTER_BUILDS_ROOT':str(builds),'CINTERFORGE_ASSETS_ROOT':str(builds/'Assets'),'CINTERFORGE_PROJECTS_ROOT':'','CINTER_CRAFTU_PROJECT':'','CINTER_WORLD_PROJECT':''}), patch.object(driver,'BUILDS',builds), patch.object(owner,'craftmaster_assets',return_value=local):
+                standalone=m.authored_runtime_sources(authored,driver.DATA,builds)
+                shared=local/'Java'
+                self.assertEqual(standalone['java_object_resources/pack.mcmeta'],shared/'java_object_resources/pack.mcmeta')
+                self.assertEqual(standalone['java_object_resources/assets/cinterforge/textures/object/arcade_screen.png'],shared/'java_object_resources/assets/cinterforge/textures/object/arcade_screen.png')
+                packs,bindings=m.story_item_pack_inputs(lobby)
+                self.assertEqual(set(bindings),{'gold-coin','popcorn'})
+                java=packs['java_object_resources']
+                self.assertEqual(len(java),8)
+                self.assertNotIn('assets/cinterforge/textures/object/arcade_screen.png',java)
+                self.assertEqual(len(json.loads(java['assets/minecraft/atlases/items.json'])['sources']),2)
+                self.assertFalse(any('/item/story/' in n or '/items/story/' in n for n in standalone if n.startswith('java_object_resources/')))
+                self.assertEqual(standalone['java_object_datapack/pack.mcmeta'],shared/'java_object_datapack/pack.mcmeta')
+                prefix='Projects/'+m.LOBBY_PROJECT+'/'
+                self.assertFalse(any(n.startswith(prefix+'Data/') for n in standalone))
+                for pack in ('bedrock_status_bridge','bedrock_terminal_resources'):
+                    self.assertEqual(standalone[pack+'/manifest.json'],authored_essentials_roots(authored,builds)[pack]/'manifest.json')
+                    self.assertFalse(any(n.startswith(prefix+'Source/'+pack+'/') for n in standalone))
+                for name in ('Events.js','Status.js','PlayerPositions.js','Inventory.js','Forms.js','Observations.js'):
+                    self.assertEqual(standalone['bedrock_status_bridge/scripts/'+name],staged/'Bedrock'/name)
+                for name in ('TerminalGeometry.js','StoragePolicy.js','SpatialPolicy.js'):
+                    self.assertEqual(standalone['bedrock_status_bridge/scripts/'+name],staged/'Bedrock/JavaScript'/name)
+                policy=staged/'Bedrock/JavaScript/SpatialPolicy.js'
+                original=policy.read_bytes()
+                try:
+                    policy.write_bytes(original+b'\n// changed after Stage')
+                    with self.assertRaisesRegex(RuntimeError,'unverified Essentials member'):
+                        m.authored_runtime_sources(authored,driver.DATA,builds)
+                finally:
+                    policy.write_bytes(original)
+                self.assertIn(prefix+'Source/bedrock_object_datapack/manifest.json',standalone)
+                self.assertIn(prefix+'Source/bedrock_object_resources/manifest.json',standalone)
+                self.assertFalse(any('Intermediates' in n or '.DS_Store' in n for n in standalone if n.startswith(prefix)))
+                self.assertTrue(all(path.is_relative_to(lobby) for name,path in standalone.items() if name.startswith(prefix)))
+                layout=lobby/'Source/layout.json'; layout.rename(layout.with_suffix('.missing'))
+                with self.assertRaisesRegex(RuntimeError,'Missing canonical Lobby'):
+                    m.authored_runtime_sources(authored,driver.DATA,builds)
+                layout.with_suffix('.missing').rename(layout)
+                self.assertFalse(any(n.startswith('craftu/') for n in standalone))
                 self.assertEqual(m.craftu_runtime_sources(builds,authored),{})
                 self.assertIsNone(driver.setup_mosaicary_structures())
                 driver.asset_check(authored,authored=True)
+                self.assertFalse((builds/'Assets/CraftMaster').exists())
 
     def test_new_runtime_resources_discovered_without_allowlist(self):
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp) / 'data'
-            for name in ('NewEditor.js', 'new_module.py', 'BedrockReport/new.html',
-                         'new_pack/assets/file.json', 'mappings/draft.json',
-                         '.DS_Store', 'new_pack/.DS_Store', 'new_pack/Icon\r',
-                         'new_pack/._file.json', '__MACOSX/noise', '__pycache__/module.pyc'):
-                path = root / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text('fixture')
+            root=Path(temp)/'data'
+            for name in ('NewEditor.js','new_module.py','BedrockReport/new.html','new_pack/assets/file.json','mappings/draft.json','.DS_Store','new_pack/.DS_Store','new_pack/Icon\r','new_pack/._file.json','__MACOSX/noise','__pycache__/module.pyc'):
+                path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text('fixture')
             from data import craftu_construct
-            lobby = Path(temp)/'Lobby'
-            (lobby/'Data').mkdir(parents=True)
-            (lobby/'Source').mkdir()
-            with patch.object(craftu_construct, 'canonical_lobby', return_value=lobby), patch.object(craftu_construct, 'craftu_content_project', return_value=None), patch.object(m, 'base_project_pack_sources', return_value={}):
-                sources = m.authored_runtime_sources(root, ())
-            self.assertEqual(set(sources), {'NewEditor.js', 'new_module.py', 'BedrockReport/new.html',
-                'new_pack/assets/file.json', 'world_artifacts.py', 'minecraft_data.py'})
+            lobby=craftu_construct.canonical_lobby(driver.REPO,driver.BUILDS)
+            from lifecycle.runtime_sdk import distribution
+            with patch.object(craftu_construct,'canonical_lobby',return_value=lobby), patch.object(craftu_construct,'craftu_content_project',return_value=None), patch.object(m,'base_project_pack_sources',return_value={}):
+                sources=m.authored_runtime_sources(root,(),driver.BUILDS,runtime_sdk=distribution(driver.BUILDS))
+            expected={'NewEditor.js','new_module.py','BedrockReport/new.html','new_pack/assets/file.json'}
+            self.assertTrue(expected <= set(sources))
+            self.assertFalse(any(n.startswith(('mappings/','__MACOSX/','__pycache__/')) or '.DS_Store' in n or '._' in n for n in sources))
 
     def test_craftu_item_artwork_closure(self):
         from html.parser import HTMLParser
@@ -1214,7 +1226,7 @@ print('Pack and plan verified:',count)
             runtime_data=root/'Runtime/data'
             sources=m.authored_runtime_sources(driver.REPO/'data',driver.DATA,driver.BUILDS)
             for relative, source in sources.items():
-                if relative.startswith('Projects/'+canonical.name+'/'):
+                if relative.startswith(('Projects/'+canonical.name+'/', 'Projects/RuntimeSDK/')):
                     target=runtime_data/relative
                     target.parent.mkdir(parents=True,exist_ok=True)
                     shutil.copy2(source,target)
@@ -1225,23 +1237,28 @@ print('Pack and plan verified:',count)
             project=projects/bundled.name
             shutil.copytree(bundled,project)
             # Prove the selected copy wins, not the packaged source or CraftU.
-            layout_path=project/'Data/layout.json'; layout=json.loads(layout_path.read_text())
-            layout['things']['terminal']['anchor']=[-4,1,3]
+            layout_path=project/'Source/layout.json'; layout=json.loads(layout_path.read_text())
+            layout['things']['map']['anchor']=[1,2,-6]
             layout_path.write_text(json.dumps(layout))
-            with patch.dict(os.environ,{'CINTER_WORLD_PROJECT':'','CINTER_BUILDS_ROOT':str(root/'Builds')}):
+            with patch.dict(os.environ,{'CINTER_WORLD_PROJECT':'','CINTERFORGE_PROJECTS_ROOT':''}):
                 self.assertEqual(c.story_project(bundled.name,root,runtime_data),bundled)
                 self.assertIsNone(runtime['bound_construction_project'](world,root,runtime_data,projects))
                 # Test the real installed entry point, without an authoring
                 # checkout on its import path. This is a stopped-save fixture.
                 import subprocess
                 modules=('minecraft_data.py','story_sessions.py','world_artifacts.py',
-                         'world_authoring.py','world_commands.py','WorldCommands.json','craftu_construct.py')
+                         'world_authoring.py','world_commands.py','craftu_construct.py','story_paths.py')
                 for name in modules:
                     shutil.copy2(sources[name],runtime_data/name)
+                for name, path in sources.items():
+                    if name.startswith(('java_object_resources/','java_object_datapack/','ServerSDK/')):
+                        dest = runtime_data/name; dest.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(path,dest)
                 manifest={'schema':'cinterforge.craftmaster.stage.v1', 'files':{
                     'data/'+name:m.digest(runtime_data/name) for name in modules}}
                 (runtime_data.parent/'manifest.json').write_text(json.dumps(manifest))
                 env=dict(os.environ); env.pop('PYTHONPATH',None)
+                env.pop('CINTERFORGE_ASSETS_ROOT',None)
+                env['CINTER_BUILDS_ROOT']=str(root/'Builds')
                 command=[sys.executable,'-B',str(runtime_data/'minecraft_data.py'),
                          'story','attach',str(project),str(world)]
                 result=subprocess.run(command,cwd=runtime_data,env=env,capture_output=True,text=True,timeout=120)
@@ -1266,23 +1283,26 @@ print('Pack and plan verified:',count)
                 with zipfile.ZipFile(pack) as attached, zipfile.ZipFile(io.BytesIO(attached.read('BedrockBehavior.mcpack'))) as behavior:
                     definition=json.loads(behavior.read('items/'+novel['item'].split(':',1)[1]+'.json'))['minecraft:item']
                     self.assertEqual(definition['description']['identifier'],novel['item'])
+                    self.assertEqual(definition['description']['menu_category'],{'category':'items','is_hidden_in_commands':False})
+                    coin=json.loads(behavior.read('items/gold_coin.json'))['minecraft:item']
+                    self.assertEqual(coin['description']['menu_category'],{'category':'items','is_hidden_in_commands':False})
                     self.assertEqual(definition['components']['minecraft:icon']['textures']['default'],'cinter_graphic_novel')
                 self.assertEqual(runtime['bound_construction_project'](world,root,runtime_data,projects),project)
                 with patch.dict(os.environ,{'CINTER_WORLD_PROJECT':str(projects/'STORY-Other')}):
                     with self.assertRaisesRegex(ValueError,'differs from bound Story'):
                         runtime['bound_construction_project'](world,root,runtime_data,projects)
                 warnings=[]; plan=root/'Construct.mcfunction'
-                count=c.create(project,None,(100,64,100),plan,warnings.append,data=project/'Data')
+                count=c.create(project,None,(100,64,100),plan,warnings.append,data=project/'Source')
                 commands=[line for line in plan.read_text().splitlines() if not line.startswith('#')]
                 self.assertEqual(len(commands),count)
                 self.assertFalse(any(line.startswith('WARNING:') for line in warnings),warnings)
-                self.assertEqual([line for line in commands if line.startswith('fill ') and not line.endswith('minecraft:air')],['fill 92 63 94 108 63 106 minecraft:smooth_stone', 'fill 92 64 94 108 70 94 minecraft:smooth_stone'])
+                self.assertEqual([line for line in commands if line.startswith('fill ') and not line.endswith('minecraft:air')],['fill 92 63 94 108 63 106 minecraft:smooth_stone', 'fill 92 64 94 108 70 94 minecraft:smooth_stone', 'fill 99 66 94 103 69 94 minecraft:green_concrete'])
                 first_build=next(i for i,line in enumerate(commands) if line.endswith('minecraft:smooth_stone'))
                 self.assertTrue(all(line.startswith('kill ') or line.endswith('minecraft:air') for line in commands[:first_build]))
                 self.assertIn('fill 92 64 94 108 70 110 minecraft:air',commands[:first_build])
                 self.assertIn('kill @e[type=!minecraft:player,x=92,y=64,z=94,dx=16,dy=6,dz=16]',commands[:first_build])
                 moved=root/'Moved.mcfunction'
-                c.create(project,None,(0,-60,0),moved,warnings.append,data=project/'Data',previous_origin=(100,64,100))
+                c.create(project,None,(0,-60,0),moved,warnings.append,data=project/'Source',previous_origin=(100,64,100))
                 moved_commands=[line for line in moved.read_text().splitlines() if not line.startswith('#')]
                 first_moved_build=next(i for i,line in enumerate(moved_commands) if line.endswith('minecraft:smooth_stone'))
                 clearing=moved_commands[:first_moved_build]
@@ -1300,9 +1320,10 @@ print('Pack and plan verified:',count)
                                     and 'CINTERFORGE' in line and 'LOBBY' in line for line in commands))
                 self.assertTrue(any('cinterforge.visual.cinterforge' in line and line.startswith('summon ') for line in commands))
                 self.assertTrue(any('minecraft:block_display' in line and '"scale":[5.0f,4.0f,0.0625f]' in line for line in commands))
-                self.assertTrue(any(line.startswith('summon minecraft:item_display 96.5 65.5 103.0') and 'cinterforge.terminal.1' in line for line in commands))
+                self.assertTrue(any(line.startswith('summon minecraft:block_display 99 66 95.0625') and 'cinterforge.story_map.map' in line for line in commands))
+                self.assertTrue(any(line.startswith('summon minecraft:interaction 94.5 64 105.5') and 'cinterforge.story_arcade.workstation' in line for line in commands))
                 self.assertTrue(any('cinterforge.visual.collection' in line and line.startswith('summon ') for line in commands))
-                pdf=project/'Data/Books/Lets-All-Go-to-the-Lobby.pdf'
+                pdf=project/'Source/Books/Lets-All-Go-to-the-Lobby.pdf'
                 self.assertTrue(any('chiseled_bookshelf' in line and hashlib.sha256(pdf.read_bytes()).hexdigest() in line for line in commands))
                 vendor = next(line for line in commands if 'cinterforge.story_person.cinter' in line and line.startswith('summon minecraft:villager '))
                 self.assertIn('Recipes:[]', vendor)  # Story purchases, never vanilla offers
@@ -1329,7 +1350,7 @@ print('Pack and plan verified:',count)
     def test_lobby_stationary_vendor_and_visual_sync(self):
         from data import craftu_construct as c
         project = c.canonical_lobby(driver.REPO, driver.BUILDS)
-        data = project/'Data'
+        data = project/'Source'
         with tempfile.TemporaryDirectory() as temp:
             plan = Path(temp)/'Construct.mcfunction'
             c.create(project, None, (0,-60,0), plan, data=data)
@@ -1353,12 +1374,17 @@ print('Pack and plan verified:',count)
         self.assertIn('unless data entity @s {NoAI:1b} run data merge entity @s {NoAI:1b}',guard)
         self.assertNotIn('run tp @s',guard)
         self.assertIn(b'NoAI:1b',members[prefix+'characters.mcfunction'])
+        self.assertIn(b'cf_evt_ack',members[prefix+'retry.mcfunction'])
+        self.assertIn(b'\"index\":1',members[prefix+'enter_1.mcfunction'])
+        self.assertIn(b'arcade_interact',members['data/cinterforge/function/arcade/workstation.mcfunction'])
+        self.assertIn('fill -2 -58 -6 2 -55 -6 minecraft:green_concrete',commands)
+        self.assertTrue(any('minecraft:interaction' in line and 'cinterforge.story_arcade.workstation' in line for line in commands))
         self.assertIn(b'schedule function cinterforge:events/lobby_vendor 1t replace',members[prefix+'init.mcfunction'])
         server=Mock()
         with patch('data.world_authoring.design_binding',return_value=[0,-60,0]):
             configure_java_volumes(server,project,Path('/unused'))
         server.send.assert_any_call('data modify storage cinterforge:event_config lobby_vendor set value {"x":-5.5,"y":-60,"z":4.5}')
-        funcs = data/'java_object_datapack/data/cinterforge/function/cinter'
+        funcs = c.shared_java_data(driver.REPO, driver.BUILDS)/'java_object_datapack/data/cinterforge/function/cinter'
         sync = (funcs/'sync.mcfunction').read_text().splitlines()
         # The existing tick must not undo construction's stationary policy.
         self.assertFalse([line for line in sync if 'NoAI:0b' in line])
@@ -1756,20 +1782,21 @@ print('Pack and plan verified:',count)
 
     def test_bedrock_binder_storage_pack(self):
         root=Path(driver.REPO) / 'data'
-        item=json.loads((root/'bedrock_status_bridge/items/binder.json').read_text())['minecraft:item']['components']
+        bp=authored_essentials_roots(root,driver.BUILDS)['bedrock_status_bridge']
+        item=json.loads((bp/'items/binder.json').read_text())['minecraft:item']['components']
         self.assertEqual(item['minecraft:storage_item']['allowed_items'], ['cinter:card'])
         self.assertEqual(item['minecraft:storage_item']['max_slots'],64)
         self.assertIn('minecraft:bundle_interaction',item)
-        novel=json.loads((root/'bedrock_status_bridge/items/graphic_novel.json').read_text())
+        novel=json.loads((bp/'items/graphic_novel.json').read_text())
         self.assertEqual(novel['minecraft:item']['components']['minecraft:max_stack_size'],16)
         self.assertIn('minecraft:bookshelf_books',novel['minecraft:item']['components']['minecraft:tags']['tags'])
-        resource=root/'bedrock_terminal_resources'
+        resource=authored_essentials_roots(root, driver.BUILDS)['bedrock_terminal_resources']
         textures=json.loads((resource/'textures/textures_list.json').read_text())
         for suffix in ('','_open_front','_open_back'):
             name='textures/items/cinter_binder'+suffix
             self.assertIn(name,textures)
             self.assertTrue((resource/(name+'.png')).is_file())
-        behavior=json.loads((root/'bedrock_status_bridge/manifest.json').read_text())
+        behavior=json.loads((bp/'manifest.json').read_text())
         resources=json.loads((resource/'manifest.json').read_text())
         dep=next(d for d in behavior['dependencies'] if d.get('uuid')==resources['header']['uuid'])
         self.assertEqual(dep['version'],resources['header']['version'])
@@ -1777,7 +1804,7 @@ print('Pack and plan verified:',count)
 
     def test_cinter_native_character_pack_closure(self):
         root=driver.REPO/'data'
-        bp=root/'bedrock_status_bridge'; rp=root/'bedrock_terminal_resources'
+        packs=authored_essentials_roots(root, driver.BUILDS); bp=packs['bedrock_status_bridge']; rp=packs['bedrock_terminal_resources']
         load=lambda path: json.loads(path.read_text())
         entity=load(bp/'entities/cinter.json')['minecraft:entity']
         client=load(rp/'entity/cinter.entity.json')['minecraft:client_entity']['description']
@@ -1800,8 +1827,7 @@ print('Pack and plan verified:',count)
         trades=load(bp/entity['components']['minecraft:economy_trade_table']['table'])['tiers'][0]['trades']
         self.assertEqual(len(trades),15)
         self.assertTrue(entity['components']['minecraft:economy_trade_table']['persist_trades'])
-        goal=entity['components']['minecraft:behavior.move_to_block']
-        self.assertEqual(goal['on_stay_completed'],[{'event':'cinter:work_completed','target':'self'}])
+        self.assertNotIn('minecraft:behavior.move_to_block',entity['components'])
         for name in ('work_completed','resupplying'):
             self.assertEqual(entity['description']['properties']['cinter:'+name],
                              {'type':'bool','default':False,'client_sync':False})
@@ -1811,8 +1837,11 @@ print('Pack and plan verified:',count)
         self.assertEqual(entity['events']['cinter:clear_resupply']['remove']['component_groups'],['cinter:trade_resupply'])
         self.assertTrue(all('minecraft:economy_trade_table' not in group for group in entity['component_groups'].values()))
         self.assertEqual(entity['components']['minecraft:movement'],{'value':0.17})
-        self.assertEqual(entity['components']['minecraft:behavior.random_stroll']['speed_multiplier'],1.0)
-        self.assertEqual(goal['speed_multiplier'],1.0)
+        self.assertNotIn('minecraft:behavior.random_stroll',entity['components'])
+        interaction=entity['components']['minecraft:interact']['interactions'][0]
+        self.assertFalse(interaction['use_item'])
+        self.assertEqual(interaction['on_interact']['filters']['all_of'][1]['value'],'cinterforge.story_person.cinter')
+        self.assertIn(interaction['on_interact']['event'],entity['events'])
         self.assertNotIn('minecraft:timer',entity['components'])
         self.assertEqual(entity['components']['minecraft:scale'],{'value':1.0})
         self.assertEqual(entity['component_groups']['cinter:body_v118'],
@@ -1843,7 +1872,7 @@ print('Pack and plan verified:',count)
 
     def test_storage_pack_and_installed_closure(self):
         import runpy
-        root=driver.REPO/'data'; bp=root/'bedrock_status_bridge'; rp=root/'bedrock_terminal_resources'
+        root=driver.REPO/'data'; packs=authored_essentials_roots(root, driver.BUILDS); bp=packs['bedrock_status_bridge']; rp=packs['bedrock_terminal_resources']
         load=lambda path: json.loads(path.read_text())
         geometries={g['description']['identifier']:g for g in load(rp/'models/entity/cinter_storage.geo.json')['minecraft:geometry']}
         controllers=load(rp/'render_controllers/cinter_storage.render_controllers.json')['render_controllers']
@@ -1879,8 +1908,7 @@ print('Pack and plan verified:',count)
         self.assertFalse(upper['components']['minecraft:selection_box'])
         self.assertFalse(upper['components']['minecraft:destructible_by_mining'])
         self.assertFalse(upper['components']['minecraft:destructible_by_explosion'])
-        goal=load(bp/'entities/cinter.json')['minecraft:entity']['components']['minecraft:behavior.move_to_block']
-        self.assertEqual(goal['target_blocks'],[upper['description']['identifier']])
+        self.assertNotIn('minecraft:behavior.move_to_block',load(bp/'entities/cinter.json')['minecraft:entity']['components'])
         self.assertEqual(load(bp/'items/cinterforge.json')['minecraft:item']['components']['minecraft:block_placer']['block'],'minecraft:lectern')
         java=self.project_data/'java_object_resources/assets/cinterforge'
         cabinet=load(java/'models/object/cinterforge.json')
@@ -1904,16 +1932,238 @@ print('Pack and plan verified:',count)
             existing={'pack_id':'existing','version':[1,0,0]}
             for name in ('world_behavior_packs.json','world_resource_packs.json'):
                 (world/name).write_text(json.dumps([existing]))
-            install(server,world,bp)
-            for source,dest in ((bp,server/'behavior_packs/cinterforge-status-bridge'),(rp,server/'resource_packs/cinterforge-terminal-resources')):
+            for name, source in authored_essentials_sources(root, driver.BUILDS).items():
+                destination = server/'deployment'/name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, destination)
+            install(server,world,server/'deployment'/bp.name)
+            for source,dest in ((server/'deployment'/bp.name,server/'behavior_packs/cinterforge-status-bridge'),(server/'deployment'/rp.name,server/'resource_packs/cinterforge-terminal-resources')):
                 for member in source.rglob('*'):
                     if member.is_file():
                         self.assertEqual((dest/member.relative_to(source)).read_bytes(),member.read_bytes(),str(member))
             registries=[world/'world_behavior_packs.json',world/'world_resource_packs.json']
             before=[p.read_bytes() for p in registries]
-            install(server,world,bp)
+            install(server,world,server/'deployment'/bp.name)
             self.assertEqual([p.read_bytes() for p in registries],before)
             self.assertTrue(all(existing in json.loads(p.read_text()) for p in registries))
+            # Actual assembled native scripts, with only the platform event API
+            # stubbed. This checks imports, route ordering and console envelopes;
+            # it is NOT a real Bedrock launch, forms or world mutation test.
+            import subprocess
+            if shutil.which('node'):
+                harness = server/'JavaScriptFixture'
+                shutil.copytree(server/'behavior_packs/cinterforge-status-bridge/scripts', harness/'scripts')
+                (harness/'package.json').write_text('{"type":"module"}')
+                for module, code in {
+                    'server': r"""
+export const listeners = new Map();
+function events(group) { return new Proxy({}, {get(_, name) {
+    return {subscribe(fn) {const key=group+':'+name;
+        if(!listeners.has(key)) listeners.set(key, []); listeners.get(key).push(fn);}};
+}}); }
+export const ScriptEventSource={Server:'server'}, DisplaySlotId={Sidebar:'Sidebar'}, ObjectiveSortOrder={Descending:'Descending'};
+const objectives=new Map();let displayed;
+const scoreboard={getObjective:id=>objectives.get(id),getObjectiveAtDisplaySlot:()=>displayed?{objective:displayed}:undefined,
+addObjective:(id,displayName)=>{const scores=new Map();const obj={id,displayName,scores,setScore:(name,rank)=>scores.set(name,rank),removeParticipant:name=>scores.delete(name)};objectives.set(id,obj);return obj;},
+removeObjective:id=>objectives.delete(id),setObjectiveAtDisplaySlot:(slot,options)=>{displayed=options.objective;},clearObjectiveAtDisplaySlot:()=>{displayed=undefined;}};
+export const world={scoreboard,beforeEvents:events('before'),afterEvents:events('after'),getAllPlayers:()=>[
+    {name:'Tester',location:{x:-2,y:64,z:3},dimension:{id:'minecraft:overworld'},getRotation:()=>({y:90})},
+    {get location(){throw Error('disconnected');}}
+]};
+export const intervals=[];
+export const system={beforeEvents:events('systemBefore'),afterEvents:events('systemAfter'),run:fn=>fn(),runInterval(fn,ticks){intervals.push({fn,ticks});},runTimeout(){},clearRun(){}};
+export class ItemStack {} export class BlockPermutation {}
+export const ItemTypes={get:id=>({id})};
+export const GameMode={}, CommandPermissionLevel={Admin:1,Any:0}, CustomCommandParamType={String:0,Integer:1}, CustomCommandStatus={Success:0,Failure:1}, InputPermissionCategory={};
+""",
+                    'server-ui': r"""
+export const formResponses=[]; export const displayed=[]; export const uiManager={closeAllForms(){}};
+export class ActionFormData {title(v){this.titleValue=v;return this;} body(v){this.bodyValue=v;return this;} button(v){(this.buttons??=[]).push(v);return this;} async show(){displayed.push(this);return formResponses.shift();}}
+export class ModalFormData {title(v){this.titleValue=v;return this;} textField(...v){this.field=v;return this;} async show(){displayed.push(this);return formResponses.shift();}}
+"""
+                }.items():
+                    folder = harness/'node_modules/@minecraft'/module
+                    folder.mkdir(parents=True)
+                    (folder/'package.json').write_text('{"type":"module","exports":"./index.js"}')
+                    (folder/'index.js').write_text(code)
+                (harness/'test.mjs').write_text(r"""
+import assert from 'node:assert/strict';
+import {listeners,world,intervals} from '@minecraft/server';
+const logs=[]; console.warn=console.error=(value)=>logs.push(String(value));
+await import('./scripts/main.js');
+assert.equal(listeners.get('systemAfter:scriptEventReceive').length,1);
+const fire=listeners.get('systemAfter:scriptEventReceive')[0];
+assert.ok(logs.includes('CINTERFORGE_MC_STATUS_BRIDGE_READY'));
+logs.length=0;
+const actor={name:'Tester',typeId:'minecraft:player'};
+for (const id of ['cinter:npc_ui_show','cinter:terminal_import','cinter:terminal','cinter:atlas_positions','cinter:event','other:test']) {
+    fire({id,message:'bad',sourceType:'entity',sourceEntity:actor});
+}
+assert.equal(logs.length,0,'reserved/foreign events never become shell commands');
+fire({id:'cinter:atlas_positions',message:'bad',sourceType:'server'});
+assert.equal(logs.length,0);
+const token='a'.repeat(32);
+fire({id:'cinter:atlas_positions',message:token,sourceType:'server'});
+assert.deepEqual(JSON.parse(logs[0].split('CINTERFORGE_ATLAS_PLAYER:')[1]),{token,name:'Tester',dimension:'minecraft:overworld',x:-2,y:64,z:3,yaw:90});
+assert.equal(logs[1],'CINTERFORGE_ATLAS_END:'+token);
+assert.equal(logs.length,2);
+logs.length=0;
+fire({id:'cinter:status',message:'ready',sourceType:'server'});
+fire({id:'cinter:play',message:'Zork I',sourceEntity:actor});
+listeners.get('after:chatSend')[0]({sender:actor,message:'hello'});
+const rows=logs.map(line=>JSON.parse(line.split('CINTERFORGE_MC_STATUS:')[1]));
+assert.deepEqual(rows,[{type:'status',sender:'World',message:'ready'},{type:'command',sender:'Tester',command:'play Zork I'},{type:'chat',sender:'Tester',message:'hello'}]);
+const registry=[];
+listeners.get('systemBefore:startup')[0]({customCommandRegistry:{registerCommand(spec,handler){registry.push(spec.name);}}});
+assert.deepEqual(registry,['cinter:terminal','cinter:play','cinter:craftmaster','cinter:help']);
+const {applyInventoryChanges,inventorySnapshot}=await import('./scripts/Inventory.js');
+const counts=new Map([['minecraft:emerald',2],['minecraft:bread',0]]), commands=[];
+const player={getComponent:()=>({container:{size:2,getItem(i){const [typeId,amount]=[...counts][i];return {typeId,amount};}}}),runCommand(command){commands.push(command);const [op,_,item,...args]=command.split(' '); counts.set(item,counts.get(item)+(op==='give'?Number(args[0]):-Number(args[1])));}};
+const purchase=[{item:'minecraft:bread',before:0,after:1},{item:'minecraft:emerald',before:2,after:1}];
+const itemTypes={get:id=>counts.has(id)?{id}:undefined};
+applyInventoryChanges(player,purchase,itemTypes);
+assert.deepEqual(inventorySnapshot(player),[{slot:0,item:'minecraft:emerald',count:1},{slot:1,item:'minecraft:bread',count:1}]);
+assert.deepEqual(commands,['clear @s minecraft:emerald 0 1','give @s minecraft:bread 1']);
+assert.throws(()=>applyInventoryChanges(player,purchase,itemTypes),/expected 0, actual 1/);
+assert.equal(commands.length,2);
+assert.throws(()=>applyInventoryChanges(player,[{item:'minecraft:bread\nstop',before:1,after:2}],itemTypes),/Invalid native inventory binding/);
+assert.equal(commands.length,2);
+player.runCommand=()=>{throw Error('native failure');};
+assert.throws(()=>applyInventoryChanges(player,[{item:'minecraft:bread',before:1,after:2}],itemTypes),/give @s minecraft:bread 1: Error: native failure/);
+assert.throws(()=>applyInventoryChanges(player,[{item:'cinter:gold_coin',before:0,after:2}],itemTypes),/Native item is not registered: cinter:gold_coin/);
+const {formResponses,displayed}=await import('@minecraft/server-ui');
+const {showNpcMenu}=await import('./scripts/npc_ui.js');
+const {showActionForm}=await import('./scripts/Forms.js');
+const view={schema:'cinterforge.npc-view.v1',story:'example',person:'vendor',title:'Vendor',body:'Welcome\nPage 1 of 2',buttons:[{label:'Buy Popcorn',action:{kind:'buy',item:'popcorn'}},{label:'Talk',action:{kind:'talk'},input:{label:'Say something',placeholder:'Your message',maxLength:160}},{label:'Close',action:null}]};
+const dispatched=[];
+const send=action=>dispatched.push(action);
+formResponses.push({selection:0});
+await showNpcMenu(player,view,send);
+assert.deepEqual(dispatched,[{story:'example',person:'vendor',kind:'buy',item:'popcorn'}]);
+assert.deepEqual(displayed[0].buttons,['Buy Popcorn','Talk','Close']);
+formResponses.push({selection:1},{formValues:[' hello ']});
+await showNpcMenu(player,view,send);
+assert.deepEqual(dispatched[1],{story:'example',person:'vendor',kind:'talk',message:'hello'});
+for(const response of [{selection:2},{selection:99},{canceled:true}]) {
+ formResponses.push(response);await showNpcMenu(player,view,send);
+}
+formResponses.push({selection:1},{canceled:true});await showNpcMenu(player,view,send);
+assert.equal(dispatched.length,2);
+formResponses.push({canceled:true,cancelationReason:'UserBusy'});
+await assert.rejects(()=>showActionForm(player,view),/Native form canceled: UserBusy/);
+await assert.rejects(()=>showActionForm(player,{...view,buttons:[{label:'bad\nlabel'}]}),/Invalid native form text/);
+const {dimensions,panelCells,anchoredPanel}=await import('./scripts/TerminalGeometry.js');
+assert.deepEqual(dimensions(),[5,4]);
+assert.throws(()=>dimensions(8,4),/dimensions/);
+const origin={x:-3,y:-60,z:-8};
+for(const [face,dx,dz] of [['south',0,1],['north',0,-1],['east',1,0],['west',-1,0]]) {
+ const backing=panelCells(origin,dx,dz,5,4);
+ const valid=new Set(backing.map(p=>JSON.stringify(p)));
+ const inspect=p=>({valid:valid.has(JSON.stringify(p)),backing:'stone',front:'air'});
+ const panel=anchoredPanel(origin,face,5,4,inspect);
+ assert.equal(panel.cells.length,20);
+ assert.deepEqual(panel.cells[0],{x:origin.x+dx,y:origin.y,z:origin.z+dz});
+ assert.throws(()=>anchoredPanel(origin,face,5,4,()=>({valid:false})),/Invalid backing/);
+ assert.throws(()=>anchoredPanel(origin,face,5,4,()=>({valid:true})),/exactly/);
+}
+const {rackProjection,collectionProjection,rackDirection,isShulker}=await import('./scripts/StoragePolicy.js');
+assert.deepEqual(rackProjection(63,3),{mask:63,direction:3});
+assert.throws(()=>rackProjection(64,3),/occupancy/);
+assert.equal(collectionProjection(Array(27).fill('cinter:binder')),4);
+assert.equal(collectionProjection(Array(27).fill('minecraft:stone')),0);
+assert.throws(()=>collectionProjection([]),/inventory unavailable/);
+assert.equal(rackDirection(-90),1);assert.equal(isShulker('minecraft:red_shulker_box'),true);
+const {placeAt,placeTransitions}=await import('./scripts/SpatialPolicy.js');
+const volumes=[{id:'lobby',min:[-3,-60,-8],max:[1,-60,-4]}];
+assert.equal(placeAt({x:-2.1,y:-59.1,z:-4.1},'overworld',volumes,'outside'),'lobby');
+assert.equal(placeAt({x:-3.1,y:-60,z:-4},'overworld',volumes,'outside'),'outside');
+assert.equal(placeAt(origin,'nether',volumes,'outside'),null);
+assert.equal(placeAt(origin,'overworld',[...volumes,{...volumes[0],id:'other'}],'outside'),null);
+assert.deepEqual(placeTransitions(false,undefined,'outside'),[{type:'player_join'},{type:'place_enter',place:'outside'}]);
+assert.deepEqual(placeTransitions(true,'outside','lobby'),[{type:'place_exit',place:'outside'},{type:'place_enter',place:'lobby'}]);
+assert.deepEqual(placeTransitions(true,'lobby','lobby'),[]);
+assert.deepEqual(placeTransitions(true,'lobby',null),[{type:'place_exit',place:'lobby'}]);
+// Exercise the real application callbacks registered through the generic sensor.
+const nonce='b'.repeat(48), wire=(id,payload)=>fire({id:'cinter:npc_ui_'+id,sourceType:'server',message:JSON.stringify({nonce,...payload})});
+const receiptToken='c'.repeat(32), receipts=()=>logs.filter(line=>line.startsWith('CINTERFORGE_NPC_COMMAND_RECEIPT:')).map(line=>JSON.parse(line.split('CINTERFORGE_NPC_COMMAND_RECEIPT:')[1]));
+logs.length=0;
+wire('scoreboard',{_receipt:receiptToken,ScoreboardOperation:'Show',Arguments:{}});
+assert.equal(receipts()[0].status,'failed');
+wire('config',{_receipt:receiptToken,story:'example',people:[],fallback:'outside'});
+wire('people',{_receipt:receiptToken,people:['vendor']});
+wire('volumes',{_receipt:receiptToken,volumes});wire('ready',{_receipt:receiptToken,volume_count:volumes.length});
+wire('scoreboard',{_receipt:receiptToken,ScoreboardOperation:'SetTitle',Arguments:{Text:'THE LOBBY'}});
+wire('scoreboard',{_receipt:receiptToken,ScoreboardOperation:'Show',Arguments:{}});
+assert.deepEqual(receipts().map(r=>r.status),['failed','ok','ok','ok','ok','ok','ok']);
+assert.equal(world.scoreboard.getObjectiveAtDisplaySlot('Sidebar').objective.displayName,'§r§rTHE LOBBY');
+assert.ok(logs.includes('CINTERFORGE_STORY_READY story=example people=1 volumes=1'));
+assert.ok(logs.includes('CINTERFORGE_SCOREBOARD_READY story=example'));
+const add=world.scoreboard.addObjective;world.scoreboard.addObjective=()=>{throw Error('fixture native render failure');};
+wire('scoreboard',{_receipt:receiptToken,ScoreboardOperation:'SetTitle',Arguments:{Text:'Different'}});
+assert.equal(receipts().at(-1).status,'failed');world.scoreboard.addObjective=add;
+
+const observed={id:'test-player',name:'Tester',location:{x:-4,y:-60,z:-8},dimension:{id:'minecraft:overworld'}};
+logs.length=0;
+world.getAllPlayers=()=>[observed];
+const scan=intervals.find(row=>row.ticks===10).fn;
+// Players already online when configuration completes are picked up by the
+// actual periodic native sensor. Walk, do not simulate a dimension change.
+scan();scan();
+observed.location={...origin};scan();scan();
+observed.location={x:-4,y:-60,z:-8};scan();
+observed.location={...origin};scan();
+observed.dimension={id:'minecraft:nether'};scan();
+observed.dimension={id:'minecraft:overworld'};scan();
+for(const cb of listeners.get('after:playerLeave'))cb({playerId:observed.id,playerName:observed.name});
+const seen=logs.filter(line=>line.startsWith('CINTERFORGE_NPC_REQUEST:')).map(line=>JSON.parse(line.split('CINTERFORGE_NPC_REQUEST:')[1]));
+assert.deepEqual(seen.map(row=>[row.type,row.place??null]),[['player_join',null],['place_enter','outside'],['place_enter','lobby'],['place_enter','outside'],['place_enter','lobby'],['place_exit','lobby'],['place_enter','lobby'],['place_exit','lobby'],['player_leave',null]]);
+assert.deepEqual(seen.filter(row=>row.type==='place_enter').map(row=>row.position),[[-4,-60,-8],[origin.x,origin.y,origin.z],[-4,-60,-8],[origin.x,origin.y,origin.z],[origin.x,origin.y,origin.z]]);
+assert.ok(seen.every(row=>row.nonce===nonce&&row.player==='Tester'));
+// Exercise the real live form dispatcher, not only the standalone form helper.
+const npcPlayer={id:'live-player',name:'Tester',location:{x:-2,y:-60,z:-8},sendMessage:message=>logs.push(message),dimension:{id:'minecraft:overworld',getEntities:()=>[{getTags:()=>['cinterforge.story_person.vendor']}],getBlock:()=>({typeId:'minecraft:lectern'})}};
+world.getAllPlayers=()=>[npcPlayer];
+logs.length=0;
+const clickNpc=target=>{const e={player:npcPlayer,target,cancel:false};for(const cb of listeners.get('before:playerInteractWithEntity'))cb(e);return e;};
+const target={typeId:'minecraft:villager',id:'vendor-actor',getTags:()=>['cinterforge.story_person.vendor']};
+assert.equal(clickNpc(target).cancel,true);
+assert.ok(logs.some(line=>line.includes('CINTERFORGE_NPC_CLICK')));
+assert.ok(logs.some(line=>line.includes('"kind":"open"')));
+const originalNearby=npcPlayer.dimension.getEntities;npcPlayer.dimension.getEntities=()=>[];
+clickNpc(target);assert.ok(logs.some(line=>line.includes('Story Person is outside interaction range')));
+npcPlayer.dimension.getEntities=originalNearby;
+wire('people',{people:['cinter'],_receipt:receiptToken});
+assert.equal(clickNpc({typeId:'cinter:cinter',id:'cinter-actor',getTags:()=>[]}).cancel,true);
+assert.ok(logs.some(line=>line.includes('Missing authored Story Person tag')));
+logs.length=0;
+formResponses.push({selection:1},{formValues:[' hello ']});
+wire('show',{player:'Tester',ticket:'a'.repeat(32),menu:view});
+await new Promise(resolve=>setImmediate(resolve));
+const liveRequests=()=>logs.filter(line=>line.startsWith('CINTERFORGE_NPC_REQUEST:')).map(line=>JSON.parse(line.split('CINTERFORGE_NPC_REQUEST:')[1]));
+assert.deepEqual(liveRequests().at(-1).action,{kind:'talk',message:'hello'});
+assert.equal(liveRequests().at(-1).person,'vendor');
+// The next dialog must be admitted after the submitted form closes.
+formResponses.push({selection:2});
+wire('show',{player:'Tester',ticket:'b'.repeat(32),menu:{...view,body:'Fixture reply'}});
+await new Promise(resolve=>setImmediate(resolve));
+assert.equal(displayed.at(-1).bodyValue,'Fixture reply');
+wire('arcades',{_receipt:receiptToken,arcades:[{id:'workstation',position:[-3,-60,-8]}]});
+assert.equal(receipts().at(-1).status,'ok');
+world.getDynamicProperty=()=>undefined;
+const click={player:npcPlayer,block:{location:{x:-3,y:-60,z:-8},dimension:npcPlayer.dimension,typeId:'minecraft:lectern'},isFirstEvent:true,cancel:false};
+for(const cb of listeners.get('before:playerInteractWithBlock'))cb(click);
+assert.equal(click.cancel,true);
+assert.equal(liveRequests().at(-1).kind,'arcade_open');
+assert.equal(liveRequests().at(-1).object,'workstation');
+formResponses.push({selection:0},{formValues:['play zork1']});
+wire('arcade_show',{player:'Tester',object:'workstation',ticket:'c'.repeat(32),view:{title:'Arcade — Games',body:'Game catalog',buttons:[{label:'Enter command',input:{label:'Command',placeholder:'games',maxLength:180}},{label:'Done'}]}});
+await new Promise(resolve=>setImmediate(resolve));
+assert.equal(liveRequests().at(-1).kind,'arcade_action');
+assert.equal(liveRequests().at(-1).command,'play zork1');
+console.log('Assembled Bedrock imports, native transport, forms, inventory and portable geometry/storage/spatial policies PASS');
+""")
+                result = subprocess.run(['node', str(harness/'test.mjs')], capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+                print(result.stdout.strip())
 
     def test_mixed_essentials_manifest_dependencies_rejected_before_install(self):
         import shutil
@@ -1922,15 +2172,17 @@ print('Pack and plan verified:',count)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             data = root / 'data'
-            for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds'):
-                shutil.copytree(driver.REPO / 'data' / pack, data / pack)
+            for name, source in authored_essentials_sources(driver.REPO/'data', driver.BUILDS).items():
+                target = data / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
             validate_essentials_dependencies(data)
             resource = data / 'bedrock_terminal_resources/manifest.json'
             original = resource.read_bytes()
             changed = json.loads(original)
             changed['header']['version'] = [1, 0, 12]
             resource.write_text(json.dumps(changed))
-            with self.assertRaisesRegex(RuntimeError, r'pack dependency mismatch:.*1, 0, 14.*1, 0, 12'):
+            with self.assertRaisesRegex(RuntimeError, r'pack dependency mismatch:.*1, 0, 15.*1, 0, 12'):
                 validate_essentials_dependencies(data)
             with self.assertRaisesRegex(RuntimeError, 'pack dependency mismatch'):
                 driver.asset_check(data)
@@ -2136,6 +2388,9 @@ print('Pack and plan verified:',count)
 
     def test_real_recovered_mappings_preserve_current_indices_and_rules(self):
         authored = driver.REPO / 'data'
+        # Exercise the actual Setup mapping input closure, including ZIP filename encoding.
+        inputs = m.recovered_inputs(authored)
+        self.assertEqual(set(inputs), set(m.json_read(authored / 'mappings/Recovery.json')['files']))
         source = authored / 'mappings/RecoveredResources.json'
         original = m.json_read(source)['blocks']
         restored, report = m.recovered_overlay(authored, source)
@@ -3151,7 +3406,7 @@ class BedrockOwnershipTest(unittest.TestCase):
         from data import CinterForgeBedrockAccess as a
         with tempfile.TemporaryDirectory() as temp:
             builds = Path(temp)
-            guest = builds / 'CinterForgeTerminal/Dependencies/LinuxKit/mac/arm64'
+            guest = builds / 'CinterForgeServer/Dependencies/LinuxKit/mac/arm64'
             run = builds / 'Run/Bedrock/CinterForgeCraftMaster'
             run.mkdir(parents=True)
             for name in ('CinterBDSVM', 'cinter-bds-kernel', 'cinter-bds-initrd.img',
@@ -3197,6 +3452,9 @@ class BedrockOwnershipTest(unittest.TestCase):
                     # may rewrite or remove after the receipt was issued.
                     meta['files']['python/.DS_Store'] = '0'*64
                     meta['files']['python/lib/.DS_Store'] = '1'*64
+                    meta['files']['python/lib/encodings/__pycache__/__init__.cpython-311.pyc'] = '2'*64
+                    meta['files']['site/endstone/stale.pyc'] = '3'*64
+                    (source/'site/endstone/stale.pyc').write_bytes(b'changed cache')
                     (source/'python/.DS_Store').write_bytes(b'changed metadata')
                     (source / 'receipt.json').write_text(json.dumps(meta))
                     (source / 'unreceipted').write_text('not part of the provider')
@@ -3330,6 +3588,26 @@ class BedrockOwnershipTest(unittest.TestCase):
             self.assertEqual(json.loads(registry.read_bytes()), [unrelated])
             with self.assertRaisesRegex(RuntimeError, 'managed Bedrock world'):
                 a.install_cinter_utility_pack(server, server)
+            # A save-owned Story pack created before command visibility was
+            # explicit is migrated in the runtime copy, not the attached ZIP.
+            legacy = server/'legacy-story.zip'
+            story_uuid = str(uuid.uuid4())
+            old = io.BytesIO()
+            with ZipFile(old,'w') as pack:
+                pack.writestr('manifest.json',json.dumps({'header':{'uuid':story_uuid,'version':[1,0,0]},'modules':[{'type':'data','version':[1,0,0]}]}))
+                pack.writestr('items/gold_coin.json',item('cinter:gold_coin'))
+            with ZipFile(legacy,'w') as pack:pack.writestr('BedrockBehavior.mcpack',old.getvalue())
+            legacy_bytes=legacy.read_bytes()
+            record={'name':'STORY-Fixture','sha256':hashlib.sha256(legacy_bytes).hexdigest(),'bytes':len(legacy_bytes)}
+            for _ in range(2):
+                a.install_selected_world_pack(server,world,record,legacy,story=True,story_items={'cinter:gold_coin'})
+                installed=server/'behavior_packs'/('cinterforge-story-'+story_uuid)
+                definition=json.loads((installed/'items/gold_coin.json').read_text())['minecraft:item']['description']
+                self.assertEqual(definition,{'identifier':'cinter:gold_coin','menu_category':{'category':'items','is_hidden_in_commands':False}})
+                self.assertEqual(json.loads((installed/'manifest.json').read_text())['header']['version'],[1,0,1])
+                self.assertEqual(json.loads(registry.read_bytes()),[unrelated,{'pack_id':story_uuid,'version':[1,0,1]}])
+                self.assertEqual(legacy.read_bytes(),legacy_bytes)
+
 
     def test_package_refresh_keeps_played_world_and_settings(self):
         from data import CinterForgeBedrockAccess as a

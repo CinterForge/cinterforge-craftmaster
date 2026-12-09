@@ -5,6 +5,10 @@ Stage copies only accepted build outputs; Test checks staged payload;
 Publish alone creates ZIPs, checks CDN connections, uploads and verifies.
 """
 from __future__ import annotations
+try:
+    from data.story_paths import authored_root
+except ImportError:
+    from story_paths import authored_root
 
 import argparse
 import codecs
@@ -38,10 +42,11 @@ LOGS = BUILDS / 'Logs/CinterForgeCraftMaster/Lifecycle'
 TARGETS = ('mac', 'linux', 'win')
 # Installed desktop service sets its writable server root explicitly.
 INSTALLED_SERVERS = None
+INSTALLED_RESOURCES = None
 VERSION = '0.2.0'
 SCHEMA = 'cinterforge.craftmaster.distribution.v1'
 DATA = ('Resources.json', 'Contours.json', 'MCTemplate.mcworld',
-        'world-template.htm', 'zoomify-viewer.min.js', 'CinterForgeAtlas.js', 'CinterForgeAtlasEditor.js', 'TownNames.json', 'preview.py', 'portfolio.py', 'portfolio.html', 'world_authoring.py', 'world_commands.py', 'WorldCommands.json', 'BedrockUpdate.json',
+        'world-template.htm', 'zoomify-viewer.min.js', 'CinterForgeAtlas.js', 'CinterForgeAtlasEditor.js', 'TownNames.json', 'preview.py', 'portfolio.py', 'portfolio.html', 'world_authoring.py', 'world_commands.py', 'BedrockUpdate.json',
         'BedrockReport/views/BedrockReport.html', 'BedrockReport/client/minecraft/CinterForgeBedrockReport.js',
         'BedrockReport/css/card-frames.css', 'BedrockReport/cards/WorldCard.png',
         'java_server.py', 'craftu_construct.py', 'JavaGenerate.mcfunction', 'CinterForgeJava.py', 'management.py',
@@ -99,20 +104,21 @@ def asset_check(root: Path, *, authored=False) -> None:
     # Source validation reads the external project; installed/Stage validation
     # must read its own sealed runtime copy, never the authoring workspace.
     if authored:
-        from data.craftu_construct import craftu_content_project, canonical_lobby
+        from data.craftu_construct import craftu_content_project, canonical_lobby, shared_java_data
         legacy = craftu_content_project(root.parent, BUILDS)
-        project_data = minecraft_data.project_content_data(root) if legacy is not None else canonical_lobby(root.parent, BUILDS)/'Data'
+        project_data = minecraft_data.project_content_data(root) if legacy is not None else authored_root(canonical_lobby(root.parent, BUILDS))
         if legacy is not None:
             minecraft_data.project_pack_sources(project_data)
         else:
             minecraft_data.base_project_pack_sources(root, BUILDS)
     else:
         project_data = root
-    for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds'):
-        if not (root / pack / 'manifest.json').is_file():
-            raise RuntimeError('Missing required CraftMaster pack: ' + pack)
-    from data.CinterForgeBedrockAccess import validate_essentials_dependencies
-    validate_essentials_dependencies(root)
+    from data.CinterForgeBedrockAccess import authored_essentials_roots, validate_essentials_dependencies
+    pack_roots = authored_essentials_roots(root, BUILDS) if authored else None
+    if authored:
+        from data.CinterForgeBedrockAccess import authored_essentials_sources
+        pack_sources = authored_essentials_sources(root, BUILDS)
+    validate_essentials_dependencies(root, authored_roots=pack_roots)
     # A recursive inventory alone cannot detect omitted authored pack files:
     # an incremental source overlay may have replaced a directory instead of
     # merging it. Check the required gameplay entrypoints independently.
@@ -120,7 +126,7 @@ def asset_check(root: Path, *, authored=False) -> None:
     objects = ('graphic_novel', 'card', 'binder', 'collection', 'magazine_rack')
     items = (*objects, *('terminal_' + size for size in sizes))
     required = {
-        'bedrock_status_bridge': ('entities/cinterforge_visual.json', 'blocks/cinterforge_upper.json', 'scripts/storage.js', 'scripts/npc_ui.js', 'entities/collection_visual.json', 'entities/magazine_rack_visual.json', 'items/binder.json', 'items/cinter_spawn_egg.json', 'items/cinterforge.json', 'entities/cinter.json', 'trading/economy_trades/cinter.json'),
+        'bedrock_status_bridge': ('entities/cinterforge_visual.json', 'blocks/cinterforge_upper.json', 'scripts/storage.js', 'scripts/npc_ui.js', 'scripts/Scoreboard.js', 'scripts/terminal.js', 'scripts/Events.js', 'scripts/Status.js', 'scripts/PlayerPositions.js', 'scripts/Inventory.js', 'scripts/Forms.js', 'scripts/Observations.js', 'scripts/TerminalGeometry.js', 'scripts/StoragePolicy.js', 'scripts/SpatialPolicy.js', 'entities/collection_visual.json', 'entities/magazine_rack_visual.json', 'items/binder.json', 'items/cinter_spawn_egg.json', 'items/cinterforge.json', 'entities/cinter.json', 'trading/economy_trades/cinter.json'),
         'bedrock_terminal_resources': ('entity/cinterforge_visual.entity.json', 'textures/entity/cinter_arcade.png', 'textures/blocks/cinter_arcade_upper.png', 'models/entity/cinter_storage.geo.json', 'entity/collection_visual.entity.json', 'entity/magazine_rack_visual.entity.json', 'animations/cinter_storage.animation.json', 'render_controllers/cinter_storage.render_controllers.json', 'textures/entity/cinter_storage.png', 'models/entity/cinter_character.geo.json', 'entity/cinter.entity.json', 'animations/cinter.animation.json', 'animation_controllers/cinter.animation_controllers.json', 'render_controllers/cinter.render_controllers.json', 'textures/entity/cinterforge_cinter.png', 'textures/items/cinter_spawn_egg.png', 'textures/items/cinter_arcade.png', 'textures/textures_list.json', 'textures/items/cinter_binder.png', 'textures/items/cinter_binder_open_front.png', 'textures/items/cinter_binder_open_back.png'),
         'java_object_datapack': (
             'pack.mcmeta', 'data/minecraft/tags/function/load.json',
@@ -156,9 +162,13 @@ def asset_check(root: Path, *, authored=False) -> None:
     missing = []
     for pack, names in required.items():
         for name in names:
-            path = (project_data if pack in minecraft_data.PROJECT_PACKS else root) / pack / name
+            path = (pack_roots[pack] / name if pack_roots and pack in pack_roots else
+                    (project_data if pack in minecraft_data.PROJECT_PACKS else root) / pack / name)
+            if authored and pack in pack_roots:
+                path = pack_sources.get(pack + '/' + name, path)
             if authored and pack in minecraft_data.BASE_JAVA_PACKS and not path.is_file():
-                path = canonical_lobby(root.parent, BUILDS) / 'Data' / pack / name
+                base = shared_java_data(root.parent, BUILDS)
+                path = base/pack/name
             if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
                 missing.append(f'{pack}/{name}')
     if missing:
@@ -543,7 +553,7 @@ def setup_runtime_env(target: str, *, offline: bool, foreign_test: bool = False)
             raise RuntimeError('Incomplete or linked local Server checkout: ' + str(owner))
         test_path = staged.with_suffix('.test.json')
         if not all(_runtime_env_regular(p) for p in (archive, staged, test_path)):
-            raise RuntimeError(f'Local Server RuntimeEnv not accepted; finish Server ./Cinter all {target} publish beta')
+            raise RuntimeError(f'Local Server RuntimeEnv not accepted; finish local Server ./Cinter all {target}')
         test = json.loads(test_path.read_text(encoding='utf-8'))
         if not isinstance(test, dict):
             raise RuntimeError('Invalid local Server RuntimeEnv Test receipt')
@@ -771,7 +781,7 @@ def setup_standalone_host(target, *, offline):
         # Existing guest launch and watchdog contract uses the canonical
         # Terminal dependency directory. Install only if absent; never replace
         # an existing owner's guest or a running VM's files.
-        guest = BUILDS / 'CinterForgeTerminal/Dependencies/LinuxKit/mac/arm64'
+        guest = BUILDS / 'CinterForgeServer/Dependencies/LinuxKit/mac/arm64'
         guest_files = {name.removeprefix('guest/'): value for name,value in files.items() if name.startswith('guest/')}
         if any(p.is_symlink() for p in (guest, *guest.parents)):
             raise RuntimeError('Linked Mac Bedrock guest dependency path')
@@ -795,24 +805,14 @@ def setup_standalone_host(target, *, offline):
 
 def _essentials_members(data: Path) -> dict:
     """The same authored pack inventory sealed by the Server producer."""
-    result = {}
-    for pack in ('bedrock_status_bridge', 'bedrock_terminal_resources', 'bedrock_testgrounds'):
-        root = data / pack
-        if not _runtime_env_regular(root / 'manifest.json'):
-            raise RuntimeError('Missing authored Essentials manifest: ' + str(root))
-        for member in root.rglob('*'):
-            if member.is_symlink():
-                raise RuntimeError('Linked Essentials input: ' + str(member))
-            relative = member.relative_to(data)
-            if member.is_file() and not any(part.startswith('.') or part == '__pycache__' for part in relative.parts):
-                result[relative.as_posix()] = sha(member)
-    return result
+    from data.CinterForgeBedrockAccess import authored_essentials_sources
+    return {name: sha(path) for name, path in authored_essentials_sources(data, BUILDS).items()}
 
 
 def _verify_local_essentials(candidate: Path, data: Path) -> None:
     """An internally verified old deployment must not satisfy current source."""
-    from data.CinterForgeBedrockAccess import validate_essentials_dependencies
-    validate_essentials_dependencies(data)
+    from data.CinterForgeBedrockAccess import authored_essentials_roots, validate_essentials_dependencies
+    validate_essentials_dependencies(data, authored_roots=authored_essentials_roots(data, BUILDS))
     expected = _essentials_members(data)
     with ZipFile(candidate) as archive:
         files = json.loads(archive.read('manifest.json'))['files']
@@ -823,7 +823,7 @@ def _verify_local_essentials(candidate: Path, data: Path) -> None:
     if differences:
         raise RuntimeError('Stale local Server Essentials deployment (' + str(len(differences)) +
                            ' differing members: ' + ', '.join(differences[:8]) +
-                           '). Inspect the Server Build log for Separate Endstone candidate FAILED; '
+                           '). Inspect the Server lifecycle failure; '
                            'rebuild and stage Server before CraftMaster Setup/Start. Candidate: ' + str(candidate))
 
 
@@ -839,9 +839,12 @@ def _standalone_sources(target):
             raise RuntimeError('Missing local Server deployment candidate; finish Server Build and Stage first')
         if sha(built) != sha(candidate):
             raise RuntimeError('Server deployment Build and Stage differ; finish the active Server lifecycle')
+        subprocess.run([sys.executable, '-B', '-c',
+                        'from cf.build_cinterforge.runtime.developer_runtime_bundle import verify_hosting_status; verify_hosting_status()'],
+                       cwd=owner, env=dict(os.environ, CINTER_BUILDS_ROOT=str(BUILDS), PYTHONPATH=str(owner)), check=True)
         _verify_local_essentials(candidate, REPO / 'data')
-        return (candidate, built, BUILDS / 'CinterForgeTerminal/Dependencies/BedrockDisplay' / provider_target,
-                REPO.parent / 'CinterForgeTerminal/webapp/bedrock_display/launch.py', 'local-server')
+        return (candidate, built, BUILDS / 'CinterForgeServer/Dependencies/BedrockDisplay' / provider_target,
+                server / 'ServerSDK/Stage/ServerSDK/Bedrock/Display/launch.py', 'local-server')
     setup = read_setup_receipt(target).get('server_bedrock_hosting')
     if not isinstance(setup, dict) or setup.get('origin') != 'published-beta':
         raise RuntimeError(f'Missing published Bedrock hosting Setup receipt; run ./Cinter setup {target}')
@@ -857,7 +860,7 @@ def _standalone_sources(target):
     files = _hosting_archive(archive, target, arch, entry)
     _hosting_tree(cache, files)
     if target == 'mac':
-        _hosting_tree(BUILDS / 'CinterForgeTerminal/Dependencies/LinuxKit/mac/arm64',
+        _hosting_tree(BUILDS / 'CinterForgeServer/Dependencies/LinuxKit/mac/arm64',
                       {name.removeprefix('guest/'): value for name,value in files.items() if name.startswith('guest/')})
     return cache / 'deployment.zip', cache / 'deployment.zip', cache / 'provider', cache / 'launch.py', 'published-beta'
 
@@ -873,7 +876,7 @@ def setup_mosaicary_structures():
         if project is None:
             say('No world project configured; preparing base models only')
         else:
-            say('Mosaicary CraftU placement plan: '+str(project/'Data/layout.json'))
+            say('Mosaicary CraftU placement plan: '+str(authored_root(project)/'layout.json'))
         return prepare_structures(models, project, BUILDS, say)
     else:
         say('Mosaicary Models absent at '+str(models/'Models')+'; skipping optional structure authoring cache')
@@ -1125,16 +1128,67 @@ def valid_build(target: str) -> tuple[Path, dict]:
     return binary, receipt
 
 
+def native_source_identity() -> str:
+    """Content identity for the native CMake input tree, independent of ZIP timestamps."""
+    from lifecycle.world_artifacts import is_filesystem_metadata
+    digest = hashlib.sha256()
+    for path in [REPO / 'CMakeLists.txt', *sorted((REPO / 'app/src').rglob('*'))]:
+        relative = path.relative_to(REPO)
+        if is_filesystem_metadata(relative):
+            continue
+        if path.is_symlink():
+            raise RuntimeError('Linked native source: ' + str(path))
+        if path.is_file():
+            digest.update(relative.as_posix().encode('utf-8') + b'\0' + sha(path).encode('ascii') + b'\0')
+    return digest.hexdigest()
+
+
+def require_current_resources(target: str) -> None:
+    """Build-time dependency check: exact authored resource closure, no Stage writes."""
+    _, receipt = valid_build(target)
+    if receipt.get('native_source_sha256') != native_source_identity():
+        raise RuntimeError('CraftMaster native source Build is stale; run ./Cinter build ' + target)
+    from lifecycle import runtime_sdk
+    sdk = build_runtime_data(target)/'Projects/RuntimeSDK'
+    runtime_sdk.require_current(BUILDS, root=sdk)
+    sources = minecraft_data.authored_runtime_sources(REPO/'data', DATA, BUILDS, runtime_sdk=sdk)
+    # Construction intermediates and reviewed reference data are separate
+    # Build producers. This check covers SDKs, native packs, controllers and seed.
+    def authored(name):
+        return (not name.startswith('craftu_construction/') and name not in minecraft_data.REFERENCE_NAMES
+                and name != 'ResourcesNew.json')
+    expected = {name: sha(path) for name, path in sources.items() if authored(name)}
+    recorded = {name: digest for name, digest in receipt['resources'].items() if authored(name)}
+    if expected != recorded:
+        changes = sorted(set(expected)^set(recorded) | {name for name in expected.keys() & recorded.keys() if expected[name]!=recorded[name]})
+        raise RuntimeError('CraftMaster authored resource Build is stale: '+', '.join(changes[:12]))
+    say('Current authored resource Build: '+target)
+
+
 def build(target: str) -> None:
     # An attempted but unsuccessful Build must never authorize Stage/Test to
     # reuse the preceding executable. Preserve old binary bytes for diagnosis.
     output = ROOT / 'Build' / target
-    (output / 'receipt.json').unlink(missing_ok=True)
+    receipt_path = output / 'receipt.json'
+    previous = {}
+    if receipt_path.is_file():
+        try:
+            previous = json.loads(receipt_path.read_text('utf-8'))
+        except (OSError, ValueError):
+            pass
+    receipt_path.unlink(missing_ok=True)
     setup_doc = validate_setup(target)
+    native_identity = native_source_identity()
+    # The SDK is an ordinary owner Build product, not a manual prerequisite.
+    # Compile the native closure against these exact bytes, not an older Stage.
+    from lifecycle import runtime_sdk
+    runtime_sdk.build(BUILDS)
+    sdk_build = runtime_sdk.artifact(BUILDS)
     # Produce the exact runtime resource closure in Build, not Stage.
     build_data = build_runtime_data(target)
     minecraft_data.build_data(BUILDS, REPO / 'data', say)
-    resource_hashes = minecraft_data.stage_build_resources(BUILDS, REPO / 'data', build_data, DATA)
+    resource_hashes = minecraft_data.stage_build_resources(
+        BUILDS, REPO / 'data', build_data, DATA, runtime_sdk=sdk_build)
     source = ROOT / 'Intermediates' / target
     # A Terminal-managed source migration changes the native CMake source
     # directory. Never reuse a cache tied to the old sibling checkout.
@@ -1146,8 +1200,9 @@ def build(target: str) -> None:
                       if '=' in line and not line.startswith(('#', '//')))
         home = fields.get('CMAKE_HOME_DIRECTORY:INTERNAL')
         leveldb = next((value for key, value in fields.items() if key.startswith('CINTER_LEVELDB_SOURCE:')), None)
-        if home != str(REPO) or (leveldb is not None and leveldb != setup_doc['leveldb_source']):
-            say('Resetting obsolete CMake intermediates for moved source checkout: ' + str(source))
+        if (home != str(REPO) or (leveldb is not None and leveldb != setup_doc['leveldb_source'])
+                or previous.get('native_source_sha256') != native_identity):
+            say('Resetting obsolete CMake intermediates for changed native inputs or checkout: ' + str(source))
             shutil.rmtree(source)
     source.mkdir(parents=True, exist_ok=True)
     # Build explicitly configures CMake before every compile. On host-shared
@@ -1183,6 +1238,7 @@ def build(target: str) -> None:
     write_json(output / 'receipt.json', {'schema': 'cinterforge.craftmaster.build.v2',
                  'version': VERSION, 'platform': target, 'filename': destination.name,
                  'resources': resource_hashes,
+                 'native_source_sha256': native_identity,
                  'sha256': sha(destination), 'bytes': destination.stat().st_size,
                  'converter_linked': True,
                  'world_discovery': True})
@@ -1255,7 +1311,7 @@ def craftu_site_lock():
         yield
 
 
-def cleanup_craftu_site_scratch(scratch: Path) -> None:
+def cleanup_craftu_site_scratch(scratch: Path, *, label='CraftU site') -> None:
     """Retired output is not a publication input; Finder may still touch it."""
     retryable = (errno.ENOTEMPTY, errno.EEXIST, errno.EBUSY, errno.ENOENT)
     for attempt in range(6):
@@ -1271,7 +1327,7 @@ def cleanup_craftu_site_scratch(scratch: Path) -> None:
                 continue
             # Never turn a successful install into a failed content publish
             # because an obsolete tree could not be removed. Report the path.
-            say(f'WARNING: CraftU site scratch cleanup deferred: {scratch}: {exc}')
+            say(f'WARNING: {label} scratch cleanup deferred: {scratch}: {exc}')
             return
 
 
@@ -1341,11 +1397,18 @@ def stage_craftu_site(data: Path, destination: Path) -> None:
 
 def stage(target: str) -> None:
     binary, receipt = valid_build(target)
+    if receipt.get('native_source_sha256') != native_source_identity():
+        raise RuntimeError('CraftMaster native source changed since Build; run ./Cinter build ' + target)
     # Stage only copies, and never configures/builds/repairs a dependency.
     staging = ROOT / 'Stage' / target
     staging.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=target + '-', dir=(staging.parent if staging.parent.exists() else ROOT)) as temp:
-        staged = Path(temp) / 'CraftMaster'
+    if staging.is_symlink() or (staging.exists() and not staging.is_dir()):
+        raise RuntimeError('Unsafe Stage destination: ' + str(staging))
+    scratch = Path(tempfile.mkdtemp(prefix=target + '-', dir=staging.parent))
+    previous = scratch / 'Previous'
+    preserve_previous = False
+    try:
+        staged = scratch / 'CraftMaster'
         (staged / 'bin').mkdir(parents=True)
         (staged / 'data').mkdir(parents=True)
         shutil.copy2(binary, staged / 'bin' / binary.name)
@@ -1372,9 +1435,27 @@ def stage(target: str) -> None:
                     'build_sha256': receipt['sha256'],
                     'capabilities': {'java_to_bedrock': bool(receipt.get('converter_linked')),
                                      'maps': bool(receipt.get('converter_linked'))}})
+        # Retire the old directory by rename instead of deleting it in place.
+        # Finder or another reader may leave metadata in a retired tree.
         if staging.exists():
-            shutil.rmtree(staging)
-        os.replace(staged, staging)
+            os.replace(staging, previous)
+        try:
+            os.replace(staged, staging)
+        except BaseException:
+            if previous.exists():
+                try:
+                    os.replace(previous, staging)
+                except BaseException as rollback:
+                    preserve_previous = True
+                    raise RuntimeError(f'Stage rollback failed: {staging}; previous product retained at {previous}: {rollback}') from rollback
+            raise
+    finally:
+        if not preserve_previous:
+            cleanup_craftu_site_scratch(scratch, label='CraftMaster Stage')
+    # Publish the SDK from the verified native Build closure, not mutable
+    # source or a potentially newer standalone SDK Build.
+    from lifecycle import runtime_sdk
+    runtime_sdk.stage(BUILDS, source=staging/'data/Projects/RuntimeSDK')
     if (staging/'data/craftu').is_dir():
         stage_craftu_site(staging / 'data', BUILDS / 'Assets/craftu')
     # Restaging the exact accepted binary/resources does not invalidate Test.
@@ -1626,7 +1707,7 @@ def select_java_world(binary: Path, selection: str) -> tuple[Path, list[str], st
 
 
 def install_converted_bedrock_world(archive: Path, name: str, *,
-                                    destination_root: Path | None = None) -> Path:
+                                    destination_root: Path | None = None, fresh=False) -> Path:
     """Register a verified conversion as a normal Bedrock save for Terminal.
 
     Terminal owns its world's discovery and server; this CraftMaster producer
@@ -1666,11 +1747,12 @@ def install_converted_bedrock_world(archive: Path, name: str, *,
             if (receipt.get('archive_sha256') != digest or not (target / 'level.dat').is_file() or
                     not (target / 'db/CURRENT').is_file() or not any((target / 'db').glob('MANIFEST-*'))):
                 raise RuntimeError('Existing Terminal conversion differs from verified archive or is incomplete; preserve world and explicitly update in Terminal: ' + str(target))
-            say('Reusing verified Terminal Bedrock conversion: ' + str(target))
-            return target
-        if not isinstance(receipt, dict) or receipt.get('schema') != 'cinterforge.craftmaster.local-bedrock.v1' or receipt.get('world') != name:
+            if not fresh:
+                say('Reusing verified Terminal Bedrock conversion: ' + str(target))
+                return target
+        elif not isinstance(receipt, dict) or receipt.get('schema') != 'cinterforge.craftmaster.local-bedrock.v1' or receipt.get('world') != name:
             raise RuntimeError('Bedrock world has a different owner: ' + str(target))
-        if (receipt.get('sha256') == digest and (target / 'level.dat').is_file() and
+        if (not fresh and receipt.get('sha256') == digest and (target / 'level.dat').is_file() and
                 (target / 'db/CURRENT').is_file() and
                 any((target / 'db').glob('MANIFEST-*'))):
             say('Converted Bedrock world CURRENT: ' + str(target))
@@ -2112,8 +2194,8 @@ def _verify_standalone_payload(candidate, provider, launcher, target, deploy=Non
                     'bedrock_status_bridge/manifest.json', 'bedrock_terminal_resources/manifest.json',
                     'bedrock_testgrounds/manifest.json'}
         if (manifest.get('schema') != 'cinterforge.runtime.deployment.v1' or
-                manifest.get('version') != '0.1.0' or manifest.get('endstone') != '0.11.16' or
-                manifest.get('mediaplayer') != '2.3.1' or manifest.get('sdk') != '0.1.0' or
+                manifest.get('version') != '0.1.0' or manifest.get('endstone') != '0.11.17.dev128' or
+                manifest.get('mediaplayer') != '2.3.1' or manifest.get('endweave') != '0.7.0' or manifest.get('sdk') != '0.1.0' or
                 manifest.get('bds') != '1.26.65.1' or not isinstance(files, dict) or
                 not required <= files.keys() or set(members) != set(files) | {'manifest.json'}):
             raise RuntimeError('Incompatible Server deployment manifest')
@@ -2142,7 +2224,8 @@ def _verify_standalone_payload(candidate, provider, launcher, target, deploy=Non
     pin = pins['endstone_and_mediaplayer'][target]
     expected = {'schema': 'cinterforge.terminal.bedrock-display.v1', 'target': target,
                 'endstone': manifest['endstone'], 'mediaplayer': manifest['mediaplayer'],
-                'wheel_sha256': pin[1], 'provider_sha256': pin[3], 'sdk_sha256': pins['sdk_archive'][1]}
+                'endweave': manifest['endweave'], 'endweave_wheel_sha256': pins['endweave'][target][1],
+                'endstone_artifact_sha256': pin[1], 'provider_sha256': pin[3], 'sdk_sha256': pins['sdk_archive'][1]}
     if any(meta.get(k) != v for k, v in expected.items()):
         raise RuntimeError('Bedrock provider does not match the staged Server pins')
     _display_provider_members(provider, meta, target)
@@ -2153,7 +2236,19 @@ def _verify_standalone_payload(candidate, provider, launcher, target, deploy=Non
 
 def prepare_standalone_inputs(manager, scratch: Path) -> tuple[Path, Path, Path, dict]:
     """Use the actual local or Setup-acquired Server deployment without downloads."""
-    candidate, built, provider, launcher, origin = _standalone_sources(manager.platform)
+    if INSTALLED_SERVERS is not None:
+        if INSTALLED_RESOURCES is None:
+            raise RuntimeError('Installed CraftMaster application resources unavailable')
+        server = INSTALLED_RESOURCES / 'CinterForgeServer'
+        candidate = server / 'Staged/0.1.0/CinterForgeRuntime-0.1.0.zip'
+        launcher = server / 'ServerSDK/Stage/ServerSDK/Bedrock/Display/launch.py'
+        provider = server / 'Dependencies/BedrockDisplay' / manager.target
+        built = candidate
+        origin = 'installed-application'
+        if not _runtime_env_regular(candidate) or not _runtime_env_regular(launcher):
+            raise RuntimeError('Installed application is missing its Server Bedrock hosting payload; update the application: ' + str(candidate))
+    else:
+        candidate, built, provider, launcher, origin = _standalone_sources(manager.platform)
     digest = sha(candidate)
     deploy = scratch / 'deployment'; deploy.mkdir()
     provider_digest = _verify_standalone_payload(candidate, provider, launcher, manager.target, deploy)
@@ -2171,10 +2266,12 @@ def direct_bedrock_host():
 
 
 def direct_converted_world(archive: Path, name: str, *, compare_archive=True) -> Path:
-    """Use the canonical world-local playable directory, not another BDS copy.
+    """Resolve the canonical world-local playable save on any hosting platform.
 
-    A preview-only reconversion can leave a different archive SHA. Starting
-    must retain the playable world until an explicit deployment replaces it.
+    Direct Linux hosting uses this directory in place; Mac and Windows pass it
+    to their existing managed-copy routine. Atlas and publication artifacts are
+    independent of playback. A preview-only reconversion can leave a different
+    archive SHA; starting must retain the playable world until explicit deployment.
     """
     if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 _().-]{0,120}', name) or name.endswith((' ', '.'))
             or archive.parent.name != name or archive.name != name + '.mcworld'
@@ -2278,7 +2375,7 @@ def install_standalone_adapter(manager, world: Path, deploy: Path, provider: Pat
         for name in sorted(required):
             _atomic_write(host / name, (incoming / name).read_bytes())
     write_json(display / 'standalone.json', evidence)
-    _atomic_write(display / 'enabled', b'Endstone 0.11.16 / MediaPlayer 2.3.1 / standalone Runtime 0.1.0\n')
+    _atomic_write(display / 'enabled', b'Endstone 0.11.17.dev128 / MediaPlayer 2.3.1 / standalone Runtime 0.1.0\n')
 
 
 def select_bedrock_source(manager, name: str, binary: Path, data: Path) -> dict:
@@ -2292,15 +2389,13 @@ def select_bedrock_source(manager, name: str, binary: Path, data: Path) -> dict:
     world, dimensions, export = select_java_world(binary, name)
     root = world / 'CinterForge'
     archive = root / 'Worlds' / export / (export + '.mcworld')
-    if direct_bedrock_host():
-        source = direct_converted_world(archive, export, compare_archive=False)
-        return {'name': export, 'folder': source.name, 'path': str(source), 'root': str(source.parent), 'java_source':str(world)}
-    if archive.is_file():
-        result = verify_converted_world(root / 'Maps', root / 'Worlds', world.name, export, dimensions, data=data)
-        say('Using existing verified Bedrock conversion; use convert explicitly to refresh Java changes')
-    else:
-        result = convert_selected_world(binary, data, world, dimensions, export)
-    source = (direct_converted_world if direct_bedrock_host() else install_converted_bedrock_world)(Path(result['mcworld']), export)
+    cache = root / 'Bedrock' / export
+    if (not direct_bedrock_host() and not cache.exists() and not cache.is_symlink()
+            and not archive.exists() and not archive.is_symlink()):
+        # Preserve the standalone CLI's initial-conversion behavior only when
+        # neither a playable save nor an archive exists.
+        convert_selected_world(binary, data, world, dimensions, export)
+    source = direct_converted_world(archive, export, compare_archive=False)
     return {'name': export, 'folder': source.name, 'path': str(source), 'root': str(source.parent), 'java_source':str(world)}
 
 
@@ -2355,14 +2450,14 @@ def standalone_manager(target):
             if not (display / 'enabled').is_file() or not (display / 'standalone.json').is_file():
                 raise RuntimeError('Standalone Endstone preparation incomplete; refusing bare BDS')
             if self.platform == 'mac':
-                return mac_bedrock_run_command(self.builds, self.run_root)
+                return mac_bedrock_run_command(self.resources, self.run_root)
             if direct_bedrock_host():
                 from lifecycle.deployment import configure_bedrock_network
                 configure_bedrock_network(self.run_root)
             python = display / 'python' / ('python.exe' if self.target == 'win' else 'bin/python3')
             return [str(python), '-B', '-s', str(display / 'launch.py')], {}
 
-    return Standalone(BUILDS, target, app='CinterForgeCraftMaster', installed_servers=INSTALLED_SERVERS)
+    return Standalone(BUILDS, target, app='CinterForgeCraftMaster', installed_servers=INSTALLED_SERVERS, resources=INSTALLED_RESOURCES)
 
 
 def converted_terminal_seeds(world: Path) -> list[dict]:
@@ -2476,13 +2571,16 @@ def prepare_bedrock_world(manager, binary, data, select_source, *, pack_world=No
     if manager.status()['running']:
         raise RuntimeError('Stop the existing CraftMaster Bedrock session before launching another')
     if not manager.accepted():
-        raise RuntimeError(f'Bedrock EULA acceptance required; run ./Cinter setup {target}')
+        raise PermissionError('Bedrock EULA acceptance required before startup')
     ROOT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='standalone-bedrock-', dir=ROOT) as temp:
         report('Verifying Server hosting deployment and display provider')
         deploy, provider, launcher, evidence = prepare_standalone_inputs(manager, Path(temp))
         report('Verifying and installing official Bedrock runtime')
-        manager.install_from_setup()
+        if INSTALLED_SERVERS is not None:
+            manager.install_for_hosting()
+        else:
+            manager.install_from_setup()
         report('Resolving selected playable world')
         source = select_source()
         direct = direct_bedrock_host()
@@ -2537,7 +2635,9 @@ class HostedDisplay:
         if not host.is_dir():
             say('Existing Server candidate has local Terminal help only; refresh Server hosting via Setup for Atlas and IF')
             return
-        python = cached_host_runtime(archive, target)
+        # Installed management already resolved the installed RuntimeEnv launcher.
+        # Standalone developer hosting retains its accepted archive contract.
+        python = archive if INSTALLED_SERVERS is not None else cached_host_runtime(archive, target)
         sessions = ROOT / 'Intermediates/HostedSessions'; sessions.mkdir(parents=True, exist_ok=True)
         scratch = Path(tempfile.mkdtemp(prefix='display-', dir=sessions))
         catalog = scratch / 'world-catalog.json'; write_json(catalog, inventory)
@@ -2581,12 +2681,23 @@ class HostedDisplay:
 
 
 def bedrock_startup_commands(java_world=None):
-    """Always enforce zero spawn radius, with saved Java spawn when available."""
+    """Apply the saved Java spawn and supported world rules through native commands."""
     commands=[]
     if java_world is not None:
-        from data.CinterForgeBedrockProperties import read_java_spawn
-        x,y,z=read_java_spawn(Path(java_world)/'level.dat')
+        from data.CinterForgeBedrockProperties import read_java_spawn, read_java_bedrock_rules
+        level=Path(java_world)/'level.dat'
+        x,y,z=read_java_spawn(level)
         commands.append(f'setworldspawn {x} {y} {z}')
+        try:
+            rules,day=read_java_bedrock_rules(level)
+        except (OSError,ValueError) as exc:
+            # An optional settings import cannot prevent an otherwise playable
+            # save from launching. Make the failure explicit in the host log.
+            say('WARNING: Java gamerules could not be imported: '+str(exc))
+        else:
+            commands.extend(f'gamerule {key} {value}' for key,value in rules.items())
+            if rules.get('dodaylightcycle')=='false' and day is not None:
+                commands.append(f'time set {day}')
     return (*commands,'gamerule spawnradius 0')
 
 
@@ -2614,6 +2725,8 @@ def _serve_standalone_bedrock(name: str) -> None:
     runtime_env = verified_runtime_env(target)
     say('Verified Server RuntimeEnv dependency: ' + str(runtime_env))
     manager = standalone_manager(target)
+    from data.CinterForgeLifecycleBedrock import require_bedrock_eula
+    require_bedrock_eula(BUILDS, target, app=manager.app, installed_servers=INSTALLED_SERVERS)
     source = prepare_bedrock_world(manager, binary, data, lambda: select_bedrock_source(manager, name, binary, data))
     startup_commands=bedrock_startup_commands(source.get('java_source'))
     log = manager._log_path()
@@ -2857,7 +2970,8 @@ class CraftMasterManagement:
         from lifecycle.admin_players import Players
         self.players = Players(self, ROOT)
         from lifecycle.story_sessions import Sessions
-        self.story_sessions = Sessions(BUILDS / "InteractiveFiction/Projects",
+        from data.craftu_construct import authored_projects_root
+        self.story_sessions = Sessions(authored_projects_root(REPO, BUILDS),
                                        ROOT / "Intermediates/StorySessions",
                                        lambda: story_runtime(self.target))
 
@@ -3170,6 +3284,13 @@ class CraftMasterManagement:
         say('Bedrock startup: ' + message)
         return append(self.manager._log_path(), message)
 
+    def _bedrock_conversion_progress(self, message):
+        """Mirror manual conversion milestones in the live Bedrock console."""
+        from lifecycle.server_logs import append
+        say(message)
+        try: append(self.manager._log_path(), message)
+        except (OSError, TypeError) as exc: say('Bedrock conversion diagnostic unavailable: ' + str(exc))
+
     def start_bedrock(self, row):
         if self.manager.status()['running']:
             if self.bedrock_key == row['id']: return
@@ -3183,7 +3304,8 @@ class CraftMasterManagement:
         try:
             self.bedrock_attempt_offset = self._bedrock_progress('Start requested: ' + row['name'])
             self._bedrock_progress('Verifying Server RuntimeEnv')
-            archive = verified_runtime_env(self.target)
+            archive = (installed_story_runtime(self.target) if INSTALLED_SERVERS is not None
+                       else verified_runtime_env(self.target))
             self._bedrock_progress('Reading world spawn and saved player access policy')
             startup_commands=bedrock_startup_commands(row['path'] if row['edition']=='java' else None)
             self.players.before_bedrock_prepare(row)
@@ -3204,13 +3326,10 @@ class CraftMasterManagement:
                 return {'path': str(path), 'name': row['name'], 'folder': path.name, 'root': str(path.parent)}
             export = row['export']; root = path / 'CinterForge'
             if not export: raise RuntimeError('Java export name unavailable')
-            if direct_bedrock_host():
-                # Bedrock playback depends on the playable save, not the Atlas.
-                # Do not rehash an archive or validate unrelated map tiles on every start.
-                path = direct_converted_world(root/'Worlds'/export/(export+'.mcworld'), export, compare_archive=False)
-            else:
-                result = verify_converted_world(root/'Maps', root/'Worlds', path.name, export, row['dimensions'], data=self.data)
-                path = install_converted_bedrock_world(Path(result['mcworld']), export)
+            # All platforms resolve the playable save independently of Atlas.
+            # Preserve existing gameplay; prepare_bedrock_world selects direct
+            # Linux hosting or the existing managed-copy path for this platform.
+            path = direct_converted_world(root/'Worlds'/export/(export+'.mcworld'), export, compare_archive=False)
             return {'path': str(path), 'name': export, 'folder': path.name, 'root': str(path.parent)}
         prepared = prepare_bedrock_world(self.manager, self.binary, self.data, source, pack_world=row, report=self._bedrock_progress)
         self._bedrock_progress('Applying saved Bedrock player access policy')
@@ -3232,7 +3351,7 @@ class CraftMasterManagement:
             self._bedrock_progress('Native console ready; startup commands submitted')
             if row['edition']=='java':
                 try:
-                    from lifecycle.npc_ui import NativeNpcHost, BedrockNpcAdapter, event_volumes
+                    from lifecycle.npc_ui import NativeNpcHost, BedrockNpcAdapter, event_volumes, arcade_bindings
                     from lifecycle.story_sessions import catalog_rows
                     from data.craftu_construct import story_project
                     world = Path(row['path'])
@@ -3243,21 +3362,27 @@ class CraftMasterManagement:
                     self.bedrock_npc = NativeNpcHost(world,project,self.data,story_runtime(self.target),'bedrock',adapter)
                     self.bedrock_npc_offset = self.manager._log_path().stat().st_size
                     from data.world_authoring import design_binding
-                    _,fallback,volumes=event_volumes(project,design_binding(world,project.name))
+                    origin=design_binding(world,project.name)
+                    declared,fallback,volumes=event_volumes(project,origin)
+                    if declared and origin is None:
+                        self._bedrock_progress('Story volume configuration has no construction origin for '+project.name+'; bounded Places are unavailable until the Java world is constructed and bound')
+                    self._bedrock_progress(f'Story spatial configuration: story={project.name} origin={origin!r} declared={len(declared)} configured={len(volumes)} fallback={fallback!r}')
+                    arcades=arcade_bindings(project,origin)
                     adapter.send('config',{'story':project.name,'people':[],'fallback':fallback})
-                    for action,field,items in [('people','people',list(catalog_rows(project,'people'))),('volumes','volumes',volumes)]:
+                    for action,field,items in [('people','people',list(catalog_rows(project,'people'))),('volumes','volumes',volumes),('arcades','arcades',arcades)]:
                         batch=[]
                         for item in items:
                             if batch and len(json.dumps({field:batch+[item]},ensure_ascii=True))>1500:
                                 adapter.send(action,{field:batch});batch=[]
                             batch.append(item)
                         if batch:adapter.send(action,{field:batch})
-                    adapter.send('ready',{})
+                    adapter.send('ready',{'volume_count':len(volumes)})
                     self.bedrock_npc.emit('server_started')
                     self.bedrock_npc.refresh_scoreboard('Started')
+                    self._bedrock_progress('Native Story configuration acknowledged: '+project.name)
                 except (OSError,ValueError,RuntimeError,KeyError,ImportError) as error:
                     if self.bedrock_npc is not None: self.bedrock_npc.close(); self.bedrock_npc=None
-                    say('Live Story NPCs unavailable; Bedrock remains running: '+str(error))
+                    self._bedrock_progress('Live Story NPCs unavailable; Bedrock remains running: '+str(error))
         except BaseException:
             # Keep the original exception even if cleanup also fails. Never
             # discard the owner of a still-running world or force-stop it.
@@ -3356,6 +3481,30 @@ class CraftMasterManagement:
         return self.deploy_conversion(row, result, replace_gameplay=replace_gameplay)
 
     def deploy_conversion(self, row, result, *, replace_gameplay=False):
+        # Native saves and logical Story sessions have different storage roots.
+        # An explicit replacement must reset both, only for the bound Story
+        # and Bedrock edition. Do not touch Java, other Stories or collections.
+        state = None
+        if replace_gameplay:
+            from data.world_authoring import binding_path
+            world = Path(row['path'])
+            binding = binding_path(world)
+            if binding.exists():
+                story = json.loads(binding.read_text('utf-8'))['story_id']
+                if not isinstance(story, str) or not re.fullmatch(r'STORY-[A-Za-z0-9_-]{1,121}', story):
+                    raise ValueError('Invalid bound Story ID for Bedrock gameplay reset')
+                state = world/'CinterForge/StorySessions'/story/'bedrock'
+                if any(p.is_symlink() for p in (state, *state.parents)) or (state.exists() and not state.is_dir()):
+                    raise ValueError('Unsafe Bedrock Story session reset path: '+str(state))
+        message = self._deploy_conversion(row, result, replace_gameplay=replace_gameplay)
+        if state is not None:
+            if state.exists():
+                shutil.rmtree(state)
+            say('Bedrock Story sessions reset: '+story+' (all players)')
+            message += ' Bedrock Story sessions reset for all players.'
+        return message
+
+    def _deploy_conversion(self, row, result, *, replace_gameplay=False):
         world = Path(row['path']); export = row['export']
         cache = world / 'CinterForge/Bedrock' / export
         if direct_bedrock_host():
@@ -3370,9 +3519,6 @@ class CraftMasterManagement:
                         raise RuntimeError('Independent Bedrock save exists; preserve and reconcile it first: '+str(alias))
                 if not replace_gameplay:
                     return 'Java conversion updated; playable Bedrock save unchanged. Explicitly deploy to replace gameplay.'
-                marker=json.loads((cache/'cinter-craftmaster-world.json').read_text('utf-8'))
-                if marker.get('archive_sha256') == sha(archive):
-                    return 'Conversion unchanged; existing playable Bedrock gameplay retained.'
                 backups=java_saves_root()/'CinterForge'/'Backups'
                 if any(p.is_symlink() for p in (backups,*backups.parents)):
                     raise RuntimeError('Unsafe Bedrock backup location')
@@ -3397,7 +3543,9 @@ class CraftMasterManagement:
                 raise RuntimeError('Converted cache belongs to another source')
             if receipt.get('archive_sha256') != sha(Path(result['mcworld'])):
                 backup = cache.with_name('world-backup-' + uuid.uuid4().hex); cache.rename(backup)
-        try: converted = install_converted_bedrock_world(Path(result['mcworld']), export)
+        # A gameplay reset must extract the archive, not trust the mutable
+        # unpacked world just because its original archive receipt matches.
+        try: converted = install_converted_bedrock_world(Path(result['mcworld']), export, fresh=replace_gameplay)
         except BaseException:
             if backup and not cache.exists(): backup.rename(cache)
             raise
@@ -3421,7 +3569,8 @@ class CraftMasterManagement:
                     raise
                 shutil.rmtree(saved)
                 return 'Conversion updated and Bedrock gameplay replaced from Java; previous Bedrock save removed.'
-        return 'Conversion updated; existing Bedrock gameplay save preserved (not merged or replaced).'
+        return ('Conversion updated; fresh Bedrock gameplay ready.' if replace_gameplay else
+                'Conversion updated; existing Bedrock gameplay save preserved (not merged or replaced).')
 
     def convert_and_resume(self, row, *, replace_gameplay=False, automatic=False, reuse_archive=False, map_only=False):
         """Convert without disconnecting Java; stop only a Bedrock save being replaced."""
@@ -3469,6 +3618,10 @@ class CraftMasterManagement:
         except Exception as exc:
             if live is not None: live.phase = 'failed'
             failure = exc
+        # Fail the operation and leave Bedrock stopped if deployment or the
+        # associated Story reset failed. Never launch a partially reset game.
+        if failure is not None:
+            raise RuntimeError(str(failure)) from failure
         if stopped_bedrock:
             try:
                 restored = self.world(row['id'])
@@ -3477,11 +3630,7 @@ class CraftMasterManagement:
                 self.start_bedrock(restored)
                 message += ' Bedrock restart requested.'
             except Exception as exc:
-                if failure is not None:
-                    raise RuntimeError(str(failure) + '; Bedrock restart failed: ' + str(exc)) from failure
                 raise RuntimeError(message + ' Bedrock restart failed: ' + str(exc)) from exc
-        if failure is not None:
-            raise RuntimeError(str(failure)) from failure
         return message
 
     def setup_background_update(self):
@@ -3548,16 +3697,10 @@ class CraftMasterManagement:
                       manager=self.manager, deployed=bool(os.environ.get('CINTER_DEPLOY_PUBLIC_HOST')), players=self.players)
 
     def server_command(self, edition, command, language="native"):
-        if not isinstance(command, str): raise ValueError('Minecraft command must be text')
-        command=command.strip()
-        if command.startswith('/'): command=command[1:].lstrip()
-        if not command or len(command.encode('utf-8'))>2048 or any(ord(c)<32 or ord(c)==127 for c in command):
-            raise ValueError('Enter one Minecraft command (maximum 2048 bytes, no control characters)')
-        if command.split(None,1)[0].casefold().rsplit(':',1)[-1] in ('stop','quit'):
-            raise ValueError('Use the server Stop button for graceful shutdown')
+        from lifecycle.runtime_api import native_module
+        command = native_module('Common/CommandInput.py', self.data).normalize_command(command)
         if language == 'java':
-            from data.world_commands import translate_java
-            command = translate_java(command, edition)
+            command = native_module('Bedrock/Commands.py', self.data).translate_java(command, edition)
         elif language != 'native':
             raise ValueError('Unknown command language')
         if edition=='java':
@@ -3707,6 +3850,7 @@ class CraftMasterManagement:
                 if action=='players-add': return self.players.add(payload.get('edition'),payload.get('name'))
                 if action=='players-profile': return self.players.profile(payload.get('key'),payload.get('refresh') is True)
                 if action=='players-change': return self.players.change(payload.get('key'),payload.get('permission'))
+                if action=='players-remove': return self.players.remove_from_inventory(payload.get('key'))
                 if action=='players-xuid': return self.players.manual_xuid(payload.get('key'),payload.get('xuid'))
                 if action=='players-access':
                     self.players.set_access_mode(self.world(),payload.get('edition'),payload.get('enabled'))
@@ -3801,6 +3945,11 @@ class CraftMasterManagement:
                 if payload.get('world', row['id']) != row['id']: raise RuntimeError('Selected world changed; refresh the console first')
                 if edition not in ('java','bedrock','both'): raise ValueError('Invalid server edition')
                 if edition == 'both' and row['edition'] != 'java': edition = 'bedrock'
+                if edition in ('bedrock', 'both') and not self.manager.accepted():
+                    from data.CinterForgeLifecycleBedrock import EULA_URL, PRIVACY_URL
+                    if payload.get('accept_bedrock_eula') is not True or payload.get('world') != row['id']:
+                        return {'bedrock_eula': {'eula': EULA_URL, 'privacy': PRIVACY_URL}}
+                    self.manager.accept(True)
                 if row['edition']=='java' and not os.environ.get('CINTER_DEPLOY_PUBLIC_HOST'):
                     approved=next((e for e in published_world_inventory().values() if e['folder']==Path(row['path']).name),None)
                     if approved:
@@ -3832,9 +3981,23 @@ class CraftMasterManagement:
             elif action in ('convert','scan-map'):
                 if not isinstance(payload.get('id'), str): raise ValueError('World ID required')
                 row = self.world(payload['id'])
-                result['message'] = self.convert_and_resume(row, replace_gameplay=payload.get('replace_gameplay') is True,
-                    reuse_archive=bool(reuse_archive and update.phase == 'complete' and update.world_id == row['id']),
-                    map_only=action=='scan-map')
+                if action == 'convert':
+                    self._bedrock_conversion_progress('UPDATE REQUESTED: ' + row['name'])
+                try:
+                    result['message'] = self.convert_and_resume(row, replace_gameplay=action=='convert',
+                        reuse_archive=bool(reuse_archive and update.phase == 'complete' and update.world_id == row['id']),
+                        map_only=action=='scan-map')
+                except Exception as exc:
+                    if action == 'convert':
+                        self._bedrock_conversion_progress('UPDATE FAILED: ' + type(exc).__name__ + ': ' + str(exc))
+                    raise
+                if action == 'convert':
+                    archive = Path(row['path'])/'CinterForge/Worlds'/row['export']/(row['export']+'.mcworld')
+                    if not _runtime_env_regular(archive):
+                        message = 'Conversion returned without the required Bedrock archive: ' + str(archive)
+                        self._bedrock_conversion_progress('UPDATE FAILED: ' + message)
+                        raise RuntimeError(message)
+                    self._bedrock_conversion_progress('UPDATE COMPLETE: ' + str(archive) + ' — ' + result['message'])
             elif action == 'comms':
                 self.test_comms()
                 result['message'] = 'Essentials communications round trip verified.'
@@ -5092,6 +5255,7 @@ def dispatch(args: list[str]) -> None:
               '       ./Cinter publish world ["<worldname>" <internal|beta|release|all>]\n'
               '       ./Cinter publish atlas "<worldname>" <internal|beta|release|all>\n'
               '       ./Cinter setup data | setup status mac|linux|win | build data | build mappings | build draft-mappings\n'
+              '       ./Cinter status resources mac|linux|win (Build-time resource freshness)\n'
               '       ./Cinter setup worlds [internal|beta|release ["<worldname>" [<sha256>]]]\n'
               '       ./Cinter worlds [internal|beta|release|local]\n'
               '       ./Cinter convert "<worldname>"\n'
@@ -5118,11 +5282,14 @@ def dispatch(args: list[str]) -> None:
               '       ./Cinter all linux publish <configured deployment> <admin_pass>')
         return
     action = args[0]
+    if args[:2] == ['status', 'resources'] and len(args) == 3 and args[2] in TARGETS:
+        return require_current_resources(args[2])
     if args[:2] == ['npc', 'preview']:
         from lifecycle.npc_ui import ID, preview_command
         if len(args) not in (6, 7) or not ID.fullmatch(args[3]) or not args[3].startswith('STORY-'):
             raise ValueError('Usage: ./Cinter npc preview <java|bedrock> <STORY-id> <person-id> <player> [page]')
-        project = BUILDS / 'InteractiveFiction/Projects' / args[3]
+        from data.craftu_construct import authored_projects_root
+        project = authored_projects_root(REPO, BUILDS) / args[3]
         page = int(args[6]) if len(args) == 7 else 1
         print(preview_command(project, args[4], args[2], args[5], page))
         return
@@ -5131,7 +5298,8 @@ def dispatch(args: list[str]) -> None:
             raise RuntimeError('Story acceptance requires the native authoring host')
         from lifecycle.story_sessions import Sessions, smoke
         target = native_target()
-        sessions = Sessions(BUILDS/'InteractiveFiction/Projects', ROOT/'Intermediates/StorySessions',
+        from data.craftu_construct import authored_projects_root
+        sessions = Sessions(authored_projects_root(REPO, BUILDS), ROOT/'Intermediates/StorySessions',
                             lambda: story_runtime(target))
         try: return smoke(sessions)
         finally: sessions.close()
@@ -5143,13 +5311,8 @@ def dispatch(args: list[str]) -> None:
         if name in ('','.','..') or '/' in name or '\\' in name or ':' in name:
             raise ValueError('Specify the actual Java save folder name')
         origin = list(map(int,args[4:])) if len(args)==7 else None
-        from data.craftu_construct import LOBBY_PROJECT, story_project
-        if args[2] == LOBBY_PROJECT:
-            # The standalone attach command uses the same staged snapshot as Java.
-            _, data = validate_staged(native_target())
-            project = story_project(args[2], REPO, data)
-        else:
-            project = story_project(args[2], REPO, build_runtime_data(native_target()), BUILDS/'InteractiveFiction/Projects')
+        from data.craftu_construct import authored_projects_root, story_project
+        project = story_project(args[2], REPO, build_runtime_data(native_target()), authored_projects_root(REPO, BUILDS))
         target = minecraft_data.attach_story_item_packs(project,java_saves_root()/name,origin)
         say('World Story resources: '+str(target))
         return
@@ -5157,7 +5320,8 @@ def dispatch(args: list[str]) -> None:
         from lifecycle.story_sessions import ID
         if len(args) != 3 or not ID.fullmatch(args[2]) or not args[2].startswith('STORY-'):
             raise ValueError('Usage: ./Cinter build story-packs <STORY-id>')
-        receipt = minecraft_data.build_story_item_packs(BUILDS/'InteractiveFiction/Projects'/args[2])
+        from data.craftu_construct import authored_projects_root
+        receipt = minecraft_data.build_story_item_packs(authored_projects_root(REPO, BUILDS)/args[2])
         say('Story item packs: '+str(receipt.parent))
         return
     if args == ['build','content']:
@@ -5282,7 +5446,33 @@ def dispatch(args: list[str]) -> None:
         if not selected or any(target not in TARGETS for target in selected):
             raise ValueError('Usage: ./Cinter setup status mac|linux|win [more targets]')
         for target in selected:
-            read_setup_receipt(target)
+            receipt = read_setup_receipt(target)
+            entry = receipt.get('server_runtime_env')
+            # Only scopes with a native RuntimeEnv binding need this check;
+            # foreign compiler-only Setup receipts remain valid for their scope.
+            if entry is not None:
+                if not isinstance(entry, dict):
+                    raise RuntimeError('Invalid Server RuntimeEnv Setup receipt')
+                test = entry.get('test', {})
+                arch = test.get('arch')
+                if arch not in ('arm64', 'x64'):
+                    raise RuntimeError('Invalid Server RuntimeEnv Setup architecture')
+                archive, staged, _ = _runtime_env_paths(target, arch)
+                digest, size = test.get('archive_sha256'), test.get('bytes')
+                _runtime_env_test(test, target, arch, digest, size)
+                _runtime_env_archive(archive, target, arch, digest, size)
+                if entry.get('origin') == 'local-server-test':
+                    if (not _runtime_env_regular(staged) or staged.stat().st_size != size or sha(staged) != digest
+                            or not _runtime_env_regular(staged.with_suffix('.test.json'))
+                            or json.loads(staged.with_suffix('.test.json').read_text('utf-8')) != test):
+                        raise RuntimeError('CraftMaster Setup references obsolete Server RuntimeEnv; rerun Setup for ' + target)
+                say('Setup CURRENT ' + target + ': Server RuntimeEnv ' + digest)
+            else:
+                say('Setup CURRENT ' + target + ': converter-only; no standalone RuntimeEnv binding')
+        return
+    if args in (['build', 'sdk'], ['stage', 'sdk']):
+        from lifecycle import runtime_sdk
+        say(json.dumps(getattr(runtime_sdk,args[0])(BUILDS), indent=2))
         return
     if args == ['build', 'data']:
         return minecraft_data.build_data(BUILDS, REPO / 'data', say)

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 from pathlib import Path, PurePosixPath
 import queue
@@ -17,7 +16,8 @@ import subprocess
 import sys
 import threading
 import time
-import xml.etree.ElementTree as ET
+from functools import lru_cache
+from types import ModuleType
 
 SCHEMA = 'cinterforge.craftmaster.story-session.v1'
 ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}\Z')
@@ -92,49 +92,42 @@ def compiled_story_sources(project):
     return result
 
 
-# The shared author-facing contract. Native transport names remain private.
-SDK_HANDLERS = {'CinterMinecraftAPI': ['ServerStarted', 'ServerStopping', 'PlayerJoin', 'PlayerLeave', 'PlayerEnter', 'PlayerExit', 'PlayerMeet', 'PlayerTalk', 'PlayerTrade', 'PlayerInventoryChanged', 'Command'], 'CinterForgePlayer': ['OnJoin', 'OnLeave', 'OnEnter', 'OnExit', 'OnMeet', 'OnInventoryChanged'], 'CinterForgeStory': ['OnStarted', 'OnScoreChanged', 'OnCompleted'], 'CinterForgeConversation': ['OnStarted', 'OnPlayerSpoke', 'OnCharacterSpoke', 'OnEnded'], 'CinterForgeTrade': ['OnStarted', 'OnItemSelected', 'OnCompleted', 'OnCancelled'], 'CinterForgeTerminal': ['OnOpen', 'OnClose', 'OnCommand', 'OnOutput'], 'CinterForgeArcade': ['OnStarted', 'OnCommand', 'OnOutput', 'OnEnded'], 'CinterForgeMap': ['OnOpen', 'OnClose', 'OnPlaceSelected'], 'CinterForgeRack': ['OnOpen', 'OnClose', 'OnSelectNovel'], 'CinterForgeNovel': ['OnOpen', 'OnClose', 'OnPageChanged'], 'CinterForgeBinder': ['OnOpen', 'OnClose', 'OnCardAdded', 'OnCardRemoved', 'OnSelectCard'], 'CinterForgeCard': ['OnDiscovered', 'OnAwarded', 'OnInspect'], 'CinterForgeBox': ['OnOpen', 'OnClose', 'OnSelectBinder', 'OnSelectCard'], 'CinterForgeCamera': ['OnView', 'OnExit', 'OnScreenshot'], 'CinterForgePortfolio': ['OnOpen', 'OnClose', 'OnPhotoAdded', 'OnPhotoRemoved', 'OnPhotoViewed', 'OnNovelAdded', 'OnNovelRemoved', 'OnNovelViewed']}
-
-SDK_EVENTS = {
-    'server_started': ('ServerStarted', 'CinterForgeStory', 'OnStarted'),
-    'server_stopping': ('ServerStopping', None, None),
-    'player_join': ('PlayerJoin', 'CinterForgePlayer', 'OnJoin'),
-    'player_leave': ('PlayerLeave', 'CinterForgePlayer', 'OnLeave'),
-    'place_enter': ('PlayerEnter', 'CinterForgePlayer', 'OnEnter'),
-    'place_exit': ('PlayerExit', 'CinterForgePlayer', 'OnExit'),
-    'player_meet': ('PlayerMeet', 'CinterForgePlayer', 'OnMeet'),
-    'player_talk': ('PlayerTalk', None, None),
-    'player_trade': ('PlayerTrade', None, None),
-    'inventory_change': ('PlayerInventoryChanged', 'CinterForgePlayer', 'OnInventoryChanged'),
-    'custom': ('Command', None, None),
-}
-SDK_OBJECT_EVENTS = {
-    'score_changed': ('CinterForgeStory', 'OnScoreChanged'),
-    'story_completed': ('CinterForgeStory', 'OnCompleted'),
-    'card_awarded': ('CinterForgeCard', 'OnAwarded'),
-    'conversation_started': ('CinterForgeConversation', 'OnStarted'),
-}
-SDK_HANDLERS.update({
-    'CinterForgeDialog': ['OnOpen', 'OnClose', 'OnAction', 'OnSubmit', 'OnCancel'],
-    'CinterForgeScoreboard': ['OnRefresh'],
-    'CinterForgeCharacter': ['OnSpawn', 'OnIdle', 'OnPlayerApproach', 'OnPlayerDepart', 'OnInteract', 'OnTalk', 'OnTrade', 'OnMoveCompleted', 'OnTick'],
+# Native event names accepted at the trust boundary. SDK JS owns handler routing.
+STORY_EVENTS = frozenset({
+    'arcade_interact', 'arcade_command', 'arcade_output', 'arcade_ended',
+    'card_awarded',
+    'character_approach',
+    'character_depart',
+    'character_idle',
+    'character_interact',
+    'character_move_completed',
+    'character_spawn',
+    'character_talk',
+    'character_tick',
+    'character_trade',
+    'conversation_started',
+    'talk_dialog',
+    'trade_dialog',
+    'custom',
+    'dialog_action',
+    'dialog_cancel',
+    'dialog_close',
+    'dialog_open',
+    'dialog_submit',
+    'inventory_change',
+    'place_enter',
+    'place_exit',
+    'player_join',
+    'player_leave',
+    'player_meet',
+    'player_talk',
+    'player_trade',
+    'score_changed',
+    'scoreboard_refresh',
+    'server_started',
+    'server_stopping',
+    'story_completed',
 })
-SDK_OBJECT_EVENTS['scoreboard_refresh'] = ('CinterForgeScoreboard', 'OnRefresh')
-SDK_OBJECT_EVENTS.update({
-    'dialog_open': ('CinterForgeDialog', 'OnOpen'),
-    'dialog_close': ('CinterForgeDialog', 'OnClose'),
-    'dialog_action': ('CinterForgeDialog', 'OnAction'),
-    'dialog_submit': ('CinterForgeDialog', 'OnSubmit'),
-    'dialog_cancel': ('CinterForgeDialog', 'OnCancel'),
-})
-SDK_OBJECT_EVENTS.update({
-    'character_'+event: ('CinterForgeCharacter', handler) for event, handler in (
-        ('spawn','OnSpawn'), ('idle','OnIdle'), ('approach','OnPlayerApproach'),
-        ('depart','OnPlayerDepart'), ('interact','OnInteract'), ('talk','OnTalk'),
-        ('trade','OnTrade'), ('move_completed','OnMoveCompleted'), ('tick','OnTick'))
-})
-STORY_EVENTS = frozenset(SDK_EVENTS) | frozenset(SDK_OBJECT_EVENTS)
-
 
 def sdk_sources(project):
     """Author scripts only: website, generated output and native packs are not V8 input."""
@@ -165,343 +158,84 @@ def sdk_revision(sources):
     return hashlib.sha256(json.dumps(sources, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
 
 
-def sdk_event(payload):
-    kind = payload['type']
-    routes = []
-    if kind in SDK_EVENTS:
-        method, obj, handler = SDK_EVENTS[kind]
-        routes.append(('CinterMinecraftAPI', method))
-        if obj:
-            routes.append((obj, handler))
-        if kind == 'player_talk':
-            routes.append(('CinterForgeConversation', 'OnPlayerSpoke' if payload.get('direction') == 'PlayerToCharacter' else 'OnCharacterSpoke'))
-        if kind == 'player_trade':
-            phase = {'Started':'OnStarted', 'Selected':'OnItemSelected', 'Completed':'OnCompleted', 'Cancelled':'OnCancelled'}.get(payload.get('phase'))
-            if phase:
-                routes.append(('CinterForgeTrade', phase))
+def shared_sdk_root(project=None, *, data=None):
+    """Resolve the owner SDK only; an editable Story cannot shadow shared code."""
+    local = Path(__file__).absolute().parent
+    if data is not None:
+        root = Path(data)/'Projects/RuntimeSDK'
+    elif local.name == 'lifecycle' and (local.parent/'Cinter').is_file():
+        builds = Path(os.environ.get('CINTER_BUILDS_ROOT') or local.parent.parent/'Builds')
+        root = builds/'CinterForgeCraftMaster/RuntimeSDK/Stage/RuntimeSDK'
     else:
-        obj, method = SDK_OBJECT_EVENTS[kind]
-        routes.append((obj, method))
-    event = {''.join(part[:1].upper()+part[1:] for part in key.split('_')): value
-             for key, value in payload.items() if key != 'type'}
-    event['Type'] = SDK_EVENTS[kind][0] if kind in SDK_EVENTS else SDK_OBJECT_EVENTS[kind][1]
-    return event, routes
+        # Installed controller modules live either in data/ or data/lifecycle/.
+        root = (local.parent if local.name == 'lifecycle' else local)/'Projects/RuntimeSDK'
+    if not root.is_dir() or any(p.is_symlink() for p in (root, *root.parents)):
+        raise ValueError('Missing or unsafe owner RuntimeSDK: '+str(root)+'; Build and Stage the owner')
+    return root
 
 
-# All JS is evaluated in a single context. Only a bounded, synchronous command
-# buffer crosses the private pipe. No filesystem, OS, player JS, or Node API.
-SDK_BRIDGE = r"""
-(function()
-{
-    var Commands = null;
-    var State = null;
-    var CurrentPlayer = null;
-    var Native = null;
-    var Edition = null;
-    var RawCommandCount = 0;
-    function PlayerState(Player)
-    {
-        if (State === null || Player !== CurrentPlayer)
-            throw new Error("No committed Story state for this player in the current event");
-        return State;
-    }
-    function QueueCommand(Command, UI)
-    {
-        if (Commands === null)
-            throw new Error('RunCommand is available only during an event');
-        if (typeof Command !== 'string' || !Command.trim() || Command.length > 1800 || /[\x00-\x1f\x7f]/.test(Command))
-            throw new Error('Expected one Minecraft command');
-        // A full 15-row sidebar may need three native commands per row.
-        // Preserve the original raw-command budget and bound all UI output.
-        if (Commands.length >= 96 || (!UI && RawCommandCount >= 32))
-            throw new Error('Story event command limit');
-        if (!UI) RawCommandCount++;
-        Commands.push(Command);
-    }
-    function RunCommand(Command)
-    {
-        QueueCommand(Command, false);
-    }
-    // Native actions are requests to the host's existing semantic transaction
-    // owner. They are never Minecraft commands or direct inventory mutations.
-    function NativeAction(Kind, Player, Arguments)
-    {
-        if (Native === null || Kind !== Native.Kind || Player !== CurrentPlayer || !Player)
-            throw new Error('Native operation is not available in this event');
-        if (Native.Operation !== null)
-            throw new Error('Only one native action may be requested per event');
-        Native.Operation = {Kind:Kind, Player:Player, Arguments:Arguments};
-    }
-    function Bind(ObjectInstance, Name, Method)
-    {
-        Object.defineProperty(ObjectInstance, Name, {value:Method, writable:false, configurable:false, enumerable:true});
-    }
-    // Shared native Java sidebar; cf_story remains a separate score projection.
-    // The fake holders contain dots (not legal Java player names) and do not
-    // start with #, which would make them invisible in the sidebar.
-    function HUDCommand(Command)
-    {
-        if (Edition !== 'java')
-            throw new Error('Formatted scoreboard SDK is currently Java only');
-        QueueCommand(Command, true);
-    }
-    function HUDText(Text)
-    {
-        if (typeof Text !== 'string' && (Text === null || typeof Text !== 'object'))
-            throw new Error('Expected a native Minecraft text component');
-        var Value = JSON.stringify(Text);
-        if (!Value || Value.length > 1400)
-            throw new Error('Scoreboard text component too large');
-        return Value;
-    }
-    function HUDRow(Row)
-    {
-        if (!Number.isInteger(Row) || Row < 1 || Row > 15)
-            throw new Error('Scoreboard row must be an integer from 1 to 15');
-        return 'cf.hud.' + (Row < 10 ? '0' : '') + Row;
-    }
-    function HUDPlayer(Player)
-    {
-        if (typeof Player !== 'string' || !/^[A-Za-z0-9_]{1,16}$/.test(Player))
-            throw new Error('Expected a Java player name');
-        return Player;
-    }
-    Bind(CinterForgeScoreboard, 'Show', function()
-    {
-        HUDCommand('scoreboard objectives setdisplay sidebar cf_hud');
-    });
-    Bind(CinterForgeScoreboard, 'Hide', function()
-    {
-        HUDCommand('scoreboard objectives setdisplay sidebar');
-    });
-    Bind(CinterForgeScoreboard, 'SetTitle', function(Text)
-    {
-        HUDCommand('scoreboard objectives modify cf_hud displayname ' + HUDText(Text));
-    });
-    Bind(CinterForgeScoreboard, 'SetLine', function(Row, Text, Value)
-    {
-        var Holder = HUDRow(Row);
-        var Name = HUDText(Text);
-        var Format = Value === undefined || Value === null ? 'blank' :
-            'fixed ' + HUDText(typeof Value === 'number' ? String(Value) : Value);
-        HUDCommand('scoreboard players set ' + Holder + ' cf_hud ' + (1000016 - Row));
-        HUDCommand('scoreboard players display name ' + Holder + ' cf_hud ' + Name);
-        HUDCommand('scoreboard players display numberformat ' + Holder + ' cf_hud ' + Format);
-    });
-    Bind(CinterForgeScoreboard, 'RemoveLine', function(Row)
-    {
-        HUDCommand('scoreboard players reset ' + HUDRow(Row) + ' cf_hud');
-    });
-    Bind(CinterForgeScoreboard, 'Clear', function()
-    {
-        HUDCommand('scoreboard players reset * cf_hud');
-    });
-    Bind(CinterForgeScoreboard, 'SetPlayerScore', function(Player, Score)
-    {
-        if (!Number.isInteger(Score) || Score < -2147483648 || Score > 1000000)
-            throw new Error('Public HUD score must be an integer between -2147483648 and 1000000');
-        HUDCommand('scoreboard players set ' + HUDPlayer(Player) + ' cf_hud ' + Score);
-    });
-    Bind(CinterForgeScoreboard, 'RemovePlayerScore', function(Player)
-    {
-        HUDCommand('scoreboard players reset ' + HUDPlayer(Player) + ' cf_hud');
-    });
-    function CharacterOperation(Operation, Character, Arguments)
-    {
-        if (Commands === null || Commands.length >= 96 || typeof Character !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,127}$/.test(Character))
-            throw new Error('Character operation requires an authored Person ID and active event');
-        Commands.push({CharacterOperation:Operation, Character:Character, Arguments:Arguments});
-    }
-    Bind(CinterForgeCharacter, 'MoveTo', function(Character, X, Y, Z)
-    {
-        if (![X,Y,Z].every(Number.isFinite)) throw new Error('Expected finite absolute coordinates');
-        CharacterOperation('MoveTo', Character, {X:X,Y:Y,Z:Z});
-    });
-    Bind(CinterForgeCharacter, 'LookAt', function(Character, Player)
-    {
-        if (typeof Player !== 'string' || !Player) throw new Error('Expected a player name');
-        CharacterOperation('LookAt', Character, {Player:Player});
-    });
-    Bind(CinterForgeCharacter, 'LookAtNearestPlayer', function(Character)
-    {
-        CharacterOperation('LookAtNearestPlayer', Character, {});
-    });
-    Bind(CinterForgeCharacter, 'SetRotation', function(Character, Yaw, Pitch)
-    {
-        if (![Yaw,Pitch].every(Number.isFinite) || Pitch < -90 || Pitch > 90) throw new Error('Invalid rotation');
-        CharacterOperation('SetRotation', Character, {Yaw:Yaw,Pitch:Pitch});
-    });
-    function DialogOperation(Operation, Player, Dialog, Values)
-    {
-        if (Commands === null || typeof Player !== 'string' || !Player)
-            throw new Error('Dialog operation requires a player and active event');
-        if (Commands.length >= 96)
-            throw new Error('Story event command limit');
-        if (Operation !== 'Close' && (typeof Dialog !== 'string' || !/^[a-z0-9_-]+(?:\/[a-z0-9_-]+)*$/.test(Dialog)))
-            throw new Error('Expected an authored dialog name');
-        if (Values !== undefined && (Values === null || typeof Values !== 'object' || Array.isArray(Values)))
-            throw new Error('Expected dialog text bindings');
-        Commands.push({DialogOperation:Operation, Player:Player, Dialog:Dialog || null, Values:Values || {}});
-    }
-    Bind(CinterForgeDialog, 'Open', function(Player, Dialog, Values)
-    {
-        DialogOperation('Open', Player, Dialog, Values);
-    });
-    Bind(CinterForgeDialog, 'Close', function(Player)
-    {
-        DialogOperation('Close', Player);
-    });
-    Bind(CinterForgeDialog, 'Update', function(Player, Dialog, Values)
-    {
-        DialogOperation('Update', Player, Dialog, Values);
-    });
-    Bind(CinterForgeStory, 'EnterPlace', function(Player, Place)
-    {
-        if (Native === null || Place !== Native.Event.Place)
-            throw new Error('EnterPlace requires the observed Place');
-        NativeAction('EnterPlace', Player, {Place:Place});
-    });
-    Bind(CinterForgeStory, 'PerformAction', function(Player, Action, Noun)
-    {
-        if (typeof Action !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(Action) ||
-            typeof Noun !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(Noun))
-            throw new Error('PerformAction requires an authored action and entity ID');
-        if (Native === null || (Native.Event.Type !== 'Command' && Noun !== Native.Event.Person))
-            throw new Error('PerformAction requires the observed Person or an authored Command event');
-        NativeAction('PerformAction', Player, {Action:Action, Noun:Noun});
-    });
-    Bind(CinterForgeConversation, 'Talk', function(Player, Person, Text)
-    {
-        if (Native === null || Person !== Native.Event.Person || Text !== Native.Event.Text)
-            throw new Error('Talk requires the received conversation input');
-        NativeAction('Talk', Player, {Person:Person, Text:Text});
-    });
-    Bind(CinterForgeTrade, 'Purchase', function(Player, Person, Item)
-    {
-        if (Native === null || Person !== Native.Event.Person || Item !== Native.Event.Item)
-            throw new Error('Purchase requires the offered merchandise selection');
-        NativeAction('Purchase', Player, {Person:Person, Item:Item});
-    });
-    Object.defineProperty(CinterMinecraftAPI, 'RunCommand', {value:RunCommand, writable:false, configurable:false, enumerable:true});
-    Object.defineProperty(CinterForgePlayer, 'GetScore', {value:function(Player) { return PlayerState(Player).Score; }, writable:false, configurable:false, enumerable:true});
-    Object.defineProperty(CinterForgePlayer, 'GetStoryInventory', {value:function(Player) { return JSON.parse(JSON.stringify(PlayerState(Player).Inventory)); }, writable:false, configurable:false, enumerable:true});
-    Object.defineProperty(globalThis, '__CinterForgeDispatch', {value:function(Event, Routes, Snapshot, NativeKind)
-    {
-        if (NativeKind && CinterForgeStory.AuthorControlsActions !== true)
-            return JSON.stringify({Authored:false});
-        Native = NativeKind ? {Kind:NativeKind, Event:Event, Operation:null} : null;
-        Commands = [];
-        RawCommandCount = 0;
-        Edition = Event.Edition;
-        State = Snapshot || null;
-        CurrentPlayer = Event.Player;
-        try
-        {
-            Routes.forEach(function(Route)
-            {
-                var ObjectInstance = globalThis[Route[0]];
-                var Handler = ObjectInstance[Route[1]];
-                if (typeof Handler !== 'function') throw new Error('Missing SDK handler: '+Route.join('.'));
-                var Result = Handler.call(ObjectInstance, Event);
-                if (Result && typeof Result.then === 'function')
-                    throw new Error('Use synchronous SDK event handlers');
-            });
-            return JSON.stringify(Native === null ? Commands :
-                {Authored:true, Commands:Commands, Operation:Native.Operation});
-        }
-        finally
-        {
-            Commands = null;
-            Edition = null;
-            State = null;
-            CurrentPlayer = null;
-            Native = null;
-        }
-    }, writable:false, configurable:false});
-})();
-"""
+@lru_cache(maxsize=8)
+def _python_sdk_module(source, content):
+    module = ModuleType(Path(source).stem)
+    module.__file__ = source
+    exec(compile(content, source, 'exec'), module.__dict__)
+    return module
 
 
-class StoryEventWorker:
-    """One persistent V8 context per Story/edition host, atomically replaced on reload."""
-    def __init__(self, project):
-        self.project = Path(project)
-        self.host = self.ctx = None
-        self.revision = None
-        self.reload()
+def load_python_sdk(name, data=None):
+    """Load verified owner SDK code, never executable Python from Projects.
 
-    def reload(self):
-        from py_mini_racer import mini_racer
-        sources = sdk_sources(self.project)
-        from lifecycle.npc_ui import dialog_sources
-        definitions = dialog_sources(self.project)
-        revision = sdk_revision({**sources, **definitions})
-        if revision == self.revision:
-            return {'revision':revision, 'changed':False}
-        host = mini_racer()
-        ctx = host.__enter__()
-        try:
-            # Defaults let older projects run without replacing their source.
-            for name, handlers in SDK_HANDLERS.items():
-                ctx.eval('var '+name+' = {'+','.join(h+':function(Event){}' for h in handlers)+'};', timeout_sec=2)
-            for relative, source in sources.items():
-                try:
-                    ctx.eval(source+'\n//# sourceURL='+relative, timeout_sec=2)
-                except Exception as error:
-                    raise ValueError(relative+': '+str(error)) from error
-            for name, handlers in SDK_HANDLERS.items():
-                for handler in handlers:
-                    if ctx.eval('typeof '+name+'.'+handler+' === "function"', timeout_sec=2) is not True:
-                        raise ValueError('Missing SDK handler: '+name+'.'+handler)
-            ctx.eval(SDK_BRIDGE, timeout_sec=2)
-        except Exception as error:
-            host.__exit__(None,None,None)
-            raise RuntimeError(str(error)) from error
-        old = self.host
-        self.host, self.ctx, self.revision = host, ctx, revision
-        self.dialogs = definitions
-        if old is not None:
-            old.__exit__(None,None,None)
-        return {'revision':revision, 'changed':True}
+    The configured shared Assets root or packaged runtime is operator-owned.
+    Keep this lazy so missing optional SDK services cannot prevent server start.
+    """
+    members = {'CinterForgeStoryData': 'Python/Services/CinterForgeStoryData.py',
+               'CinterForgeDialogs': 'Python/Services/CinterForgeDialogs.py',
+               'CinterForgeStoryEvents': 'Python/Services/CinterForgeStoryEvents.py',
+               'CinterForgeSpatialEvents': 'Python/Services/CinterForgeSpatialEvents.py'}
+    relative = members[name]
+    root = shared_sdk_root(data=data)
+    manifest = read_json(root, 'Manifest.json')
+    source = regular(root, relative)
+    content = source.read_bytes()
+    if (not isinstance(manifest, dict) or manifest.get('schema') != 'cinterforge.runtime-sdk.v1'
+            or not isinstance(manifest.get('files'), dict) or manifest['files'].get(relative) != hashlib.sha256(content).hexdigest()):
+        raise ValueError('Python SDK manifest mismatch; synchronize SDK: '+relative)
+    return _python_sdk_module(str(source), content)
 
-    def view(self):
-        return {'event_handlers':SDK_HANDLERS['CinterMinecraftAPI'], 'revision':self.revision}
 
-    def request(self, action, payload):
-        if action == 'reload':
-            return self.reload()
-        if action == 'dialog-definition':
-            from lifecycle.npc_ui import dialog_path
-            name = dialog_path(payload.get('name'))
-            if name not in self.dialogs:
-                raise ValueError('Unknown authored dialog: ' + name)
-            return json.loads(self.dialogs[name])
-        if action not in ('event', 'native-event') or not isinstance(payload, dict) or payload.get('type') not in STORY_EVENTS:
-            raise ValueError('Unknown Story event')
-        expected = None
-        if action == 'native-event':
-            expected = {'place_enter':'EnterPlace', 'conversation_started':'PerformAction',
-                        'player_talk':'Talk', 'player_trade':'Purchase', 'custom':'PerformAction'}.get(payload['type'])
-            if (expected is None or not payload.get('player') or
-                    (payload['type']=='player_talk' and payload.get('direction')!='PlayerToCharacter') or
-                    (payload['type']=='player_trade' and payload.get('phase')!='Selected')):
-                raise ValueError('Invalid native action event')
-        snapshot = payload.get('_snapshot')
-        event, routes = sdk_event({k:v for k,v in payload.items() if k != '_snapshot'})
-        data = json.dumps(event, ensure_ascii=True, allow_nan=False)
-        if len(data) > 64 * 1024:
-            raise ValueError('Story event payload is too large')
-        try:
-            expression = '__CinterForgeDispatch('+data+','+json.dumps(routes)+','+json.dumps(snapshot, ensure_ascii=True, allow_nan=False)+','+json.dumps(expected)+')'
-            return json.loads(self.ctx.eval(expression, timeout_sec=2))
-        except Exception as error:
-            raise RuntimeError('SDK event '+event['Type']+' failed: '+str(error)) from error
+def shared_sdk_sources(project):
+    root = shared_sdk_root(project)
+    manifest = read_json(root, 'Manifest.json')
+    if manifest.get('schema') != 'cinterforge.runtime-sdk.v1':
+        raise ValueError('Unsupported RuntimeSDK manifest')
+    result = {}
+    for relative in manifest['load_order']:
+        if 'RuntimeSDK/'+relative in result or not relative.endswith('.js') or relative not in manifest['files']:
+            raise ValueError('Invalid RuntimeSDK load order')
+        path = regular(root, relative)
+        if path.stat().st_size > 256 * 1024:
+            raise ValueError('RuntimeSDK source too large: '+relative)
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != manifest['files'][relative]:
+            raise ValueError('RuntimeSDK release member changed; synchronize SDK: '+relative)
+        result['RuntimeSDK/'+relative] = data.decode('utf-8-sig')
+    if len(result) > 256 or sum(len(v.encode('utf-8')) for v in result.values()) > 2 * 1024 * 1024:
+        raise ValueError('RuntimeSDK source closure exceeds runtime limits')
+    return result
 
-    def close(self):
-        if self.host is not None:
-            host, self.host = self.host, None
-            self.ctx = None
-            host.__exit__(None,None,None)
+
+def sdk_bootstrap(project):
+    """Real shared SDK source for host and source-level tests."""
+    return '\n'.join(shared_sdk_sources(project).values())
+
+
+def StoryEventWorker(project):
+    """Connect the portable SDK worker to the trusted owner's inputs."""
+    service = load_python_sdk('CinterForgeStoryEvents')
+    return service.StoryEventWorker(
+        project, sources=lambda root: {**shared_sdk_sources(root), **sdk_sources(root)},
+        revision=sdk_revision, dialogs=load_python_sdk('CinterForgeDialogs'),
+        regular=regular, allowed_events=STORY_EVENTS)
 
 
 class LiveStoryWorker:
@@ -514,6 +248,9 @@ class LiveStoryWorker:
     def __init__(self, project, tools, product_dir, identity, player_id, session_id, *, pinned=False):
         from cf.ifserver.engine.story_session import StoryProduct, StorySession
         product = StoryProduct(product_dir, identity=identity, project=None if pinned else project)
+        self.arcade = None
+        self.arcade_tools = tools
+        self.arcade_state = Path.cwd().parent/'Arcade'/player_id
         self.session = StorySession(product, player_id=player_id, session_id=session_id,
                                     provisional=True, dialogue_runtime=tools / 'Dialogue',
                                     dialogue_project=project)
@@ -536,6 +273,17 @@ class LiveStoryWorker:
                 previous = StoryProduct(Path(payload['previous_product']),
                                         identity=snapshot['candidate'])
             return session.restore(snapshot, previous_product=previous)
+        if action in ('arcade-open','arcade-command'):
+            if self.arcade is None:
+                from cf.runtime.if_runtime import GamesOnlySession
+                self.arcade = GamesOnlySession(self.arcade_tools, session.product, self.arcade_state)
+            return self.arcade.open() if action=='arcade-open' else self.arcade.submit(payload['command'])
+        if action == 'room-presentation':
+            return session.room_presentation()
+        if action == 'prepare-room-visit':
+            return session.prepare_room_visit()
+        if action == 'prepare-command':
+            return session.prepare_command(payload['command'])
         if action == 'prepare-place':
             return session.prepare_place_entry(payload['place'])
         if action == 'prepare-action':
@@ -549,100 +297,23 @@ class LiveStoryWorker:
         raise ValueError('Unknown private live Story operation')
 
     def close(self):
+        if getattr(self,'arcade',None) is not None:self.arcade.close()
         self.session.close()
 
 
 def catalog_rows(project, filename):
-    relative = 'Data/' + filename + '.json'
-    if not (project / relative).exists():
-        return {}
-    rows = read_json(project, relative)
-    if not isinstance(rows, list):
-        raise ValueError('Invalid ' + filename + ' catalog')
-    result = {}
-    for row in rows:
-        key = row.get('id') if isinstance(row, dict) else None
-        if not isinstance(key, str) or not ID.fullmatch(key) or key in result:
-            raise ValueError('Invalid or duplicate ' + filename + ' ID: ' + str(key))
-        result[key] = row
-    return result
+    return load_python_sdk('CinterForgeStoryData').catalog_rows(
+        project, filename, read_json=read_json, id_pattern=ID)
 
 
 def world_currency(project):
-    """Read the three authored currency properties; legacy worlds use emeralds.
-
-    The live commerce adapter resolves a distinct authored item binding.
-    Never substitute emeralds silently for a configured item.
-    """
-    world = read_json(project, 'Data/world.json') if (project/'Data/world.json').exists() else {}
-    if not isinstance(world, dict):
-        raise ValueError('Invalid world configuration')
-    if 'currency' not in world:
-        return {'name': 'Emerald', 'icon': None, 'exchange_rate': 1, 'native_item': 'minecraft:emerald'}
-    c = world['currency']
-    if not isinstance(c, dict) or set(c) != {'name', 'icon', 'exchange_rate'}:
-        raise ValueError('Currency requires name, icon and exchange_rate')
-    name, icon, rate = c['name'], c['icon'], c['exchange_rate']
-    if (not isinstance(name, str) or not name.strip() or len(name) > 80 or
-            not isinstance(icon, str) or not icon.lower().endswith(('.png', '.svg')) or
-            type(rate) not in (int, float) or not math.isfinite(rate) or rate <= 0):
-        raise ValueError('Invalid world currency')
-    image = regular(project, 'Data/' + icon)
-    # Website currency artwork can be SVG; Minecraft item textures remain PNG.
-    if image.suffix.lower() == '.png':
-        with image.open('rb') as stream:
-            if stream.read(8) != b'\x89PNG\r\n\x1a\n':
-                raise ValueError('Currency icon must be a PNG')
-    else:
-        # Accept authored static SVG artwork, not executable documents or DTDs.
-        try:
-            artwork = image.read_text(encoding='utf-8-sig')
-            if '<!DOCTYPE' in artwork.upper() or '<!ENTITY' in artwork.upper():
-                raise ValueError('SVG document types and entities are not allowed')
-            svg = ET.fromstring(artwork)
-            if svg.tag != '{http://www.w3.org/2000/svg}svg':
-                raise ValueError('Missing SVG root')
-            for element in svg.iter():
-                if element.tag.rsplit('}', 1)[-1].lower() in ('script', 'foreignobject'):
-                    raise ValueError('Active SVG content is not allowed')
-                if any(key.rsplit('}', 1)[-1].lower().startswith('on') for key in element.attrib):
-                    raise ValueError('SVG event handlers are not allowed')
-        except (ET.ParseError, UnicodeError, ValueError) as exc:
-            raise ValueError('Currency icon must be a static SVG') from exc
-    return {'name': name, 'icon': icon, 'exchange_rate': rate, 'native_item': None}
+    return load_python_sdk('CinterForgeStoryData').world_currency(
+        project, read_json=read_json, regular=regular)
 
 
 def merchandise_catalog(people, things, places, currency):
-    """Shared authored listings, not live stock or a new simulated inventory."""
-    listings = []
-    for key, item in sorted(things.items()):
-        if 'emerald-price' not in item and 'price' not in item:
-            continue
-        seller = item.get('seller_id')
-        person = people.get(seller)
-        if person is None:
-            raise ValueError('Unknown merchandise seller: ' + key)
-        station_key = person.get('workstation_id')
-        station = things.get(station_key)
-        if station is None or station.get('assigned_worker_id') != seller:
-            raise ValueError('Unresolved merchandise workstation: ' + key)
-        location = station.get('initial_location_id')
-        if location not in places:
-            raise ValueError('Unknown workstation location: ' + key)
-        price = item.get('price', item.get('emerald-price'))
-        if type(price) is not int or price < 0:
-            raise ValueError('Invalid merchandise price: ' + key)
-        # Existing emerald prices are authoritative in the default currency.
-        # Custom currency conversion/rounding and actual purchases are 3B.
-        if currency['native_item'] is None and 'price' not in item:
-            price = None
-        listings.append({'id': key, 'name': item['name'], 'seller_id': seller,
-                         'seller': person['name'], 'workstation_id': station_key,
-                         'workstation': station['name'], 'location_id': location,
-                         'location': places[location]['name'], 'price': price,
-                         'currency': currency['name'], 'minecraft_id': item.get('minecraft_id'),
-                         'aliases': item.get('aliases', [])})
-    return listings
+    return load_python_sdk('CinterForgeStoryData').merchandise_catalog(
+        people, things, places, currency)
 
 
 # A small shared RiveScript extension, not a separate dialogue engine. Object
@@ -714,18 +385,8 @@ bot.setSubroutine('cinter_who', function(rs,args) {
 
 
 def character_script(project, person, key):
-    """Honor the authored character dialogue link; keep legacy paths readable."""
-    if not isinstance(key, str) or not ID.fullmatch(key):
-        raise ValueError('Invalid dialogue Person ID')
-    explicit = person.get('dialogue')
-    if explicit is not None:
-        if not isinstance(explicit, str) or not explicit.startswith('Dialogue/') or not explicit.endswith('.rive'):
-            raise ValueError('Invalid authored dialogue binding')
-        return regular(project, 'Data/' + explicit).read_text('utf-8-sig')
-    for relative in ('Data/Dialogue/Characters/' + key + '.rive', 'Data/Dialogue/' + key + '.rive'):
-        if (project / relative).exists():
-            return regular(project, relative).read_text('utf-8-sig')
-    return None
+    return load_python_sdk('CinterForgeStoryData').character_script(
+        project, person, key, regular=regular, id_pattern=ID)
 
 
 class StorySession:

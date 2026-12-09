@@ -4,6 +4,10 @@ The process intentionally remains in the foreground. Closing it (Ctrl-C) closes
 its owned HTTP service; it does not leave an orphaned background listener.
 """
 from __future__ import annotations
+try:
+    from data.story_paths import authored_root
+except ImportError:
+    from story_paths import authored_root
 
 import argparse
 import secrets
@@ -326,6 +330,7 @@ class TestPreview:
     """
     def __init__(self, root: Path, world: str, export: str, *, browser: bool = True, hosted=False, port=0, hosted_name=None, hosted_edition='bedrock', hosted_catalog=None, management=None):
         self.management = management
+        self.runtime_api = None
         self.admin_verifier = None
         self.admin_sessions = {}
         self.admin_lock = threading.Lock()
@@ -747,7 +752,7 @@ class TestPreview:
         project = Path(selected) if selected else self.management.story_sessions.projects / story
         if project.name != story or not project.is_absolute():
             raise ValueError('Bound project unavailable')
-        config = json.loads(regular(project, 'Data/world.json').read_text('utf-8'))
+        config = json.loads(regular(project, authored_root(project).name+'/world.json').read_text('utf-8'))
         if config.get('story_id') != story:
             raise ValueError('Bound project identity mismatch')
         manifest = json.loads(regular(project, 'Site/site-manifest.json').read_text('utf-8'))
@@ -798,6 +803,9 @@ class TestPreview:
                                     item['website_status']='Build and stage the bound Story website first.'
                 except (OSError,ValueError,AttributeError): pass
                 if not self.safe_component(folder.name) or not self.safe_component(export): continue
+                archive=folder/'CinterForge/Worlds'/export/(export+'.mcworld')
+                cache=folder/'CinterForge/Bedrock'/export/'level.dat'
+                item['bedrock_conversion']=self.safe_file(archive) or self.safe_file(cache)
                 manifest=folder/'CinterForge/HostedAtlas/AtlasManifest.json'
                 try:
                     if self.safe_file(manifest) and self.safe_file(manifest.parent/(export+'.htm')) and export+'.htm' in json.loads(manifest.read_text('utf-8'))['files']:
@@ -836,8 +844,29 @@ class TestPreview:
                 # Tile polling must not drown out the native conversion log.
                 pass
 
+            def runtime_rest(self, method, path):
+                from lifecycle.runtime_api import handle
+                status, result = handle(listener, self, method, path)
+                try:
+                    body = json.dumps(result, ensure_ascii=True, allow_nan=False).encode('utf-8')
+                    if len(body) > 1024 * 1024:
+                        raise ValueError('Response exceeds limit')
+                except (TypeError, ValueError):
+                    status, body = 500, b'{"error":"Invalid Runtime API response"}'
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.end_headers()
+                return io.BytesIO(body)
+
             def do_POST(self):
                 owner = listener
+                path = urlsplit(self.path).path
+                if path.startswith('/api/v1/'):
+                    with self.runtime_rest('POST', path) as body:
+                        self.wfile.write(body.read())
+                    return
                 if owner.hosted:
                     if not owner.management:
                         self.send_error(405, 'Hosted Atlas is read-only'); return
@@ -947,6 +976,8 @@ class TestPreview:
                 owner = listener
                 self.directory = str(owner.root)
                 path = urlsplit(self.path).path
+                if path.startswith('/api/v1/'):
+                    return self.runtime_rest(self.command, path)
                 if not owner.private_host_allowed(self):
                     self.send_error(403, 'Private deployment management requires a loopback Host'); return None
                 if owner.management and (path == '/portfolio' or path.startswith('/portfolio/')):

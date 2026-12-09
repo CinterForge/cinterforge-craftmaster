@@ -1,0 +1,7 @@
+execute unless items entity @s weapon.mainhand minecraft:paper[minecraft:custom_data~{cinterforge:{kind:"terminal",size:"1"}}] run return 0
+execute unless block ^0 ^0 ^0 minecraft:air run return run tellraw @s {text:"Terminal footprint must be clear air.",color:"red"}
+execute if block ^0 ^0 ^1 minecraft:air run return run tellraw @s {text:"Terminal requires a backing wall.",color:"red"}
+execute positioned ^0 ^0 ^0.5 if entity @e[type=minecraft:item_display,tag=cinterforge.terminal,distance=..3] run return run tellraw @s {text:"Another CinterForge Terminal is too close.",color:"red"}
+$execute positioned ^0 ^0 ^0.5 store success score @s cf_place run summon minecraft:item_display ~ ~ ~ {Tags:["cinterforge.terminal","cinterforge.terminal.1"],Rotation:[$(yaw)f,0f],billboard:"fixed",item_display:"none",item:{id:"minecraft:paper",count:1,components:{"minecraft:item_model":"cinterforge:terminal_1_display","minecraft:custom_data":{cinterforge:{kind:"terminal",size:"1"}}}},transformation:{translation:[0f,0f,0f],left_rotation:[0f,0f,0f,1f],right_rotation:[0f,0f,0f,1f],scale:[1f,1f,1f]},view_range:4f}
+execute if score @s cf_place matches 1 run item modify entity @s weapon.mainhand cinterforge:consume_one
+execute if score @s cf_place matches 1 run tellraw @s {text:"CinterForge Terminal placed.",color:"green"}
