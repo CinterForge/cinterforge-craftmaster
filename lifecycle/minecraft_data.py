@@ -820,6 +820,44 @@ def java_story_resource_member(name: str) -> bool:
     return True
 
 
+def story_item_artwork(project, things):
+    """Read the existing registry or explicit entity-owned artwork, never both for an ID."""
+    try:
+        from lifecycle.story_sessions import regular
+    except ModuleNotFoundError:
+        from story_sessions import regular
+    data = authored_root(project)
+    registry_path = data/'item-artwork.json'
+    records = {}
+    if registry_path.exists():
+        registry = json_read(regular(project, data.name+'/item-artwork.json'))
+        if registry.get('schema') != 'cinterforge.craftu.item-artwork.v1' or not isinstance(registry.get('records'), dict):
+            raise ValueError('Invalid authored item-artwork registry')
+        records.update(registry['records'])
+    portable = {}
+    for key, row in things.items():
+        if 'item_artwork' not in row:
+            continue
+        if key in records:
+            raise ValueError('Duplicate Story item artwork: '+key)
+        art = row['item_artwork']
+        if not isinstance(art, dict) or not str(art.get('texture','')).startswith(f'Things/{key}/Java/assets/'):
+            raise ValueError('Invalid portable Story item artwork: '+key)
+        portable[key] = data/'Things'/key
+        records[key] = art
+    if not records:
+        if registry_path.exists():
+            raise ValueError('Empty authored item-artwork registry')
+        return {}, {}
+    return records, portable
+
+
+def story_pack_project(project):
+    """Both native item layouts retain explicit Story-level pack ownership."""
+    data = authored_root(project)
+    return any((data/name).exists() for name in ('item-artwork.json', 'bedrock_object_datapack', 'bedrock_object_resources'))
+
+
 def story_item_pack_inputs(project: Path):
     """Resolve actual pack members and canonical native item bindings.
 
@@ -838,9 +876,11 @@ def story_item_pack_inputs(project: Path):
         raise ValueError('Expected a stable Story project ID')
     data = authored_root(project)
     things = catalog_rows(project, 'things')
-    registry = json_read(regular(project, authored_root(project).name+'/item-artwork.json'))
-    if registry.get('schema') != 'cinterforge.craftu.item-artwork.v1' or not isinstance(registry.get('records'), dict):
-        raise ValueError('Invalid authored item-artwork registry')
+    records, portable = story_item_artwork(project, things)
+    if not records:
+        if story_pack_project(project):
+            raise ValueError('Story pack has no authored item artwork')
+        return {}, {}
     packs = {}
     for name in STORY_ITEM_PACKS:
         folder = data / name
@@ -859,6 +899,50 @@ def story_item_pack_inputs(project: Path):
                     continue
                 members[rel.as_posix()] = path.read_bytes()
         packs[name] = members
+    # Entity folders own only their native fragments. Pack headers remain
+    # Story-scoped; atlas entries are merged using the existing native format.
+    for key, folder in sorted(portable.items()):
+        for name, relative in zip(STORY_ITEM_PACKS, ('Java','Bedrock/Behavior','Bedrock/Resources')):
+            fragment = folder/relative
+            if not fragment.is_dir() or any(p.is_symlink() for p in (fragment,*fragment.parents)):
+                raise ValueError('Missing or linked native entity fragment: '+str(fragment))
+            members = packs[name]
+            for path in sorted(fragment.rglob('*')):
+                rel = path.relative_to(fragment)
+                if is_filesystem_metadata(rel) or '__pycache__' in rel.parts:
+                    continue
+                if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                    raise ValueError('Unsafe native entity member: '+str(path))
+                if not path.is_file():
+                    continue
+                member = rel.as_posix()
+                safe_member(member)
+                if name == 'java_object_resources' and (not member.startswith('assets/') or not java_story_resource_member(member)):
+                    raise ValueError('Entity Java fragment must contain native assets only: '+member)
+                if name != 'java_object_resources' and member == 'manifest.json':
+                    raise ValueError('Entity fragment cannot own a Story pack manifest: '+key)
+                raw = path.read_bytes()
+                if name == 'java_object_resources' and member == 'assets/minecraft/atlases/items.json':
+                    base = json.loads(members[member]); extra = json.loads(raw)
+                    if set(extra) != {'sources'} or not isinstance(extra['sources'],list):
+                        raise ValueError('Invalid entity Java atlas: '+key)
+                    for entry in extra['sources']:
+                        if entry in base['sources']:
+                            raise ValueError('Duplicate Java atlas entry: '+key)
+                        base['sources'].append(entry)
+                    members[member] = json.dumps(base,indent=2).encode()
+                elif name == 'bedrock_object_resources' and member == 'textures/item_texture.json':
+                    base = json.loads(members[member]); extra = json.loads(raw)
+                    if set(extra) != {'texture_data'} or not isinstance(extra['texture_data'],dict):
+                        raise ValueError('Invalid entity Bedrock atlas: '+key)
+                    if set(base['texture_data']) & set(extra['texture_data']):
+                        raise ValueError('Duplicate Bedrock atlas entry: '+key)
+                    base['texture_data'].update(extra['texture_data'])
+                    members[member] = json.dumps(base,indent=2).encode()
+                else:
+                    if member in members:
+                        raise ValueError('Conflicting native entity pack member: '+key+'/'+member)
+                    members[member] = raw
     java, behavior, resource = (packs[name] for name in STORY_ITEM_PACKS)
     # Validate native pack metadata before generating anything.
     if not isinstance(json.loads(java['pack.mcmeta']).get('pack'), dict):
@@ -879,7 +963,7 @@ def story_item_pack_inputs(project: Path):
             definitions[identity] = item
     java_atlas = json.loads(java['assets/minecraft/atlases/items.json'])['sources']
     bindings, seen, seen_models, seen_icons = {}, set(), set(), set()
-    for key, row in sorted(registry['records'].items()):
+    for key, row in sorted(records.items()):
         if key not in things or not ID.fullmatch(key):
             raise ValueError('Artwork has no authored Thing: '+key)
         carrier, model = row['java_item'], row['java_model']
@@ -905,7 +989,8 @@ def story_item_pack_inputs(project: Path):
             raise ValueError('Unsafe texture ID: '+key)
         tn, ts = texture.split(':',1)
         texture_path = f'assets/{tn}/textures/{ts}.png'
-        if row['texture'] != 'java_object_resources/'+texture_path:
+        prefix = f'Things/{key}/Java/' if key in portable else 'java_object_resources/'
+        if row['texture'] != prefix+texture_path:
             raise ValueError('Java model and registry texture differ: '+key)
         png = java[texture_path]
         if not png.startswith(b'\x89PNG\r\n\x1a\n') or {'type':'minecraft:single','resource':texture} not in java_atlas:
@@ -968,6 +1053,8 @@ def build_story_item_packs(project: Path, *, output=None):
     import uuid
     import zipfile
     packs, bindings = story_item_pack_inputs(project)
+    if not packs:
+        raise ValueError('Story has no authored native item packs')
     project = Path(project).absolute()
     uid = lambda key: str(uuid.uuid5(uuid.NAMESPACE_URL, 'https://cinterforge.com/story/'+project.name+'/'+key))
     for kind, name in (('behavior','bedrock_object_datapack'),('resource','bedrock_object_resources')):

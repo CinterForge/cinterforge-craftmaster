@@ -1067,7 +1067,7 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None, *, p
         from data.craftu_construct import create, LIMIT
     if len(origin)!=3 or any(type(v) is not int for v in origin) or not -64<=origin[1]<=319 or max(abs(origin[0]),abs(origin[2]))>29_999_000:
         raise ValueError('Construction origin outside the Java world')
-    compact = project is not None and (authored_root(project)/'item-artwork.json').is_file()
+    compact = project is not None and minecraft_data.story_pack_project(project)
     label=world.name if compact else 'CraftU'
     if compact:
         models=None; structures=None; authoring=False
@@ -1606,7 +1606,7 @@ def host_foreground(command,root,name,*,managed_console=False,data_dir=None,worl
                             project=bound_construction_project(world,root,data_dir,projects_root)
                             if project is None and text.split()[0]=='cinter:construct':
                                 raise ValueError('Bind this world to a Story before construction')
-                            if project is not None and (authored_root(project)/'item-artwork.json').is_file():
+                            if project is not None and minecraft_data.story_pack_project(project):
                                 from lifecycle.npc_ui import LOBBY_STORY, reset_lobby_sessions
                                 if project.name == LOBBY_STORY:
                                     if story_python is None:

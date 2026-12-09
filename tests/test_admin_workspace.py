@@ -1842,7 +1842,12 @@ def test_bound_java_pack_replaces_obsolete_advancement_and_reads_legacy_artwork(
         assert merged.read(screen) == (data/'java_object_resources'/screen).read_bytes()
         for slug in ('gold_coin','popcorn'):
             name = 'assets/cinterforge/textures/item/story/'+slug+'.png'
-            assert merged.read(name) == (project/'Data/java_object_resources'/name).read_bytes()
+            from lifecycle.story_sessions import catalog_rows
+            from data.story_paths import authored_root
+            key = slug.replace('_','-')
+            thing = catalog_rows(project,'things')[key]
+            relative = thing.get('item_artwork',{}).get('texture','java_object_resources/'+name)
+            assert merged.read(name) == (authored_root(project)/relative).read_bytes()
     for unsafe in ('Artwork/../bad.png','../bad.png','unexpected/file.png'):
         with pytest.raises(ValueError): minecraft_data.java_story_resource_member(unsafe)
 
@@ -2350,3 +2355,76 @@ def test_character_sdk_and_dialog_navigation(tmp_path):
         host.dialog_views={'Alice':{'person':'cinter','name':'talk','reply':'','expiry':__import__('time').monotonic()+100,'tokens':{'token':{'inputs':{},'action':action,'data':{},'exit':exit}}}}
     view('cinterforge:dialog/trade');host.present_npc=Mock();host.sdk_dialog_response('token',{});host.close_sdk_dialog.assert_not_called();host.present_npc.assert_called_once_with('Alice','cinter','trade','')
     view('cinterforge:npc/buy');host.sdk_dialog_response('token',{});host.close_sdk_dialog.assert_called_once_with('Alice','OutOfRange',clear=True)
+
+
+def test_portable_entity_native_catalog_and_scripts(tmp_path, monkeypatch):
+    from pathlib import Path
+    import hashlib
+    import shutil
+    from lifecycle import runtime_api, story_sessions
+    owner = Path(__file__).resolve().parents[2]/'CinterForgeServer/ServerSDK/Common/InteractiveFiction/StoryEntities.py'
+    if not owner.is_file():
+        owner = runtime_api.server_sdk_root()/'Common/InteractiveFiction/StoryEntities.py'
+    staged = tmp_path/'ServerSDK'
+    member = staged/'Common/InteractiveFiction/StoryEntities.py'
+    member.parent.mkdir(parents=True)
+    shutil.copy2(owner, member)
+    monkeypatch.setenv('CINTERFORGE_SERVER_SDK_ROOT', str(staged))
+    sdk = tmp_path/'RuntimeSDK'
+    service = sdk/'Python/Services/CinterForgeStoryData.py'
+    service.parent.mkdir(parents=True)
+    shutil.copy2(Path(__file__).resolve().parents[1]/'RuntimeSDK/Python/Services/CinterForgeStoryData.py',service)
+    (sdk/'Manifest.json').write_text(json.dumps({'schema':'cinterforge.runtime-sdk.v1','files':{'Python/Services/CinterForgeStoryData.py':hashlib.sha256(service.read_bytes()).hexdigest()}}))
+    monkeypatch.setattr(story_sessions,'shared_sdk_root',lambda *args,**kwargs:sdk)
+    project = tmp_path/'STORY-Portable'
+    data = project/'Source'
+    entity = data/'People/guide'
+    entity.mkdir(parents=True)
+    (data/'world.json').write_text('{}')
+    (entity/'Guide.rive').write_text('! version = 2.0\n+ hello\n- Hello.\n')
+    (entity/'Guide.js').write_text('// author behavior')
+    (entity/'NotGameplay.js').write_text('// other resource')
+    metadata = entity/'entity.json'
+    metadata.write_text(json.dumps({'id':'guide','name':'Guide','dialogue':'Guide.rive','javascript':'Guide.js'}))
+    rows = [{'id':'guide','entity':'People/guide/entity.json','initial_location_id':'hall'}]
+    (data/'people.json').write_text(json.dumps(rows))
+    person = story_sessions.catalog_rows(project,'people')['guide']
+    assert person['initial_location_id'] == 'hall' and person['name'] == 'Guide'
+    assert story_sessions.character_script(project,person,'guide') == (entity/'Guide.rive').read_text()
+    assert story_sessions.sdk_sources(project) == {'Source/People/guide/Guide.js':'// author behavior'}
+    (entity/'Guide.js').unlink()
+    with pytest.raises(ValueError,match='Missing or linked entity resource'): story_sessions.sdk_sources(project)
+    (data/'people.json').write_text(json.dumps([{'id':'guide','name':'Guide'}]))
+    assert story_sessions.catalog_rows(project,'people') == {'guide':{'id':'guide','name':'Guide'}}
+    assert story_sessions.sdk_sources(project) == {}
+    # Native fragments are entity-local; the existing pack compiler remains the owner.
+    from lifecycle import minecraft_data
+    def write(relative, value):
+        path = data/relative; path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value))
+        return path
+    item = 'cinter:coin'; icon = 'coin'; model = 'cinterforge:story/coin'
+    texture = 'assets/cinterforge/textures/item/story/coin.png'
+    art = {'name':'Coin','kind':'story item','minecraft_id':item,'texture':'Java/'+texture,
+           'java_model':model,'java_item':'minecraft:gold_nugget','bedrock_item':item,'bedrock_icon':icon}
+    write('things.json',[{'id':'coin','entity':'Things/coin/entity.json'}])
+    write('Things/coin/entity.json',{'id':'coin','name':'Coin','minecraft_id':item,'item_artwork':art})
+    write('java_object_resources/pack.mcmeta',{'pack':{'description':'Story','pack_format':1}})
+    write('java_object_resources/assets/minecraft/atlases/items.json',{'sources':[]})
+    for folder,kind in [('bedrock_object_datapack','data'),('bedrock_object_resources','resources')]:
+        write(folder+'/manifest.json',{'format_version':2,'modules':[{'type':kind}]})
+    write('bedrock_object_resources/textures/item_texture.json',{'texture_data':{}})
+    prefix = 'Things/coin/'
+    write(prefix+'Java/assets/minecraft/atlases/items.json',{'sources':[{'type':'minecraft:single','resource':'cinterforge:item/story/coin'}]})
+    write(prefix+'Java/assets/cinterforge/items/story/coin.json',{'model':{'type':'minecraft:model','model':'cinterforge:item/story/coin'}})
+    write(prefix+'Java/assets/cinterforge/models/item/story/coin.json',{'textures':{'layer0':'cinterforge:item/story/coin'}})
+    png = data/(prefix+'Java/'+texture); png.parent.mkdir(parents=True,exist_ok=True); png.write_bytes(b'\x89PNG\r\n\x1a\nfixture')
+    write(prefix+'Bedrock/Behavior/items/coin.json',{'minecraft:item':{'description':{'identifier':item},'components':{'minecraft:icon':{'textures':{'default':icon}}}}})
+    write(prefix+'Bedrock/Resources/textures/item_texture.json',{'texture_data':{icon:{'textures':'textures/items/coin'}}})
+    packs, bindings = minecraft_data.story_item_pack_inputs(project)
+    assert bindings['coin']['bedrock']['item'] == item
+    assert bindings['coin']['texture'] == prefix+'Java/'+texture
+    assert packs['bedrock_object_resources']['textures/items/coin.png'] == png.read_bytes()
+    write('java_object_resources/assets/cinterforge/items/story/coin.json',{})
+    with pytest.raises(ValueError,match='Conflicting native entity pack member'):
+        minecraft_data.story_item_pack_inputs(project)

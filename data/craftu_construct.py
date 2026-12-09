@@ -1347,6 +1347,12 @@ def entities(project, kind, layout=None, records=None):
     if path.is_symlink() or not path.is_file():
         raise ValueError('Missing or unsafe entity file: ' + str(path))
     records = json.loads(path.read_text(encoding='utf-8')) if records is None else records[group]
+    if isinstance(records, list) and any(isinstance(row,dict) and 'entity' in row for row in records):
+        try:
+            from lifecycle.story_sessions import resolve_portable_catalog
+        except ModuleNotFoundError:
+            from story_sessions import resolve_portable_catalog
+        records = resolve_portable_catalog(project, authored_root(project).name+'/'+group+'.json', records)
     if not isinstance(records, list):
         raise ValueError('Expected a list of records: ' + str(path))
     if layout is None:
@@ -2221,12 +2227,16 @@ def create(project,models,origin,output,log=print,*,structures=None,data=None,au
         runtime = Path(__file__).resolve().parent
         data = runtime if project.resolve() == (runtime/'craftu_construction/Project').resolve() else authored_root(project)
     data=Path(data)
-    if (authored_root(project)/'item-artwork.json').is_file():
+    try:
+        from lifecycle.minecraft_data import story_pack_project, story_item_artwork
+    except ModuleNotFoundError:
+        from minecraft_data import story_pack_project, story_item_artwork
+    if story_pack_project(project):
         if not is_layout_v2(campus):
             raise ValueError('Story construction requires layout v2')
         if campus['placements']:
             raise ValueError('Story schematic placement needs the existing prepared structure closure')
-        art=json.loads((authored_root(project)/'item-artwork.json').read_text(encoding='utf-8'))['records']
+        art,_=story_item_artwork(project,items)
         # Authoring uses the shared native definitions. Deployed construction
         # receives its packaged runtime data root explicitly and never reads Assets.
         if data.resolve() == (authored_root(project)).resolve() and not (data/'java_object_datapack').exists():

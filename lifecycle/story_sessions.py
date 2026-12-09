@@ -140,8 +140,26 @@ def sdk_sources(project):
     legacy = list(data.glob('*.js')) + list((data / 'Scripts').rglob('*.js'))
     if any(not any(part.startswith('.') or part == '__MACOSX' for part in p.relative_to(project).parts) for p in legacy):
         raise ValueError('Story JavaScript has moved to Source/JavaScript; open the editable Story in Code to migrate it')
+    # Entity-local behavior is explicit metadata, never a recursive scan of
+    # resource folders (which may contain native or Website JavaScript).
+    source_prefix = 'Source/' if (project/'Source/world.json').is_file() else 'Data/'
+    for group, folder in (('people', 'People'), ('places', 'Places'), ('things', 'Things')):
+        catalog = source_prefix + group + '.json'
+        if not (project/catalog).is_file():
+            continue
+        rows = read_json(project, catalog)
+        if not isinstance(rows, list):
+            continue  # Existing legacy record collections do not declare entity scripts.
+        portable = [row for row in rows if isinstance(row, dict) and 'entity' in row]
+        for row in resolve_portable_catalog(project, catalog, portable):
+            relative = row.get('javascript')
+            if relative is not None:
+                prefix = folder + '/' + row['id'] + '/'
+                if not relative.startswith(prefix) or not relative.endswith('.js'):
+                    raise ValueError('Invalid entity JavaScript binding: ' + str(relative))
+                paths.append(regular(project, source_prefix + relative))
     result = {}
-    for path in sorted(paths):
+    for path in sorted(set(paths)):
         relative = path.relative_to(project).as_posix()
         if any(part.startswith('.') or part == '__MACOSX' for part in Path(relative).parts):
             continue
@@ -301,9 +319,22 @@ class LiveStoryWorker:
         self.session.close()
 
 
+def resolve_portable_catalog(project, relative, rows):
+    if not isinstance(rows, list) or not any(isinstance(row, dict) and 'entity' in row for row in rows):
+        return rows
+    try:
+        from lifecycle.runtime_api import native_module
+    except ModuleNotFoundError:
+        from runtime_api import native_module
+    resolver = native_module('Common/InteractiveFiction/StoryEntities.py')
+    return resolver.resolve_catalog(project / Path(relative).parent, Path(relative).stem, rows)
+
+
 def catalog_rows(project, filename):
+    def read_catalog(root, relative):
+        return resolve_portable_catalog(root, relative, read_json(root, relative))
     return load_python_sdk('CinterForgeStoryData').catalog_rows(
-        project, filename, read_json=read_json, id_pattern=ID)
+        project, filename, read_json=read_catalog, id_pattern=ID)
 
 
 def world_currency(project):

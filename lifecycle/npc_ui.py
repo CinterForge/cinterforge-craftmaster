@@ -58,11 +58,7 @@ def project_purchase_binding(project, person, item, *, shared_data=None, edition
     listing = next((r for r in listings if r['seller_id'] == person and r['id'] == item), None)
     if listing is None or listing['price'] is None:
         raise ValueError('Item is not available from this seller')
-    try:
-        _, bindings = story_item_pack_inputs(project)
-    except ValueError:
-        if (authored_root(project)/'item-artwork.json').is_file(): raise
-        bindings = {}
+    _, bindings = story_item_pack_inputs(project)
     currency_id = things[item].get('currency_id')
     if currency_id is None and currency.get('native_item') == 'minecraft:emerald':
         candidates = [key for key,row in things.items() if row.get('minecraft_id') == 'minecraft:emerald']
@@ -1160,11 +1156,7 @@ def inventory_binding(project, key, data, *, edition=None):
     """Resolve actual native item identities from the existing pack registry."""
     from lifecycle.story_sessions import catalog_rows
     from lifecycle.minecraft_data import story_item_pack_inputs
-    try:
-        _, bindings = story_item_pack_inputs(project)
-    except ValueError:
-        if (authored_root(project)/'item-artwork.json').is_file(): raise
-        bindings = {}
+    _, bindings = story_item_pack_inputs(project)
     if key in bindings:
         return bindings[key]
     thing = catalog_rows(project, 'things')[key]

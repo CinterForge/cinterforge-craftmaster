@@ -111,7 +111,8 @@ def character_script(project, person, key, *, regular, id_pattern):
         raise ValueError('Invalid dialogue Person ID')
     explicit = person.get('dialogue')
     if explicit is not None:
-        if not isinstance(explicit, str) or not explicit.startswith('Dialogue/') or not explicit.endswith('.rive'):
+        if (not isinstance(explicit, str) or not explicit.startswith(('Dialogue/', 'People/' + key + '/'))
+                or not explicit.endswith('.rive')):
             raise ValueError('Invalid authored dialogue binding')
         return regular(project, _prefix(project) + explicit).read_text('utf-8-sig')
     for relative in (_prefix(project)+'Dialogue/Characters/' + key + '.rive', _prefix(project)+'Dialogue/' + key + '.rive'):

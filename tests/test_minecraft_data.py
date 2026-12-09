@@ -1323,7 +1323,9 @@ print('Pack and plan verified:',count)
                 self.assertTrue(any(line.startswith('summon minecraft:block_display 99 66 95.0625') and 'cinterforge.story_map.map' in line for line in commands))
                 self.assertTrue(any(line.startswith('summon minecraft:interaction 94.5 64 105.5') and 'cinterforge.story_arcade.workstation' in line for line in commands))
                 self.assertTrue(any('cinterforge.visual.collection' in line and line.startswith('summon ') for line in commands))
-                pdf=project/'Source/Books/Lets-All-Go-to-the-Lobby.pdf'
+                from lifecycle.story_sessions import catalog_rows
+                from data.story_paths import authored_root
+                pdf=authored_root(project)/catalog_rows(project,'things')['graphic-novel']['pdf']
                 self.assertTrue(any('chiseled_bookshelf' in line and hashlib.sha256(pdf.read_bytes()).hexdigest() in line for line in commands))
                 vendor = next(line for line in commands if 'cinterforge.story_person.cinter' in line and line.startswith('summon minecraft:villager '))
                 self.assertIn('Recipes:[]', vendor)  # Story purchases, never vanilla offers

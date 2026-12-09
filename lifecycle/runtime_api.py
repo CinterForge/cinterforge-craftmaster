@@ -87,7 +87,8 @@ def native_module(member, data=None):
     No authored path or REST input can select an executable module here.
     """
     if member not in ('Java/Console.py', 'Java/Events.py', 'Java/Dialogs.py', 'Java/Commands.py',
-                      'Bedrock/Commands.py', 'Bedrock/Transport.py', 'Common/CommandInput.py'):
+                      'Bedrock/Commands.py', 'Bedrock/Transport.py', 'Common/CommandInput.py',
+                      'Common/InteractiveFiction/StoryEntities.py'):
         raise ValueError('Unknown native SDK module')
     packaged = Path(data)/'ServerSDK' if data is not None else Path(__file__).resolve().parents[1]/'data/ServerSDK'
     # Installed controller lifecycle modules are themselves in data/lifecycle
