@@ -4095,8 +4095,16 @@ class CraftMasterManagement:
 
 def start_craftmaster(*, installed=None, bind_address=None, open_browser=False, stop_event=None):
     from lifecycle.server_logs import capture
-    with capture(LOGS) as service_log:
-        return _start_craftmaster(installed=installed, bind_address=bind_address, service_log=service_log, open_browser=open_browser, stop_event=stop_event)
+    from lifecycle import runtime_api
+    previous_data = runtime_api.installed_data
+    # The launch tuple is the authoritative packaged resource location, even
+    # when the executing Python controller is installed separately on a VPS.
+    runtime_api.installed_data = Path(installed[1]).absolute() if installed is not None else None
+    try:
+        with capture(LOGS) as service_log:
+            return _start_craftmaster(installed=installed, bind_address=bind_address, service_log=service_log, open_browser=open_browser, stop_event=stop_event)
+    finally:
+        runtime_api.installed_data = previous_data
 
 
 def _start_craftmaster(*, installed=None, bind_address=None, service_log=None, open_browser=False, stop_event=None):

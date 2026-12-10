@@ -178,7 +178,10 @@ def sdk_revision(sources):
 
 def shared_sdk_root(project=None, *, data=None):
     """Resolve the owner SDK only; an editable Story cannot shadow shared code."""
+    from lifecycle import runtime_api
     local = Path(__file__).absolute().parent
+    if data is None:
+        data = runtime_api.installed_data
     if data is not None:
         root = Path(data)/'Projects/RuntimeSDK'
     elif local.name == 'lifecycle' and (local.parent/'Cinter').is_file():

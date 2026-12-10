@@ -844,6 +844,69 @@ def test_controller_package_from_developer_and_installed_layout(tmp_path, monkey
     assert not any((tmp_path/name).exists() for name in ('Damaged.zip', 'Missing.zip', 'MissingController.zip'))
 
 
+def test_hosted_service_uses_release_sdks_not_controller_directory(tmp_path):
+    import shutil
+    import sys
+    from lifecycle.runtime_api import server_sdk_root
+    from lifecycle.runtime_sdk import distribution
+
+    # Production deploy installs two independent trees; the controller ZIP
+    # deliberately does not duplicate the release's executable SDK closure.
+    install = tmp_path/'opt/cinterforge'
+    controller = install/'Controllers/CinterForgeCraftMaster'
+    controller.mkdir(parents=True)
+    archive = tmp_path/'Controller.zip'
+    dep.package_controller(driver, archive)
+    dep.extract(archive, controller, lambda _: None)
+    release = install/'Releases/linux'
+    data = release/'CinterForgeCraftMaster/data'
+    shutil.copytree(distribution(driver.BUILDS), data/'Projects/RuntimeSDK')
+    shutil.copytree(server_sdk_root(driver.BUILDS), data/'ServerSDK')
+    assert not (controller/'Projects/RuntimeSDK').exists()
+    assert not (controller/'data/ServerSDK').exists()
+    cfg = {'release': str(release), 'dataRoot': str(tmp_path/'srv'),
+           'javaMemoryMiB': 1024, 'publicHost': 'example.org'}
+    script = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from lifecycle import deployment, driver, runtime_api, story_sessions
+cfg = json.loads(sys.argv[2])
+data = Path(cfg['release'])/'CinterForgeCraftMaster/data'
+driver.LOGS = Path(cfg['dataRoot'])/'Logs'
+
+def probe(*, installed, **kwargs):
+    assert installed[1] == data
+    assert runtime_api.installed_data == data
+    assert story_sessions.shared_sdk_root() == data/'Projects/RuntimeSDK'
+    assert callable(story_sessions.load_python_sdk('CinterForgeStoryData').catalog_rows)
+    assert callable(story_sessions.load_python_sdk('CinterForgeDialogs').text)
+    assert story_sessions.shared_sdk_sources(Path('/untrusted/Story'))
+    from lifecycle.npc_ui import bedrock_script_event
+    assert bedrock_script_event('[Scripting] MARKER:{"nonce":"test"}', 'MARKER', 'test') == {'nonce':'test'}
+    assert callable(runtime_api.native_module('Java/Events.py').decode_event_storage)
+    # Missing installed resources are errors; a developer override is not used.
+    try:
+        story_sessions.shared_sdk_root(data=data/'Missing')
+    except ValueError as error:
+        assert 'Missing or unsafe owner RuntimeSDK' in str(error)
+    else:
+        raise AssertionError('Missing RuntimeSDK accepted')
+    try:
+        runtime_api.native_module('Bedrock/Transport.py', data/'Missing')
+    except FileNotFoundError as error:
+        assert str(data/'Missing/ServerSDK/Bedrock/Transport.py') in str(error)
+    else:
+        raise AssertionError('Missing ServerSDK accepted')
+
+driver._start_craftmaster = probe
+deployment.remote('_serve', cfg, [])
+assert runtime_api.installed_data is None
+"""
+    subprocess.run([sys.executable, '-B', '-I', '-c', script, str(controller), json.dumps(cfg)],
+                   cwd=controller, check=True)
+
+
 def test_hosting_direct_transfer_no_cloudflare(tmp_path,monkeypatch):
     monkeypatch.delenv('CINTER_DEPLOY_PUBLIC_HOST',raising=False)
     monkeypatch.setattr(dep,'targets',lambda:{'interserver':{'host':'example.org'}})

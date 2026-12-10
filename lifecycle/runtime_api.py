@@ -6,6 +6,10 @@ import hashlib
 import importlib.util
 import sys
 
+# Set by the installed management entry point from its actual release tuple.
+# The hosted controller and the immutable release are separate directories.
+installed_data = None
+
 
 def server_sdk_members(root):
     """Resolve only verified owner-staged server files, never Story paths."""
@@ -90,6 +94,9 @@ def native_module(member, data=None):
                       'Bedrock/Commands.py', 'Bedrock/Transport.py', 'Common/CommandInput.py',
                       'Common/InteractiveFiction/StoryEntities.py'):
         raise ValueError('Unknown native SDK module')
+    if installed_data is not None:
+        # No developer Stage or controller-relative fallback in an installed service.
+        return _native_module_at((Path(data) if data is not None else installed_data).joinpath('ServerSDK', member).absolute(), member)
     packaged = Path(data)/'ServerSDK' if data is not None else Path(__file__).resolve().parents[1]/'data/ServerSDK'
     # Installed controller lifecycle modules are themselves in data/lifecycle
     # in some entrypoints; resolve that sibling layout too.
@@ -114,7 +121,7 @@ def _native_module_at(path, member):
 def create(control):
     packaged = Path(control.data)/'ServerSDK'
     # Installed deployments consume their sealed runtime copy.
-    sdk = load_server_sdk(packaged if packaged.exists() else server_sdk_root())
+    sdk = load_server_sdk(packaged if installed_data is not None or packaged.exists() else server_sdk_root())
     def capabilities():
         return {'api_version': '1', 'world': control.selected,
                 'editions': {'java': control.java_status(), 'bedrock': control.bedrock_status()},
