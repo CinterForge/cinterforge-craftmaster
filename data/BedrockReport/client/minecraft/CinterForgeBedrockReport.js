@@ -27,6 +27,61 @@
     });
   }
 
+  // The Admin page is embedded in Terminal. Native browser confirm/prompt
+  // dialogs can be suppressed in that context before any request is sent.
+  // Keep confirmation explicit, inside the same document, as for Bedrock consent.
+  function requestHostingConfirmation(title, message, action, targets=[]) {
+    return new Promise((resolve, reject) => {
+      const dialog=document.createElement('dialog');
+      dialog.style.cssText='width:min(90vw,520px);max-height:90vh;overflow:auto;padding:24px;color:#e6eef8;background:#172639;border:1px solid #6687a9;border-radius:8px';
+      dialog.setAttribute('aria-label',title);
+      const heading=document.createElement('h2');heading.textContent=title;
+      const note=document.createElement('p');note.textContent=message;note.style.whiteSpace='pre-line';
+      dialog.append(heading,note);
+      let select=null;
+      if(targets.length){
+        const label=document.createElement('label');label.textContent='Hosting profile';
+        select=document.createElement('select');select.setAttribute('aria-label','Hosting profile');select.style.cssText='display:block;width:100%;margin-top:8px';
+        select.replaceChildren(...targets.map(target=>new Option(target,target)));label.append(select);dialog.append(label);
+      }
+      const controls=document.createElement('div');controls.style.cssText='display:flex;justify-content:flex-end;gap:12px;margin-top:24px';
+      const cancel=document.createElement('button');cancel.type='button';cancel.textContent='Cancel';cancel.autofocus=true;
+      const accept=document.createElement('button');accept.type='button';accept.textContent=action;
+      cancel.onclick=()=>dialog.close('cancel');accept.onclick=()=>dialog.close('accept');
+      dialog.addEventListener('close',()=>{const result=dialog.returnValue==='accept'?(select?select.value:true):null;dialog.remove();resolve(result);},{once:true});
+      controls.append(cancel,accept);dialog.append(controls);document.body.append(dialog);
+      try{dialog.showModal();cancel.focus();}catch(error){dialog.remove();reject(error);}
+    });
+  }
+  function hostingStatus(message,error=false){
+    const note=$('hosting-note');if(note){note.textContent=message;note.classList.toggle('error',error);}
+    report(message,error);
+  }
+  async function confirmHosting(title,message,action,targets=[]){
+    try{
+      const result=await requestHostingConfirmation(title,message,action,targets);
+      if(result===null)hostingStatus(action+' cancelled. No changes requested.');
+      return result;
+    }catch(error){hostingStatus('Cannot open '+title+' confirmation: '+String(error.message||error),true);return null;}
+  }
+  async function refreshHostingWorlds(target){
+    const result=await management('hosting-list',{target});
+    if(hostingConnected!==target)return;
+    const selector=$('hosting-remote'),previous=selector.value;
+    selector.replaceChildren(new Option('Select remote world',''),...result.worlds.map(w=>new Option(w,w)));
+    if(result.worlds.includes(previous))selector.value=previous;
+  }
+  async function transferWorld(action,target,world,folder){
+    await operation((action==='push'?'Pushing':'Pulling')+' complete world…',async()=>{
+      const result=await management('hosting-'+action,{target,folder,world,replace:true});
+      if(action==='push'&&hostingConnected===target){
+        try{await refreshHostingWorlds(target);}
+        catch(error){throw new Error(result.message+' Remote world list refresh failed: '+String(error.message||error));}
+      }
+      hostingStatus(result.message);return result.message;
+    });
+  }
+
   let inventory;
   let busy = false;
   let refreshSequence = 0;
@@ -144,13 +199,15 @@
     $('save-world').onclick=()=>{const world=inspectedWorld();if(!world||!confirm('Save '+world.command_name+'? Both Minecraft servers will stop. Earlier timestamped saves will be retained.'))return;
       const publicDownload=!!inventory.hosted_deployment&&!!world.public_atlas_url&&confirm('Also share the complete saved world, including player data, through its published Atlas? Cancel keeps this save private.');
       void operation('Saving complete world…',async()=>{const result=await management('save-world',{world:world.id,public:publicDownload});return result.message;});};
-    for(const direction of ['pull','push'])$('world-'+direction).onclick=()=>{
+    for(const direction of ['pull','push'])$('world-'+direction).onclick=async()=>{
       const world=inspectedWorld(),targets=inventory.sync_targets||[];
-      const target=targets.length===1?targets[0]:prompt('Hosting profile: '+targets.join(', '),targets[0]);
-      if(!world||!targets.includes(target)||!world.folder)return;
-      const description=direction==='pull'?'Pull the last saved ZIP of '+world.folder+' from '+target+' and replace the local world? Save on the remote server first to include its latest changes.':'Push '+world.folder+' to '+target+' and replace the remote world?';
-      if(!confirm(description+' The destination must be stopped. Its previous complete world will be retained in Backups.'))return;
-      void operation((direction==='pull'?'Pulling':'Pushing')+' complete world…',async()=>{const result=await management('hosting-'+(direction==='pull'?'pull-saved':'push'),{target,folder:world.folder,world:world.id,replace:true});return result.message;});
+      if(!world||!world.folder||!targets.length){hostingStatus('Select a Java world and configured hosting profile.',true);return;}
+      const title=direction==='push'?'Push '+world.folder:'Pull last save of '+world.folder;
+      const description=direction==='pull'?'Retrieve the last saved ZIP from the selected hosting profile and replace the local world. Save on the remote server first to include its latest changes.':'Transfer the complete Java + Bedrock world to the selected hosting profile. Install a new world if missing, or replace the existing remote world of the same name.';
+      const target=await confirmHosting(title,description+' Both local servers must be stopped. The destination must be stopped; its previous complete world will be retained in Backups.',direction==='push'?'Push world':'Pull last save',targets);
+      if(target===null)return;
+      if(!hostingAllowed()||inventory.running||!inventory.sync_targets?.includes(target)){hostingStatus('Hosting selection or local server state changed. Check the world and try again.',true);return;}
+      await transferWorld(direction==='pull'?'pull-saved':'push',target,world.id,world.folder);
     };
   }
   function setupDiscordEditor() {
@@ -498,15 +555,22 @@
     $('hosting-profile').onchange=()=>hostingSelect($('hosting-profile').value);
     for(const id of Object.values(hostingFields))$(id).oninput=()=>{hostingDirty=true;hostingConnected='';renderHosting();};
     $('hosting-remote').onchange=$('hosting-local').onchange=renderHosting;
-    $('hosting-unpublish').onclick=()=>{
+    $('hosting-unpublish').onclick=async()=>{
       const target=hostingProfile()?.name,folder=$('hosting-remote').value;
-      if(!target||!folder||!confirm('Unpublish '+folder+' from '+target+'? Both remote Minecraft servers must be stopped. The world and all saved ZIPs will disappear from hosting. A private recovery copy remains; local saves are unchanged.'))return;
-      void operation('Unpublishing remote world…',async()=>{const r=await management('hosting-unpublish',{target,folder,confirm:true});const result=await management('hosting-list',{target});$('hosting-remote').replaceChildren(new Option('Select remote world',''),...result.worlds.map(w=>new Option(w,w)));$('hosting-note').textContent=r.message;return r.message;});
+      if(!target||!folder){hostingStatus('Select a remote world to unpublish.',true);return;}
+      if(!await confirmHosting('Unpublish '+folder,'Remove '+folder+' and all its saved ZIPs from '+target+'? Both remote Minecraft servers must be stopped. A private recovery copy remains; local saves are unchanged.','Unpublish world'))return;
+      void operation('Unpublishing remote world…',async()=>{
+        const result=await management('hosting-unpublish',{target,folder,confirm:true});
+        try{await refreshHostingWorlds(target);}
+        catch(error){throw new Error(result.message+' Remote world list refresh failed: '+String(error.message||error));}
+        hostingStatus(result.message);return result.message;
+      });
     };
     $('hosting-admin-password').oninput=$('hosting-admin-confirm').oninput=renderHosting;
-    $('hosting-deploy').onclick=()=>{
+    $('hosting-deploy').onclick=async()=>{
       const target=hostingProfile()?.name,password=$('hosting-admin-password').value,confirmation=$('hosting-admin-confirm').value;
-      if(!target||!password||password!==confirmation||!confirm('Deploy the local Linux Stage to '+target+' and reset administrator sessions?'))return;
+      if(!target||!password||password!==confirmation)return;
+      if(!await confirmHosting('Deploy CraftMaster','Deploy the local Linux Stage to '+target+' and reset administrator sessions?','Deploy CraftMaster'))return;
       $('hosting-admin-password').value=$('hosting-admin-confirm').value='';
       void operation('Publishing CraftMaster…',async()=>{const r=await management('hosting-deploy',{target,password,confirmation});$('hosting-note').textContent=r.message;return r.message;});
     };
@@ -515,9 +579,9 @@
       const target=$('hosting-name').value.trim();
       void operation('Saving hosting settings…',async()=>{const result=await management('hosting-save',{target,settings});showHostingProfiles(result.profiles,target);$('hosting-note').textContent='Settings saved. Connect to verify the server.';return 'Hosting settings saved.';});
     };
-    $('hosting-delete').onclick=()=>{
+    $('hosting-delete').onclick=async()=>{
       const profile=hostingProfile();
-      if(!profile||profile.developer||!confirm('Delete hosting profile '+profile.name+'? Only local connection settings will be removed. No remote server, worlds or saves will be changed.'))return;
+      if(!profile||profile.developer||!await confirmHosting('Delete hosting profile '+profile.name,'Only local connection settings will be removed. No remote server, worlds or saves will be changed.','Delete profile'))return;
       void operation('Deleting hosting profile…',async()=>{const result=await management('hosting-delete',{target:profile.name,confirm:true});showHostingProfiles(result.profiles);hostingSelect('');$('hosting-note').textContent='Hosting profile deleted. No server data changed.';return 'Hosting profile deleted.';});
     };
     $('hosting-list').onclick=()=>{
@@ -525,22 +589,23 @@
       hostingConnected='';renderHosting();
       void operation('Connecting to '+target+'…',async()=>{const result=await management('hosting-list',{target});$('hosting-remote').replaceChildren(new Option('Select remote world',''),...result.worlds.map(w=>new Option(w,w)));hostingConnected=target;$('hosting-note').textContent='Connected · '+result.worlds.length+' remote Java worlds.';return 'SSH connection verified.';});
     };
-    for(const action of ['push','pull','pull-saved'])$('hosting-'+action).onclick=()=>{
+    for(const action of ['push','pull','pull-saved'])$('hosting-'+action).onclick=async()=>{
       const target=hostingProfile()?.name,folder=$('hosting-remote').value,world=$('hosting-local').value;
-      if(!target||(action==='push'?!world:!folder))return;
+      if(!target||(action==='push'?!world:!folder)){hostingStatus('Select the world and hosting profile first.',true);return;}
       const label=action==='push'?((inventory.java_worlds||[]).find(w=>w.id===world)?.command_name||'local world')+' → '+target:target+' / '+folder+' → local saves';
-      if(!confirm(label+'\nTransfer the complete Java + Bedrock world? A new world will be installed if missing. An existing destination of the same folder name will be backed up and replaced. '+(action==='pull'?'Remote Minecraft servers must be stopped.':'')))return;
-      void operation((action==='push'?'Publishing':'Pulling')+' complete world…',async()=>{
-        const result=await management('hosting-'+action,{target,folder,world,replace:true});
-        if(action==='push'){const updated=await management('hosting-list',{target});$('hosting-remote').replaceChildren(new Option('Select remote world',''),...updated.worlds.map(w=>new Option(w,w)));}
-        $('hosting-note').textContent=result.message;return result.message;
-      });
+      const description=(action==='pull-saved'?'Retrieve the last saved ZIP. Save on the remote server first to include its latest changes.':'Transfer the complete Java + Bedrock world.');
+      if(!await confirmHosting(label,description+' A new world will be installed if missing. An existing destination of the same folder name will be backed up and replaced. Both local servers must be stopped. '+(action==='pull'?'Remote Minecraft servers must be stopped.':action==='push'?'The destination must be stopped.':''),action==='push'?'Push world':action==='pull'?'Pull world':'Pull last save'))return;
+      if(!hostingAllowed()||inventory.running||hostingConnected!==target||hostingDirty){hostingStatus('Hosting connection or local server state changed. Check the world and try again.',true);return;}
+      await transferWorld(action,target,world,folder);
     };
   }
   function setupWorkspace(){
     if(!adminWorkspace)return;
     setupPlayers();
     setupHosting();
+    for(const id of ['hosting-log-link','server-log-link']){
+      const link=$(id);if(link)link.addEventListener('click',event=>{event.preventDefault();navigateWorld('/server-log/');});
+    }
     setupWorldActions();
     for(const tab of document.querySelectorAll('[data-workspace]'))tab.onclick=()=>switchWorkspace(tab.dataset.workspace);
     for(const tab of document.querySelectorAll('[data-properties]'))tab.onclick=()=>switchProperties(tab.dataset.properties);
@@ -602,6 +667,8 @@
   }
   async function operation(message, task) {
     if (busy) { report('An operation is already running; see the status bar.');return; }
+    const hostingNote=workspace==='hosting'||/^(Pushing|Pulling) complete world/.test(message)?$('hosting-note'):null;
+    if(hostingNote){hostingNote.textContent=message;hostingNote.classList.remove('error');}
     busy=true;report(message);
     if (inventory) render();
     const started=Date.now();
@@ -623,6 +690,7 @@
       }
       busy=false;
       if (inventory) render();
+      if(hostingNote&&failure){hostingNote.textContent=String(failure.message||failure);hostingNote.classList.add('error');}
       report(failure ? failure.message : outcome,!!failure);
     }
   }

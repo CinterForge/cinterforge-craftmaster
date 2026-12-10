@@ -26,7 +26,7 @@
     .actions{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:6px}.meta{color:#b0c6d7;font-size:.77rem;margin:4px 0}
     .state{font-size:.8rem;color:#bfe5be}.stale{color:#ffce86}.error{color:#ffc4a0}
     .status-bar{position:sticky;bottom:0;z-index:3;background:#172639;border-top:1px solid #344c65;padding:9px 18px;display:flex;gap:6px 18px;align-items:center;flex-wrap:wrap;font-size:.78rem;color:#b0c6d7;overflow-wrap:anywhere}
-    #notice{color:#bfe5be;flex:1 1 240px}#notice:empty{display:none}#notice.error,#inventory-status.error{color:#ffd1c3}.status-bar span:empty{display:none}
+    #notice{color:#bfe5be;flex:1 1 240px}#notice:empty{display:none}#notice.error,#inventory-status.error,#hosting-note.error{color:#ffd1c3}.status-bar span:empty{display:none}
     #manage-status{font-weight:650;color:#edf4fb}#inventory-status{flex:1 1 100%}
     @media(max-width:760px){header{padding:8px 12px;grid-template-columns:44px minmax(0,1fr) 44px;min-height:60px}.brand{width:42px;height:42px}.report-layout{grid-template-columns:1fr}.admin-panel{border-left:0;border-top:1px solid #344c65}main{padding:20px 14px}.status-bar{position:static}.group.cf-world-grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,200px),1fr))}}
     html[data-hosted]:not([data-management]) .toolbar{display:none}
@@ -297,7 +297,7 @@
         <label for="hosting-remote">Remote world</label><select id="hosting-remote"><option value="">Connect to list worlds</option></select>
         <div class="hosting-actions"><button id="hosting-push" type="button">Push local world →</button><button id="hosting-pull" type="button">← Pull stopped world</button><button id="hosting-pull-saved" type="button">← Pull last save</button><button id="hosting-unpublish" type="button">Unpublish remote world</button></div>
         <p id="hosting-note" role="status">Choose a hosting profile to begin.</p>
-        <a href="/server-log/" target="_blank" rel="noopener">View server log and transfer progress</a>
+        <a id="hosting-log-link" href="/server-log/">View server log and transfer progress</a>
       </section>
     </div>
   </main>
