@@ -786,6 +786,64 @@ def test_delete_remembered_hosting_profile(tmp_path,monkeypatch):
     assert [p['name'] for p in dep.hosting_profiles()]==['developer']
 
 
+def test_controller_package_from_developer_and_installed_layout(tmp_path, monkeypatch):
+    import re
+    import shutil
+    import sys
+    from lifecycle.runtime_api import server_sdk_root
+
+    # Use the actual owner Stage and the same controller layout as
+    # minecraft_data.authored_runtime_sources / data.management.main.
+    repo = driver.REPO
+    stage = server_sdk_root(driver.BUILDS)
+    developer = tmp_path/'Developer.zip'
+    dep.package_controller(driver, developer)
+    resources = tmp_path/'Installed App'/'Builds'
+    package = resources/'CinterForgeCraftMaster'/driver.native_target()
+    data = package/'data'
+    shutil.copytree(repo/'data', data, ignore=shutil.ignore_patterns('__pycache__', '.DS_Store', '._*'))
+    shutil.copytree(repo/'lifecycle', data/'lifecycle', ignore=shutil.ignore_patterns('__pycache__', '.DS_Store', '._*'))
+    shutil.copytree(stage, data/'ServerSDK')
+    owner = data/'ServerSDK/Bedrock/CinterForgeBedrockAccess.py'
+    shutil.copy2(owner, data/'CinterForgeBedrockAccess.py')
+    state = tmp_path/'TerminalState'
+    state.mkdir()
+    monkeypatch.setattr(driver, 'REPO', package)
+    monkeypatch.setattr(driver, 'BUILDS', state)
+    monkeypatch.setattr(driver, 'INSTALLED_RESOURCES', resources)
+    monkeypatch.delenv('CINTERFORGE_SERVER_SDK_ROOT', raising=False)
+    installed = tmp_path/'Installed.zip'
+    dep.package_controller(driver, installed)
+    with ZipFile(developer) as first, ZipFile(installed) as second:
+        assert set(first.namelist()) == set(second.namelist())
+        assert 'lifecycle/deployment.py' in second.namelist()
+        assert 'lifecycle/driver.py' in second.namelist()
+        assert second.read('data/CinterForgeBedrockAccess.py') == owner.read_bytes()
+        assert all(first.read(name) == second.read(name) for name in first.namelist())
+    assert not list(state.iterdir())
+    # The remote controller can import without a checkout or developer Stage.
+    remote = tmp_path/'RemoteController'
+    remote.mkdir()
+    dep.extract(installed, remote, lambda _: None)
+    subprocess.run([sys.executable, '-B', '-I', '-c',
+                    'import sys; sys.path.insert(0, sys.argv[1]); '
+                    'from lifecycle import deployment, driver; '
+                    'from data.CinterForgeBedrockAccess import direct_world_references',
+                    str(remote)], cwd=remote, check=True)
+    # Fail on actual installed damage, even with a valid developer override.
+    monkeypatch.setenv('CINTERFORGE_SERVER_SDK_ROOT', str(stage))
+    owner.write_bytes(owner.read_bytes()+b'\n# damaged\n')
+    with pytest.raises(ValueError, match='ServerSDK manifest mismatch: Bedrock/CinterForgeBedrockAccess.py'):
+        dep.package_controller(driver, tmp_path/'Damaged.zip')
+    (data/'ServerSDK/Manifest.json').unlink()
+    with pytest.raises(ValueError, match='ServerSDK not staged: '+re.escape(str(data/'ServerSDK'))):
+        dep.package_controller(driver, tmp_path/'Missing.zip')
+    (data/'lifecycle/deployment.py').unlink()
+    with pytest.raises(RuntimeError, match='deployment controller member:'):
+        dep.package_controller(driver, tmp_path/'MissingController.zip')
+    assert not any((tmp_path/name).exists() for name in ('Damaged.zip', 'Missing.zip', 'MissingController.zip'))
+
+
 def test_hosting_direct_transfer_no_cloudflare(tmp_path,monkeypatch):
     monkeypatch.delenv('CINTER_DEPLOY_PUBLIC_HOST',raising=False)
     monkeypatch.setattr(dep,'targets',lambda:{'interserver':{'host':'example.org'}})

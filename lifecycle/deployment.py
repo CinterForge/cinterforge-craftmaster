@@ -558,14 +558,26 @@ done
 
 def package_controller(driver, archive):
     """The same controller closure for direct and published deployment."""
-    files={p.relative_to(driver.REPO).as_posix():p for p in (driver.REPO/'lifecycle').glob('*.py')}
-    files.update({p.relative_to(driver.REPO).as_posix():p for p in (driver.REPO/'data').glob('*.py')})
-    files['data/PublishedWorlds.json']=driver.REPO/'data/PublishedWorlds.json'
-    # The checkout entrypoint delegates to ServerSDK source, which does not
-    # exist on a deployed host. Package the verified owner-staged implementation,
-    # exactly as the native application resource producer does.
+    data = driver.REPO/'data'
+    # Installed management.py binds REPO to the native package and BUILDS to
+    # writable TerminalState. Build ships the owner controller and ServerSDK
+    # under data/; only the developer lifecycle consumes the owner Stage.
     from lifecycle.runtime_api import server_sdk_members, server_sdk_root
-    sdk = server_sdk_members(server_sdk_root(driver.BUILDS))
+    if driver.INSTALLED_RESOURCES is not None:
+        lifecycle = data/'lifecycle'
+        sdk_root = data/'ServerSDK'
+    else:
+        lifecycle = driver.REPO/'lifecycle'
+        sdk_root = server_sdk_root(driver.BUILDS)
+    for required in ('__init__.py', 'deployment.py', 'driver.py'):
+        path = lifecycle/required
+        if not path.is_file() or any(p.is_symlink() for p in (path, *path.parents)):
+            raise RuntimeError('Missing or linked deployment controller member: '+str(path))
+    # Preserve the remote controller's import layout in both modes.
+    files={'lifecycle/'+p.name:p for p in lifecycle.glob('*.py')}
+    files.update({'data/'+p.name:p for p in data.glob('*.py')})
+    files['data/PublishedWorlds.json']=data/'PublishedWorlds.json'
+    sdk = server_sdk_members(sdk_root)
     member = 'Bedrock/CinterForgeBedrockAccess.py'
     if member not in sdk:
         raise RuntimeError('Missing required ServerSDK deployment member: '+member)
