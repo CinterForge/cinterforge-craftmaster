@@ -6,9 +6,9 @@ Publish alone creates ZIPs, checks CDN connections, uploads and verifies.
 """
 from __future__ import annotations
 try:
-    from data.story_paths import authored_root
+    from data.story_paths import authored_root, authored_member, project_member
 except ImportError:
-    from story_paths import authored_root
+    from story_paths import authored_root, authored_member, project_member
 
 import argparse
 import codecs
@@ -150,6 +150,8 @@ def asset_check(root: Path, *, authored=False) -> None:
               for action in ('mount', 'place', 'remove') for size in sizes)),
         'java_object_resources': (
             'pack.mcmeta', 'assets/minecraft/atlases/items.json',
+            'assets/cinterforge/font/dialog_pixels.json',
+            'assets/cinterforge/textures/font/dialog_pixels.png',
             *(f'assets/cinterforge/{folder}/{name}.json' for folder in ('items','models/object') for name in ('cinter','cinter_spawn_egg','cinterforge',*(f'magazine_rack_placed_{i}' for i in range(64)),*(f'collection_placed_{i}' for i in range(5)))),
             *(f'assets/cinterforge/textures/object/{name}.png' for name in ('cinter_skin','cinter_eyes','cinter_boot','cinter_robe','cinter_robe_trim','cinter_robe_belt','cinter_spawn_egg','arcade_screen','arcade_marquee')),
             *(f'assets/cinterforge/items/{name}.json' for name in items),
@@ -876,7 +878,7 @@ def setup_mosaicary_structures():
         if project is None:
             say('No world project configured; preparing base models only')
         else:
-            say('Mosaicary CraftU placement plan: '+str(authored_root(project)/'layout.json'))
+            say('Mosaicary CraftU placement plan: '+str(authored_member(authored_root(project), 'layout.json')))
         return prepare_structures(models, project, BUILDS, say)
     else:
         say('Mosaicary Models absent at '+str(models/'Models')+'; skipping optional structure authoring cache')
@@ -1156,7 +1158,7 @@ def require_current_resources(target: str) -> None:
     # Build producers. This check covers SDKs, native packs, controllers and seed.
     def authored(name):
         return (not name.startswith('craftu_construction/') and name not in minecraft_data.REFERENCE_NAMES
-                and name != 'ResourcesNew.json')
+                and name not in ('ResourcesNew.json', 'JavaChatAgent.jar'))
     expected = {name: sha(path) for name, path in sources.items() if authored(name)}
     recorded = {name: digest for name, digest in receipt['resources'].items() if authored(name)}
     if expected != recorded:
@@ -1189,6 +1191,28 @@ def build(target: str) -> None:
     minecraft_data.build_data(BUILDS, REPO / 'data', say)
     resource_hashes = minecraft_data.stage_build_resources(
         BUILDS, REPO / 'data', build_data, DATA, runtime_sdk=sdk_build)
+    # ServerSDK owns the hook source; CraftMaster Build compiles the portable
+    # agent with the existing host JDK. Stage only copies the receipt member.
+    agent_member = 'ServerSDK/Java/ChatAgent.java'
+    agent_source = build_data/agent_member
+    if (agent_member not in resource_hashes or not agent_source.is_file()
+            or sha(agent_source) != resource_hashes[agent_member]):
+        raise RuntimeError('Incomplete CraftMaster Build resource closure: '+str(agent_source))
+    if platform.system() == 'Darwin':
+        agent_java = Path(minecraft_data.verify_mac_jdk(BUILDS)['java'])
+    else:
+        host_target, host_arch = java_runtime.native_target()
+        agent_java = Path(java_runtime.verify_jdk(ROOT/'Server/Java', host_target, host_arch, minecraft_data, execute=True))
+    javac = agent_java.with_name('javac.exe' if os.name == 'nt' else 'javac')
+    if not javac.is_file(): raise RuntimeError('Setup-managed JDK has no javac: '+str(javac))
+    with tempfile.TemporaryDirectory(prefix='JavaChatAgent-', dir=build_data.parent) as tmp:
+        classes = Path(tmp)/'Classes'; classes.mkdir()
+        run_command([str(javac),'--release','17','-d',str(classes),str(agent_source)],stage='Java chat agent compile')
+        with ZipFile(build_data/'JavaChatAgent.jar','w',compression=ZIP_DEFLATED) as archive:
+            archive.writestr('META-INF/MANIFEST.MF','Manifest-Version: 1.0\r\nPremain-Class: cinterforge.nativechat.ChatAgent\r\n\r\n')
+            for member in sorted(classes.rglob('*.class')):
+                archive.write(member,member.relative_to(classes).as_posix())
+    resource_hashes['JavaChatAgent.jar'] = sha(build_data/'JavaChatAgent.jar')
     source = ROOT / 'Intermediates' / target
     # A Terminal-managed source migration changes the native CMake source
     # directory. Never reuse a cache tied to the old sibling checkout.

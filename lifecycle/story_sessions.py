@@ -19,6 +19,11 @@ import time
 from functools import lru_cache
 from types import ModuleType
 
+try:
+    from data.story_paths import authored_root, authored_member, project_member, organized_source, semantic_directory
+except ImportError:
+    from story_paths import authored_root, authored_member, project_member, organized_source, semantic_directory
+
 SCHEMA = 'cinterforge.craftmaster.story-session.v1'
 ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}\Z')
 
@@ -38,8 +43,10 @@ def read_json(root, relative):
 
 
 def semantic_member(project, name):
-    root = 'Source/Intermediates' if (project/'Source/Intermediates/candidate.json').is_file() else 'Story'
-    return root + '/' + name
+    folder = semantic_directory(project)
+    if not organized_source(project / 'Source') and not (folder / 'candidate.json').is_file():
+        folder = project / 'Story'
+    return (folder / name).relative_to(project).as_posix()
 
 
 def candidate(project):
@@ -132,19 +139,20 @@ STORY_EVENTS = frozenset({
 def sdk_sources(project):
     """Author scripts only: website, generated output and native packs are not V8 input."""
     project = Path(project)
-    scripts = project / 'Source/JavaScript'
+    scripts = authored_member(project / 'Source', 'JavaScript')
     if any(p.is_symlink() for p in (scripts, scripts.parent)):
         raise ValueError('Linked Story JavaScript folder')
     paths = list(scripts.rglob('*.js')) if scripts.is_dir() else []
     data = project / 'Data'
     legacy = list(data.glob('*.js')) + list((data / 'Scripts').rglob('*.js'))
     if any(not any(part.startswith('.') or part == '__MACOSX' for part in p.relative_to(project).parts) for p in legacy):
-        raise ValueError('Story JavaScript has moved to Source/JavaScript; open the editable Story in Code to migrate it')
+        raise ValueError('Story JavaScript has moved to ' + str(scripts.relative_to(project)) + '; open the editable Story in Code to migrate it')
     # Entity-local behavior is explicit metadata, never a recursive scan of
     # resource folders (which may contain native or Website JavaScript).
-    source_prefix = 'Source/' if (project/'Source/world.json').is_file() else 'Data/'
+    root = authored_root(project)
+    source_prefix = root.relative_to(project).as_posix() + '/'
     for group, folder in (('people', 'People'), ('places', 'Places'), ('things', 'Things')):
-        catalog = source_prefix + group + '.json'
+        catalog = project_member(project, group + '.json')
         if not (project/catalog).is_file():
             continue
         rows = read_json(project, catalog)
@@ -154,7 +162,7 @@ def sdk_sources(project):
         for row in resolve_portable_catalog(project, catalog, portable):
             relative = row.get('javascript')
             if relative is not None:
-                prefix = folder + '/' + row['id'] + '/'
+                prefix = authored_member(root, folder + '/' + row['id']).relative_to(root).as_posix() + '/'
                 if not relative.startswith(prefix) or not relative.endswith('.js'):
                     raise ValueError('Invalid entity JavaScript binding: ' + str(relative))
                 paths.append(regular(project, source_prefix + relative))
@@ -256,7 +264,82 @@ def StoryEventWorker(project):
     return service.StoryEventWorker(
         project, sources=lambda root: {**shared_sdk_sources(root), **sdk_sources(root)},
         revision=sdk_revision, dialogs=load_python_sdk('CinterForgeDialogs'),
-        regular=regular, allowed_events=STORY_EVENTS)
+        regular=regular, allowed_events=STORY_EVENTS,
+        dialog_folder=authored_member(project / 'Source', 'Dialogs'))
+
+
+def arcade_bitmap(output, *, page=None, mode="if", resolution=None, fps=None, sample=None, display_pixels=None):
+    """Rasterize the current Arcade transcript in the existing RuntimeEnv.
+
+    A fixed, monospaced 40-column, 12-row Terminal-colored viewport. This is
+    a server-generated bitmap of the session output, not a browser screenshot.
+    The full transcript remains with the interpreter. No host font lookup.
+    """
+    import base64
+    import textwrap
+    from PIL import Image, ImageDraw, ImageFont
+    started = time.perf_counter()
+    font = ImageFont.load_default_imagefont()
+    columns, rows, cell_width, cell_height = 40, 12, 6, 11
+    width, height = columns*cell_width+4, 135
+    if resolution is not None:
+        if resolution!=1024:raise ValueError('Unsupported Arcade experiment resolution')
+        # Rasterize text at full source resolution using the existing embedded
+        # bitmap font at 3x scale, with a larger 56-column/30-row viewport.
+        columns,rows,cell_width,cell_height=56,30,18,33
+        width=height=1024
+        if display_pixels is not None:
+            if display_pixels!=128:raise ValueError('Unsupported native Arcade layout')
+            columns,rows,cell_width,cell_height=20,10,6,11
+            width=height=128
+    # Pillow's embedded bitmap font is Latin-1. Preserve common punctuation
+    # explicitly and visibly substitute unsupported characters in the image.
+    output = str(output).translate(str.maketrans({'—':'-','–':'-','’':"'",'“':'"','”':'"','…':'...'}))
+    output = output.encode('latin-1','replace').decode('latin-1')
+    lines = []
+    for line in output.expandtabs(4).split('\n'):
+        lines.extend(textwrap.wrap(line,columns,replace_whitespace=False,drop_whitespace=False) or [''])
+    pages = max(1,(len(lines)+rows-1)//rows)
+    if page is None:page = 1 if mode=='menu' else pages
+    if type(page) is not int or not 1<=page<=pages:
+        raise ValueError('Invalid Arcade screen page')
+    # New game output shows the most recent page. A catalog opens at the top.
+    # Earlier and later screens are accessible without submitting a command.
+    lines = lines[(page-1)*rows:page*rows]
+    bitmap = Image.new('1',(width,height),0)
+    draw = ImageDraw.Draw(bitmap)
+    for y,line in enumerate(lines):
+        if resolution is None or display_pixels is not None:
+            draw.text((2,1+y*cell_height),line,font=font,fill=1)
+        else:
+            strip=Image.new('1',(columns*6,11),0)
+            ImageDraw.Draw(strip).text((0,0),line,font=font,fill=1)
+            bitmap.paste(strip.resize((columns*cell_width,cell_height),Image.Resampling.NEAREST),(4,4+y*cell_height))
+    if resolution is not None:
+        # Tiny diagnostic in the upper right. Reserve a dark background so
+        # even a full-width first line cannot obscure it.
+        label='-- FPS' if fps is None else f'{fps:.1f} FPS'
+        if sample is not None:label+=f' {sample:02d}'
+        if display_pixels is not None:
+            # Reserve the bottom line for the diagnostic on the tiny tile.
+            draw.text((max(0,width-2-6*len(label)),116),label,font=font,fill=1)
+            bitmap=bitmap.resize((1024,1024),Image.Resampling.NEAREST);width=height=1024
+        else:
+            draw.rectangle((width-100,0,width-1,12),fill=0)
+            draw.text((width-4-6*len(label),1),label,font=font,fill=1)
+    pixels = bitmap.convert('L').point([0]+[1]*255).tobytes()
+    result={'width':width,'height':height,'palette':['#001400','#66ff66'],
+            'pixels':base64.b64encode(pixels).decode('ascii'),'page':page,'pages':pages}
+    if display_pixels is not None:
+        # PNG encoding belongs to the Story worker, where Pillow is already
+        # supplied by RuntimeEnv. The management controller is stdlib-only.
+        from io import BytesIO
+        image=Image.frombytes('P',(width,height),pixels)
+        image.putpalette([0,20,0,102,255,102]+[0]*762)
+        out=BytesIO();image.save(out,format='PNG')
+        result['png']=base64.b64encode(out.getvalue()).decode('ascii')
+    result['render_ms']=round((time.perf_counter()-started)*1000,3)
+    return result
 
 
 class LiveStoryWorker:
@@ -298,7 +381,13 @@ class LiveStoryWorker:
             if self.arcade is None:
                 from cf.runtime.if_runtime import GamesOnlySession
                 self.arcade = GamesOnlySession(self.arcade_tools, session.product, self.arcade_state)
-            return self.arcade.open() if action=='arcade-open' else self.arcade.submit(payload['command'])
+            result = self.arcade.open() if action=='arcade-open' else self.arcade.submit(payload['command'])
+            if payload.get('bitmap') is True:
+                result = {**result,'bitmap':arcade_bitmap(result['output'],mode=result['mode'],resolution=1024,display_pixels=payload.get('display_pixels'))}
+            return result
+        if action == 'arcade-frame':
+            return arcade_bitmap(payload['output'],page=payload['page'],resolution=1024,
+                                fps=payload.get('fps'),sample=payload.get('sample'),display_pixels=payload.get('display_pixels'))
         if action == 'room-presentation':
             return session.room_presentation()
         if action == 'prepare-room-visit':
@@ -330,19 +419,21 @@ def resolve_portable_catalog(project, relative, rows):
     except ModuleNotFoundError:
         from runtime_api import native_module
     resolver = native_module('Common/InteractiveFiction/StoryEntities.py')
-    return resolver.resolve_catalog(project / Path(relative).parent, Path(relative).stem, rows)
+    return resolver.resolve_catalog(authored_root(project), Path(relative).stem, rows)
 
 
 def catalog_rows(project, filename):
     def read_catalog(root, relative):
         return resolve_portable_catalog(root, relative, read_json(root, relative))
     return load_python_sdk('CinterForgeStoryData').catalog_rows(
-        project, filename, read_json=read_catalog, id_pattern=ID)
+        project, filename, read_json=read_catalog, id_pattern=ID,
+        project_member=project_member)
 
 
 def world_currency(project):
     return load_python_sdk('CinterForgeStoryData').world_currency(
-        project, read_json=read_json, regular=regular)
+        project, read_json=read_json, regular=regular,
+        project_member=project_member, authored_root=authored_root)
 
 
 def merchandise_catalog(people, things, places, currency):
@@ -420,7 +511,8 @@ bot.setSubroutine('cinter_who', function(rs,args) {
 
 def character_script(project, person, key):
     return load_python_sdk('CinterForgeStoryData').character_script(
-        project, person, key, regular=regular, id_pattern=ID)
+        project, person, key, regular=regular, id_pattern=ID,
+        project_member=project_member, authored_root=authored_root)
 
 
 class StorySession:

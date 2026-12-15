@@ -36,9 +36,9 @@ try:
 except ModuleNotFoundError:
     from lifecycle import minecraft_data
 try:
-    from data.story_paths import authored_root
+    from data.story_paths import authored_root, authored_member, project_member
 except ImportError:
-    from story_paths import authored_root
+    from story_paths import authored_root, authored_member, project_member
 try:
     from world_artifacts import (is_filesystem_metadata, require_closed_java_save, java_region_inventory)
 except ModuleNotFoundError:
@@ -373,7 +373,16 @@ class Console(JavaConsole):
     """CraftMaster mailbox and private dialog hooks for the generic native console."""
     log = staticmethod(log)
 
-    def __init__(self, command, root):
+    def __init__(self, command, root, *, chat_token=None, chat_epoch=None):
+        self.chat_token = chat_token
+        self.chat_epoch = chat_epoch
+        # Bind the agent's matching parser before launching a JVM or reader.
+        # A mismatched executable SDK must not crash an already connected player.
+        self.chat_parser = getattr(_native_events, 'native_chat_event', None)
+        if chat_token and not callable(self.chat_parser):
+            raise RuntimeError('Incompatible Java chat SDK: '+str(_native_events.__file__)+
+                               ' lacks native_chat_event; rebuild Server, CraftMaster and Terminal from current source')
+        self.chat_ready = False
         self.request_handler = None
         self.story_events = queue.Queue()
         self.story_event_enabled = False
@@ -384,6 +393,20 @@ class Console(JavaConsole):
         super().__init__(command, root)
 
     def handle_line(self, line, message):
+        if getattr(self,'chat_token',None) and message.startswith('CINTER_NATIVE_CHAT '):
+            try:
+                event = self.chat_parser(message, self.chat_token)
+                if event is None: return False
+                if event['type']=='chat_ready':
+                    self.chat_ready=True
+                    log('Native Java chat hook installed')
+                elif event['type']=='chat_error':
+                    self.chat_ready=False
+                    log('Native Java chat hook failed: '+event['error'])
+                else: self.story_events.put(event)
+            except (ValueError,TypeError,KeyError) as error:
+                log('Rejected native chat record: '+str(error))
+            return False
         if message.startswith('[CINTER_DIALOG] '):
             from lifecycle.npc_ui import java_dialog_event
             try:
@@ -1086,8 +1109,8 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None, *, p
     else:
         legacy_project, models = craftu_construction_inputs(root,data_dir)
         if project is not None:
-            world_id=json.loads((authored_root(project)/'world.json').read_text(encoding='utf-8'))['story_id']
-            legacy_id=json.loads((authored_root(legacy_project)/'world.json').read_text(encoding='utf-8'))['story_id']
+            world_id=json.loads((authored_member(authored_root(project), 'world.json')).read_text(encoding='utf-8'))['story_id']
+            legacy_id=json.loads((authored_member(authored_root(legacy_project), 'world.json')).read_text(encoding='utf-8'))['story_id']
             if world_id != legacy_id:
                 raise RuntimeError('Bound Story has no prepared construction closure: '+world_id)
         project=legacy_project
@@ -1213,7 +1236,7 @@ def construct_craftu(server, root, world, origin, cancelled, data_dir=None, *, p
             from world_authoring import bind_design
         except ModuleNotFoundError:
             from data.world_authoring import bind_design
-        authored_world = json.loads((authored_root(project)/'world.json').read_text(encoding='utf-8'))
+        authored_world = json.loads((authored_member(authored_root(project), 'world.json')).read_text(encoding='utf-8'))
         bind_design(world, authored_world['story_id'], list(origin), project=project)
         publish_construction_binding(server, world)
         log(f'{label} command stream completed: {done:,}/{total:,} attempted; {failed_commands:,} command warnings; native gameplay and merchandise acceptance still required')
@@ -1436,8 +1459,8 @@ def publish_construction_binding(server, world):
 
 def story_spawn_commands(project, origin):
     """Translate the authored starting Place into native spawn commands."""
-    world = json.loads((authored_root(project)/'world.json').read_text(encoding='utf-8'))
-    layout = json.loads((authored_root(project)/'layout.json').read_text(encoding='utf-8'))
+    world = json.loads((authored_member(authored_root(project), 'world.json')).read_text(encoding='utf-8'))
+    layout = json.loads((authored_member(authored_root(project), 'layout.json')).read_text(encoding='utf-8'))
     place = layout.get('places', {}).get(world.get('start_location_id'))
     if not isinstance(place, dict) or not isinstance(place.get('anchor'), list):
         return []
@@ -1466,7 +1489,19 @@ def host_foreground(command,root,name,*,managed_console=False,data_dir=None,worl
             command = [command[0], '-Dlog4j.configurationFile='+dialog_logging(root), *command[1:]]
         except (OSError,ValueError) as error:
             log('Dialog logging unavailable; Java remains launchable: '+str(error))
-    server=Console(command,root)
+    chat_token=chat_epoch=None
+    if story_python is not None:
+        import secrets
+        agent=Path(data_dir)/'JavaChatAgent.jar'
+        if agent.is_file():
+            chat_token=secrets.token_hex(16)
+            chat_epoch=secrets.randbelow(2147483646)+1
+            command=[command[0],'-Dcinterforge.chat.token='+chat_token,
+                     '-Dcinterforge.chat.epoch='+str(chat_epoch),
+                     '-javaagent:'+str(agent)+'='+str(agent),*command[1:]]
+        else:
+            log('Native Java chat agent missing; Arcade chat unavailable. Rebuild CraftMaster.')
+    server=Console(command,root,chat_token=chat_token,chat_epoch=chat_epoch)
     stopped=threading.Event(); cancelled=threading.Event(); closing=threading.Event()
     jobs=queue.Queue(); announcer=None
     constructing=threading.Event(); submission_lock=threading.Lock()
@@ -1615,6 +1650,7 @@ def host_foreground(command,root,name,*,managed_console=False,data_dir=None,worl
                                         nonlocal npc
                                         if npc is not None:
                                             for player in sorted(npc.active_players):
+                                                npc.close_arcade_chat(player,restore=False)
                                                 server.send('dialog clear '+player)
                                             npc.close(); npc=None
                                         reset_lobby_sessions(world,project)

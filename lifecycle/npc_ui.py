@@ -6,9 +6,9 @@ The explicit console preview never changes gameplay state.
 """
 from __future__ import annotations
 try:
-    from data.story_paths import authored_root
+    from data.story_paths import authored_root, authored_member, project_member
 except ImportError:
-    from story_paths import authored_root
+    from story_paths import authored_root, authored_member, project_member
 
 import json
 import math
@@ -168,11 +168,11 @@ def dialog_service():
     return load_python_sdk('CinterForgeDialogs')
 
 
-def bind_dialog(definition, values):
+def bind_dialog(definition, values, *, keep_open=False):
     """Render portable policy, then bind private native action capabilities."""
     dialogs = dialog_service()
     return native_module('Java/Dialogs.py').bind_actions(
-        dialogs.render_dialog(definition, values), dialogs=dialogs)
+        dialogs.render_dialog(definition, values), dialogs=dialogs, keep_open=keep_open)
 
 
 def java_dialog_event(line):
@@ -223,19 +223,19 @@ def npc_click_members(people):
 
 def arcade_bindings(project, origin):
     if origin is None:return []
-    layout=json.loads((authored_root(Path(project))/'layout.json').read_text('utf-8'))
+    layout=json.loads((authored_member(authored_root(Path(project)), 'layout.json')).read_text('utf-8'))
     rows=[]
     for key,row in layout.get('things',{}).items():
         if row.get('object') not in ('cinter:arcade','cinterforge:arcade'):continue
         anchor=row['anchor']
         if not ID.fullmatch(key) or len(anchor)!=3 or any(type(n) is not int for n in anchor):
             raise ValueError('Invalid authored Arcade binding: '+key)
-        rows.append({'id':key,'position':[a+b for a,b in zip(anchor,origin)]})
+        rows.append({'id':key,'position':[a+b for a,b in zip(anchor,origin)],'facing':row.get('facing','north')})
     return rows
 
 
 def event_volumes(project, origin):
-    layout = json.loads((authored_root(Path(project))/'layout.json').read_text('utf-8'))
+    layout = json.loads((authored_member(authored_root(Path(project)), 'layout.json')).read_text('utf-8'))
     return spatial_service().event_volumes(layout, origin)
 
 
@@ -260,7 +260,7 @@ def lobby_native_guard(fn):
 
 def java_event_members(project):
     from lifecycle.story_sessions import catalog_rows
-    layout = json.loads((authored_root(Path(project))/'layout.json').read_text('utf-8'))
+    layout = json.loads((authored_member(authored_root(Path(project)), 'layout.json')).read_text('utf-8'))
     return spatial_service().java_event_members(
         layout, catalog_rows(project, 'people'),
         extra_init=lobby_native_guard if Path(project).name == LOBBY_STORY else None)
@@ -271,7 +271,7 @@ def configure_java_volumes(server, project, world):
     origin=design_binding(world,Path(project).name)
     if Path(project).name == LOBBY_STORY and origin is not None:
         from data.craftu_construct import layout_xyz
-        layout=json.loads((authored_root(Path(project))/'layout.json').read_text('utf-8'))
+        layout=json.loads((authored_member(authored_root(Path(project)), 'layout.json')).read_text('utf-8'))
         x,y,z=layout_xyz(layout['people']['cinter']['anchor'],origin)
         anchor={'x':x+.5,'y':y,'z':z+.5}
         server.send(f'data modify storage {EVENT_CONFIG} lobby_vendor set value '+json.dumps(anchor,separators=(',',':')))
@@ -476,6 +476,7 @@ class NativeNpcHost:
         self.identity = hashlib.sha256(receipt.read_bytes()).hexdigest()
         self.sessions, self.tickets = {}, {}
         self.dialog_views = {}
+        self.arcade_chat = {}
         self.dialog_depth = 0
         self.character_depth = 0
         self.event_worker = None
@@ -534,8 +535,7 @@ class NativeNpcHost:
             self.refresh_scoreboard('Reload')
             for player,view in list(self.dialog_views.items()):
                 if 'story_mode' in view:continue
-                if 'arcade' in view:self.show_arcade(player,view['arcade'],view['result'])
-                elif view.get('npc_mode'):
+                if view.get('npc_mode'):
                     self.close_sdk_dialog(player,'Reload')
                     self.present_npc(player,view['person'],view['npc_mode'],view['reply'])
                 else:self.show_sdk_dialog(player,view['name'],view['values'],person=view['person'],reply=view['reply'])
@@ -655,7 +655,8 @@ class NativeNpcHost:
         if len(matches)!=1:return
         player,view=matches[0]
         if player not in self.active_players or time.monotonic()>view['expiry']:
-            self.dialog_views.pop(player,None);return
+            self.dialog_views.pop(player,None)
+            return
         entry=view['tokens'][ticket];person=view['person'];name=view['name']
         values=dialog_service().checked_dialog_inputs(entry['inputs'],inputs)
         action=entry['action'];data=entry['data']
@@ -665,23 +666,6 @@ class NativeNpcHost:
             if action=='cinterforge:story/open' and view['story_mode']=='room':self.show_story_terminal(player);return
             if action=='cinterforge:story/command' and view['story_mode']=='terminal':self.story_command(player,values['command']);return
             raise ValueError('Story dialog action was not offered')
-        if 'arcade' in view:
-            self.dialog_views.pop(player,None)
-            if entry['exit']:return
-            key=view['arcade']
-            if not self.adapter.near_arcade(player,key):
-                self.adapter.error(player,'Move closer to the Arcade');return
-            try:
-                command=values['command']
-                result=self.session(player).worker.request('arcade-command',{'command':command})
-                self.emit('arcade_command',player,object=key,command=command)
-                self.emit('arcade_output',player,object=key,output=result['output'])
-                if result.get('finished'):self.emit('arcade_ended',player,object=key)
-                self.show_arcade(player,key,result)
-            except (OSError,ValueError,RuntimeError,KeyError,ImportError) as error:
-                self.adapter.error(player,error)
-                self.show_arcade(player,key,{'output':'Request failed. Type games or :games to return to the catalog.','mode':'menu','finished':False})
-            return
         if person is not None and not entry['exit'] and action in ('cinterforge:npc/talk','cinterforge:npc/buy','cinterforge:npc/page') and not self.adapter.near_person(player,person):
             self.close_sdk_dialog(player,'OutOfRange',clear=True)
             self.adapter.error(player,'Move closer to the selected character');return
@@ -799,6 +783,9 @@ class NativeNpcHost:
         self.native_names={key:name for key,name in self.native_names.items() if name!=player}
         if player not in self.active_players:return
         self.active_players.discard(player)
+        if self.edition=='bedrock':self.arcade_chat.pop(player,None)
+        else:
+            if self.arcade_chat.pop(player,None) is not None:self.adapter.arcade_chat_focus(player,False)
         self.room_status.pop(player,None)
         place=self.active_places.pop(player,None)
         if place:self.emit('place_exit',player,place=place)
@@ -914,7 +901,7 @@ class NativeNpcHost:
             if old['properties']!=new['properties'] or any(set(old['states'].get(k,[])) - {'credited','uncredited'} != set(new['states'].get(k,[])) - {'credited','uncredited'} for k in old['states'].keys()|new['states'].keys()):
                 raise ValueError('Text movement has unsupported native state effects')
             from data.world_authoring import design_binding,int_vector
-            layout=json.loads((authored_root(self.project)/'layout.json').read_text('utf-8'))
+            layout=json.loads((authored_member(authored_root(self.project), 'layout.json')).read_text('utf-8'))
             destination=spatial_service().place_destination(layout,design_binding(self.world,self.project.name),transition['room'],int_vector=int_vector)
             self.adapter.teleport_story_player(player,destination,transition['room'])
         except BaseException:
@@ -950,6 +937,9 @@ class NativeNpcHost:
         # Presentation timers only; no native position/state polling.
         if self.edition!='java':return
         now=time.monotonic()
+        for player,view in list(self.arcade_chat.items()):
+            if now>=view['expiry'] or not self.adapter.server.chat_ready:
+                self.close_arcade_chat(player)
         for player,view in list(self.dialog_views.items()):
             if view.get('story_mode')=='room' and now>=view['expiry']:
                 self.close_sdk_dialog(player,'Timeout',clear=True)
@@ -994,58 +984,123 @@ class NativeNpcHost:
             from data.world_authoring import observed_place, design_binding
         except ModuleNotFoundError:
             from world_authoring import observed_place, design_binding
-        layout = json.loads((authored_root(self.project)/'layout.json').read_text('utf-8'))
+        layout = json.loads((authored_member(authored_root(self.project), 'layout.json')).read_text('utf-8'))
         origin = design_binding(self.world, self.project.name)
         place = observed_place(layout, origin, position, dimension)
         session = self.session(player)
         if place and self.active_places.get(player)!=place:self.place_enter(player,place)
         return session
 
-    def show_arcade(self, player, key, result):
-        if self.edition=='bedrock':
-            import secrets
-            self.close_sdk_dialog(player,'Replaced')
-            self.tickets.pop(player,None)
-            ticket=secrets.token_hex(16)
-            self.tickets[player]=(ticket,key,time.monotonic()+300,None)
-            self.adapter.show_arcade(player,key,ticket,result['output'])
-            return
-        # Plain output only: no interpreter text is executable dialog markup.
-        definition={'type':'minecraft:multi_action','title':'Arcade — Games',
-            'body':[{'type':'minecraft:plain_message','contents':{'text':result['output'][-6000:]},'width':300}],
-            'inputs':[{'type':'minecraft:text','key':'command','label':'Command','max_length':180,'width':300}],
-            'actions':[{'label':'Submit','action':{'type':'minecraft:dynamic/custom','id':'cinterforge:arcade/submit'}}],
-            'exit_action':{'label':'Done','action':{'type':'minecraft:custom','id':'cinterforge:arcade/close'}}}
-        rendered,tokens=bind_dialog(definition,{})
-        self.close_sdk_dialog(player,'Replaced')
-        self.tickets.pop(player,None)
-        self.adapter.server.send('dialog show '+player+' '+json.dumps(rendered,ensure_ascii=True,separators=(',',':')))
-        self.dialog_views[player]={'name':'arcade','person':None,'values':{},'reply':'','tokens':tokens,
-                                   'expiry':time.monotonic()+300,'arcade':key,'result':result}
+    def arcade_geometry(self, key):
+        from data.world_authoring import design_binding
+        origin=design_binding(self.world,self.project.name)
+        if origin is None:raise ValueError('Arcade has no constructed world binding')
+        row=json.loads((authored_member(authored_root(self.project), 'layout.json')).read_text('utf-8'))['things'][key]
+        return row,origin
 
-    def open_arcade(self, player, key, position):
-        layout=json.loads((authored_root(self.project)/'layout.json').read_text('utf-8'))
+    def arcade_benchmark(self, player, key, result, worker):
+        """One explicit full-frame throughput sample, no timer or game command.
+
+        Each batch has a native console receipt. No claim of client-side FPS.
+        Stop on the first transport error; retain the last successfully sent image.
+        """
+        row,origin=self.arcade_geometry(key)
+        result=dict(result);page=result['bitmap']['page'];fps=None
+        started=time.perf_counter()
+        for sample in range(1,7):
+            frame=worker.request('arcade-frame',{'output':result['output'],'page':page,'fps':fps,'sample':sample,**self.arcade_render_options()})
+            self.deliver_arcade_frame(player,key,row,origin,frame)
+            fps=sample/max(time.perf_counter()-started,1e-9)
+        message=f'Arcade benchmark {key}: 6 full 1024x1024 source frames; {fps:.2f} FPS (worker + encoding + native receipt)'
+        if self.edition=='java':self.adapter.server.log(message)
+        else:print(message,flush=True)
+        result['bitmap']=worker.request('arcade-frame',{'output':result['output'],'page':page,'fps':fps,**self.arcade_render_options()})
+        return result
+
+    def arcade_render_options(self):
+        # Same 1024-square source, text layout fitted to the physical map tile.
+        return {'display_pixels':128} if self.edition=='bedrock' else {}
+
+    def deliver_arcade_frame(self, player, key, row, origin, frame):
+        if self.edition=='bedrock':
+            self.adapter.arcade_frame(player,key,self.arcade_chat[player]['screen'],frame)
+        else:self.adapter.arcade_screen(key,row,origin,frame)
+
+    def show_arcade(self, player, key, result):
+        view=self.arcade_chat.get(player)
+        if view is None or view['key']!=key:raise ValueError('No active Arcade chat session')
+        row,origin=self.arcade_geometry(key)
+        self.deliver_arcade_frame(player,key,row,origin,result['bitmap'])
+        view['result']=result
+        view['expiry']=time.monotonic()+300
+
+    def close_arcade_chat(self, player, *, restore=True):
+        view=self.arcade_chat.pop(player,None)
+        if view is None:return
+        if self.edition=='bedrock':
+            self.adapter.arcade_release(player,view['key'],view['screen'])
+        else:self.adapter.arcade_chat_focus(player,False,view['key'])
+        if restore and player in self.active_players:
+            self.adapter.error(player,'Arcade closed. Normal chat restored.')
+
+    def arcade_chat_input(self, player, command):
+        view=self.arcade_chat.get(player)
+        if view is None or player not in self.active_players:
+            if self.edition=='java':self.adapter.arcade_chat_focus(player,False)
+            return
+        try:
+            if not self.adapter.near_arcade(player,view['key']):
+                self.close_arcade_chat(player,restore=False)
+                self.adapter.error(player,'Arcade closed. Move closer to use it again.')
+                return
+            command=command.strip()
+            if len(command)>180:
+                self.adapter.error(player,'Arcade commands are limited to 180 characters.');return
+            if command==':exit':self.close_arcade_chat(player);return
+            key=view['key'];worker=self.session(player).worker
+            if command==':fps':result=self.arcade_benchmark(player,key,view['result'],worker)
+            elif command in (':prev',':next','<','>'):
+                result=dict(view['result']); frame=result['bitmap']
+                page=max(1,min(frame['pages'],frame['page']+(-1 if command in (':prev','<') else 1)))
+                result['bitmap']=worker.request('arcade-frame',{'output':result['output'],'page':page,**self.arcade_render_options()})
+            else:
+                result=worker.request('arcade-command',{'command':command,'bitmap':True,**self.arcade_render_options()})
+                self.emit('arcade_command',player,object=key,command=command)
+                self.emit('arcade_output',player,object=key,output=result['output'])
+                if result.get('finished'):self.emit('arcade_ended',player,object=key)
+            self.show_arcade(player,key,result)
+        except (OSError,ValueError,RuntimeError,KeyError,ImportError) as error:
+            self.close_arcade_chat(player)
+            self.adapter.error(player,error)
+            raise
+
+    def open_arcade(self, player, key, position, screen=None):
+        layout=json.loads((authored_member(authored_root(self.project), 'layout.json')).read_text('utf-8'))
         if layout.get('things',{}).get(key,{}).get('object') not in ('cinter:arcade','cinterforge:arcade'):
             raise ValueError('Unknown Arcade')
         if not self.adapter.near_arcade(player,key):raise ValueError('Move closer to the Arcade')
-        self.join(player)
-        session=self.position(player,position,'overworld')
-        self.examine_arcade(player,key,session)
-        self.show_arcade(player,key,session.worker.request('arcade-open',{}))
-
-    def bedrock_arcade_action(self, player, key, ticket, command):
-        current=self.tickets.get(player)
-        if not current or current[0]!=ticket or current[1]!=key or current[2]<time.monotonic() or current[3] is not None:
-            raise ValueError('Expired Arcade interaction; open the Arcade again')
-        if not self.adapter.near_arcade(player,key):raise ValueError('Move closer to the Arcade')
-        if not isinstance(command,str) or not command.strip() or len(command)>180 or any(ord(c)<32 for c in command):
-            raise ValueError('Invalid Arcade command')
-        self.tickets.pop(player)
-        result=self.session(player).worker.request('arcade-command',{'command':command})
-        self.emit('arcade_command',player,object=key,command=command)
-        self.emit('arcade_output',player,object=key,output=result['output'])
-        if result.get('finished'):self.emit('arcade_ended',player,object=key)
-        self.show_arcade(player,key,result)
+        if player in self.arcade_chat:
+            self.close_arcade_chat(player)
+            if self.edition=='java':return
+        if any(view['key']==key for view in self.arcade_chat.values()):
+            if self.edition=='bedrock':self.adapter.arcade_release(player,key,screen)
+            raise ValueError('Arcade is already in use')
+        if self.edition=='bedrock' and not re.fullmatch(r'cinter_[a-f0-9]{32}',screen or ''):
+            raise ValueError('Invalid native Arcade screen')
+        if self.edition=='java' and not self.adapter.server.chat_ready:raise ValueError('Native Java chat hook unavailable; see server log')
+        self.arcade_chat[player]={'key':key,'screen':screen,'expiry':time.monotonic()+300}
+        try:
+            self.join(player)
+            session=self.position(player,position,'overworld')
+            self.examine_arcade(player,key,session)
+            self.close_sdk_dialog(player,'Replaced',clear=self.edition=='java')
+            if self.edition=='java':self.adapter.server.send('dialog clear '+player)
+            self.tickets.pop(player,None)
+            self.show_arcade(player,key,session.worker.request('arcade-open',{'bitmap':True,**self.arcade_render_options()}))
+            if self.edition=='java':self.adapter.arcade_chat_focus(player,True,key)
+            self.adapter.error(player,'Open chat: type command, send. :prev / :next / :fps / :exit')
+        except (OSError,ValueError,RuntimeError,KeyError,ImportError):
+            self.close_arcade_chat(player);raise
 
     def examine_arcade(self, player, key, session):
         from lifecycle.story_sessions import catalog_rows
@@ -1060,6 +1115,7 @@ class NativeNpcHost:
         if not self.adapter.near_person(player, person):
             raise ValueError('Move closer to the selected character')
         self.join(player)
+        self.close_arcade_chat(player,restore=False)
         self.close_sdk_dialog(player,'Replaced')
         session = self.position(player, position, dimension)
         before = session.worker.request('state',{})
@@ -1139,6 +1195,7 @@ class NativeNpcHost:
         self.sessions.clear()
         self.tickets.clear()
         self.dialog_views.clear()
+        self.arcade_chat.clear()
         self.active_places.clear()
         self.room_status.clear()
         self.active_players.clear()
@@ -1205,6 +1262,66 @@ class JavaNpcAdapter:
     def near_arcade(self, player, key):
         return bool(JAVA_PLAYER.fullmatch(player) and ID.fullmatch(key) and self.verified(
             f'execute at {player} if entity @e[type=minecraft:interaction,tag=cinterforge.story_arcade.{key},distance=..6]'))
+
+    def arcade_chat_focus(self, player, active, key=None):
+        if not JAVA_PLAYER.fullmatch(player):raise ValueError('Invalid Arcade player')
+        if key is not None and not ID.fullmatch(key):raise ValueError('Invalid Arcade focus identity')
+        if active:
+            if key is None:raise ValueError('Missing Arcade focus identity')
+            epoch=self.server.chat_epoch
+            if not self.server.chat_ready or not isinstance(epoch,int) or epoch<=0:raise ValueError('Native Java chat hook unavailable')
+            java_npc_batch(self.server,[f'tag {player} add cinterforge.arcade_focus.{key}',f'scoreboard players set {player} cf_arcade_chat {epoch}'])
+            if not self.verified(f'execute if score {player} cf_arcade_chat matches {epoch}'):
+                raise RuntimeError('Arcade chat focus not established')
+        else:
+            java_npc_batch(self.server,[f'scoreboard players reset {player} cf_arcade_chat']+([f'tag {player} remove cinterforge.arcade_focus.{key}'] if key is not None else []))
+
+    def arcade_screen(self, key, row, origin, frame):
+        """Project the current frame onto the authored cabinet using commands only.
+
+        Geometry derives from cinterforge.json's north screen face (3..13,
+        19..27, z=3.85), item-display 180-degree model rotation and the
+        construction scale/translation. The 1024 square is fitted to the
+        rectangular cabinet panel. Keep each band after the player exits.
+        """
+        if not ID.fullmatch(key):raise ValueError('Invalid Arcade screen identity')
+        facing=row.get('facing','north')
+        directions={'south':(0,1,0),'north':(0,-1,180),'east':(1,0,270),'west':(-1,0,90)}
+        if facing not in directions:raise ValueError('Invalid Arcade screen facing')
+        dx,dz,yaw=directions[facing]
+        x,y,z=[a+b for a,b in zip(row['anchor'],origin)]
+        # Leave the overlay slightly in front of the recessed screen texture.
+        center_x=x+.5+dx*.272;center_z=z+.5+dz*.272
+        sx=(10/16*1.008)/(1024*.025);sy=(8/16*1.008)/(1026*.025)
+        top=y+.5+(27-8)/16*1.008
+        commands=[]
+        started=time.perf_counter()
+        renderer=native_module('Java/Dialogs.py',self.data)
+        for i,contents in enumerate(renderer.bitmap_screen_strips(frame)):
+            # Vanilla text displays anchor at the bottom of a line and add a
+            # one-pixel x origin offset. Align the strips on the panel.
+            py=top-(i+1)*9*.025*sy
+            px=center_x-dz*.025*sx;pz=center_z+dx*.025*sx
+            coords=f'{px:.8f} {py:.8f} {pz:.8f}'
+            tag=f'cinterforge.arcade_screen.{key}.{i}'
+            selector=f'@e[type=minecraft:text_display,tag={tag},distance=..0.02,limit=1]'
+            prefix=f'execute in minecraft:overworld positioned {coords} '
+            payload=json.dumps(contents,ensure_ascii=False,separators=(',',':'))
+            # JSON component syntax is also accepted SNBT (no quoted booleans).
+            props=(f'{{text:{payload},line_width:1030,alignment:"left",billboard:"fixed",'
+                   f'Rotation:[{yaw}f,0f],shadow:0b,see_through:0b,default_background:0b,background:0,'
+                   f'brightness:{{block:15,sky:15}},view_range:1f,transformation:{{translation:[0f,0f,0f],'
+                   f'left_rotation:[0f,0f,0f,1f],right_rotation:[0f,0f,0f,1f],scale:[{sx:.10f}f,{sy:.10f}f,1f]}}}}')
+            commands.append(prefix+f'unless entity {selector} run summon minecraft:text_display ~ ~ ~ {{Tags:["{tag}","cinterforge.arcade_screen"]}}')
+            commands.append(prefix+f'run data merge entity {selector} '+props)
+        if any(len(c.encode('utf-8'))>65536 for c in commands):raise ValueError('Arcade screen strip exceeds console transport limit')
+        encoded=time.perf_counter()
+        java_npc_batch(self.server,commands)
+        finished=time.perf_counter()
+        self.server.log(f'Arcade {key}: {frame["width"]}x{frame["height"]}; '
+                        f'render={frame.get("render_ms",0):.2f}ms encode={(encoded-started)*1000:.2f}ms '
+                        f'console={(finished-encoded)*1000:.2f}ms bytes={sum(len(c.encode("utf-8"))+1 for c in commands)} '
+                        f'frame={((finished-started)*1000+frame.get("render_ms",0)):.2f}ms')
 
     def character_operation(self, command):
         validate_character_operation(command)
@@ -1293,6 +1410,8 @@ def java_event_player(server, host, event, *, position_needed=False):
 
 def java_dispatch_event(server,host,event):
     kind=event.get('type')
+    if kind=='arcade_chat':
+        host.arcade_chat_input(event['player'],event['command']);return
     if kind in ('character_spawn','character_tick','character_idle','character_approach','character_depart'):
         from lifecycle.story_sessions import catalog_rows
         person=event.get('person')
@@ -1336,6 +1455,12 @@ def java_dispatch_event(server,host,event):
                 server.send(f'execute as {player} if score @s cf_evt_place matches {index} run scoreboard players set @s cf_evt_ack {index}')
         return
     if kind=='arcade_interact':host.open_arcade(player,event['object'],position);return
+    if kind=='arcade_depart':
+        view=host.arcade_chat.get(player)
+        if view and view['key']==event['object']:
+            host.arcade_chat.pop(player,None)
+            host.adapter.error(player,'Arcade closed. Normal chat restored.')
+        return
     if kind=='place_exit':host.place_exit(player,event['place']);return
     if kind=='entity_interact' and event.get('person'):
         person=event['person']
@@ -1368,7 +1493,7 @@ class BedrockNpcAdapter:
         channel = 'cinter:npc_ui_'+action
         # Configuration and presentation must be acknowledged in order. A
         # successful PTY write does not mean BDS executed the script event.
-        confirmed = action in ('config','people','volumes','arcades','ready','scoreboard','scoreboard_reset','story_teleport','story_view')
+        confirmed = action in ('config','people','volumes','arcades','ready','scoreboard','scoreboard_reset','story_teleport','story_view','arcade_frame')
         if confirmed:
             import uuid
             token = uuid.uuid4().hex
@@ -1423,26 +1548,29 @@ class BedrockNpcAdapter:
     def near_arcade(self, player, key):
         return self.observed == (player,'arcade',key)
 
-    def show_arcade(self, player, key, ticket, output):
-        # Native forms have a bounded console envelope. Preserve the newest
-        # interpreter output, marking the display limit explicitly.
-        body=''.join(ch if ch=='\n' or ch.isprintable() else ' ' for ch in output)
-        view={'title':'Arcade — Games','body':body[-1600:], 'buttons':[
-            {'label':'Enter command','input':{'label':'Command','placeholder':'games or play <title>','maxLength':180}},
-            {'label':'Done'}]}
-        payload={'player':player,'object':key,'ticket':ticket,'view':view}
-        channel='scriptevent cinter:npc_ui_arcade_show '
-        def size():return len((channel+json.dumps({**payload,'nonce':self.nonce},ensure_ascii=True,separators=(',',':'))).encode('utf-8'))
-        # For a long output, show an explicitly marked tail, never silently
-        # pretend that the full transcript fits inside a native form.
-        if len(body)>1600 or size()>2048:
-            tail=view['body']
-            while tail and size()>2048:
-                tail=tail[max(1,len(tail)//8):]
-                view['body']='[Earlier output omitted]\n'+tail
-            view['body']='[Earlier output omitted]\n'+tail
-            if len(view['body'])>1600:view['body']=view['body'][:25]+view['body'][-1575:]
-        self.send('arcade_show',payload)
+    def arcade_frame(self,player,key,screen,frame):
+        import base64, uuid
+        import struct
+        if not re.fullmatch(r'cinter_[a-f0-9]{32}',screen or ''):raise ValueError('Invalid Arcade screen')
+        if (frame['width'],frame['height'])!=(1024,1024):raise ValueError('Invalid Arcade source resolution')
+        raw=base64.b64decode(frame['png'],validate=True)
+        if (len(raw)<33 or len(raw)>4*1024*1024 or raw[:16]!=b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR' or
+                struct.unpack('>II',raw[16:24])!=(1024,1024)):
+            raise ValueError('Invalid Arcade PNG')
+        token=uuid.uuid4().hex
+        io=self.manager.run_root/'.cinter/display-io'
+        path=io/(token+'.arcade.png');temp=io/(token+'.arcade.tmp')
+        started=time.perf_counter()
+        try:
+            temp.write_bytes(raw);temp.replace(path)
+            size=path.stat().st_size
+            self.send('arcade_frame',{'player':player,'object':key,'screen':screen,'frame':token})
+            print(f'Arcade {key}: 1024x1024 source; 128x128 native tile; {size} bytes; delivery={(time.perf_counter()-started)*1000:.2f}ms',flush=True)
+        finally:
+            temp.unlink(missing_ok=True);path.unlink(missing_ok=True)
+
+    def arcade_release(self,player,key,screen):
+        self.send('arcade_release',{'player':player,'object':key,'screen':screen})
 
     def room_status(self,player,name):
         self.send('room_status',{'player':player,'name':name})
@@ -1526,7 +1654,7 @@ def bedrock_poll_npcs(host, path, offset):
                     # Verify the transition evidence against the same authored
                     # construction frame. No external position polling.
                     from data.world_authoring import observed_place, design_binding
-                    layout=json.loads((authored_root(host.project)/'layout.json').read_text('utf-8'))
+                    layout=json.loads((authored_member(authored_root(host.project), 'layout.json')).read_text('utf-8'))
                     origin=design_binding(host.world,host.project.name)
                     observed=observed_place(layout,origin,event['position'],event['dimension'])
                     if observed!=event['place']:
@@ -1539,11 +1667,14 @@ def bedrock_poll_npcs(host, path, offset):
                     host.emit(event_type,player,**fields)
             elif player is not None and kind=='story_action':
                 host.bedrock_story_action(player,event['ticket'],event['action'],event.get('command'))
-            elif player is not None and kind in ('arcade_open','arcade_action'):
-                key=event['object']
+            elif player is not None and kind in ('arcade_open','arcade_chat','arcade_close'):
+                key=event['object'];screen=event['screen']
                 host.adapter.observed=(player,'arcade',key)
-                if kind=='arcade_open':host.open_arcade(player,key,event['position'])
-                else:host.bedrock_arcade_action(player,key,event['ticket'],event['command'])
+                view=host.arcade_chat.get(player)
+                if kind=='arcade_open':host.open_arcade(player,key,event['position'],screen)
+                elif view and view['key']==key and view['screen']==screen:
+                    if kind=='arcade_close':host.arcade_chat.pop(player,None)
+                    else:host.arcade_chat_input(player,event['command'])
             elif player is not None and kind in ('open','action'):
                 position,dimension=event['position'],event['dimension']
                 person=event['person']

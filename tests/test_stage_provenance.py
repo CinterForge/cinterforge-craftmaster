@@ -309,6 +309,33 @@ class StageProvenanceTest(unittest.TestCase):
                     driver.build('linux')
                 self.assertFalse(receipt.exists())
 
+    def test_missing_java_agent_is_rejected_before_craftmaster_compilation(self):
+        from lifecycle import runtime_sdk
+        import hashlib
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sdk = root/'Stage/ServerSDK'
+            sdk.mkdir(parents=True)
+            (sdk/'__init__.py').write_bytes(b'')
+            (sdk/'Manifest.json').write_text(json.dumps({
+                'schema': 'cinterforge.server-sdk.v1',
+                'files': {'__init__.py': hashlib.sha256(b'').hexdigest()}}))
+            with (patch.dict(os.environ, {'CINTERFORGE_SERVER_SDK_ROOT': str(sdk)}),
+                  patch.object(runtime_sdk, 'REPO', root/'CraftMaster')):
+                with self.assertRaisesRegex(ValueError, 'Incomplete ServerSDK Stage: .*ChatAgent.java'):
+                    runtime_sdk.server_reference(root)
+                # Reproduce an internally consistent old Stage plus the new agent.
+                (sdk/'Java').mkdir()
+                (sdk/'Java/ChatAgent.java').write_text('agent')
+                (sdk/'Java/Events.py').write_text('# obsolete parser\n')
+                (sdk/'Manifest.json').write_text(json.dumps({
+                    'schema': 'cinterforge.server-sdk.v1',
+                    'files': {p.relative_to(sdk).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                              for p in sdk.rglob('*') if p.is_file() and p.name != 'Manifest.json'}}))
+                with self.assertRaisesRegex(ValueError, 'lacks native_chat_event'):
+                    runtime_sdk.server_reference(root)
+
     def test_normal_build_and_stage_use_sealed_sdk_without_manual_stage(self):
         from lifecycle import runtime_sdk
         with tempfile.TemporaryDirectory() as directory:

@@ -142,6 +142,9 @@ class ReferenceDataTest(unittest.TestCase):
                 shared=local/'Java'
                 self.assertEqual(standalone['java_object_resources/pack.mcmeta'],shared/'java_object_resources/pack.mcmeta')
                 self.assertEqual(standalone['java_object_resources/assets/cinterforge/textures/object/arcade_screen.png'],shared/'java_object_resources/assets/cinterforge/textures/object/arcade_screen.png')
+                for member in ('font/dialog_pixels.json','textures/font/dialog_pixels.png'):
+                    name='java_object_resources/assets/cinterforge/'+member
+                    self.assertEqual(standalone[name],shared/name)
                 packs,bindings=m.story_item_pack_inputs(lobby)
                 self.assertEqual(set(bindings),{'gold-coin','popcorn'})
                 java=packs['java_object_resources']
@@ -2122,7 +2125,7 @@ assert.deepEqual(seen.map(row=>[row.type,row.place??null]),[['player_join',null]
 assert.deepEqual(seen.filter(row=>row.type==='place_enter').map(row=>row.position),[[-4,-60,-8],[origin.x,origin.y,origin.z],[-4,-60,-8],[origin.x,origin.y,origin.z],[origin.x,origin.y,origin.z]]);
 assert.ok(seen.every(row=>row.nonce===nonce&&row.player==='Tester'));
 // Exercise the real live form dispatcher, not only the standalone form helper.
-const npcPlayer={id:'live-player',name:'Tester',location:{x:-2,y:-60,z:-8},sendMessage:message=>logs.push(message),dimension:{id:'minecraft:overworld',getEntities:()=>[{getTags:()=>['cinterforge.story_person.vendor']}],getBlock:()=>({typeId:'minecraft:lectern'})}};
+const npcPlayer={id:'live-player',name:'Tester',location:{x:-2,y:-60,z:-8},sendMessage:message=>logs.push(message),dimension:{id:'minecraft:overworld',getEntities:()=>[{getTags:()=>['cinterforge.story_person.vendor']}],getBlock:()=>({typeId:'minecraft:lectern'}),runCommand:command=>logs.push(command)}};
 world.getAllPlayers=()=>[npcPlayer];
 logs.length=0;
 const clickNpc=target=>{const e={player:npcPlayer,target,cancel:false};for(const cb of listeners.get('before:playerInteractWithEntity'))cb(e);return e;};
@@ -2148,19 +2151,51 @@ formResponses.push({selection:2});
 wire('show',{player:'Tester',ticket:'b'.repeat(32),menu:{...view,body:'Fixture reply'}});
 await new Promise(resolve=>setImmediate(resolve));
 assert.equal(displayed.at(-1).bodyValue,'Fixture reply');
-wire('arcades',{_receipt:receiptToken,arcades:[{id:'workstation',position:[-3,-60,-8]}]});
+wire('arcades',{_receipt:receiptToken,arcades:[{id:'workstation',position:[-3,-60,-8],facing:'north'}]});
 assert.equal(receipts().at(-1).status,'ok');
 world.getDynamicProperty=()=>undefined;
 const click={player:npcPlayer,block:{location:{x:-3,y:-60,z:-8},dimension:npcPlayer.dimension,typeId:'minecraft:lectern'},isFirstEvent:true,cancel:false};
 for(const cb of listeners.get('before:playerInteractWithBlock'))cb(click);
 assert.equal(click.cancel,true);
-assert.equal(liveRequests().at(-1).kind,'arcade_open');
+assert.ok(logs.some(line=>line.startsWith('scriptevent cinter:terminal_arcade_open ')));
+// MediaPlayer discovers a physical wall using the operator's feet and facing.
+// First mount must use the upper cabinet's exact front cell, then restore the
+// player's location and rotation on acknowledgement, including failure.
+const mountDim=npcPlayer.dimension;
+const beforeMount={x:-2,y:-60,z:-10},beforeRotation={x:12,y:75};
+npcPlayer.location={...beforeMount};npcPlayer.getRotation=()=>({...npcPlayer.rotation});npcPlayer.rotation={...beforeRotation};
+const teleports=[];npcPlayer.teleport=(p,o)=>{teleports.push([p,o.rotation]);npcPlayer.location={...p};npcPlayer.rotation={...o.rotation};};
+npcPlayer.getDynamicProperty=()=>undefined;
+let mounted=false;
+mountDim.getBlock=p=>{
+  if(p.x===-3&&p.z===-8&&p.y===-60)return {typeId:'minecraft:lectern',isAir:false,isLiquid:false};
+  if(p.x===-3&&p.z===-8&&p.y===-59)return {typeId:'cinter:cinterforge_upper',isAir:false,isLiquid:false};
+  if(mounted&&p.x===-3&&p.z===-9&&p.y===-59)return {typeId:'minecraft:frame',isAir:false,isLiquid:false,permutation:{getState:k=>k==='facing_direction'?2:true}};
+  return {typeId:'minecraft:air',isAir:true,isLiquid:false};
+};
+const properties=new Map();world.getDynamicProperty=k=>properties.get(k);world.setDynamicProperty=(k,v)=>properties.set(k,v);
+const arcadeEvent={id:'cinter:terminal_arcade_open',sourceType:'server',message:JSON.stringify({player:'Tester',row:{id:'workstation',position:[-3,-60,-8],facing:'north'}})};
+const mountRequest=()=>JSON.parse(logs.findLast(l=>l.startsWith('scriptevent cinter:terminal_place_provider ')).split(' ').slice(2).join(' '));
+const mountResult=(q,ok)=>fire({id:'cinter:terminal_display_result',sourceType:'server',message:JSON.stringify({id:q.id,screen:q.screen,ok,reason:ok?'':'fixture materialize failure'})});
+fire(arcadeEvent);const firstMount=mountRequest();
+assert.deepEqual([firstMount.width,firstMount.height,firstMount.origin,firstMount.dx,firstMount.dz],[1,1,{x:-3,y:-59,z:-9},0,-1]);
+assert.deepEqual(npcPlayer.location,{x:-2.5,y:-58.95,z:-8.5});assert.deepEqual(npcPlayer.rotation,{x:0,y:0});
+mountResult(firstMount,false);assert.deepEqual(npcPlayer.location,beforeMount);assert.deepEqual(npcPlayer.rotation,beforeRotation);
+assert.equal(teleports.length,2);
+fire(arcadeEvent);const secondMount=mountRequest();mounted=true;mountResult(secondMount,true);
+assert.deepEqual(npcPlayer.location,beforeMount);assert.deepEqual(npcPlayer.rotation,beforeRotation);assert.equal(teleports.length,4);
+assert.ok(logs.some(l=>l.startsWith('scriptevent cinter:terminal_open_provider ')));
+// Clicking an installed cabinet releases and reacquires focus without moving.
+fire(arcadeEvent);fire(arcadeEvent);assert.equal(teleports.length,4);
+// Native mount request replaces the old form path. The provider reports the
+// authorized screen binding after mounting; a forged player event is ignored.
+const screen='cinter_'+'1'.repeat(32);
+const native=(kind,extra={})=>fire({id:'cinter:npc_ui_arcade_native',sourceType:'server',message:JSON.stringify({kind,player:'Tester',object:'workstation',screen,...extra})});
+native('arcade_open');assert.equal(liveRequests().at(-1).kind,'arcade_open');
 assert.equal(liveRequests().at(-1).object,'workstation');
-formResponses.push({selection:0},{formValues:['play zork1']});
-wire('arcade_show',{player:'Tester',object:'workstation',ticket:'c'.repeat(32),view:{title:'Arcade — Games',body:'Game catalog',buttons:[{label:'Enter command',input:{label:'Command',placeholder:'games',maxLength:180}},{label:'Done'}]}});
-await new Promise(resolve=>setImmediate(resolve));
-assert.equal(liveRequests().at(-1).kind,'arcade_action');
+native('arcade_chat',{command:'play zork1'});assert.equal(liveRequests().at(-1).kind,'arcade_chat');
 assert.equal(liveRequests().at(-1).command,'play zork1');
+native('arcade_close');assert.equal(liveRequests().at(-1).kind,'arcade_close');
 console.log('Assembled Bedrock imports, native transport, forms, inventory and portable geometry/storage/spatial policies PASS');
 """)
                 result = subprocess.run(['node', str(harness/'test.mjs')], capture_output=True, text=True, timeout=20)

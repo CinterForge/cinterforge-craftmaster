@@ -33,7 +33,11 @@ _story_paths = (_here / 'story_paths.py', _here.parent / 'story_paths.py',
 _story_paths_file = next((path for path in _story_paths if path.is_file()), None)
 if _story_paths_file is None:
     raise RuntimeError('Missing CraftMaster story_paths.py beside the owning runtime: ' + str(_here))
-authored_root = runpy.run_path(str(_story_paths_file))['authored_root']
+_story_path_contract = runpy.run_path(str(_story_paths_file))
+authored_root = _story_path_contract['authored_root']
+authored_member = _story_path_contract['authored_member']
+project_member = _story_path_contract['project_member']
+semantic_directory = _story_path_contract['semantic_directory']
 
 JAVA_VERSION = '26.4'
 # Version-specific official Mojang metadata and server identity. Datagen reports
@@ -827,10 +831,10 @@ def story_item_artwork(project, things):
     except ModuleNotFoundError:
         from story_sessions import regular
     data = authored_root(project)
-    registry_path = data/'item-artwork.json'
+    registry_path = authored_member(data, 'item-artwork.json')
     records = {}
     if registry_path.exists():
-        registry = json_read(regular(project, data.name+'/item-artwork.json'))
+        registry = json_read(regular(project, registry_path.relative_to(project).as_posix()))
         if registry.get('schema') != 'cinterforge.craftu.item-artwork.v1' or not isinstance(registry.get('records'), dict):
             raise ValueError('Invalid authored item-artwork registry')
         records.update(registry['records'])
@@ -841,9 +845,9 @@ def story_item_artwork(project, things):
         if key in records:
             raise ValueError('Duplicate Story item artwork: '+key)
         art = row['item_artwork']
-        if not isinstance(art, dict) or not str(art.get('texture','')).startswith(f'Things/{key}/Java/assets/'):
+        if not isinstance(art, dict) or not str(art.get('texture','')).startswith(authored_member(data, f'Things/{key}/Java/assets').relative_to(data).as_posix() + '/'):
             raise ValueError('Invalid portable Story item artwork: '+key)
-        portable[key] = data/'Things'/key
+        portable[key] = authored_member(data, f'Things/{key}')
         records[key] = art
     if not records:
         if registry_path.exists():
@@ -855,7 +859,7 @@ def story_item_artwork(project, things):
 def story_pack_project(project):
     """Both native item layouts retain explicit Story-level pack ownership."""
     data = authored_root(project)
-    return any((data/name).exists() for name in ('item-artwork.json', 'bedrock_object_datapack', 'bedrock_object_resources'))
+    return any(authored_member(data, name).exists() for name in ('item-artwork.json', 'bedrock_object_datapack', 'bedrock_object_resources'))
 
 
 def story_item_pack_inputs(project: Path):
@@ -883,7 +887,7 @@ def story_item_pack_inputs(project: Path):
         return {}, {}
     packs = {}
     for name in STORY_ITEM_PACKS:
-        folder = data / name
+        folder = authored_member(data, name)
         if not folder.is_dir() or any(p.is_symlink() for p in (folder,*folder.parents)):
             raise ValueError('Missing or linked Story pack: '+name)
         members = {}
@@ -989,7 +993,7 @@ def story_item_pack_inputs(project: Path):
             raise ValueError('Unsafe texture ID: '+key)
         tn, ts = texture.split(':',1)
         texture_path = f'assets/{tn}/textures/{ts}.png'
-        prefix = f'Things/{key}/Java/' if key in portable else 'java_object_resources/'
+        prefix = (portable[key] / 'Java').relative_to(data).as_posix() + '/' if key in portable else authored_member(data, 'java_object_resources').relative_to(data).as_posix() + '/'
         if row['texture'] != prefix+texture_path:
             raise ValueError('Java model and registry texture differ: '+key)
         png = java[texture_path]
@@ -1098,7 +1102,7 @@ def build_story_item_packs(project: Path, *, output=None):
     for name, raw in list(packs['bedrock_object_datapack'].items()):
         if name.startswith('items/') and name.endswith('.json'):
             packs['bedrock_object_datapack'][name] = command_story_item(raw)
-    out = Path(output).absolute() if output is not None else project/'Source/Intermediates/Minecraft'
+    out = Path(output).absolute() if output is not None else semantic_directory(project)/'Minecraft'
     if any(p.is_symlink() for p in (out,*out.parents)):
         raise ValueError('Linked Story pack output path')
     out.mkdir(parents=True,exist_ok=True)
@@ -1200,11 +1204,11 @@ def project_pack_sources(root: Path):
     mutable_library = Path(LIBRARY_PATH).relative_to('Data')
     sources = {}
     for pack in PROJECT_PACKS:
-        folder = root / pack
+        folder = authored_member(root, pack)
         if folder.is_symlink() or not folder.is_dir():
             raise RuntimeError('Missing or linked CraftU project content: '+str(folder))
         for path in sorted(folder.rglob('*')):
-            relative = path.relative_to(root)
+            relative = Path(pack) / path.relative_to(folder)
             # Mutable photographs belong to the project, not the installed game packs.
             if relative.is_relative_to(mutable_library):
                 continue
@@ -1408,13 +1412,13 @@ def _craftu_construction_sources(project: Path, models: Path, structures: Path, 
         if not path.is_file() or path.read_bytes()!=payload:
             atomic_bytes(path,payload)
         return path
-    world = json_read(authored_root(project)/'world.json')
+    world = json_read(authored_member(authored_root(project), 'world.json'))
     for name in ('layout', 'world', 'people', 'places', 'things', 'walkthrough', 'map'):
-        add('Project', project, authored_root(project).name+'/' + name + '.json')
+        add('Project', project, project_member(project, name + '.json'))
     add('Project', project, world['source'])
-    website = authored_root(project)/'website.json'
+    website = authored_member(authored_root(project), 'website.json')
     if website.is_file():
-        add('Project', project, authored_root(project).name+'/website.json')
+        add('Project', project, project_member(project, 'website.json'))
     audio = json_read(website).get('audio','Sounds/Atlas.mp3') if website.is_file() else 'Sounds/Atlas.mp3'
     if audio:
         relative = Path(audio)

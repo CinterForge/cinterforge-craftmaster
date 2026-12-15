@@ -8,12 +8,13 @@ from pathlib import Path
 
 class StoryEventWorker:
     """One persistent V8 context per Story/edition host, atomically replaced on reload."""
-    def __init__(self, project, *, sources, revision, dialogs, regular, allowed_events):
+    def __init__(self, project, *, sources, revision, dialogs, regular, allowed_events, dialog_folder):
         self.project = Path(project)
         self.sources = sources
         self.source_revision = revision
         self.dialog_service = dialogs
         self.regular = regular
+        self.dialog_folder = dialog_folder
         self.allowed_events = frozenset(allowed_events)
         self.host = self.ctx = None
         self.revision = None
@@ -22,7 +23,7 @@ class StoryEventWorker:
     def reload(self):
         from py_mini_racer import mini_racer
         sources = self.sources(self.project)
-        definitions = self.dialog_service.dialog_sources(self.project, regular=self.regular)
+        definitions = self.dialog_service.dialog_sources(self.project, regular=self.regular, folder=self.dialog_folder)
         revision = self.source_revision({**sources, **definitions})
         if revision == self.revision:
             return {'revision':revision, 'changed':False}

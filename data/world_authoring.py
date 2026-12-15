@@ -7,9 +7,9 @@ revisions remain immutable; applying a design is the existing content lifecycle.
 """
 from __future__ import annotations
 try:
-    from data.story_paths import authored_root
+    from data.story_paths import authored_root, authored_member, project_member
 except ImportError:
-    from story_paths import authored_root
+    from story_paths import authored_root, authored_member, project_member
 
 import copy
 import hashlib
@@ -48,7 +48,7 @@ def read_design(project):
     files, revisions = {}, {}
     root = authored_root(project)
     for name in DESIGN_FILES:
-        path = root / (name + '.json')
+        path = authored_member(root, name + '.json')
         if not path.is_file() or path.is_symlink() or root.is_symlink() or path.stat().st_size > 8 * 1024 * 1024:
             raise ValueError('Missing or unsafe authored file: ' + path.name)
         raw = path.read_bytes()
@@ -84,7 +84,7 @@ def bind_design(world, story_id, origin, *, project=None):
     atomic_bytes(binding_path(world), (json.dumps(record, indent=2) + '\n').encode())
     if project is not None:
         data = authored_root(project)
-        config = data / 'website.json'
+        config = authored_member(data, 'website.json')
         ref = json.loads(config.read_text(encoding='utf-8')).get('audio','Sounds/Atlas.mp3') if config.is_file() else 'Sounds/Atlas.mp3'
         if ref:
             relative = Path(ref)
@@ -236,7 +236,7 @@ def edit_design(project, world, builds, edit):
             if files['world'].get(identity) != previous_world.get(identity):
                 raise ValueError('World identity and source are not editable here')
         validate_design(project, files, origin, builds)
-        path = authored_root(project) / (name + '.json')
+        path = authored_member(authored_root(project), name + '.json')
         if hashlib.sha256(path.read_bytes()).hexdigest() != revisions[name]:
             raise ValueError('Design changed on disk. Reload before saving.')
         atomic_bytes(path, (compact_json(files[name]) + '\n').encode('utf-8'))

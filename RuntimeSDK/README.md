@@ -564,3 +564,23 @@ The canonical [RuntimeSDK](RuntimeSDK/README.md) belongs here. Run Server, Craft
 The generic Java console driver and bounded Java-to-Bedrock command translator are now produced by CinterForgeServer's `ServerSDK`. Build and Stage that owner before CraftMaster Build. The packaged native controller imports those fixed executable modules from its installed `data/ServerSDK` closure. The application still owns world selection, construction, Atlas, authorization and native dialog/transaction integration. The old `data/world_commands.py` import is a compatibility delegate, not a second translator. Full Bedrock script and host migration remains pending.
 
 Bedrock's generic event/chat transport, bounded player-position sampling and native inventory primitive now come from the same ServerSDK Stage. ServerSDK's behavior pack composes them with its display, storage and NPC modules; both Build producers seal the exact same native script inventory. Do not copy Stage JavaScript into the source behavior pack. The private wire format and pack UUIDs remain unchanged.
+
+### Arcade — physical bitmap and native chat (December 10)
+
+Java 26.4 native chat and physical bitmap rendering were accepted by Pete. The
+same Story game worker now produces indexed 1024×1024 source frames for both
+editions. Java uses its existing text-display strips; Bedrock fits the text to
+one 128×128 map tile and submits the worker-encoded PNG through the existing
+MediaPlayer display provider. Bedrock's effective resolution is 128×128, not
+1024×1024. No modal Arcade form is used. The first Bedrock cabinet mount needs
+an operator. Subsequent clicks on a mounted cabinet establish a chat session.
+
+Players remain free to move and look; click again or type `:exit` to leave.
+Native proximity observation releases control outside six blocks. Other players
+can watch but cannot acquire a second input lease on the same cabinet. The
+last frame remains in the world. Test `games`, `play lobby`, `look`, `:games`,
+`:prev`, `:next` and `:fps`. The six-frame benchmark measures the completed
+server-side pipeline, not actual client display FPS. This Bedrock path is not
+yet accepted on a live mobile or desktop client. Large Terminal sizes and
+live Map work are next; preserve Java's accepted bitmap rendering. No beta
+publication until the macOS development work is accepted.

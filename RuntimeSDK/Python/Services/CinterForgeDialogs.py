@@ -93,19 +93,22 @@ def validate_dialog(definition):
     return definition
 
 
-def dialog_sources(project, *, regular):
-    project=Path(project); folder=project/'Source/Dialogs'; result={}
+def dialog_sources(project, *, regular, folder=None):
+    project=Path(project)
+    folder = Path(folder) if folder is not None else project / 'Source/Dialogs'
+    result = {}
     if any(p.is_symlink() for p in (folder,folder.parent)):
         raise ValueError('Linked Story Dialogs folder')
     for path in sorted(folder.rglob('*.json')):
         rel=path.relative_to(project).as_posix()
         if any(part.startswith('.') or part=='__MACOSX' for part in Path(rel).parts):continue
         name=path.relative_to(folder).as_posix().removesuffix('.json')
-        if dialog_path(name)!=rel:raise ValueError('Invalid dialog member: '+rel)
+        key = dialog_path(name)
+        if folder / (name + '.json') != path: raise ValueError('Invalid dialog member: ' + rel)
         source=regular(project,rel)
         if source.stat().st_size>64*1024:raise ValueError('Dialog definition too large: '+rel)
         raw=source.read_text('utf-8-sig')
-        validate_dialog(json.loads(raw));result[rel]=raw
+        validate_dialog(json.loads(raw));result[key]=raw
     if len(result)>128 or sum(len(v.encode()) for v in result.values())>2*1024*1024:
         raise ValueError('Dialog source closure exceeds runtime limits')
     return result

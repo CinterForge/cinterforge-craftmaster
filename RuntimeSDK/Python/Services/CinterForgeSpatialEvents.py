@@ -138,6 +138,7 @@ def java_event_members(layout, people, *, extra_init=None):
     """
     rows,fallback,_=event_volumes(layout,None)
     result=npc_click_members(people)
+    arcade_departures=[]
     for key,row in sorted(layout.get('things',{}).items()):
         if row.get('object') not in ('cinter:arcade','cinterforge:arcade'):continue
         if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,127}',key):raise ValueError('Invalid Arcade identity')
@@ -150,6 +151,13 @@ def java_event_members(layout, people, *, extra_init=None):
         result['data/cinterforge/advancement/arcade/'+key+'.json']=json.dumps(advancement).encode()
         result['data/cinterforge/function/arcade/'+key+'.mcfunction']=(
             'advancement revoke @s only '+resource+'\n'+event_emit('arcade_interact',object=key)).encode()
+        tag='cinterforge.arcade_focus.'+key
+        near=f'@e[type=minecraft:interaction,tag=cinterforge.story_arcade.{key},distance=..6]'
+        depart=f'{EVENT_ROOT}arcade_depart/{key}'
+        arcade_departures.append(f'execute if entity @s[tag={tag}] unless score @s cf_arcade_chat matches 1.. run tag @s remove {tag}\n'
+                                 f'execute if entity @s[tag={tag}] unless entity {near} run function {depart}\n')
+        result[f'data/cinterforge/function/events/arcade_depart/{key}.mcfunction']=(
+            f'tag @s remove {tag}\nscoreboard players reset @s cf_arcade_chat\n'+event_emit('arcade_depart',object=key)).encode()
     place_ids=[key for key,_ in rows]+([fallback] if fallback else [])
     indices={key:i+1 for i,key in enumerate(place_ids)}
     def fn(name, content, namespace='cinterforge'):
@@ -175,8 +183,8 @@ def java_event_members(layout, people, *, extra_init=None):
         kind='entity_interact';resource=EVENT_ROOT+kind
         result[f'data/cinterforge/advancement/events/{kind}.json']=json.dumps({'criteria':{'event':{'trigger':'minecraft:player_interacted_with_entity'}},'rewards':{'function':resource}}).encode()
         fn('events/'+kind,'advancement revoke @s only '+resource+'\n'+event_emit(kind))
-    init=''.join(f'scoreboard objectives add {key} dummy\n' for key in ('cf_evt','cf_evt_place','cf_evt_ack','cf_evt_next','cf_evt_hits','cf_evt_x','cf_evt_y','cf_evt_z'))
-    init+='scoreboard players reset * cf_evt_place\nscoreboard players reset * cf_evt_ack\n'
+    init=''.join(f'scoreboard objectives add {key} dummy\n' for key in ('cf_evt','cf_evt_place','cf_evt_ack','cf_evt_next','cf_evt_hits','cf_evt_x','cf_evt_y','cf_evt_z','cf_arcade_chat'))
+    init+='scoreboard players reset * cf_evt_place\nscoreboard players reset * cf_evt_ack\nscoreboard players reset * cf_arcade_chat\n'
     init+=f'data remove storage {EVENT_STORAGE} event_overflow\n'
     init+=f'data modify storage {EVENT_STORAGE} events set value []\nschedule function {EVENT_ROOT}scan 1t replace\nschedule function {EVENT_ROOT}retry 40t replace\n'
     if extra_init is not None:
@@ -212,6 +220,7 @@ def java_event_members(layout, people, *, extra_init=None):
     if rows: player+=f'execute if dimension minecraft:overworld if data storage {EVENT_CONFIG} event_bounds run function {EVENT_ROOT}volumes with storage {EVENT_CONFIG} event_bounds\n'
     player+='execute if score @s cf_evt_hits matches 2.. run scoreboard players set @s cf_evt_next 0\n'
     player+=f'execute unless score @s cf_evt_place = @s cf_evt_next run function {EVENT_ROOT}transition\n'
+    player+=''.join(arcade_departures)
     fn('events/player',player)
     volumes=''.join(f'execute store result score @s cf_evt_{axis} run data get entity @s Pos[{i}] 1\n' for i,axis in enumerate('xyz'))
     transition='scoreboard players set @s cf_evt_ack 0\n'

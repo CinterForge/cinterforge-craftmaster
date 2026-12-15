@@ -1,5 +1,6 @@
 """RuntimeSDK producer and staging location. No Story or native server changes."""
 from pathlib import Path
+import ast
 import hashlib
 import json
 import os
@@ -43,6 +44,16 @@ def server_reference(builds):
     root = server_sdk_root(builds)
     staged = server_sdk_members(root)
     source = REPO.parent / 'CinterForgeServer/ServerSDK'
+    for member in ('Java/ChatAgent.java', 'Java/Events.py'):
+        if source.is_dir() and not (source/member).is_file():
+            raise ValueError('Incomplete ServerSDK source: '+str(source/member))
+        if member not in staged:
+            raise ValueError('Incomplete ServerSDK Stage: '+str(root/member)+
+                             '; run CinterForgeServer Build and Stage with current source')
+    events = staged['Java/Events.py']
+    tree = ast.parse(events.read_bytes(), filename=str(events))
+    if not any(isinstance(node, ast.FunctionDef) and node.name == 'native_chat_event' for node in tree.body):
+        raise ValueError('Incompatible ServerSDK Stage: '+str(events)+' lacks native_chat_event; run CinterForgeServer Build and Stage with current source')
     if source.is_dir():
         actual = {}
         for path in sorted(source.rglob('*')):
@@ -55,7 +66,7 @@ def server_reference(builds):
                 actual[rel.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
         expected = json.loads(staged['Manifest.json'].read_text('utf-8'))['files']
         if actual != expected:
-            raise ValueError('ServerSDK Stage is stale; run CinterForgeServer ./Cinter all all')
+            raise ValueError('ServerSDK Stage is stale; run CinterForgeServer Build and Stage')
     return load_server_sdk(root).RestAPI(None, None).openapi()
 
 

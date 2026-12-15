@@ -5,15 +5,12 @@ pattern. No Minecraft access, game state changes or transaction execution.
 """
 from pathlib import Path
 
-def _prefix(project):
-    return "Source/" if (Path(project)/"Source/world.json").is_file() else "Data/"
-
 import math
 import xml.etree.ElementTree as ET
 
 
-def catalog_rows(project, filename, *, read_json, id_pattern):
-    relative = _prefix(project) + filename + '.json'
+def catalog_rows(project, filename, *, read_json, id_pattern, project_member):
+    relative = project_member(project, filename + '.json')
     if not (project / relative).exists():
         return {}
     rows = read_json(project, relative)
@@ -28,13 +25,14 @@ def catalog_rows(project, filename, *, read_json, id_pattern):
     return result
 
 
-def world_currency(project, *, read_json, regular):
+def world_currency(project, *, read_json, regular, project_member, authored_root):
     """Read the three authored currency properties; legacy worlds use emeralds.
 
     The live commerce adapter resolves a distinct authored item binding.
     Never substitute emeralds silently for a configured item.
     """
-    world = read_json(project, _prefix(project)+'world.json') if (project/(_prefix(project)+'world.json')).is_file() else {}
+    relative = project_member(project, 'world.json')
+    world = read_json(project, relative) if (project / relative).is_file() else {}
     if not isinstance(world, dict):
         raise ValueError('Invalid world configuration')
     if 'currency' not in world:
@@ -47,7 +45,7 @@ def world_currency(project, *, read_json, regular):
             not isinstance(icon, str) or not icon.lower().endswith(('.png', '.svg')) or
             type(rate) not in (int, float) or not math.isfinite(rate) or rate <= 0):
         raise ValueError('Invalid world currency')
-    image = regular(project, _prefix(project) + icon)
+    image = regular(project, (authored_root(project) / icon).relative_to(project).as_posix())
     # Website currency artwork can be SVG; Minecraft item textures remain PNG.
     if image.suffix.lower() == '.png':
         with image.open('rb') as stream:
@@ -105,17 +103,19 @@ def merchandise_catalog(people, things, places, currency):
     return listings
 
 
-def character_script(project, person, key, *, regular, id_pattern):
+def character_script(project, person, key, *, regular, id_pattern, project_member, authored_root):
     """Honor the authored character dialogue link; keep legacy paths readable."""
     if not isinstance(key, str) or not id_pattern.fullmatch(key):
         raise ValueError('Invalid dialogue Person ID')
     explicit = person.get('dialogue')
     if explicit is not None:
-        if (not isinstance(explicit, str) or not explicit.startswith(('Dialogue/', 'People/' + key + '/'))
+        if (not isinstance(explicit, str) or not explicit.startswith(tuple(
+                    (project / project_member(project, role)).relative_to(authored_root(project)).as_posix() + '/'
+                    for role in ('Dialogue', 'People/' + key)))
                 or not explicit.endswith('.rive')):
             raise ValueError('Invalid authored dialogue binding')
-        return regular(project, _prefix(project) + explicit).read_text('utf-8-sig')
-    for relative in (_prefix(project)+'Dialogue/Characters/' + key + '.rive', _prefix(project)+'Dialogue/' + key + '.rive'):
+        return regular(project, (authored_root(project) / explicit).relative_to(project).as_posix()).read_text('utf-8-sig')
+    for relative in (project_member(project, 'Dialogue/Characters/' + key + '.rive'), project_member(project, 'Dialogue/' + key + '.rive')):
         if (project / relative).exists():
             return regular(project, relative).read_text('utf-8-sig')
     return None

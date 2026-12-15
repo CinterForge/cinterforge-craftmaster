@@ -5,9 +5,9 @@ its owned HTTP service; it does not leave an orphaned background listener.
 """
 from __future__ import annotations
 try:
-    from data.story_paths import authored_root
+    from data.story_paths import authored_root, authored_member, project_member
 except ImportError:
-    from story_paths import authored_root
+    from story_paths import authored_root, authored_member, project_member
 
 import argparse
 import secrets
@@ -752,7 +752,7 @@ class TestPreview:
         project = Path(selected) if selected else self.management.story_sessions.projects / story
         if project.name != story or not project.is_absolute():
             raise ValueError('Bound project unavailable')
-        config = json.loads(regular(project, authored_root(project).name+'/world.json').read_text('utf-8'))
+        config = json.loads(regular(project, project_member(project, 'world.json')).read_text('utf-8'))
         if config.get('story_id') != story:
             raise ValueError('Bound project identity mismatch')
         manifest = json.loads(regular(project, 'Site/site-manifest.json').read_text('utf-8'))

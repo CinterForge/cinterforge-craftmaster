@@ -1218,7 +1218,7 @@ def test_story_currency_and_workstation_catalog(tmp_path, monkeypatch):
         sdk = tmp_path/'Packaged/Projects/RuntimeSDK'
         shutil.copytree(release, sdk)
         with monkeypatch.context() as env:
-            env.delenv('CINTERFORGE_ASSETS_ROOT')
+            env.delenv('CINTERFORGE_ASSETS_ROOT', raising=False)
             service = load_python_sdk('CinterForgeStoryData', tmp_path/'Packaged')
             assert service.merchandise_catalog(people,things,places,currency)[0]['price']==6
             member=sdk/'Python/Services/CinterForgeStoryData.py'
@@ -1550,14 +1550,20 @@ def test_live_npc_transactions_and_native_dialogs(tmp_path, monkeypatch, edition
     worker.session=StorySession(product,player_id='Carol',session_id='Carol',provisional=True)
     request=worker.request
     talk=Mock(return_value={'reply':'Fixture reply'})
-    arcade=Mock(side_effect=lambda op,payload:{'output':'Games' if op=='arcade-open' else 'Game response','mode':'if','finished':False})
+    from lifecycle.story_sessions import arcade_bitmap
+    def arcade_fixture(op,payload):
+        if op=='arcade-frame':return arcade_bitmap(payload['output'],page=payload['page'],resolution=1024,fps=payload.get('fps'),sample=payload.get('sample'),display_pixels=payload.get('display_pixels'))
+        result={'output':'Games' if op=='arcade-open' else 'Game response','mode':'if','finished':False}
+        if payload.get('bitmap'):result['bitmap']=arcade_bitmap(result['output'],resolution=1024,display_pixels=payload.get('display_pixels'))
+        return result
+    arcade=Mock(side_effect=arcade_fixture)
     worker.request=lambda op,payload:talk(payload) if op=='talk' else arcade(op,payload) if op.startswith('arcade-') else request(op,payload)
     session=LiveNpcSession(project,worker,tmp_path/'Carol.json',apply,lambda state:scores.append(state['score']),edition=edition)
     host=NativeNpcHost.__new__(NativeNpcHost)
     host.project=project;host.edition=edition;host.data=shared;host.adapter=Mock()
     host.adapter.near_person.return_value=True
     host.sessions={hashlib.sha256((edition+'\0carol').encode()).hexdigest():session}
-    host.tickets={};host.active_places={};host.active_players=set();host.native_names={};host.dialog_views={};host.dialog_depth=0;host.character_depth=0
+    host.tickets={};host.active_places={};host.active_players=set();host.native_names={};host.dialog_views={};host.arcade_chat={};host.dialog_depth=0;host.character_depth=0
     host.room_status={};host.next_room_status=0.0
     host.adapter.character_operation.return_value=False
     host.sdk_worker=Mock(return_value=ScriptFixture())
@@ -1647,23 +1653,51 @@ def test_live_npc_transactions_and_native_dialogs(tmp_path, monkeypatch, edition
         host.bedrock_story_action('Carol',host.tickets['Carol'][0],'close')
     if edition=='java':
         host.adapter.near_arcade.return_value=True
-        host.open_arcade('Carol','workstation',None);assert scores[-1]==3
-        token=next(k for k,v in host.dialog_views['Carol']['tokens'].items() if v['action']=='cinterforge:arcade/submit')
-        host.sdk_dialog_response(token,{'command':'play zork1'})
-        host.sdk_dialog_response(token,{'command':'play zork1'})
+        host.adapter.server.chat_ready=True
+        host.adapter.server.send.reset_mock()
+        start=(100.5,64,200.5)
+        host.open_arcade('Carol','workstation',start);assert scores[-1]==3
+        host.adapter.arcade_position.assert_not_called()
+        host.adapter.arcade_chat_focus.assert_called_once_with('Carol',True,'workstation')
+        assert 'Carol' not in host.dialog_views
+        assert not any(call.args[0].startswith('dialog show ') for call in host.adapter.server.send.call_args_list)
+        frame=host.adapter.arcade_screen.call_args.args[-1]
+        assert (frame['width'],frame['height'])==(1024,1024)
+        from lifecycle.npc_ui import java_dispatch_event
+        host.adapter.server.send.reset_mock()
+        java_dispatch_event(host.adapter.server,host,{'type':'arcade_chat','player':'Carol','command':'play zork1'})
         assert arcade.call_count==2 and scores[-1]==3
-        assert arcade.call_args.args==('arcade-command',{'command':'play zork1'})
-        assert host.dialog_views['Carol']['result']['output']=='Game response'
+        assert arcade.call_args.args==('arcade-command',{'command':'play zork1','bitmap':True})
+        assert host.arcade_chat['Carol']['result']['output']=='Game response'
+        assert not any(call.args[0].startswith('dialog ') for call in host.adapter.server.send.call_args_list)
+        assert host.adapter.arcade_screen.call_count==2
+        assert host.adapter.arcade_screen.call_args.args[-1]['pixels']!=frame['pixels']
+        host.arcade_chat_input('Carol',':fps')
+        assert host.adapter.arcade_screen.call_count==9
+        assert [call.args[0] for call in arcade.call_args_list].count('arcade-command')==1
+        assert scores[-1]==3
+        host.adapter.arcade_position.assert_not_called()
+        host.arcade_chat_input('Carol',':exit')
+        assert 'Carol' not in host.arcade_chat
+        host.adapter.arcade_chat_focus.assert_called_with('Carol',False,'workstation')
+        host.adapter.arcade_restore.assert_not_called()
+        assert host.adapter.arcade_screen.call_count==9
     else:
         host.adapter.near_arcade.return_value=True
-        host.open_arcade('Carol','workstation',None);assert scores[-1]==3
-        ticket=host.tickets['Carol'][0]
-        host.bedrock_arcade_action('Carol','workstation',ticket,'play zork1')
-        with pytest.raises(ValueError,match='Expired Arcade interaction'):
-            host.bedrock_arcade_action('Carol','workstation',ticket,'play zork1')
+        screen='cinter_'+'1'*32
+        host.open_arcade('Carol','workstation',None,screen);assert scores[-1]==3
+        host.arcade_chat_input('Carol','play zork1')
         assert arcade.call_count==2 and scores[-1]==3
-        assert arcade.call_args.args==('arcade-command',{'command':'play zork1'})
-        assert host.adapter.show_arcade.call_args.args[-1]=='Game response'
+        assert arcade.call_args.args==('arcade-command',{'command':'play zork1','bitmap':True,'display_pixels':128})
+        assert host.adapter.arcade_frame.call_count==2
+        frame=host.adapter.arcade_frame.call_args.args[-1]
+        assert (frame['width'],frame['height'])==(1024,1024)
+        host.arcade_chat_input('Carol',':fps')
+        assert host.adapter.arcade_frame.call_count==9
+        host.arcade_chat_input('Carol',':exit')
+        host.adapter.arcade_release.assert_called_once_with('Carol','workstation',screen)
+        assert 'Carol' not in host.arcade_chat
+        host.adapter.show_arcade.assert_not_called()
     host.open('Carol','cinter',None,'overworld');assert scores[-1]==4
     def choose(action):
         if edition=='bedrock':
@@ -1868,6 +1902,28 @@ def test_java_dialog_routes_only_active_ticket_holder():
     npc_ui.java_dispatch_event(SimpleNamespace(),host,event)
     host.dispatch.assert_not_called()
     assert npc_ui.java_dialog_event('[12:00:00] [Server thread/INFO]: <Bob> '+message) is None
+    import base64
+    token='f'*32
+    events=npc_ui.native_module('Java/Events.py')
+    line='CINTER_NATIVE_CHAT '+token+' INPUT Alice '+base64.b64encode('open mailbox'.encode()).decode()
+    assert events.native_chat_event(line,token)=={'type':'arcade_chat','player':'Alice','command':'open mailbox'}
+    assert events.native_chat_event(line,'0'*32) is None
+    assert events.native_chat_event('[12:00:00] [Server thread/INFO]: <Bob> '+line,token) is None
+    assert events.native_chat_event('CINTER_NATIVE_CHAT '+token+' READY',token)=={'type':'chat_ready'}
+    with pytest.raises(ValueError):events.native_chat_event(line+'!',token)
+    # Exercise the actual controller reader path: READY can arrive on login.
+    from data import java_server
+    from unittest.mock import patch
+    with patch.object(java_server.JavaConsole, '__init__', return_value=None) as launch:
+        console = java_server.Console([], None, chat_token=token, chat_epoch=1)
+        assert not console.handle_line('', 'CINTER_NATIVE_CHAT '+token+' READY')
+        assert console.chat_ready
+        assert not console.handle_line('', line)
+        assert console.story_events.get_nowait() == {'type':'arcade_chat','player':'Alice','command':'open mailbox'}
+        with patch.object(java_server, '_native_events', SimpleNamespace(__file__='/installed/ServerSDK/Java/Events.py')):
+            with pytest.raises(RuntimeError, match='lacks native_chat_event'):
+                java_server.Console([], None, chat_token=token, chat_epoch=1)
+        launch.assert_called_once()
 
 
 def test_java_npc_receipts_quiet_but_preserve_errors_and_console_queue(tmp_path):
@@ -2255,11 +2311,107 @@ def test_generic_dialog_binding_and_dialogue_runtime_path(tmp_path,monkeypatch):
     from pathlib import Path
     from lifecycle.npc_ui import bind_dialog, java_dialog_event, dialog_service
     from lifecycle.story_sessions import LiveStoryWorker, regular
+    # Source-level bitmap projection test. Simulate the authored font's native
+    # advance/ink contract to reconstruct every pixel; this is not client UI acceptance.
+    import base64
+    from PIL import Image
+    from lifecycle.story_sessions import arcade_bitmap
+    from lifecycle.runtime_api import native_module
+    renderer=native_module('Java/Dialogs.py')
+    pack=driver.REPO/'RuntimeSDK/Java/java_object_resources/assets/cinterforge'
+    font=json.loads((pack/'font/dialog_pixels.json').read_text())
+    atlas=Image.open(pack/'textures/font/dialog_pixels.png').convert('RGBA')
+    glyphs={char:(x,y*9) for y,row in enumerate(font['providers'][0]['chars']) for x,char in enumerate(row) if char!='\0'}
+    advances=font['providers'][1]['advances']
+    catalog='\n'.join('Title '+str(i) for i in range(20))
+    first=arcade_bitmap(catalog,mode='menu')
+    frame=arcade_bitmap(catalog,page=2)
+    assert first['page']==1 and frame['page']==2 and first['pages']==frame['pages']==2
+    assert first['pixels']!=frame['pixels']
+    for frame in (first,frame,arcade_bitmap('\n'.join(['The quick brown fox jumps over the dog.']*12))):
+        body=renderer.bitmap_message(frame)
+        assert len(json.dumps(body,ensure_ascii=False,separators=(',',':')).encode())<65536
+        width,height=frame['width'],frame['height']
+        actual=bytearray([255])*(width*height); x=top=0
+        # FocusableTextWidget subtracts 4px of padding from both sides.
+        # Minecraft checks every intermediate glyph advance while wrapping.
+        # The prior width+2 allowed only width-6 and split bitmap color layers.
+        available=body['width']-8
+        assert available>=width+1
+        previous_would_wrap=False
+        for part in body['contents']['extra']:
+            if part['text']=='\n':
+                assert x==width;x=0;top+=9;continue
+            color=frame['palette'].index(part['color'])
+            for char in part['text']:
+                if char in advances:
+                    x+=advances[char]
+                    assert 0<=x<=available
+                    previous_would_wrap |= x>width-6
+                    continue
+                gx,gy=glyphs[char]
+                assert 0<=x<width
+                for y in range(9):
+                    if atlas.getpixel((gx,gy+y))[3]:actual[(top+y)*width+x]=color
+                x+=2
+                assert x<=available
+                previous_would_wrap |= x>width-6
+        assert previous_would_wrap
+        assert x==width and top+9==height
+        assert bytes(actual)==base64.b64decode(frame['pixels'])
+    with pytest.raises(ValueError):renderer.bitmap_message({**frame,'pixels':'AAAA'})
+    # The physical screen has no plain-message width ceiling. Each 9-pixel
+    # band is projected independently to avoid text-display 10px line spacing.
+    large=arcade_bitmap(catalog,mode='menu',resolution=1024)
+    assert (large['width'],large['height'])==(1024,1024)
+    source=base64.b64decode(large['pixels'])
+    assert len(source)==1024*1024
+    strips=list(renderer.bitmap_screen_strips(large))
+    assert len(strips)==114
+    actual=bytearray([255])*(1024*1026)
+    for i,strip in enumerate(strips):
+        x=0
+        assert strip['font']=='cinterforge:dialog_pixels'
+        for part in strip['extra']:
+            color=large['palette'].index(part['color'])
+            for char in part['text']:
+                if char in advances:x+=advances[char];assert 0<=x<=1025;continue
+                gx,gy=glyphs[char]
+                assert 0<=x<1024
+                for y in range(9):
+                    if atlas.getpixel((gx,gy+y))[3]:actual[(i*9+y)*1024+x]=color
+                x+=2
+            assert x==1024
+    assert bytes(actual[:len(source)])==source
+    assert actual[len(source):]==source[-1024:]*2
+    from lifecycle.npc_ui import JavaNpcAdapter
+    adapter=JavaNpcAdapter.__new__(JavaNpcAdapter)
+    adapter.data=driver.REPO/'data';adapter.server=Mock()
+    # Capture the real commands from the adapter (not native entity acceptance).
+    from lifecycle import npc_ui
+    with monkeypatch.context() as m:
+        batch=Mock();m.setattr(npc_ui,'java_npc_batch',batch)
+        adapter.arcade_screen('workstation',{'anchor':[-6,0,5],'facing':'south'},[100,64,200],large)
+        commands=batch.call_args.args[1]
+        assert len(commands)==228
+        assert len(set(commands[::2]))==114
+        assert all('minecraft:text_display' in c for c in commands)
+        assert all('line_width:1030' in c for c in commands[1::2])
+        assert max(len(c.encode('utf-8')) for c in commands)<65536
+        assert not any('kill ' in c or ' tp ' in c for c in commands)
+        adapter.verified=Mock(return_value=True)
+        adapter.server.chat_ready=True;adapter.server.chat_epoch=42
+        adapter.arcade_chat_focus('Carol',True,'workstation')
+        assert batch.call_args.args[1]==['tag Carol add cinterforge.arcade_focus.workstation','scoreboard players set Carol cf_arcade_chat 42']
+        adapter.arcade_chat_focus('Carol',False,'workstation')
+        assert batch.call_args.args[1]==['scoreboard players reset Carol cf_arcade_chat','tag Carol remove cinterforge.arcade_focus.workstation']
+
     dialogs = dialog_service()
     checked_dialog_inputs = dialogs.checked_dialog_inputs
     from data.craftu_construct import canonical_lobby
     project=canonical_lobby(driver.REPO, driver.BUILDS)
-    definitions=dialogs.dialog_sources(project, regular=regular)
+    from data.story_paths import authored_member
+    definitions=dialogs.dialog_sources(project, regular=regular, folder=authored_member(project / "Source", "Dialogs"))
     assert set(definitions)=={'Source/Dialogs/talk.json','Source/Dialogs/trade.json'}
     for invalid in ('../talk', '/talk', 'talk.json', 'a/../talk'):
         with pytest.raises(ValueError): dialogs.dialog_path(invalid)
@@ -2344,7 +2496,8 @@ def test_character_sdk_and_dialog_navigation(tmp_path):
     assert 'rotate @s facing entity @p' in adapter.server.send.call_args.args[0]
     node=shutil.which('node')
     if not node:pytest.skip('JavaScript test runner unavailable')
-    source=(project/'Source/JavaScript/Lobby.js').read_text()
+    from data.story_paths import authored_member
+    source=authored_member(project / 'Source', 'JavaScript/Lobby.js').read_text()
     event={'type':'character_idle','person':'cinter','edition':'java'}
     result=json.loads(subprocess.check_output([node,'-e',sdk_bootstrap(project)+'\n'+source+'\nconsole.log(__CinterForgeDispatch('+json.dumps(event)+',null));'],text=True))
     assert result==[{'CharacterOperation':'LookAtNearestPlayer','Character':'cinter','Arguments':{}}]
