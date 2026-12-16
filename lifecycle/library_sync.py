@@ -62,11 +62,14 @@ def library_root(builds, kind):
 
 
 def ignored(kind, name):
-    if kind == 'stories' and md.is_story_site_scratch(name):
+    if kind == 'stories' and (md.is_story_site_scratch(name) or '.git' in name.split('/')):
         return True
     if kind == 'content':
         parts = name.split('/')
-        if parts[0] == 'Registry':
+        # Both the current warehouse and the historical Instacard warehouse
+        # are outside private Content synchronization. Preserve other SharedCode.
+        if (parts[0] == 'Registry' or
+                parts[:4] == ['SharedCode', 'Deprecated', 'Instacard', 'Registry']):
             return True
         # Steam publishing tools and their generated depot/application trees
         # are local tooling, not portable shared source. Retain SDK headers,

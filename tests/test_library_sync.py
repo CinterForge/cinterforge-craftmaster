@@ -124,7 +124,8 @@ def test_internal_publish_and_setup_use_native_library(tmp_path, monkeypatch, ki
     registry_files = ('Registry/Input/Example/Cards.csv',
                       'Registry/RawData/Example/source.json',
                       'Registry/Output/Cards.zip', 'Registry/UCReg/RawImages/image.jpg',
-                      'Registry/UCReg/Database/data.db', 'Registry/UCReg/RawData/old.json')
+                      'Registry/UCReg/Database/data.db', 'Registry/UCReg/RawData/old.json',
+                      'SharedCode/Deprecated/Instacard/Registry/Baseball/2017/TOPP/1939/description.md')
     excluded_files = ('Intermediates/RAG/generated.json', 'RegistryBackup/file.json',
                       'RAGBackup/file.json', 'Logs/Registry/update.log')
     local_logs = ('Registry/Logs/update.log', 'Registry/UCReg/registry_cron.log',
@@ -166,6 +167,8 @@ def test_internal_publish_and_setup_use_native_library(tmp_path, monkeypatch, ki
     story_scratch = (
         'STORY-Test/Source/Intermediates/SiteBuild/Site-build-retained/previous-Site/media/benzene_compound.png',
         'STORY-Test/Intermediates/SiteBuild/Site-build-active/previous-Site/media/item.png',
+        'STORY-Test/Source/Repository/zork/.git/index',
+        'STORY-Test/Source/Repository/worktree/.git',
     )
     retained_story_files = (
         'STORY-Test/Source/Intermediates/reference.ulx',
@@ -275,6 +278,12 @@ def test_internal_publish_and_setup_use_native_library(tmp_path, monkeypatch, ki
             assert ls.ignored('content', rel)
         filtered = ls.validate('content', legacy)
         assert not filtered['files']
+        nested_registry = registry_files[-1]
+        legacy['files'][nested_registry] = {'sha256': 'a'*64, 'bytes': 1, 'mode': 0o644}
+        legacy['directories'].append(str(Path(nested_registry).parent.as_posix()))
+        assert nested_registry not in ls.validate('content', legacy)['files']
+        assert not any('/Instacard/Registry' in name for name in
+                       ls.validate('content', legacy)['directories'])
         assert all(not ls.ignored('content', rel) for rel in content_files)
         # Unexpected links remain errors; the exclusion is not a global bypass.
         unexpected = builds / 'SharedCode/UnexpectedLink'
