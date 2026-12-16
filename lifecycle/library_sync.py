@@ -513,36 +513,165 @@ class R2Transport:
             self.prefix=asset_prefix(cfg,channel); self.index=self.prefix+'/index.json'
         else:
             prefix=md.projects_prefix(channel); self.prefix=prefix+'/Projects'; self.index=prefix+'/Projects.json'
-    def get_manifest(self):
+    def _read_index(self, key):
         from urllib.error import HTTPError
-        try: _,_,raw=self.r2._request(self.cfg,'GET',key=self.index)
-        except (RuntimeError,HTTPError) as exc:
-            cause=exc if isinstance(exc,HTTPError) else exc.__cause__
-            if isinstance(cause,HTTPError) and cause.code==404: return manifest(self.kind,{})
+
+        try:
+            _, _, raw = self.r2._request(self.cfg, 'GET', key=key)
+        except (RuntimeError, HTTPError) as exc:
+            cause = exc if isinstance(exc, HTTPError) else exc.__cause__
+            if isinstance(cause, HTTPError) and cause.code == 404:
+                return None
             raise
-        if len(raw)>manifest_limit(self.kind): raise RuntimeError('R2 library manifest too large')
-        return validate(self.kind,json.loads(raw))
-    def push(self, expected, desired, names, files):
-        if self.get_manifest()!=expected: raise RuntimeError('Remote library changed; retry synchronization')
-        self.r2._cache_purge_settings(self.cfg)
-        ordered_files = sorted(files.items())
-        for i,(name,path) in enumerate(ordered_files,1):
-            entry=desired['files'][name]
-            self.report(f'Uploading {i}/{len(files)}: {name}')
-            key = self.prefix + '/' + name
-            try:
+        if len(raw) > manifest_limit(self.kind):
+            raise RuntimeError('R2 library manifest too large: ' + key)
+        return validate(self.kind, json.loads(raw))
+
+    def get_manifest(self):
+        doc = self._read_index(self.index)
+        first_read = not hasattr(self, 'manifest_exists')
+        self.manifest_exists = doc is not None
+        if first_read:
+            bucket = self.cfg.get('bucket', '')
+            if doc is None:
+                self.report(f'R2 {self.kind} manifest MISSING (404): bucket={bucket} key={self.index}')
+                # A configured object prefix is not the bucket name. Do not
+                # silently bootstrap a second Content library if the existing
+                # index lives at the bucket root instead.
+                if self.kind == 'content' and self.index != 'BuildsContent/index.json':
+                    alternate = 'BuildsContent/index.json'
+                    other = self._read_index(alternate)
+                    if other is not None:
+                        raise RuntimeError(f'Content manifest exists at bucket={bucket} key={alternate} '
+                                           f'({len(other["files"])} files), not configured key={self.index}; '
+                                           'correct the Content destination before publishing')
+                    self.report(f'R2 Content alternate manifest also missing: bucket={bucket} key={alternate}')
+            else:
+                self.report(f'R2 {self.kind} manifest FOUND: bucket={bucket} key={self.index} files={len(doc["files"])}')
+        return doc if doc is not None else manifest(self.kind, {})
+
+    def content_uploads(self, expected, desired, files):
+        """Reuse existing objects by verified SHA-256, including interrupted publishes.
+
+        The live index remains the committed library. A local durable receipt binds
+        verified bytes to the R2 object ETag, not a temporary staging timestamp.
+        An orphan with different bytes has no trustworthy author revision; fail
+        before overwriting it. Never infer authority from the R2 upload date.
+        """
+        import sqlite3
+        from contextlib import closing
+
+        remote = self.r2._list_remote(self.cfg, self.prefix)
+        self.report(f'Content remote objects: {len(remote)} at {self.prefix}/')
+        cache_path = self.verification_cache
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        if cache_path.is_symlink():
+            raise RuntimeError('Linked content verification receipt: ' + str(cache_path))
+        namespace = json.dumps([self.cfg.get('endpoint_url', ''),
+                                self.cfg.get('bucket', ''), self.prefix])
+        with closing(sqlite3.connect(cache_path)) as cache:
+            cache.execute('CREATE TABLE IF NOT EXISTS verified ('
+                          'namespace TEXT, name TEXT, etag TEXT, size INTEGER, sha256 TEXT, '
+                          'PRIMARY KEY(namespace, name))')
+            cache.commit()
+
+            def remember(name, etag, size, sha256):
+                if etag:
+                    with cache:
+                        cache.execute('INSERT OR REPLACE INTO verified VALUES (?, ?, ?, ?, ?)',
+                                      (namespace, name, etag, size, sha256))
+
+            def remote_hash(name, object_info):
+                etag = object_info.get('etag', '')
+                size = object_info['size']
+                row = cache.execute('SELECT sha256 FROM verified WHERE namespace=? '
+                                    'AND name=? AND etag=? AND size=?',
+                                    (namespace, name, etag, size)).fetchone() if etag else None
+                if row:
+                    return row[0]
+                with tempfile.TemporaryDirectory(prefix='Verify-', dir=self.scratch) as tmp:
+                    check = Path(tmp) / 'object'
+                    actual_etag = self.r2._get_file(self.cfg, self.prefix+'/'+name, check,
+                                                   expected_size=size)
+                    if actual_etag and etag and actual_etag != etag:
+                        raise RuntimeError('R2 content object changed during verification: ' + name)
+                    actual = record(check)
+                    if actual['bytes'] != size:
+                        raise RuntimeError('R2 content object size changed: ' + name)
+                    remember(name, actual_etag, size, actual['sha256'])
+                    return actual['sha256']
+
+            pending = []
+            reused = 0
+            self.report(f'Checking {len(files)} candidate Content files against R2 before uploading')
+            for position, (name, path) in enumerate(sorted(files.items()), 1):
+                if position == 1 or position % 100 == 0 or position == len(files):
+                    self.report(f'Content verification {position}/{len(files)}')
+                entry = desired['files'][name]
+                old = expected['files'].get(name)
+                info = remote.get(name)
+                if info is None:
+                    if old is not None:
+                        raise RuntimeError('Committed content object missing: ' + self.prefix+'/'+name)
+                    pending.append((name, path))
+                    continue
+                # A previous interrupted publication may already contain the new
+                # bytes. Verify an existing object once; subsequent runs use its
+                # durable ETag-bound SHA-256 receipt.
+                actual_hash = remote_hash(name, info)
+                if (actual_hash, info['size']) == (entry['sha256'], entry['bytes']):
+                    reused += 1
+                    continue
+                if old is None or (actual_hash, info['size']) != (old['sha256'], old['bytes']):
+                    raise RuntimeError('Unindexed or changed R2 content object differs from local and '
+                                       'committed revisions; original modification time unknown: '
+                                       + self.prefix+'/'+name)
+                pending.append((name, path))
+            self.report(f'Content transfer plan: {len(pending)} uploads, {reused} verified objects reused')
+            for i, (name, path) in enumerate(pending, 1):
+                entry = desired['files'][name]
+                key = self.prefix+'/'+name
+                self.report(f'Uploading {i}/{len(pending)}: {name}')
                 self.r2._put_file(self.cfg, key, path)
-                with library_scratch(self.scratch, 'Verify-', self.report) as tmp:
-                    check = tmp / path.name
-                    self.r2._get_file(self.cfg, key, check, expected_size=entry['bytes'])
-                    if 'mode' in entry:
-                        check.chmod(entry['mode'])
-                    if not verify_record(check, entry):
+                with tempfile.TemporaryDirectory(prefix='Verify-', dir=self.scratch) as tmp:
+                    check = Path(tmp)/'object'
+                    etag = self.r2._get_file(self.cfg, key, check, expected_size=entry['bytes'])
+                    actual = record(check)
+                    if (actual['sha256'], actual['bytes']) != (entry['sha256'], entry['bytes']):
                         raise RuntimeError('R2 library upload verification failed: ' + name)
-            except Exception as error:
-                self.report(f'R2 library upload failed for {key}: {type(error).__name__}: {error}')
-                raise
-        if self.get_manifest()!=expected: raise RuntimeError('Concurrent R2 library publication; retry after review')
+                    remember(name, etag, entry['bytes'], entry['sha256'])
+            return len(pending), reused
+
+    def push(self, expected, desired, names, files):
+        manifest_was_present = getattr(self, 'manifest_exists', None)
+        if (self.get_manifest() != expected or
+                (manifest_was_present is not None and self.manifest_exists != manifest_was_present)):
+            raise RuntimeError('Remote library changed; retry synchronization')
+        self.r2._cache_purge_settings(self.cfg)
+        if self.kind == 'content':
+            uploaded, reused = self.content_uploads(expected, desired, files)
+            self.report(f'Content payloads: {uploaded} uploaded, {reused} reused; committing manifest')
+        else:
+            ordered_files = sorted(files.items())
+            for i,(name,path) in enumerate(ordered_files,1):
+                entry=desired['files'][name]
+                self.report(f'Uploading {i}/{len(files)}: {name}')
+                key = self.prefix + '/' + name
+                try:
+                    self.r2._put_file(self.cfg, key, path)
+                    with library_scratch(self.scratch, 'Verify-', self.report) as tmp:
+                        check = tmp / path.name
+                        self.r2._get_file(self.cfg, key, check, expected_size=entry['bytes'])
+                        if 'mode' in entry:
+                            check.chmod(entry['mode'])
+                        if not verify_record(check, entry):
+                            raise RuntimeError('R2 library upload verification failed: ' + name)
+                except Exception as error:
+                    self.report(f'R2 library upload failed for {key}: {type(error).__name__}: {error}')
+                    raise
+        if (self.get_manifest() != expected or
+                (manifest_was_present is not None and self.manifest_exists != manifest_was_present)):
+            raise RuntimeError('Concurrent R2 library publication; retry after review')
         index=self.scratch/'Index.json'; index.write_text(json.dumps(desired,sort_keys=True),encoding='utf-8')
         self.r2._put_file(self.cfg,self.index,index)
         if self.get_manifest()!=desired: raise RuntimeError('R2 library index verification failed')
@@ -574,8 +703,23 @@ def synchronize(root, builds, kind, identity, transport, action, scratch, *, sel
             require_content_folders(remote, 'Published library')
     if expected_local is not None and local!=expected_local: raise RuntimeError('Local library changed between publication destinations; retry')
     receipt=receipt_path(builds,kind,identity); baseline=read_manifest(kind,receipt)
+    if kind == 'content' and isinstance(transport, R2Transport):
+        report(f'Content local receipt: {receipt} files={len(baseline["files"])}')
+        if not transport.manifest_exists and entries(baseline):
+            raise RuntimeError('Previously synchronized Content manifest is missing at '
+                               + transport.index + '; verify the configured bucket and key. '
+                               'Refusing to treat a committed library as empty.')
+        transport.verification_cache = receipt.with_suffix('.verified.sqlite3')
     status=plan(kind,local,remote,baseline,selection)
-    if action=='report': return status
+    if kind == 'content':
+        report(f'Content manifest comparison: local={len(local["files"])} remote={len(remote["files"])} '
+               f'current={status["counts"]["current"]} upload={status["counts"]["upload"]} '
+               f'download={status["counts"]["download"]} conflicts={status["counts"]["conflict"]}')
+    if action=='report':
+        if kind == 'content' and isinstance(transport, R2Transport):
+            count = len(transport.r2._list_remote(transport.cfg, transport.prefix))
+            report(f'Content remote objects: {count} at {transport.prefix}/')
+        return status
     if action not in ('publish','setup'): raise ValueError('Unknown library operation')
     if replace and action=='setup' and not entries(remote) and entries(local):
         raise RuntimeError('Refusing to replace a populated local library from an empty source')

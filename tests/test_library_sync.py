@@ -199,11 +199,15 @@ def test_internal_publish_and_setup_use_native_library(tmp_path, monkeypatch, ki
     def get(cfg, key, path, expected_size):
         assert len(store[key]) == expected_size
         write(path.parent, path.name, store[key])
+        return hashlib.sha256(store[key]).hexdigest()
 
     monkeypatch.setattr(driver, 'cloudflare_config', cloudflare_config)
     monkeypatch.setattr(r2, '_request', request)
     monkeypatch.setattr(r2, '_put_file', lambda cfg, key, path: store.update({key: path.read_bytes()}))
     monkeypatch.setattr(r2, '_get_file', get)
+    monkeypatch.setattr(r2, '_list_remote', lambda cfg, prefix: {
+        key[len(prefix)+1:]: {'size': len(data), 'etag': hashlib.sha256(data).hexdigest()}
+        for key, data in store.items() if key.startswith(prefix+'/')})
     monkeypatch.setattr(r2, '_cache_purge_settings', lambda cfg: None)
     monkeypatch.setattr(r2, 'purge_bucket_cache', lambda cfg: None)
     driver.dispatch(['publish', kind, 'internal'])
@@ -545,3 +549,149 @@ def test_r2_failed_upload_does_not_commit_index(tmp_path, monkeypatch):
     assert events == ['assets/Animated/model.bin']
     assert any('assets/Animated/model.bin' in message and 'HTTP 403' in message
                for message in messages)
+
+
+@pytest.mark.parametrize('scenario', ['interrupted', 'legacy-orphans', 'wrong-prefix', 'missing-index', 'different-orphan', 'mode-only', 'interrupted-update'])
+def test_content_incremental_publication(tmp_path, monkeypatch, scenario):
+    """Actual Content synchronization with an object store that survives cancellation."""
+    from urllib.error import HTTPError
+    library = ls
+    wire = r2
+    root = tmp_path / 'Builds'
+    for folder in library.CONTENT_FOLDERS:
+        (root / folder).mkdir(parents=True)
+    first = 'Lagomorph/first.txt'
+    second = 'Templates/second.svg'
+    (root / first).write_bytes(b'first bytes')
+    (root / second).write_bytes(b'second bytes')
+    cfg = {'bucket': 'cdn-assets-dev', 'object_prefix': 'cdn-assets-dev',
+           'endpoint_url': 'https://fixture.invalid'}
+    prefix = 'cdn-assets-dev/BuildsContent/Files/'
+    index = 'cdn-assets-dev/BuildsContent/index.json'
+    store = {}
+    puts, gets, reports = [], [], []
+    fail_on = None
+
+    def etag(data):
+        return hashlib.sha256(data).hexdigest()
+
+    def request(cfg, method, key):
+        if method == 'DELETE':
+            del store[key]
+            return 204, {}, b''
+        assert method == 'GET'
+        if key not in store:
+            raise HTTPError(key, 404, 'Missing', {}, None)
+        return 200, {}, store[key]
+
+    def listing(cfg, object_prefix):
+        assert object_prefix + '/' == prefix
+        return {key[len(prefix):]: {'size': len(data), 'etag': etag(data)}
+                for key, data in store.items() if key.startswith(prefix)}
+
+    def put(cfg, key, path):
+        puts.append(key)
+        if key == fail_on:
+            raise KeyboardInterrupt()
+        store[key] = path.read_bytes()
+
+    def get(cfg, key, path, expected_size):
+        gets.append(key)
+        data = store[key]
+        assert len(data) == expected_size
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return etag(data)
+
+    monkeypatch.setattr(wire, '_request', request)
+    monkeypatch.setattr(wire, '_list_remote', listing)
+    monkeypatch.setattr(wire, '_put_file', put)
+    monkeypatch.setattr(wire, '_get_file', get)
+    monkeypatch.setattr(wire, '_cache_purge_settings', lambda cfg: None)
+    monkeypatch.setattr(wire, 'purge_bucket_cache', lambda cfg: None)
+
+    def publish():
+        import tempfile
+        with tempfile.TemporaryDirectory(dir=tmp_path) as work:
+            scratch = Path(work)
+            transport = library.R2Transport(cfg, 'internal', 'content', scratch, reports.append)
+            return library.synchronize(root, root, 'content', 'internal', transport,
+                                       'publish', scratch, report=reports.append)
+
+    if scenario == 'wrong-prefix':
+        store['BuildsContent/index.json'] = json.dumps(library.inventory(root, 'content')).encode()
+        with pytest.raises(RuntimeError, match='manifest exists at bucket=.*key=BuildsContent/index.json'):
+            publish()
+        assert not puts and not gets
+        return
+    if scenario == 'legacy-orphans':
+        store[prefix + first] = (root / first).read_bytes()
+        store[prefix + second] = (root / second).read_bytes()
+        publish()
+        assert puts == [index]
+        assert gets == [prefix + first, prefix + second]
+    elif scenario == 'different-orphan':
+        store[prefix + second] = b'other unindexed revision'
+        with pytest.raises(RuntimeError, match='Unindexed or changed R2 content object'):
+            publish()
+        assert not puts and index not in store
+        return
+    elif scenario == 'interrupted-update':
+        publish()
+        original_index = store[index]
+        (root / first).write_bytes(b'changed first')
+        (root / second).write_bytes(b'changed second')
+        fail_on = prefix + second
+        with pytest.raises(KeyboardInterrupt):
+            publish()
+        assert store[index] == original_index
+        puts.clear()
+        gets.clear()
+        fail_on = None
+        publish()
+        assert puts == [prefix + second, index]
+        assert gets == [prefix + second]
+        assert any('1 uploads, 1 verified objects reused' in line for line in reports)
+    elif scenario == 'interrupted':
+        fail_on = prefix + second
+        with pytest.raises(KeyboardInterrupt):
+            publish()
+        assert index not in store and prefix + first in store
+        puts.clear()
+        gets.clear()
+        fail_on = None
+        publish()
+        assert puts == [prefix + second, index]
+        assert gets == [prefix + second]
+        assert any('1 uploads, 1 verified objects reused' in line for line in reports)
+    else:
+        publish()
+        puts.clear()
+        gets.clear()
+        if scenario == 'missing-index':
+            del store[index]
+            with pytest.raises(RuntimeError, match='Previously synchronized Content manifest is missing'):
+                publish()
+            assert not puts and not gets
+            return
+        if os.name == 'nt':
+            pytest.skip('POSIX permission mode test')
+        (root / first).chmod(0o755 if (root / first).stat().st_mode & 0o777 != 0o755 else 0o644)
+        publish()
+        assert puts == [index]
+        assert not gets
+
+    assert json.loads(store[index]) == library.inventory(root, 'content')
+    puts.clear()
+    gets.clear()
+    publish()
+    assert not puts and not gets
+    # One real content change does not cause the other file to be transferred.
+    (root / first).write_bytes(b'new first revision')
+    publish()
+    assert puts == [prefix + first, index]
+    assert gets == [prefix + first]
+    puts.clear()
+    gets.clear()
+    publish()
+    assert not puts and not gets
