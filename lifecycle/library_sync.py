@@ -6,6 +6,7 @@ unchanged. World saves retain their snapshot protocol.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import errno
 import hashlib
 import json
@@ -247,6 +248,48 @@ def update_receipt(kind, baseline, final, current, names):
     return apply_changes(kind, baseline, final, list(current)+list(names))
 
 
+def remove_library_scratch(scratch, report):
+    """Remove owned scratch, including Finder metadata arriving during removal."""
+    def remove_metadata(func, path, exc_info):
+        error = exc_info[1]
+        if func is not os.rmdir or error.errno != errno.ENOTEMPTY:
+            raise error
+        directory = Path(path)
+        remaining = sorted(directory.iterdir(), key=lambda entry: entry.name)
+        if not remaining or any(not wa.is_filesystem_metadata(entry.name)
+                                for entry in remaining):
+            names = ', '.join(entry.name for entry in remaining) or '(none visible)'
+            raise OSError(error.errno, 'Library scratch cleanup: remaining entries: ' + names,
+                          str(directory)) from error
+        report(f'Removing late macOS metadata from {directory}: '
+               + ', '.join(entry.name for entry in remaining))
+        for entry in remaining:
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, onerror=remove_metadata)
+            else:
+                entry.unlink()
+        directory.rmdir()
+
+    shutil.rmtree(scratch, onerror=remove_metadata)
+
+
+@contextmanager
+def library_scratch(parent, prefix, report):
+    """Clean owned work without replacing the actual transfer failure."""
+    scratch = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+    try:
+        yield scratch
+    except BaseException as transfer_error:
+        try:
+            remove_library_scratch(scratch, report)
+        except Exception as cleanup_error:
+            report(f'Library scratch cleanup failed: {scratch}: {cleanup_error}')
+            report(f'Original library failure: {type(transfer_error).__name__}: {transfer_error}')
+        raise
+    else:
+        remove_library_scratch(scratch, report)
+
+
 def checked_copy(source, destination, expected):
     if not source.is_file() or source.is_symlink(): raise RuntimeError('Missing library file: '+str(source))
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -471,13 +514,19 @@ class R2Transport:
         for i,(name,path) in enumerate(sorted(files.items()),1):
             entry=desired['files'][name]
             self.report(f'Uploading {i}/{len(files)}: {name}')
-            self.r2._put_file(self.cfg,self.prefix+'/'+name,path)
-            with tempfile.TemporaryDirectory(prefix='Verify-',dir=self.scratch) as tmp:
-                check=Path(tmp)/path.name
-                self.r2._get_file(self.cfg,self.prefix+'/'+name,check,expected_size=entry['bytes'])
-                if 'mode' in entry:
-                    check.chmod(entry['mode'])
-                if not verify_record(check, entry): raise RuntimeError('R2 library upload verification failed: '+name)
+            key = self.prefix + '/' + name
+            try:
+                self.r2._put_file(self.cfg, key, path)
+                with library_scratch(self.scratch, 'Verify-', self.report) as tmp:
+                    check = tmp / path.name
+                    self.r2._get_file(self.cfg, key, check, expected_size=entry['bytes'])
+                    if 'mode' in entry:
+                        check.chmod(entry['mode'])
+                    if not verify_record(check, entry):
+                        raise RuntimeError('R2 library upload verification failed: ' + name)
+            except Exception as error:
+                self.report(f'R2 library upload failed for {key}: {type(error).__name__}: {error}')
+                raise
         if self.get_manifest()!=expected: raise RuntimeError('Concurrent R2 library publication; retry after review')
         index=self.scratch/'Index.json'; index.write_text(json.dumps(desired,sort_keys=True),encoding='utf-8')
         self.r2._put_file(self.cfg,self.index,index)
@@ -564,8 +613,7 @@ def operation(driver, kind, action, destination, selection=None, *, root=None, r
     else:
         work = driver.ROOT / 'Intermediates'
     work.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='Library-',dir=work) as tmp:
-        scratch=Path(tmp)
+    with library_scratch(work, 'Library-', driver.say) as scratch:
         if destination in driver.CHANNELS:
             cfg=driver.cloudflare_config(driver.CHANNELS[destination][0])
             transport=R2Transport(cfg,destination,kind,scratch,driver.say)

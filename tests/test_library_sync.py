@@ -337,3 +337,105 @@ def test_sdk_structure_preparation_uses_native_assets_and_owned_intermediates(tm
     assert seen == [(models.parent, native/'Assets',
                      builds/'Applications/CinterForgeCraftMaster/Intermediates/Mosaicary/Structures')]
     assert not (builds/'Assets').exists()
+
+
+@pytest.mark.parametrize('metadata', ['.DS_Store', '._model.bin', 'Icon\r', '__MACOSX'])
+def test_library_scratch_removes_late_finder_metadata(tmp_path, monkeypatch, metadata):
+    import os
+    import errno
+
+    messages = []
+    original_rmtree = shutil.rmtree
+
+    def rmtree(path, *, onerror=None):
+        if Path(path).name.startswith('Library-'):
+            directory = Path(path) / 'Upload'
+            # Simulate Finder writing after the initial directory enumeration.
+            for child in directory.iterdir():
+                child.unlink()
+            late = directory / metadata
+            if metadata == '__MACOSX':
+                late.mkdir()
+                (late / '._model.bin').write_bytes(b'metadata')
+            else:
+                late.write_bytes(b'metadata')
+            error = OSError(errno.ENOTEMPTY, 'Directory not empty', str(directory))
+            onerror(os.rmdir, str(directory), (OSError, error, None))
+        original_rmtree(path, onerror=onerror)
+
+    monkeypatch.setattr(shutil, 'rmtree', rmtree)
+    with ls.library_scratch(tmp_path, 'Library-', messages.append) as scratch:
+        write(scratch, 'Upload/model.bin', b'payload')
+    assert not scratch.exists()
+    assert any('Removing late macOS metadata' in message for message in messages)
+
+
+def test_library_scratch_preserves_transfer_failure_when_cleanup_fails(tmp_path, monkeypatch):
+    messages = []
+
+    def fail_cleanup(path, report):
+        raise OSError('unexpected scratch entry')
+
+    monkeypatch.setattr(ls, 'remove_library_scratch', fail_cleanup)
+    with pytest.raises(RuntimeError, match='R2 PUT assets/model.bin failed: HTTP 403'):
+        with ls.library_scratch(tmp_path, 'Library-', messages.append):
+            raise RuntimeError('R2 PUT assets/model.bin failed: HTTP 403')
+    assert any('unexpected scratch entry' in message for message in messages)
+    assert any('Original library failure' in message and 'HTTP 403' in message
+               for message in messages)
+
+
+def test_library_scratch_reports_cleanup_failure_after_success(tmp_path, monkeypatch):
+    def fail_cleanup(path, report):
+        raise OSError('unexpected scratch entry')
+
+    monkeypatch.setattr(ls, 'remove_library_scratch', fail_cleanup)
+    with pytest.raises(OSError, match='unexpected scratch entry'):
+        with ls.library_scratch(tmp_path, 'Library-', lambda message: None):
+            pass
+
+
+def test_library_scratch_rejects_unexpected_late_payload(tmp_path, monkeypatch):
+    import os
+    import errno
+
+    scratch = tmp_path / 'Library-owned'
+    unexpected = write(scratch, 'Upload/unexpected.bin', b'not Finder metadata')
+    metadata = write(scratch, 'Upload/.DS_Store', b'metadata')
+
+    def rmtree(path, *, onerror=None):
+        directory = Path(path) / 'Upload'
+        error = OSError(errno.ENOTEMPTY, 'Directory not empty', str(directory))
+        onerror(os.rmdir, str(directory), (OSError, error, None))
+
+    monkeypatch.setattr(shutil, 'rmtree', rmtree)
+    with pytest.raises(OSError, match='unexpected.bin'):
+        ls.remove_library_scratch(scratch, lambda message: None)
+    assert unexpected.read_bytes() == b'not Finder metadata'
+    assert metadata.exists()
+
+
+def test_r2_failed_upload_does_not_commit_index(tmp_path, monkeypatch):
+    root = tmp_path / 'Assets'
+    name = 'Animated/model.bin'
+    write(root, name, b'asset')
+    desired = ls.inventory(root, 'assets')
+    expected = ls.manifest('assets', {})
+    messages = []
+    events = []
+
+    def put(cfg, key, path):
+        events.append(key)
+        raise RuntimeError('HTTP 403: access denied')
+
+    monkeypatch.setattr(r2, '_put_file', put)
+    monkeypatch.setattr(r2, '_cache_purge_settings', lambda cfg: None)
+    monkeypatch.setattr(r2, '_get_file', lambda *args, **kwargs: pytest.fail('GET after failed PUT'))
+    with ls.library_scratch(tmp_path, 'Library-', messages.append) as scratch:
+        transport = ls.R2Transport({}, 'internal', 'assets', scratch, messages.append)
+        monkeypatch.setattr(transport, 'get_manifest', lambda: expected)
+        with pytest.raises(RuntimeError, match='HTTP 403: access denied'):
+            transport.push(expected, desired, [name], {name: root / name})
+    assert events == ['assets/Animated/model.bin']
+    assert any('assets/Animated/model.bin' in message and 'HTTP 403' in message
+               for message in messages)

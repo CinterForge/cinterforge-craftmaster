@@ -9,7 +9,6 @@ reference directory, independently of their native Java world discovery.
 """
 from __future__ import annotations
 
-from lifecycle.application_paths import application_root, projects_root
 import csv
 import errno
 import hashlib
@@ -30,6 +29,11 @@ import urllib.request
 # the generic "data" package can belong to Terminal, not CraftMaster. Resolve
 # the owner helper from the source or packaged layout without changing sys.path.
 _here = Path(__file__).resolve().parent
+# Both the source lifecycle and the sealed Stage place this owner helper
+# beside minecraft_data.py. Never import another application's lifecycle.
+_application_paths = runpy.run_path(str(_here / 'application_paths.py'))
+application_root = _application_paths['application_root']
+projects_root = _application_paths['projects_root']
 _story_paths = (_here / 'story_paths.py', _here.parent / 'story_paths.py',
                 _here.parent / 'data' / 'story_paths.py')
 _story_paths_file = next((path for path in _story_paths if path.is_file()), None)
@@ -1299,6 +1303,7 @@ def authored_runtime_sources(authored: Path, names, builds=None, *, runtime_sdk=
             raise RuntimeError('Missing application entrypoint: ' + name)
     sources.update({'world_artifacts.py': authored.parent / 'lifecycle/world_artifacts.py',
                     'minecraft_data.py': authored.parent / 'lifecycle/minecraft_data.py',
+                    'application_paths.py': authored.parent / 'lifecycle/application_paths.py',
                     'story_sessions.py': authored.parent / 'lifecycle/story_sessions.py'})
     # CraftMaster owns one shared SDK. Build seals a runtime copy
     # alongside the built-in Lobby; Stage only copies the resulting closure.
@@ -1375,7 +1380,6 @@ def craftu_runtime_sources(builds: Path, authored: Path):
     """Verified construction inputs from Setup; no authoring checkout on the host."""
     from data.craftu_construct import craftu_content_project, resolve_campus
     project = craftu_content_project(authored, builds)
-    from lifecycle.application_paths import application_root
     assets = application_root()/'Assets'
     models = Path(os.environ.get('CINTER_CRAFTU_MODELS') or assets/'Mosaicary').resolve()
     if project is None:

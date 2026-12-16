@@ -27,6 +27,56 @@ class ReferenceDataTest(unittest.TestCase):
     def project_data(self):
         return m.project_content_data(driver.REPO/'data')
 
+    def test_java_provider_uses_owner_paths_in_foreign_interpreter(self):
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            foreign = root / 'lifecycle'
+            foreign.mkdir()
+            (foreign / '__init__.py').write_text('')
+            (foreign / 'application_paths.py').write_text(
+                'raise AssertionError("Foreign application paths imported")')
+            stage = root / 'stage/data'
+            stage.mkdir(parents=True)
+            files = {}
+            for name in ('minecraft_data.py', 'application_paths.py', 'story_paths.py',
+                         'world_artifacts.py', 'java_server.py', 'JavaGenerate.mcfunction',
+                         'CinterForgeJava.py'):
+                source = driver.REPO / 'lifecycle' / name
+                if not source.is_file():
+                    source = driver.REPO / 'data' / name
+                shutil.copyfile(source, stage / name)
+                files['data/' + name] = m.digest(stage / name)
+            (stage.parent / 'manifest.json').write_text(json.dumps({
+                'schema': 'cinterforge.craftmaster.stage.v1', 'files': files}))
+            script = """
+import importlib.util
+from pathlib import Path
+import sys
+import lifecycle
+source, stage, expected = map(Path, sys.argv[1:])
+spec = importlib.util.spec_from_file_location('java_owner', source / 'data/CinterForgeJava.py')
+owner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(owner)
+for location, staged in ((source / 'lifecycle', False), (stage, True)):
+    provider = owner.provider(location, staged=staged)
+    assert provider.application_root() == expected
+    assert provider.projects_root() == expected / 'Projects'
+assert 'lifecycle.application_paths' not in sys.modules
+(stage / 'application_paths.py').write_text('changed')
+try:
+    owner.provider(stage)
+except RuntimeError as exc:
+    assert 'checksum mismatch: application_paths.py' in str(exc)
+else:
+    raise AssertionError('Tampered helper accepted')
+"""
+            env = dict(os.environ, CINTERFORGE_ROOT=str(root / 'native'))
+            env.pop('CINTERFORGE_PROJECTS_ROOT', None)
+            subprocess.run([sys.executable, '-B', '-c', script, str(driver.REPO),
+                            str(stage), str(root / 'native')], cwd=root, env=env, check=True)
+
     def test_build_resource_scratch_cleanup_and_rollback(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -3300,6 +3350,75 @@ if __name__ == '__main__':
 
 
 class BedrockOwnershipTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.native = Path(temp.name).resolve() / 'CinterForge'
+        env = patch.dict(os.environ, {'CINTERFORGE_ROOT': str(self.native)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_bedrock_consent_migrates_existing_receipt_across_apps_and_clean_builds(self):
+        from data import CinterForgeLifecycleBedrock as b
+        with tempfile.TemporaryDirectory() as directory:
+            builds = Path(directory).resolve() / 'Builds'
+            builds.mkdir()
+            legacy = builds / 'Servers/Run/Bedrock/CinterForgeTerminal/eula-acceptance.json'
+            legacy.parent.mkdir(parents=True)
+            original = {'schema': 'cinterforge.bedrock.acceptance.v1', 'accepted': True,
+                        'eula': b.EULA_URL, 'privacy': b.PRIVACY_URL, 'timestamp_utc': 1700000000.0,
+                        'application': 'CinterForgeTerminal'}
+            legacy.write_text(json.dumps(original), encoding='utf-8')
+            def no_prompt(_):
+                self.fail('Existing explicit acceptance must not prompt again')
+            b.require_bedrock_eula(builds, 'mac', app='CinterForgeCraftMaster',
+                                   input_fn=no_prompt, interactive=False)
+            receipt = self.native / 'Settings/Licenses/Bedrock.json'
+            self.assertEqual(json.loads(receipt.read_text()), original)
+            self.assertEqual(json.loads(legacy.read_text()), original)
+            shutil.rmtree(builds)
+            builds.mkdir()
+            b.require_bedrock_eula(builds, 'linux', app='CinterForgeTerminal',
+                                   input_fn=no_prompt, interactive=False)
+            installed = b.CinterForgeLifecycleBedrock(builds, 'linux', app='CinterForgeCraftMaster',
+                                                      installed_servers=self.native / 'Servers')
+            self.assertTrue(installed.accepted())
+            self.assertEqual(installed.receipt, receipt)
+            self.assertEqual(json.loads(receipt.read_text()), original)
+
+    def test_bedrock_consent_requires_explicit_acceptance_and_is_root_scoped(self):
+        from data import CinterForgeLifecycleBedrock as b
+        with tempfile.TemporaryDirectory() as directory:
+            builds = Path(directory).resolve() / 'Builds'
+            builds.mkdir()
+            manager = b.CinterForgeLifecycleBedrock(builds, 'linux')
+            self.assertFalse(manager.accepted())
+            with self.assertRaisesRegex(ValueError, 'Explicit EULA acceptance'):
+                manager.accept(False)
+            with self.assertRaisesRegex(RuntimeError, 'not accepted'):
+                b.require_bedrock_eula(builds, 'linux', interactive=True, input_fn=lambda _: 'no')
+            self.assertFalse(manager.receipt.exists())
+            manager.accept(True)
+            accepted = json.loads(manager.receipt.read_text())
+            # A declined or outdated authoritative receipt may not be overridden by old receipts.
+            legacy = manager.run_root / 'eula-acceptance.json'
+            legacy.parent.mkdir(parents=True)
+            legacy.write_text(json.dumps(accepted))
+            for invalid in ({'accepted': False}, {'privacy': 'https://example.invalid/old'}):
+                manager.receipt.write_text(json.dumps(dict(accepted, **invalid)))
+                self.assertFalse(manager.accepted())
+            manager.receipt.write_text('not JSON')
+            with self.assertRaisesRegex(RuntimeError, 'Invalid Bedrock license receipt'):
+                manager.accepted()
+            manager.accept(True)
+            with patch.dict(os.environ, {'CINTERFORGE_ROOT': str(self.native.parent / 'remote')}):
+                remote_builds = self.native.parent / 'remote/Builds'
+                remote_builds.mkdir(parents=True)
+                remote = b.CinterForgeLifecycleBedrock(remote_builds, 'linux')
+                self.assertFalse(remote.accepted())
+                self.assertNotEqual(remote.receipt, manager.receipt)
+                self.assertFalse(remote.receipt.exists())
+
     def test_official_setup_download_native_first_and_checks_pin(self):
         from data import CinterForgeBedrockAccess as a, CinterForgeLifecycleBedrock as b
         from urllib.error import HTTPError
@@ -3405,7 +3524,7 @@ class BedrockOwnershipTest(unittest.TestCase):
                 download.assert_not_called()
                 self.assertFalse(b.bedrock_archive_path(root, 'linux').exists())
                 b.require_bedrock_eula(root, 'linux', app=app, interactive=True, input_fn=lambda _: 'accept')
-                self.assertFalse(b.CinterForgeLifecycleBedrock(root, 'linux', app='CinterForgeTerminal').accepted())
+                self.assertTrue(b.CinterForgeLifecycleBedrock(root, 'linux', app='CinterForgeTerminal').accepted())
                 legacy = root / 'Intermediates/CinterForgeTerminal/LinuxKit/Downloads/bedrock-server-linux.zip'
                 legacy.parent.mkdir(parents=True)
                 with ZipFile(legacy, 'w') as archive:

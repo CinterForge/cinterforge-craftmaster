@@ -499,10 +499,14 @@ python3 -c 'import sys; assert sys.version_info >= (3,11), "Python 3.11 or newer
 '''+f'''if ! id {ACCOUNT} >/dev/null 2>&1; then useradd --system --user-group --home-dir {q(self.data+'/Home')} --shell /usr/sbin/nologin {ACCOUNT}; fi
 install -d -m 0755 {q(self.install)} {q(self.install+'/Controllers')} {q(self.install+'/Releases')} {q(self.data)}
 install -d -m 0750 -o {ACCOUNT} -g {ACCOUNT} {q(self.data+'/Builds')} {q(self.data+'/Worlds')} {q(self.data+'/Backups')} {q(self.data+'/Home')} {q(self.data+'/BedrockSaves')} {q(self.data+'/Logs')}
-# The management listener writes native application logs as the service account.
-# Verify access before downloading or installing a new application release.
+# Native license state belongs to this remote service account, not the developer.
+test ! -L {q(self.data+'/Settings/Licenses')}
+install -d -m 0750 -o {ACCOUNT} -g {ACCOUNT} {q(self.data+'/Settings')} {q(self.data+'/Settings/Licenses')}
+# Verify writable persistent directories before downloading or replacing a release.
 runuser -u {ACCOUNT} -- test -w {q(self.data+'/Logs')}
 runuser -u {ACCOUNT} -- test -x {q(self.data+'/Logs')}
+runuser -u {ACCOUNT} -- test -w {q(self.data+'/Settings/Licenses')}
+runuser -u {ACCOUNT} -- test -x {q(self.data+'/Settings/Licenses')}
 install -d -m 0750 -g {ACCOUNT} {q(self.incoming)}
 if [ ! -e {q(self.install+'/Deployment.json')} ]; then
   printf '%s\\n' {q(json.dumps({'installRoot':self.install,'dataRoot':self.data},sort_keys=True))} > {q(self.install+'/Deployment.json')}

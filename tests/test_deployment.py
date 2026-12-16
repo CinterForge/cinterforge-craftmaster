@@ -32,7 +32,7 @@ def test_reject_bad_target(raw,monkeypatch):
     with pytest.raises(ValueError): dep.target('testhost')
 
 
-def test_provision_native_logs_for_service_account(monkeypatch):
+def test_provision_native_logs_and_licenses_for_service_account(monkeypatch):
     monkeypatch.setattr(dep, 'targets', lambda: {'testhost': {'host': 'example.org'}})
     ssh = dep.SSH(dep.target('testhost'), driver)
     commands = []
@@ -49,6 +49,11 @@ def test_provision_native_logs_for_service_account(monkeypatch):
     assert f'runuser -u {dep.ACCOUNT} -- test -x {log_root}' in script
     assert 'install -d -m 0755 ' + ssh.install in script
     assert 'chown -R' not in script
+    licenses = ssh.data + '/Settings/Licenses'
+    assert f'test ! -L {licenses}' in script
+    assert f'install -d -m 0750 -o {dep.ACCOUNT} -g {dep.ACCOUNT} {ssh.data}/Settings {licenses}' in script
+    assert f'runuser -u {dep.ACCOUNT} -- test -w {licenses}' in script
+    assert f'runuser -u {dep.ACCOUNT} -- test -x {licenses}' in script
 
 
 @pytest.mark.parametrize('journal_fails', [False, True])

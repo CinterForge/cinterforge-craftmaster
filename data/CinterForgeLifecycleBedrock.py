@@ -75,12 +75,16 @@ class CinterForgeLifecycleBedrock:
         self.package = self.package_dir / 'current'
         self.run_root = (self.root / 'Run' / self.app if installed_servers is not None
                          else self.builds / 'Servers' / 'Run' / 'Bedrock' / self.app)
-        self.receipt = self.run_root / 'eula-acceptance.json'
         import runpy
         resolver = Path(__file__).resolve().parent / 'lifecycle/application_paths.py'
         if not resolver.is_file():
             resolver = Path(__file__).resolve().parents[1] / 'lifecycle/application_paths.py'
-        native = runpy.run_path(str(resolver))['application_root']()
+        paths = runpy.run_path(str(resolver))
+        native = paths['application_root']()
+        self.consent = paths['BedrockConsent'](
+            native, self.app, self.run_root,
+            developer_builds=self.builds if installed_servers is None else None)
+        self.receipt = self.consent.receipt
         self.log_root = native / 'Logs' / ('CinterForgeCraftMaster' if self.app == 'CinterForgeCraftMaster' else 'CinterForgeTerminal') / 'Bedrock'
         self.install_log = self.log_root / 'bedrock-install.log'
         self._install_thread: threading.Thread | None = None
@@ -138,21 +142,10 @@ class CinterForgeLifecycleBedrock:
             pass
 
     def accepted(self) -> bool:
-        try:
-            receipt = json.loads(self.receipt.read_text('utf-8'))
-            return receipt.get('eula') == EULA_URL and receipt.get('accepted') is True
-        except (OSError, ValueError, TypeError):
-            return False
+        return self.consent.accepted()
 
     def accept(self, confirmed: bool) -> dict:
-        if confirmed is not True:
-            raise ValueError('Explicit EULA acceptance is required')
-        self.run_root.mkdir(parents=True, exist_ok=True)
-        receipt = {'schema': 'cinterforge.bedrock.acceptance.v1', 'accepted': True,
-                   'eula': EULA_URL, 'privacy': PRIVACY_URL, 'timestamp_utc': time.time(),
-                   'application': self.app}
-        self.receipt.write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
-        return {'eula_accepted': True}
+        return self.consent.accept(confirmed)
 
     @staticmethod
     def _registry_json(path: str) -> dict:

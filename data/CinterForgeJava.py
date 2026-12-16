@@ -61,7 +61,8 @@ def provider(data: Path, *, staged=True):
         if manifest.get('schema') != 'cinterforge.craftmaster.stage.v1':
             raise RuntimeError('Invalid CraftMaster Stage receipt')
         import hashlib
-        for name in ('minecraft_data.py', 'world_artifacts.py', 'java_server.py', 'JavaGenerate.mcfunction', 'CinterForgeJava.py'):
+        for name in ('minecraft_data.py', 'application_paths.py', 'story_paths.py',
+                     'world_artifacts.py', 'java_server.py', 'JavaGenerate.mcfunction', 'CinterForgeJava.py'):
             path = data / name
             if path.is_symlink() or not path.is_file():
                 raise RuntimeError('Missing packaged Java controller resource: ' + name)
