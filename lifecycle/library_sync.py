@@ -23,7 +23,7 @@ from lifecycle import minecraft_data as md, world_artifacts as wa
 SCHEMAS = {'assets': 'cinterforge.assets-files.v1', 'stories': md.PROJECTS_SCHEMA}
 ROOTS = {'assets': 'Assets', 'stories': 'Projects'}
 CONTENT_FOLDERS = ('Templates', 'SharedCode', 'Lagomorph', 'Research',
-                   'Registry', 'RAG')
+                   'RAG')
 SCHEMAS['content'] = 'cinterforge.builds-content.v1'
 
 
@@ -62,9 +62,23 @@ def library_root(builds, kind):
 
 
 def ignored(kind, name):
+    if kind == 'stories' and md.is_story_site_scratch(name):
+        return True
     if kind == 'content':
         parts = name.split('/')
-        if parts[0] in ('Registry', 'RAG'):
+        if parts[0] == 'Registry':
+            return True
+        # Steam publishing tools and their generated depot/application trees
+        # are local tooling, not portable shared source. Retain SDK headers,
+        # libraries and other SharedCode; never follow the local CraftMaster
+        # web-data mount into an author's personal Documents directory.
+        if (parts[:2] == ['SharedCode', 'Steam'] and len(parts) >= 6
+                and re.fullmatch(r'steamworks_sdk_[0-9]+', parts[2])
+                and parts[3:6] == ['sdk', 'tools', 'ContentBuilder']):
+            return True
+        if parts[:5] == ['SharedCode', 'CraftMaster', 'ui', 'www', 'Data']:
+            return True
+        if parts[0] == 'RAG':
             leaf = parts[-1].casefold()
             if ('logs' in (part.casefold() for part in parts[1:])
                     or leaf.endswith('.log') or '.log.' in leaf):
@@ -115,7 +129,7 @@ def inventory(root, kind, *, missing_ok=False):
     for parent, names, leaves in os.walk(root, followlinks=False, onerror=fail):
         base = Path(parent)
         if kind == 'content':
-            # Prune unrelated subtrees at every depth, outside the six content roots.
+            # Prune unrelated subtrees at every depth, outside the five content roots.
             # Retain exact scope roots and ancestors even if they are invalid files,
             # so the existing validation reports a malformed source rather than
             # treating it as absent.
@@ -511,7 +525,8 @@ class R2Transport:
     def push(self, expected, desired, names, files):
         if self.get_manifest()!=expected: raise RuntimeError('Remote library changed; retry synchronization')
         self.r2._cache_purge_settings(self.cfg)
-        for i,(name,path) in enumerate(sorted(files.items()),1):
+        ordered_files = sorted(files.items())
+        for i,(name,path) in enumerate(ordered_files,1):
             entry=desired['files'][name]
             self.report(f'Uploading {i}/{len(files)}: {name}')
             key = self.prefix + '/' + name

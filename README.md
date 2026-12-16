@@ -1,5 +1,17 @@
 # CinterForge CraftMaster
 
+**Plan checkpoint: December 16, 2026 (Drop 83 delivered; Drop 84 unfinished).** The target contracts below supersede conflicting older design text. They are not release certification. Current native evidence: Terminal compiled on macOS; Stories published; Plugins built, staged and tested before R2 publication failed; Assets sync conflict, UCReg separation, end-to-end Plugins publication and installed Terminal launch remain open. Do not publish or expose unfinished features as available.
+
+### Private library synchronization (target, not yet accepted)
+
+Stories and Assets use the native CinterForge Projects and Assets roots. `content internal` synchronizes only sibling Builds `Templates`, `SharedCode`, `Lagomorph`, `Research` and `RAG`. Exclude the **entire Registry tree** from inventory, transfer, and deletion scope, including old manifests; never remove existing local Registry data during migration. Exclude operational logs, Finder debris and generated application/toolchain output. The independent UCReg lifecycle belongs to Plugins, not CraftMaster or Terminal.
+
+For private Stories, Assets and Content, identical SHA-256 hashes skip. Where bytes differ, compare original source modification timestamps preserved across staging and transfers: newer replaces older in either direction on Setup or Publish. Do not require `--replace` or create conflict copies when order is known. Equal or unavailable trustworthy timestamps with different bytes require an explicit diagnostic; never guess using staging timestamps. Verify transferred hashes and fail on actual errors. The delivered Drop 83 still uses the earlier conflict policy and includes Registry; the Drop 84 candidate is unfinished. Existing deletion protections and explicit scoped operations remain separate from this file-version policy.
+
+### Product boundary
+
+CraftMaster and its commands belong to CinterForge Publisher; Terrain Atelier belongs to Voxel with shared local Babylon. Java commands remain canonical and Bedrock translates through the RuntimeSDK. Stories publication passed; Assets conflict fix is pending. Acceptance fixtures belong in `Builds/CraftMaster/Acceptance`, not a top-level Acceptance folder.
+
 **[Explore your world — CraftMaster Atlas User Guide](docs/AtlasUserGuide.md)**
 
 **[Build and play — Minecraft Add-On User Guide](docs/MinecraftAddOnUserGuide.md)**
@@ -463,7 +475,7 @@ Private developer content synchronization (same commands in Terminal and CraftMa
 ./Cinter setup content internal
 ```
 
-Only sibling Builds `Templates`, `SharedCode`, `Lagomorph`, `Research`, `Registry` and `RAG` are synchronized, with file hashes, modes and conflict protection. All six folders must exist before publishing. The entire Registry and RAG trees are included, including Registry UCReg, Input, RawData and Output. Operational logs (Logs subdirectories and .log files, including rotated .log files) are excluded from these two trees; native logs belong under the application root Logs. `Builds/Intermediates/RAG` is excluded; `Templates/RAG` is included via Templates. Publish the expanded private content manifest before running consumer Setup. Generated applications, SDKs, and unrelated siblings are excluded.
+See the current private library synchronization target above; the delivered Drop 83 still includes Registry.
 
 Software publication is separate:
 

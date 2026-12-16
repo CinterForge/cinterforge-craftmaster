@@ -668,6 +668,20 @@ print('Pack and plan verified:',count)
             second = projects/'STORY-Other/Source/My Story.ni'
             second.parent.mkdir(parents=True)
             second.write_text('Another story')
+            scratch_names = (
+                'STORY-CraftMaster-University/Source/Intermediates/SiteBuild/Site-build-retained/previous-Site/item.png',
+                'STORY-Other/Intermediates/SiteBuild/Site-build-active/previous-Site/item.png',
+            )
+            for name in scratch_names:
+                path = projects / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if hasattr(os, 'mkfifo'):
+                    os.mkfifo(path)
+                else:
+                    path.write_bytes(b'scratch')
+            compiled = projects / 'STORY-Other/Intermediates/reference.ulx'
+            compiled.parent.mkdir(parents=True, exist_ok=True)
+            compiled.write_bytes(b'compiled story')
             # Finder custom folder icons have a carriage return in the name.
             # Reproduce the actual Dracula publication failure on POSIX.
             icon_name = 'STORY-Dracula/Source/dracula.materials/Icon\r'
@@ -708,6 +722,12 @@ print('Pack and plan verified:',count)
                 old_manifest = json.loads(remote[prefix+'Projects.json'])
                 old_manifest['files'][icon_name] = {'sha256': '0'*64, 'bytes': 0}
                 self.assertNotIn(icon_name, m.validate_project_manifest(old_manifest))
+                for name in scratch_names:
+                    self.assertNotIn(prefix+'Projects/'+name, remote)
+                    old_manifest['files'][name] = {'sha256': '0'*64, 'bytes': 0}
+                self.assertTrue(all(name not in m.validate_project_manifest(old_manifest) for name in scratch_names))
+                self.assertIn(prefix+'Projects/'+compiled.relative_to(projects).as_posix(), remote)
+                remote[prefix+'Projects.json'] = json.dumps(old_manifest).encode()
                 uploaded.clear()
                 driver.publish_projects('beta', {}, scratch)
                 self.assertEqual(uploaded,[prefix+'Projects.json'])
@@ -721,6 +741,8 @@ print('Pack and plan verified:',count)
                 self.assertEqual((restored_root/page.relative_to(projects)).read_bytes(),page.read_bytes())
                 self.assertEqual((restored_root/second.relative_to(projects)).read_bytes(),second.read_bytes())
                 self.assertEqual(local.read_text(),'keep')
+                self.assertTrue(all(not (restored_root/name).exists() for name in scratch_names))
+                self.assertEqual((restored_root/compiled.relative_to(projects)).read_bytes(), compiled.read_bytes())
                 self.assertFalse((restored_root/page.parent.relative_to(projects)/'.DS_Store').exists())
                 # A failed explicit download must preserve the existing file.
                 target=restored_root/page.relative_to(projects)

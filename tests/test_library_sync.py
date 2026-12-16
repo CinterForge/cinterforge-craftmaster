@@ -1,6 +1,7 @@
 """No network credentials: exercise the actual remote controller payloads and R2 keys."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 from urllib.error import HTTPError
@@ -111,11 +112,19 @@ def test_internal_publish_and_setup_use_native_library(tmp_path, monkeypatch, ki
     monkeypatch.delenv('CINTERFORGE_PROJECTS_ROOT', raising=False)
     monkeypatch.delenv('CINTERFORGE_SETUP_DISABLE_UPLOADS', raising=False)
     name = 'Artwork/Cover.png' if kind == 'assets' else 'STORY-Test/Data/layout.json'
-    content_files = ('Registry/Input/Example/Cards.csv',
+    content_files = ('RAG/corpus/records.jsonl',
+                     'SharedCode/Steam/steamworks_sdk_163/sdk/public/steam/steam_api.h',
+                     'SharedCode/Steam/steamworks_sdk_163/sdk/redistributable_bin/steam_api.dll',
+                     'SharedCode/CraftMaster/ui/www/index.html')
+    tooling_files = (
+        'SharedCode/Steam/steamworks_sdk_163/sdk/tools/ContentBuilder/content/CinterForge.app/Contents/MacOS/CinterForge',
+        'SharedCode/Steam/steamworks_sdk_163/sdk/tools/ContentBuilder/builder_osx/Frameworks/Breakpad.framework/Versions/A/Breakpad',
+        'SharedCode/CraftMaster/ui/www/Data/private.json',
+    )
+    registry_files = ('Registry/Input/Example/Cards.csv',
                       'Registry/RawData/Example/source.json',
-                     'Registry/Output/Cards.zip', 'Registry/UCReg/RawImages/image.jpg',
-                     'Registry/UCReg/Database/data.db', 'Registry/UCReg/RawData/old.json',
-                     'RAG/corpus/records.jsonl')
+                      'Registry/Output/Cards.zip', 'Registry/UCReg/RawImages/image.jpg',
+                      'Registry/UCReg/Database/data.db', 'Registry/UCReg/RawData/old.json')
     excluded_files = ('Intermediates/RAG/generated.json', 'RegistryBackup/file.json',
                       'RAGBackup/file.json', 'Logs/Registry/update.log')
     local_logs = ('Registry/Logs/update.log', 'Registry/UCReg/registry_cron.log',
@@ -127,13 +136,53 @@ def test_internal_publish_and_setup_use_native_library(tmp_path, monkeypatch, ki
         write(builds,name,b'authored content').chmod(0o755)
         write(builds,'Applications/DoNotSync.bin',b'generated')
         assert ls.CONTENT_FOLDERS == ('Templates', 'SharedCode', 'Lagomorph', 'Research',
-                                          'Registry', 'RAG')
-        for rel in (*content_files, *excluded_files, *local_logs):
+                                          'RAG')
+        for rel in (*content_files, *registry_files, *excluded_files, *local_logs):
             path = builds / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(rel.encode())
+        for rel in tooling_files[:2]:
+            path = builds / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'local publishing tool')
+        private = tmp_path / 'PrivateDocuments'
+        private.mkdir()
+        (private / 'private.json').write_bytes(b'not shared')
+        data_mount = builds / 'SharedCode/CraftMaster/ui/www/Data'
+        data_mount.parent.mkdir(parents=True, exist_ok=True)
+        frameworks = builds / 'SharedCode/Steam/steamworks_sdk_163/sdk/tools/ContentBuilder/Frameworks'
+        try:
+            data_mount.symlink_to(private, target_is_directory=True)
+            frameworks.symlink_to('MacOS/Frameworks', target_is_directory=True)
+        except (OSError, NotImplementedError):
+            # Windows may not grant symlink creation to the test account.
+            # The same exclusion must hold for regular local-only content.
+            if not data_mount.is_symlink():
+                data_mount.mkdir()
+                (data_mount / 'private.json').write_bytes(b'not shared')
+        assert not any(rel in ls.inventory(builds, 'content')['files'] for rel in tooling_files)
     else:
         write(author / ls.ROOTS[kind], name, b'authored content')
+    story_scratch = (
+        'STORY-Test/Source/Intermediates/SiteBuild/Site-build-retained/previous-Site/media/benzene_compound.png',
+        'STORY-Test/Intermediates/SiteBuild/Site-build-active/previous-Site/media/item.png',
+    )
+    retained_story_files = (
+        'STORY-Test/Source/Intermediates/reference.ulx',
+        'STORY-Test/Intermediates/semantic.json',
+        'STORY-Test/Site/index.html',
+        'STORY-Test/Game/index.html',
+    )
+    if kind == 'stories':
+        for rel in story_scratch:
+            path = author / 'Projects' / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if hasattr(os, 'mkfifo'):
+                os.mkfifo(path)
+            else:
+                path.write_bytes(b'disposable build scratch')
+        for rel in retained_story_files:
+            write(author / 'Projects', rel, rel.encode())
     write(builds, 'Assets/LegacyOnly.png', b'legacy content')
     store = {}
 
@@ -159,13 +208,46 @@ def test_internal_publish_and_setup_use_native_library(tmp_path, monkeypatch, ki
     monkeypatch.setattr(r2, 'purge_bucket_cache', lambda cfg: None)
     driver.dispatch(['publish', kind, 'internal'])
     assert any(key.endswith('/' + name) for key in store)
+    if kind == 'content':
+        prefix = 'cinterforge/BuildsContent/Files/'
+        uploaded = [key[len(prefix):] for key in store if key.startswith(prefix)]
+        assert uploaded == sorted(uploaded)
+        assert not any(name.startswith('Registry/') for name in uploaded)
+        assert list(store)[-1] == 'cinterforge/BuildsContent/index.json'
     assert not any('LegacyOnly.png' in key for key in store)
+    if kind == 'stories':
+        index = 'InteractiveFiction/Projects.json'
+        prefix = 'InteractiveFiction/Projects/'
+        assert set(json.loads(store[index])['files']) == {name, *retained_story_files}
+        assert not any('SiteBuild' in key for key in store)
+        # Old remote manifests may refer to scratch from before this fix.
+        # Setup must not request those objects, even when they still exist.
+        doc = json.loads(store[index])
+        for rel in story_scratch:
+            data = b'old scratch'
+            store[prefix + rel] = data
+            doc['files'][rel] = {'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
+        store[index] = json.dumps(doc).encode()
+        before = dict(store)
 
     monkeypatch.setenv('CINTERFORGE_ROOT', str(recipient))
     monkeypatch.setattr(driver, 'BUILDS', tmp_path / 'RecipientBuilds')
     driver.dispatch(['setup', kind, 'internal'])
     destination = driver.BUILDS/name if kind=='content' else recipient/ls.ROOTS[kind]/name
     assert destination.read_bytes() == b'authored content'
+    if kind == 'stories':
+        assert store == before
+        for rel in story_scratch:
+            assert not (recipient / 'Projects' / rel).exists()
+            assert (author / 'Projects' / rel).exists()
+        for rel in retained_story_files:
+            assert (recipient / 'Projects' / rel).read_bytes() == rel.encode()
+        # A real change rewrites the normalized index without deleting old
+        # out-of-scope remote scratch objects.
+        destination.write_bytes(b'new authored revision')
+        driver.dispatch(['publish', 'stories', 'internal'])
+        assert set(json.loads(store[index])['files']) == {name, *retained_story_files}
+        assert all(store[prefix + rel] == before[prefix + rel] for rel in story_scratch)
     if kind=='content':
         assert destination.stat().st_mode & 0o777 == 0o755
         assert not (driver.BUILDS/'Applications/DoNotSync.bin').exists()
@@ -177,10 +259,34 @@ def test_internal_publish_and_setup_use_native_library(tmp_path, monkeypatch, ki
         assert store==transfers_before
         for rel in content_files:
             assert (driver.BUILDS / rel).read_bytes() == rel.encode()
+        assert not (driver.BUILDS / 'Registry').exists()
+        legacy = ls.manifest('content', {
+            'Registry/Output/Cards.zip': {'sha256': 'a'*64, 'bytes': 1, 'mode': 0o644},
+            'Registry/UCReg/': ls.DIR,
+        })
+        assert ls.validate('content', legacy) == ls.manifest('content', {})
+        for rel in tooling_files:
+            legacy['files'][rel] = {'sha256': 'a'*64, 'bytes': 1, 'mode': 0o644}
+            assert not (driver.BUILDS / rel).exists()
+            assert ls.ignored('content', rel)
+        filtered = ls.validate('content', legacy)
+        assert not filtered['files']
+        assert all(not ls.ignored('content', rel) for rel in content_files)
+        # Unexpected links remain errors; the exclusion is not a global bypass.
+        unexpected = builds / 'SharedCode/UnexpectedLink'
+        try:
+            unexpected.symlink_to(private, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            with pytest.raises(RuntimeError, match='Linked library member'):
+                ls.inventory(builds, 'content')
+            unexpected.unlink()
+
         for rel in local_logs:
             assert not (driver.BUILDS / rel).exists()
             assert ls.ignored('content', rel)
-        for rel in ('Applications/Bad', 'Registry', 'RAG', *excluded_files):
+        for rel in ('Applications/Bad', 'RAG', *excluded_files):
             assert not (driver.BUILDS / rel).is_file()
             bad = ls.manifest('content', {rel: {'sha256': 'a'*64, 'bytes': 1, 'mode': 0o644}})
             with pytest.raises(ValueError, match='Outside Builds content scope'):

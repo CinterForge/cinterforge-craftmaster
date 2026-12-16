@@ -1737,19 +1737,42 @@ def projects_prefix(channel):
     return 'InteractiveFiction' + ('/beta' if channel == 'beta' else '')
 
 
+def is_story_site_scratch(name):
+    """Exclude disposable Site generation in either supported Story layout."""
+    parts = PurePosixPath(name).parts
+    return (parts[1:3] == ('Intermediates', 'SiteBuild') or
+            parts[1:4] == ('Source', 'Intermediates', 'SiteBuild'))
+
+
 def project_files(root, *, allow_empty=False):
     artifacts = content_artifacts()
     if not root.is_dir() or root.is_symlink():
         raise RuntimeError('Missing InteractiveFiction Projects directory: ' + str(root))
     files = {}
-    for path in sorted(root.rglob('*')):
-        relative = path.relative_to(root)
-        if artifacts.is_filesystem_metadata(relative):
-            continue
-        if path.is_symlink() or not (path.is_file() or path.is_dir()):
-            raise RuntimeError('Unsafe project member: ' + str(path))
-        if path.is_file():
-            files[relative.as_posix()] = path
+
+    def ignored(relative):
+        return (artifacts.is_filesystem_metadata(relative) or
+                is_story_site_scratch(relative))
+
+    def fail(error):
+        raise error
+
+    # Prune disposable trees before descending: the Site producer may be
+    # replacing or removing files in them while a publication is running.
+    for parent, directories, leaves in os.walk(root, followlinks=False, onerror=fail):
+        base = Path(parent)
+        directories[:] = [name for name in directories
+                          if not ignored((base / name).relative_to(root))]
+        for name in sorted(directories + leaves):
+            path = base / name
+            relative = path.relative_to(root)
+            if ignored(relative):
+                continue
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                raise RuntimeError('Unsafe project member: ' + str(path))
+            if path.is_file():
+                files[relative.as_posix()] = path
+    files = dict(sorted(files.items()))
     artifacts.check_portable_paths(files)
     if not files and not allow_empty:
         raise RuntimeError('No project files to publish: ' + str(root))
@@ -1770,7 +1793,7 @@ def validate_project_manifest(manifest):
     if not isinstance(files, dict):
         raise RuntimeError('Missing InteractiveFiction Projects inventory')
     files = {name: entry for name, entry in files.items()
-             if not artifacts.is_filesystem_metadata(name)}
+             if not artifacts.is_filesystem_metadata(name) and not is_story_site_scratch(name)}
     artifacts.check_portable_paths(files)
     for name, entry in files.items():
         if (not isinstance(entry, dict) or set(entry) != {'sha256', 'bytes'}
