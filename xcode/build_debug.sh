@@ -7,7 +7,7 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILDS="$(cd "$ROOT/.." && pwd)/Builds"
 BUILD_DIR="$BUILDS/CinterForgeCraftMaster/Intermediates/XcodeDebug"
-LOG_DIR="$BUILDS/Logs/CinterForgeCraftMaster/Xcode"
+LOG_DIR="${CINTERFORGE_ROOT:-$HOME/Library/Application Support/CinterForge}/Logs/CinterForgeCraftMaster/Xcode"
 mkdir -p "$BUILD_DIR" "$LOG_DIR"
 LOG_FILE="$LOG_DIR/$(date -u +%Y%m%d-%H%M%S)-build.log"
 

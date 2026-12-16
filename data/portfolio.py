@@ -25,7 +25,8 @@ LOCK = threading.RLock()
 def project_directory(builds, name):
     if not re.fullmatch(PROJECT_NAME, name):
         raise ValueError('Invalid project name')
-    root = Path(builds).resolve() / 'InteractiveFiction' / 'Projects'
+    from lifecycle.application_paths import projects_root
+    root = projects_root()
     project = root / name
     if project.resolve() != project or not project.is_dir():
         raise ValueError('Project not available')

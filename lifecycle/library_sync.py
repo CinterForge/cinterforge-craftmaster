@@ -1,8 +1,8 @@
 """Content-library synchronization over existing R2 and SSH transports.
 
-Assets and Stories keep their existing wire manifests and relative paths. All
-working files and receipts live under the owning Builds directory; the server
-uses its persistent Builds root. World saves retain their snapshot protocol.
+Assets and Stories use the native application-data root on author machines.
+Wire manifests, relative paths, Builds-owned receipts and hosted storage stay
+unchanged. World saves retain their snapshot protocol.
 """
 from __future__ import annotations
 
@@ -13,22 +13,61 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import tempfile
 from zipfile import ZipFile
 
 from lifecycle import minecraft_data as md, world_artifacts as wa
 
 SCHEMAS = {'assets': 'cinterforge.assets-files.v1', 'stories': md.PROJECTS_SCHEMA}
-ROOTS = {'assets': 'Assets', 'stories': 'InteractiveFiction/Projects'}
+ROOTS = {'assets': 'Assets', 'stories': 'Projects'}
+CONTENT_FOLDERS = ('Templates', 'SharedCode', 'Lagomorph', 'Research',
+                   'Registry', 'RAG')
+SCHEMAS['content'] = 'cinterforge.builds-content.v1'
+
+
+def manifest_limit(kind):
+    return 128 * 1024**2 if kind == 'content' else MAX_MANIFEST
+
+
+def in_content_scope(name, *, directory=False):
+    """Permit selected subtrees and only the directories needed to reach them."""
+    return any(name.startswith(folder + '/') or
+               (directory and (name == folder or folder.startswith(name + '/')))
+               for folder in CONTENT_FOLDERS)
+
+
+def content_member(name, *, directory=False):
+    if not in_content_scope(name, directory=directory):
+        raise ValueError('Outside Builds content scope: ' + name)
+
+
+def require_content_folders(doc, location):
+    missing = set(CONTENT_FOLDERS) - set(doc.get('directories', []))
+    if missing:
+        raise RuntimeError(location + ' missing Builds content folders: ' + ', '.join(sorted(missing)))
 MAX_MANIFEST = 32 * 1024**2
 DIR = {'directory': True}
 
 
 def library_root(builds, kind):
-    return Path(builds) / ROOTS[kind]
+    from lifecycle.application_paths import application_root, projects_root
+
+    if kind == 'content':
+        return Path(builds)
+    if kind == 'stories':
+        return projects_root()
+    return application_root() / ROOTS[kind]
 
 
 def ignored(kind, name):
+    if kind == 'content':
+        parts = name.split('/')
+        if parts[0] in ('Registry', 'RAG'):
+            leaf = parts[-1].casefold()
+            if ('logs' in (part.casefold() for part in parts[1:])
+                    or leaf.endswith('.log') or '.log.' in leaf):
+                return True
     return wa.is_filesystem_metadata(name) or (kind == 'assets' and name in (
         'index.json', '.cinterforge_sync_hashes.json', 'cinterforge_sync_hashes.json'))
 
@@ -47,14 +86,22 @@ def target(root, name):
     return path
 
 
-def record(path):
+def record(path, *, with_mode=False):
     before = path.stat()
     h = md.digest(path)
     after = path.stat()
     if (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
             after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
         raise RuntimeError('Library file changed while reading: ' + str(path))
-    return {'sha256': h, 'bytes': after.st_size}
+    result = {'sha256': h, 'bytes': after.st_size}
+    if with_mode:
+        result['mode'] = stat.S_IMODE(after.st_mode) & 0o777
+    return result
+
+
+def verify_record(path, expected):
+    # R2 objects store bytes, while the content manifest stores permissions.
+    return record(path, with_mode='mode' in expected) == expected
 
 
 def inventory(root, kind, *, missing_ok=False):
@@ -66,6 +113,15 @@ def inventory(root, kind, *, missing_ok=False):
     def fail(error): raise error
     for parent, names, leaves in os.walk(root, followlinks=False, onerror=fail):
         base = Path(parent)
+        if kind == 'content':
+            # Prune unrelated subtrees at every depth, outside the six content roots.
+            # Retain exact scope roots and ancestors even if they are invalid files,
+            # so the existing validation reports a malformed source rather than
+            # treating it as absent.
+            names[:] = [n for n in names if in_content_scope(
+                (base/n).relative_to(root).as_posix(), directory=True)]
+            leaves = [n for n in leaves if in_content_scope(
+                (base/n).relative_to(root).as_posix(), directory=True)]
         names[:] = [n for n in names if not ignored(kind, (base/n).relative_to(root).as_posix())]
         for n in sorted(names + leaves):
             path = base/n; rel = path.relative_to(root).as_posix()
@@ -73,17 +129,17 @@ def inventory(root, kind, *, missing_ok=False):
             wa.safe_member(rel)
             if path.is_symlink(): raise RuntimeError('Linked library member: ' + rel)
             if path.is_dir():
-                if kind == 'assets': dirs.append(rel)
-            elif path.is_file(): files[rel] = record(path)
+                if kind in ('assets', 'content'): dirs.append(rel)
+            elif path.is_file(): files[rel] = record(path, with_mode=kind == 'content')
             else: raise RuntimeError('Nonregular library member: ' + rel)
-    return validate(kind, {'schema': SCHEMAS[kind], 'files': files, 'directories': dirs} if kind == 'assets'
+    return validate(kind, {'schema': SCHEMAS[kind], 'files': files, 'directories': dirs} if kind in ('assets', 'content')
                     else {'schema': SCHEMAS[kind], 'files': files})
 
 
 def manifest(kind, entries):
     files = {k:v for k,v in sorted(entries.items()) if not k.endswith('/')}
     doc = {'schema': SCHEMAS[kind], 'files': files}
-    if kind == 'assets':
+    if kind in ('assets', 'content'):
         dirs = {k.rstrip('/') for k in entries if k.endswith('/')}
         # Infer parents of all files, including legacy indexes without directories.
         for name in [*files, *dirs]:
@@ -100,18 +156,26 @@ def validate(kind, doc):
         if not isinstance(name, str): raise ValueError('Invalid library member')
         if ignored(kind, name): continue
         wa.safe_member(name)
-        if (not isinstance(value, dict) or set(value) != {'sha256','bytes'} or
+        if kind == 'content':
+            content_member(name)
+        fields = {'sha256', 'bytes', 'mode'} if kind == 'content' else {'sha256', 'bytes'}
+        if (not isinstance(value, dict) or set(value) != fields or
                 not re.fullmatch(r'[a-f0-9]{64}', str(value.get('sha256'))) or
                 type(value.get('bytes')) is not int or not 0 <= value['bytes'] <= 100*1024**3):
             raise RuntimeError('Invalid library file receipt: ' + name)
+        if kind == 'content' and (type(value['mode']) is not int or not 0 <= value['mode'] <= 0o777):
+            raise RuntimeError('Invalid Builds content file mode: ' + name)
         entries[name] = value
-    if kind == 'assets':
+    if kind in ('assets', 'content'):
         dirs = doc.get('directories', [])
         if not isinstance(dirs, list) or not all(isinstance(n,str) for n in dirs) or len(dirs) != len(set(dirs)):
             raise RuntimeError('Invalid Assets directory inventory')
         for name in dirs:
             if ignored(kind, name): continue
-            wa.safe_member(name); entries[name+'/'] = DIR
+            wa.safe_member(name)
+            if kind == 'content':
+                content_member(name, directory=True)
+            entries[name+'/'] = DIR
     normalized = manifest(kind, entries)
     files = normalized['files']; dirs = set(normalized.get('directories', []))
     wa.check_portable_paths([*files, *dirs])
@@ -167,14 +231,14 @@ def revision(doc):
 def read_manifest(kind, path):
     if path.resolve()!=path.absolute(): raise RuntimeError('Linked library receipt')
     if not path.is_file(): return manifest(kind,{})
-    if path.stat().st_size > MAX_MANIFEST: raise RuntimeError('Library manifest too large')
+    if path.stat().st_size > manifest_limit(kind): raise RuntimeError('Library manifest too large')
     return validate(kind, json.loads(path.read_text('utf-8')))
 
 
 def receipt_path(builds, kind, identity):
     if kind == 'stories' and identity in ('internal','beta','release'):
         return md.project_sync_receipt(builds, identity)
-    return Path(builds)/'CinterForgeCraftMaster/Sync'/(kind+'-'+hashlib.sha256(identity.encode()).hexdigest()+'.json')
+    return Path(builds)/'Applications/CinterForgeCraftMaster/Sync'/(kind+'-'+hashlib.sha256(identity.encode()).hexdigest()+'.json')
 
 
 def update_receipt(kind, baseline, final, current, names):
@@ -186,8 +250,12 @@ def update_receipt(kind, baseline, final, current, names):
 def checked_copy(source, destination, expected):
     if not source.is_file() or source.is_symlink(): raise RuntimeError('Missing library file: '+str(source))
     destination.parent.mkdir(parents=True, exist_ok=True)
+    if 'mode' in expected and not verify_record(source, expected):
+        raise RuntimeError('Library source changed: ' + str(source))
     shutil.copyfile(source, destination)
-    if record(destination) != expected: raise RuntimeError('Library file checksum mismatch: '+str(source))
+    if 'mode' in expected:
+        destination.chmod(expected['mode'])
+    if not verify_record(destination, expected): raise RuntimeError('Library file checksum mismatch: '+str(source))
 
 
 def apply_local(root, kind, expected, desired, names, payload, scratch, report=print):
@@ -208,7 +276,7 @@ def apply_local(root, kind, expected, desired, names, payload, scratch, report=p
     incoming = {n for n in names if not n.endswith('/') and n in new}
     if set(payload) != incoming: raise RuntimeError('Unexpected library payload members')
     for name in incoming:
-        if record(payload[name]) != new[name]: raise RuntimeError('Library payload checksum mismatch: '+name)
+        if not verify_record(payload[name], new[name]): raise RuntimeError('Library payload checksum mismatch: '+name)
     # Validate all paths before any mutation. Directory/file type changes are
     # intentionally rejected if other, unselected content would be overwritten.
     for name in names: target(root, name)
@@ -218,7 +286,7 @@ def apply_local(root, kind, expected, desired, names, payload, scratch, report=p
         try: os.replace(source,destination)
         except OSError as exc:
             if exc.errno!=errno.EXDEV: raise
-            checked_copy(source,destination,record(source)); source.unlink()
+            checked_copy(source,destination,record(source, with_mode=kind == 'content')); source.unlink()
     def parents(path):
         missing=[]; current=path
         while not current.exists() and current!=root:
@@ -297,7 +365,8 @@ def unpack_payload(archive, scratch, report):
 def remote_sync(cfg, action, kind, *args):
     """Executed as the CraftMaster service owner under the deployment lock."""
     from lifecycle import deployment as dep
-    data = Path(cfg['dataRoot']); root=library_root(data/'Builds',kind)
+    data = Path(cfg['dataRoot'])
+    root = data / 'Projects' if kind == 'stories' else data / 'Builds' / ROOTS[kind]
     if action == 'report':
         print(json.dumps(inventory(root,kind,missing_ok=True),sort_keys=True),flush=True); return
     archive=Path(args[0]); token=args[1]
@@ -376,7 +445,14 @@ class R2Transport:
     def __init__(self, cfg, channel, kind, scratch, report):
         from lifecycle import r2_transport as r2
         self.r2=r2; self.cfg=cfg; self.kind=kind; self.scratch=scratch; self.report=report
-        if kind=='assets':
+        if kind == 'content':
+            if channel != 'internal':
+                raise ValueError('Builds content synchronization is internal only')
+            provider = str(cfg.get('object_prefix') or '').strip('/')
+            base = '/'.join(filter(None, (provider, 'BuildsContent')))
+            self.prefix = base + '/Files'
+            self.index = base + '/index.json'
+        elif kind=='assets':
             self.prefix=asset_prefix(cfg,channel); self.index=self.prefix+'/index.json'
         else:
             prefix=md.projects_prefix(channel); self.prefix=prefix+'/Projects'; self.index=prefix+'/Projects.json'
@@ -387,7 +463,7 @@ class R2Transport:
             cause=exc if isinstance(exc,HTTPError) else exc.__cause__
             if isinstance(cause,HTTPError) and cause.code==404: return manifest(self.kind,{})
             raise
-        if len(raw)>MAX_MANIFEST: raise RuntimeError('R2 library manifest too large')
+        if len(raw)>manifest_limit(self.kind): raise RuntimeError('R2 library manifest too large')
         return validate(self.kind,json.loads(raw))
     def push(self, expected, desired, names, files):
         if self.get_manifest()!=expected: raise RuntimeError('Remote library changed; retry synchronization')
@@ -399,7 +475,9 @@ class R2Transport:
             with tempfile.TemporaryDirectory(prefix='Verify-',dir=self.scratch) as tmp:
                 check=Path(tmp)/path.name
                 self.r2._get_file(self.cfg,self.prefix+'/'+name,check,expected_size=entry['bytes'])
-                if record(check)!=entry: raise RuntimeError('R2 library upload verification failed: '+name)
+                if 'mode' in entry:
+                    check.chmod(entry['mode'])
+                if not verify_record(check, entry): raise RuntimeError('R2 library upload verification failed: '+name)
         if self.get_manifest()!=expected: raise RuntimeError('Concurrent R2 library publication; retry after review')
         index=self.scratch/'Index.json'; index.write_text(json.dumps(desired,sort_keys=True),encoding='utf-8')
         self.r2._put_file(self.cfg,self.index,index)
@@ -414,7 +492,9 @@ class R2Transport:
             entry=expected['files'][name]; path=self.scratch/'Download'/name
             self.report(f'Downloading {i}: {name}')
             self.r2._get_file(self.cfg,self.prefix+'/'+name,path,expected_size=entry['bytes'])
-            if record(path)!=entry: raise RuntimeError('R2 library download verification failed: '+name)
+            if 'mode' in entry:
+                path.chmod(entry['mode'])
+            if not verify_record(path, entry): raise RuntimeError('R2 library download verification failed: '+name)
             result[name]=path
         if self.get_manifest()!=expected: raise RuntimeError('Remote library changed during download')
         return result
@@ -423,6 +503,11 @@ class R2Transport:
 def synchronize(root, builds, kind, identity, transport, action, scratch, *, selection=None, replace=False, require_equal=False, expected_local=None, report=print):
     root=safe_root(root)
     local=inventory(root,kind,missing_ok=action!='publish'); remote=transport.get_manifest()
+    if kind == 'content':
+        if action == 'publish':
+            require_content_folders(local, 'Local Builds')
+        elif action == 'setup':
+            require_content_folders(remote, 'Published library')
     if expected_local is not None and local!=expected_local: raise RuntimeError('Local library changed between publication destinations; retry')
     receipt=receipt_path(builds,kind,identity); baseline=read_manifest(kind,receipt)
     status=plan(kind,local,remote,baseline,selection)
@@ -467,11 +552,18 @@ def synchronize(root, builds, kind, identity, transport, action, scratch, *, sel
 
 def operation(driver, kind, action, destination, selection=None, *, root=None, replace=False, require_equal=False, expected_local=None):
     from lifecycle import deployment as dep
-    if kind not in ROOTS: raise ValueError('Unknown library')
+    if kind != 'content' and kind not in ROOTS: raise ValueError('Unknown library')
+    if kind == 'content' and destination != 'internal':
+        raise ValueError('Builds content synchronization is internal only')
     if action=='publish' and os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS')=='1':
         raise RuntimeError('Publishing disabled on this machine')
     root=Path(root) if root is not None else library_root(driver.BUILDS,kind)
-    work=driver.ROOT/'Intermediates'; work.mkdir(parents=True,exist_ok=True)
+    if kind == 'content':
+        from lifecycle.application_paths import application_root
+        work = application_root() / 'Intermediates' / 'CinterForgeCraftMaster'
+    else:
+        work = driver.ROOT / 'Intermediates'
+    work.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='Library-',dir=work) as tmp:
         scratch=Path(tmp)
         if destination in driver.CHANNELS:

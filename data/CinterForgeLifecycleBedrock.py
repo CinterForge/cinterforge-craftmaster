@@ -74,9 +74,14 @@ class CinterForgeLifecycleBedrock:
         self.package_dir = self.root / 'Packages' / self.target
         self.package = self.package_dir / 'current'
         self.run_root = (self.root / 'Run' / self.app if installed_servers is not None
-                         else self.builds / 'Run' / 'Bedrock' / self.app)
+                         else self.builds / 'Servers' / 'Run' / 'Bedrock' / self.app)
         self.receipt = self.run_root / 'eula-acceptance.json'
-        self.log_root = self.builds / 'Logs' / ('CinterForgeCraftMaster' if self.app == 'CinterForgeCraftMaster' else 'CinterForgeTerminal') / 'Bedrock'
+        import runpy
+        resolver = Path(__file__).resolve().parent / 'lifecycle/application_paths.py'
+        if not resolver.is_file():
+            resolver = Path(__file__).resolve().parents[1] / 'lifecycle/application_paths.py'
+        native = runpy.run_path(str(resolver))['application_root']()
+        self.log_root = native / 'Logs' / ('CinterForgeCraftMaster' if self.app == 'CinterForgeCraftMaster' else 'CinterForgeTerminal') / 'Bedrock'
         self.install_log = self.log_root / 'bedrock-install.log'
         self._install_thread: threading.Thread | None = None
         self._install_progress = ''
@@ -1204,7 +1209,7 @@ def require_bedrock_eula(builds: Path, platform_name: str = 'mac', *,
 def bedrock_archive_path(builds: Path, target: str) -> Path:
     if target not in ('linux', 'win'):
         raise ValueError('Unsupported Bedrock archive target: ' + target)
-    return builds / 'CinterForgeCraftMaster/Server/Bedrock/Downloads' / f'bedrock-server-{target}.zip'
+    return builds / 'Applications/CinterForgeCraftMaster/Server/Bedrock/Downloads' / f'bedrock-server-{target}.zip'
 
 
 def official_bedrock_archive(builds: Path, target: str) -> Path:

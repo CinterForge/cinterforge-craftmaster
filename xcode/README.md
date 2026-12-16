@@ -1,6 +1,6 @@
 # CraftMaster — Xcode Candlewood debugging
 
-This is an **actual `.xcodeproj`** with a shared `Candlewood Debug` scheme. The Xcode build target calls the repository's existing **CMakeLists.txt**: no duplicate C++ project settings, no exporter rewrite, and no change to `./Cinter` lifecycle phases. Its executable is a **Debug (`-g -O0`) native Mac binary**, built separately under sibling `Builds/CinterForgeCraftMaster/Intermediates/XcodeDebug/`.
+This is an **actual `.xcodeproj`** with a shared `Candlewood Debug` scheme. The Xcode build target calls the repository's existing **CMakeLists.txt**: no duplicate C++ project settings, no exporter rewrite, and no change to `./Cinter` lifecycle phases. Its executable is a **Debug (`-g -O0`) native Mac binary**, built separately under sibling `Builds/Applications/CinterForgeCraftMaster/Intermediates/XcodeDebug/`.
 
 1. Unzip **at the root** of your current `cinterforge-craftmaster` checkout; merge these two new items: `CinterForgeCraftMaster.xcodeproj/` and `xcode/`. Don't replace the existing C++ source.
 2. Run `./xcode/prepare.command` once. This adjusts the Xcode shared scheme to the actual checkout path and opens Xcode. It does not build or download anything.

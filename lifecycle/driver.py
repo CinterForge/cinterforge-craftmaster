@@ -5,6 +5,8 @@ Stage copies only accepted build outputs; Test checks staged payload;
 Publish alone creates ZIPs, checks CDN connections, uploads and verifies.
 """
 from __future__ import annotations
+
+from lifecycle.application_paths import application_root, projects_root
 try:
     from data.story_paths import authored_root, authored_member, project_member
 except ImportError:
@@ -37,8 +39,9 @@ from data import CinterForgeJava as java_runtime
 
 REPO = Path(__file__).resolve().parents[1]
 BUILDS = Path(os.environ.get('CINTER_BUILDS_ROOT', str(REPO.parent / 'Builds'))).resolve()
-ROOT = BUILDS / 'CinterForgeCraftMaster'
-LOGS = BUILDS / 'Logs/CinterForgeCraftMaster/Lifecycle'
+ROOT = BUILDS / 'Applications/CinterForgeCraftMaster'
+LOGS = Path(os.environ.get('CINTER_CRAFTMASTER_LOG_ROOT',
+                            str(application_root() / 'Logs/CinterForgeCraftMaster'))) / 'Lifecycle'
 TARGETS = ('mac', 'linux', 'win')
 # Installed desktop service sets its writable server root explicitly.
 INSTALLED_SERVERS = None
@@ -465,7 +468,7 @@ def _runtime_env_arch(target: str) -> str:
 
 
 def _runtime_env_paths(target: str, arch: str):
-    server = BUILDS / 'CinterForgeServer'
+    server = BUILDS / 'Applications/CinterForgeServer'
     relative = Path('Environments') / target / arch
     archive = server / relative / 'RuntimeEnv.zip'
     staged = server / 'Staged' / SERVER_RUNTIME_VERSION / relative / archive.name
@@ -712,7 +715,7 @@ def _hosting_tree(root, files):
 
 
 def _hosting_paths(target, arch, digest=None):
-    local = BUILDS / 'CinterForgeServer/Distribution/beta/Bedrock' / target / arch
+    local = BUILDS / 'Applications/CinterForgeServer/Distribution/beta/Bedrock' / target / arch
     if digest is None:
         return local / 'manifest.json'
     root = local / digest
@@ -783,7 +786,7 @@ def setup_standalone_host(target, *, offline):
         # Existing guest launch and watchdog contract uses the canonical
         # Terminal dependency directory. Install only if absent; never replace
         # an existing owner's guest or a running VM's files.
-        guest = BUILDS / 'CinterForgeServer/Dependencies/LinuxKit/mac/arm64'
+        guest = BUILDS / 'Applications/CinterForgeServer/Dependencies/LinuxKit/mac/arm64'
         guest_files = {name.removeprefix('guest/'): value for name,value in files.items() if name.startswith('guest/')}
         if any(p.is_symlink() for p in (guest, *guest.parents)):
             raise RuntimeError('Linked Mac Bedrock guest dependency path')
@@ -831,7 +834,7 @@ def _verify_local_essentials(candidate: Path, data: Path) -> None:
 
 def _standalone_sources(target):
     """Resolve exact local owner inputs or the Setup-bound published closure."""
-    server = BUILDS / 'CinterForgeServer'
+    server = BUILDS / 'Applications/CinterForgeServer'
     owner = REPO.parent / 'CinterForgeServer'
     provider_target = 'win' if target == 'win' else 'linux'
     if owner.exists() or owner.is_symlink():
@@ -845,7 +848,7 @@ def _standalone_sources(target):
                         'from cf.build_cinterforge.runtime.developer_runtime_bundle import verify_hosting_status; verify_hosting_status()'],
                        cwd=owner, env=dict(os.environ, CINTER_BUILDS_ROOT=str(BUILDS), PYTHONPATH=str(owner)), check=True)
         _verify_local_essentials(candidate, REPO / 'data')
-        return (candidate, built, BUILDS / 'CinterForgeServer/Dependencies/BedrockDisplay' / provider_target,
+        return (candidate, built, BUILDS / 'Applications/CinterForgeServer/Dependencies/BedrockDisplay' / provider_target,
                 server / 'ServerSDK/Stage/ServerSDK/Bedrock/Display/launch.py', 'local-server')
     setup = read_setup_receipt(target).get('server_bedrock_hosting')
     if not isinstance(setup, dict) or setup.get('origin') != 'published-beta':
@@ -862,7 +865,7 @@ def _standalone_sources(target):
     files = _hosting_archive(archive, target, arch, entry)
     _hosting_tree(cache, files)
     if target == 'mac':
-        _hosting_tree(BUILDS / 'CinterForgeServer/Dependencies/LinuxKit/mac/arm64',
+        _hosting_tree(BUILDS / 'Applications/CinterForgeServer/Dependencies/LinuxKit/mac/arm64',
                       {name.removeprefix('guest/'): value for name,value in files.items() if name.startswith('guest/')})
     return cache / 'deployment.zip', cache / 'deployment.zip', cache / 'provider', cache / 'launch.py', 'published-beta'
 
@@ -870,7 +873,9 @@ def setup_mosaicary_structures():
     # Optional local authored Mosaicary inputs: no download, and no requirement
     # for unrelated deployments to carry the authoring repositories.
     from data.craftu_construct import craftu_content_project, prepare_structures
-    models = Path(os.environ.get('CINTER_CRAFTU_MODELS') or BUILDS/'Assets'/'Mosaicary').resolve()
+    from lifecycle.application_paths import application_root
+    assets = application_root()/'Assets'
+    models = Path(os.environ.get('CINTER_CRAFTU_MODELS') or assets/'Mosaicary').resolve()
     if os.environ.get('CINTER_CRAFTU_MODELS') and not (models/'Models').is_dir():
         raise RuntimeError('Configured Mosaicary Models directory missing: '+str(models))
     project = craftu_content_project(REPO, BUILDS)
@@ -879,7 +884,8 @@ def setup_mosaicary_structures():
             say('No world project configured; preparing base models only')
         else:
             say('Mosaicary CraftU placement plan: '+str(authored_member(authored_root(project), 'layout.json')))
-        return prepare_structures(models, project, BUILDS, say)
+        return prepare_structures(models, project, BUILDS, say, assets=assets,
+                                  structures=BUILDS/'Applications/CinterForgeCraftMaster/Intermediates/Mosaicary/Structures')
     else:
         say('Mosaicary Models absent at '+str(models/'Models')+'; skipping optional structure authoring cache')
     return None
@@ -1167,6 +1173,60 @@ def require_current_resources(target: str) -> None:
     say('Current authored resource Build: '+target)
 
 
+def compile_chat_agent(source: Path, destination: Path) -> None:
+    """Compile the platform-independent Java 17 agent with the native Setup JDK."""
+    if platform.system() == 'Darwin':
+        agent_java = Path(minecraft_data.verify_mac_jdk(BUILDS)['java'])
+    else:
+        host_target, host_arch = java_runtime.native_target()
+        agent_java = Path(java_runtime.verify_jdk(ROOT/'Server/Java', host_target, host_arch, minecraft_data, execute=True))
+    javac = agent_java.with_name('javac.exe' if os.name == 'nt' else 'javac')
+    if not javac.is_file():
+        raise RuntimeError('Setup-managed JDK has no javac: '+str(javac))
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='JavaChatAgent-', dir=destination.parent) as tmp:
+        classes = Path(tmp)/'Classes'; classes.mkdir()
+        run_command([str(javac),'--release','17','-d',str(classes),str(source)],stage='Java chat agent compile')
+        pending = Path(tmp)/destination.name
+        with ZipFile(pending,'w',compression=ZIP_DEFLATED) as archive:
+            archive.writestr('META-INF/MANIFEST.MF','Manifest-Version: 1.0\r\nPremain-Class: cinterforge.nativechat.ChatAgent\r\n\r\n')
+            for member in sorted(classes.rglob('*.class')):
+                archive.write(member,member.relative_to(classes).as_posix())
+        os.replace(pending, destination)
+
+
+def host_chat_agent_paths():
+    directory = ROOT/'Intermediates/JavaChatAgent'
+    return directory/'JavaChatAgent.jar', directory/'receipt.json'
+
+
+def build_host_chat_agent() -> None:
+    """Host Build data prepares portable bytecode before an offline guest Build."""
+    from lifecycle.runtime_api import server_sdk_members, server_sdk_root
+    jar, receipt = host_chat_agent_paths()
+    receipt.unlink(missing_ok=True)
+    source = server_sdk_members(server_sdk_root(BUILDS))['Java/ChatAgent.java']
+    source_hash = sha(source)
+    compile_chat_agent(source, jar)
+    if sha(source) != source_hash:
+        raise RuntimeError('ServerSDK Java chat agent source changed during Build')
+    write_json(receipt, {'source_sha256': source_hash, 'jar_sha256': sha(jar)})
+
+
+def copy_host_chat_agent(source: Path, destination: Path) -> None:
+    """Guests consume only host-produced bytecode bound to their staged source."""
+    jar, receipt = host_chat_agent_paths()
+    if any(p.is_symlink() or not p.is_file() for p in (jar, receipt)):
+        raise RuntimeError('Missing host Java chat agent Build; run ./Cinter build data on the host')
+    record = json.loads(receipt.read_text('utf-8'))
+    if record != {'source_sha256': sha(source), 'jar_sha256': sha(jar)}:
+        raise RuntimeError('Host Java chat agent Build does not match current ServerSDK source or JAR')
+    shutil.copy2(jar, destination)
+    if sha(destination) != record['jar_sha256']:
+        raise RuntimeError('Copied Java chat agent JAR checksum mismatch')
+    say('Verified host-compiled Java chat agent: '+str(destination))
+
+
 def build(target: str) -> None:
     # An attempted but unsuccessful Build must never authorize Stage/Test to
     # reuse the preceding executable. Preserve old binary bytes for diagnosis.
@@ -1198,21 +1258,12 @@ def build(target: str) -> None:
     if (agent_member not in resource_hashes or not agent_source.is_file()
             or sha(agent_source) != resource_hashes[agent_member]):
         raise RuntimeError('Incomplete CraftMaster Build resource closure: '+str(agent_source))
-    if platform.system() == 'Darwin':
-        agent_java = Path(minecraft_data.verify_mac_jdk(BUILDS)['java'])
+    agent_jar = build_data / 'JavaChatAgent.jar'
+    if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
+        copy_host_chat_agent(agent_source, agent_jar)
     else:
-        host_target, host_arch = java_runtime.native_target()
-        agent_java = Path(java_runtime.verify_jdk(ROOT/'Server/Java', host_target, host_arch, minecraft_data, execute=True))
-    javac = agent_java.with_name('javac.exe' if os.name == 'nt' else 'javac')
-    if not javac.is_file(): raise RuntimeError('Setup-managed JDK has no javac: '+str(javac))
-    with tempfile.TemporaryDirectory(prefix='JavaChatAgent-', dir=build_data.parent) as tmp:
-        classes = Path(tmp)/'Classes'; classes.mkdir()
-        run_command([str(javac),'--release','17','-d',str(classes),str(agent_source)],stage='Java chat agent compile')
-        with ZipFile(build_data/'JavaChatAgent.jar','w',compression=ZIP_DEFLATED) as archive:
-            archive.writestr('META-INF/MANIFEST.MF','Manifest-Version: 1.0\r\nPremain-Class: cinterforge.nativechat.ChatAgent\r\n\r\n')
-            for member in sorted(classes.rglob('*.class')):
-                archive.write(member,member.relative_to(classes).as_posix())
-    resource_hashes['JavaChatAgent.jar'] = sha(build_data/'JavaChatAgent.jar')
+        compile_chat_agent(agent_source, agent_jar)
+    resource_hashes['JavaChatAgent.jar'] = sha(agent_jar)
     source = ROOT / 'Intermediates' / target
     # A Terminal-managed source migration changes the native CMake source
     # directory. Never reuse a cache tied to the old sibling checkout.
@@ -1481,7 +1532,7 @@ def stage(target: str) -> None:
     from lifecycle import runtime_sdk
     runtime_sdk.stage(BUILDS, source=staging/'data/Projects/RuntimeSDK')
     if (staging/'data/craftu').is_dir():
-        stage_craftu_site(staging / 'data', BUILDS / 'Assets/craftu')
+        stage_craftu_site(staging / 'data', ROOT / 'RuntimeSDK/Distribution/craftu')
     # Restaging the exact accepted binary/resources does not invalidate Test.
     accepted_path = acceptance_root(target) / 'acceptance.json'
     if accepted_path.is_file():
@@ -2043,7 +2094,7 @@ def installed_story_runtime(target):
     extraction, download or content checksum gate belongs in this path.
     """
     arch = _runtime_env_arch(target)
-    root = BUILDS / 'CinterForgeServer' / 'Installed' / target / arch / 'RuntimeEnv'
+    root = BUILDS / 'Applications/Runtime' / target / arch / 'RuntimeEnv'
     receipt_path = root / 'terminal-install.json'
     launcher = root / ('python/python.exe' if target == 'win' else 'python/bin/cinter-python')
     bundle = root / 'python/iftoolchain'
@@ -2160,7 +2211,8 @@ def hosted_runtime(archive: Path, target: str, data: Path, source: dict, binary:
                '--hosted-world', world, '--hosted-export', export, '--hosted-name=' + source['name'],
                '--hosted-edition', 'java' if root.name == 'CinterForge' else 'bedrock',
                '--hosted-catalog', str(catalog)]
-    log = scratch / 'atlas.log'
+    log = LOGS.parent / 'Runtime/Hosted/atlas.log'
+    log.parent.mkdir(parents=True, exist_ok=True)
     with log.open('wb') as output:
         process = subprocess.Popen(command, cwd=scratch, env=env, stdin=subprocess.PIPE,
                                    stdout=output, stderr=subprocess.STDOUT)
@@ -2671,7 +2723,8 @@ class HostedDisplay:
         env.update(TMPDIR=str(temp), TMP=str(temp), TEMP=str(temp), XDG_CACHE_HOME=str(cache))
         # Standalone acquired story bytes belong to Builds, not a desktop install.
         stories = BUILDS / 'InteractiveFiction/Titles'
-        self.log = scratch / 'display.log'
+        self.log = LOGS.parent / 'Runtime/Hosted' / manager.app / 'display.log'
+        self.log.parent.mkdir(parents=True, exist_ok=True)
         command = [str(python), '-B', '-I', str(host/'display_host.py'), '--io', str(self.marker.parent),
                    '--catalog', str(catalog), '--current', current or '', '--stories', str(stories),
                    '--town-names', str(data/'TownNames.json')]
@@ -3232,7 +3285,9 @@ class CraftMasterManagement:
         # never leaves the user with an empty console and an unexplained error.
         from lifecycle.server_logs import append
         LOGS.mkdir(parents=True, exist_ok=True)
-        self.java_log = LOGS / ('managed-java-' + uuid.uuid4().hex + '.log')
+        self.java_log = LOGS.parent / 'Runtime/java.log'
+        self.java_log.parent.mkdir(parents=True, exist_ok=True)
+        self.java_log.write_text('', encoding='utf-8')
         append(self.java_log, 'Start Java requested: ' + row['name'])
         try:
             self._launch_java(row)
@@ -4125,7 +4180,7 @@ def start_craftmaster(*, installed=None, bind_address=None, open_browser=False, 
     # when the executing Python controller is installed separately on a VPS.
     runtime_api.installed_data = Path(installed[1]).absolute() if installed is not None else None
     try:
-        with capture(LOGS) as service_log:
+        with capture(LOGS.parent / 'Runtime') as service_log:
             return _start_craftmaster(installed=installed, bind_address=bind_address, service_log=service_log, open_browser=open_browser, stop_event=stop_event)
     finally:
         runtime_api.installed_data = previous_data
@@ -4679,30 +4734,42 @@ def diagnostics(args: list[str]) -> None:
 
 
 
+def staged_sdk_content():
+    """Read only the sealed native Stage; never open editable Story or Assets trees."""
+    from lifecycle import runtime_sdk
+    target = native_target()
+    stage = ROOT/'Stage'/target
+    data = stage/'data'
+    manifest = read_stage_manifest(target)['files']
+    verify_stage_inventory(stage, manifest, target)
+    closure = minecraft_data.verify_craftu_deployment_sources(data, manifest)
+    names = set(closure) | set(minecraft_data.content_members(data))
+    sdk = runtime_sdk.release_members(BUILDS, root=data/'Projects/RuntimeSDK')
+    names.update('data/Projects/RuntimeSDK/'+name for name in sdk)
+    files = {}
+    expected = {}
+    for name in sorted(names):
+        path = stage/name
+        if (not path.is_file() or any(p.is_symlink() for p in (path, *path.parents))
+                or sha(path) != manifest.get(name)):
+            raise RuntimeError('Invalid SDK Stage member: '+str(path)+'; run CraftMaster Build and Stage')
+        files[name] = path
+        expected[name] = manifest[name]
+    return files, expected
+
+
 def build_content() -> Path:
-    """Prepare content with the existing Mosaicary converter; no native build."""
+    """Package the verified SDK and CraftU Stage closure, without provisioning."""
     from lifecycle import deployment
     from data.craftu_construct import create
-    asset_check(REPO/'data', authored=True)
-    if setup_mosaicary_structures() is None:
-        raise RuntimeError('Current CraftU project and Mosaicary models required')
+    files, expected = staged_sdk_content()
     authored = REPO/'data'
-    closure = minecraft_data.craftu_runtime_sources(BUILDS, authored)
-    if not closure: raise RuntimeError('Current CraftU construction inputs required')
-    files = {'data/'+name:path for name,path in closure.items()}
-    project_data = minecraft_data.project_content_data(authored)
-    # An active content revision replaces the installed packs. Publish the same
-    # native pack composition as Build, including the shared SDK entrypoints.
-    minecraft_data.content_members(project_data)
-    packs = minecraft_data.combined_project_pack_sources(authored, project_data, BUILDS)
-    files.update({'data/'+name:path for name,path in packs.items()})
-    destination = BUILDS/'Assets/CraftUContent'
+    destination = ROOT/'RuntimeSDK/Distribution'
     destination.mkdir(parents=True,exist_ok=True)
     scratch_root = ROOT/'Intermediates'; scratch_root.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='CraftUContent-',dir=scratch_root) as temp:
         scratch = Path(temp)
-        manifest = {'schema':minecraft_data.CONTENT_SCHEMA,
-                    'files':{name:sha(path) for name,path in files.items()}}
+        manifest = {'schema':minecraft_data.CONTENT_SCHEMA, 'files':expected}
         receipt = scratch/'Content.json'; write_json(receipt,manifest)
         archive = scratch/'Content.zip'
         deployment.zip_files({**files,'Content.json':receipt},archive,say)
@@ -4715,7 +4782,7 @@ def build_content() -> Path:
         say(f'Content plan verified: {count} commands (no terrain modified)')
         # Same archive is available to the existing Assets publisher and direct SSH.
         result = destination/'Content.zip'
-        stage_craftu_site(data, BUILDS/'Assets/craftu')
+        stage_craftu_site(data, destination/'craftu')
         os.replace(archive,result)
         minecraft_data.json_write(destination/'catalog.json',minecraft_data.content_receipt(result))
         say('CraftU content ready: '+str(result)+' SHA-256='+sha(result))
@@ -4748,7 +4815,7 @@ def publish_projects(channel, cfg, scratch, *, selection=None, protect_edits=Fal
     from lifecycle import world_artifacts as artifacts
     m = minecraft_data
     prefix = m.projects_prefix(channel)
-    root = BUILDS / 'InteractiveFiction' / 'Projects'
+    root = projects_root()
     files = m.project_files(root, allow_empty=True)
     remote = r2._list_remote(cfg, prefix + '/Projects')
     base = artifacts.PUBLIC_WORLD_ORIGIN + prefix
@@ -4864,14 +4931,14 @@ def story_operation(action, channel, selection=None):
     raise ValueError('Unknown Story operation')
 
 
-def publish_content_channel(channel, *, archive=None, projects=True):
+def publish_content_channel(channel, *, archive=None, projects=False):
     from lifecycle import r2_transport as r2
     m=minecraft_data
     prefix=m.content_prefix(channel)
     cfg=cloudflare_config(CHANNELS[channel][0])
     r2._cache_purge_settings(cfg)
     # Check the source tree before changing the public content channel.
-    if projects: m.project_files(BUILDS/'InteractiveFiction'/'Projects')
+    if projects: m.project_files(projects_root())
     archive=archive or build_content(); record=m.content_receipt(archive)
     key=prefix+'/'+record['sha256']+'.zip'
     (ROOT/'Intermediates').mkdir(parents=True, exist_ok=True)
@@ -5309,8 +5376,9 @@ def dispatch(args: list[str]) -> None:
               '       ./Cinter setup|test <configured deployment>\n'
               '       ./Cinter report|setup|publish assets|stories <channel|configured deployment> [--select resource] [--replace]\n'
               '       ./Cinter publish assets|stories <destination> [destination ...] [--select resource] [--replace]\n'
-              '       ./Cinter build content | setup content local|beta|release|<configured deployment>\n'
-              '       ./Cinter publish content <internal|beta|release|local|configured deployment> [...] [--replace]\n'
+              '       ./Cinter report|setup|publish content internal (private Builds content)\n'
+              '       ./Cinter build sdk | stage sdk | setup sdk internal|beta|release|local|<configured deployment>\n'
+              '       ./Cinter publish sdk <internal|beta|release|local|configured deployment> [...]\n'
               '       ./Cinter publish <configured deployment> <admin_pass>\n'
               '       ./Cinter setup worlds <configured deployment> "<worldname>"\n'
               '       ./Cinter publish world|atlas \"<worldname>\" <configured deployment>\n'
@@ -5361,9 +5429,21 @@ def dispatch(args: list[str]) -> None:
         receipt = minecraft_data.build_story_item_packs(authored_projects_root(REPO, BUILDS)/args[2])
         say('Story item packs: '+str(receipt.parent))
         return
-    if args == ['build','content']:
-        return build_content()
-    if len(args)==3 and args[:2]==['setup','content']:
+    if len(args) >= 3 and action in ('report', 'setup', 'publish') and args[1:3] == ['content', 'internal']:
+        if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
+            raise RuntimeError('Library synchronization requires the native authoring host')
+        import argparse
+        from lifecycle import library_sync
+        parser = argparse.ArgumentParser(prog=f'./Cinter {action} content internal')
+        if action != 'report':
+            parser.add_argument('--replace', action='store_true')
+        options = parser.parse_args(args[3:])
+        result = library_sync.operation(sys.modules[__name__], 'content', action, 'internal',
+                                        replace=getattr(options, 'replace', False))
+        if action == 'report':
+            print(json.dumps(result, sort_keys=True), flush=True)
+        return
+    if len(args)==3 and args[:2]==['setup','sdk']:
         if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
             raise RuntimeError('Content installation requires a native host')
         from lifecycle import deployment
@@ -5372,8 +5452,9 @@ def dispatch(args: list[str]) -> None:
             url=os.environ.get('CINTER_CRAFTMASTER_INTERSERVER_URL') or 'https://'+deployment.target(destination)['publicHost']
         # A repository checkout can install content without a staged application.
         if destination=='internal':
-            return minecraft_data.setup_content(BUILDS,REPO/'data',destination,private_reader=story_reader(destination))
-        return minecraft_data.setup_content(BUILDS,REPO/'data',destination,interserver_url=url)
+            return minecraft_data.setup_content(BUILDS,REPO/'data',destination,private_reader=story_reader(destination), sdk=True)
+        return minecraft_data.setup_content(BUILDS,REPO/'data',destination,interserver_url=url, sdk=True,
+                                            local_directory=ROOT/'RuntimeSDK/Distribution')
     if len(args)>=3 and action in ('report','setup','publish') and args[1] in ('assets','stories'):
         if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
             raise RuntimeError('Library synchronization requires the native authoring host')
@@ -5399,35 +5480,33 @@ def dispatch(args: list[str]) -> None:
             result=library_sync.operation(sys.modules[__name__],args[1],action,dest,selection,**options)
             if action=='report': print(json.dumps(result,sort_keys=True),flush=True)
         return
-    if len(args)>=3 and args[:2]==['publish','content']:
+    if len(args)>=3 and args[:2]==['publish','sdk']:
         if os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT') or os.environ.get('CINTERFORGE_SETUP_DISABLE_UPLOADS')=='1':
-            raise RuntimeError('Content publication requires the native authoring host')
-        from lifecycle import deployment, library_sync
-        destinations = list(dict.fromkeys(args[2:])); replace='--replace' in destinations
-        if replace: destinations.remove('--replace')
+            raise RuntimeError('SDK publication requires the native authoring host')
+        from lifecycle import deployment
+        destinations = list(dict.fromkeys(args[2:]))
         if not destinations or any(d not in (*CHANNELS,'local') and d not in deployment.targets() for d in destinations):
-            raise ValueError('Unknown content destination')
-        # Build once, then synchronize complete source libraries before any
-        # runtime activation. A remote-only edit is not silently overwritten.
+            raise ValueError('Unknown SDK destination')
         archive = build_content()
-        remote_targets=[d for d in destinations if d!='local']
-        if remote_targets:
-            snapshot={k:library_sync.inventory(library_sync.library_root(BUILDS,k),k) for k in ('assets','stories')}
-            archive_hash=sha(archive)
-            for d in remote_targets:
-                for k in ('assets','stories'):
-                    library_sync.operation(sys.modules[__name__],k,'publish',d,replace=replace,
-                                           require_equal=True,expected_local=snapshot[k])
-            if sha(archive)!=archive_hash: raise RuntimeError('Generated content changed during publication')
+        archive_hash = sha(archive)
         for d in destinations:
+            if sha(archive) != archive_hash:
+                raise RuntimeError('SDK archive changed during publication')
             if d in CHANNELS:
                 publish_content_channel(d, archive=archive, projects=False)
-        for d in destinations:
-            if d=='local':
-                minecraft_data.setup_content(BUILDS,REPO/'data','local')
-            elif d not in CHANNELS:
+            elif d == 'local':
+                minecraft_data.setup_content(BUILDS,REPO/'data','local',sdk=True,
+                                             local_directory=ROOT/'RuntimeSDK/Distribution')
+            else:
                 deployment.local(sys.modules[__name__], 'content', d, content_archive=archive)
         return
+    if len(args)==2 and args[1]=='content':
+        raise ValueError('Use setup or publish content internal for the six Builds folders')
+    if len(args)>=2 and args[1]=='content':
+        raise ValueError('Builds content synchronization is internal only')
+    if len(args)==3 and args[0]=='deploy-serversdk':
+        from lifecycle import deployment
+        return deployment.local(sys.modules[__name__], 'server-sdk', args[1], content_archive=Path(args[2]).resolve())
     # A compiler guest is an offline software producer, not a Minecraft
     # installation. Do not run world commands (or selected-world acceptance)
     # using its reference mount or its disposable local home.
@@ -5512,7 +5591,10 @@ def dispatch(args: list[str]) -> None:
         say(json.dumps(getattr(runtime_sdk,args[0])(BUILDS), indent=2))
         return
     if args == ['build', 'data']:
-        return minecraft_data.build_data(BUILDS, REPO / 'data', say)
+        result = minecraft_data.build_data(BUILDS, REPO / 'data', say)
+        if not os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
+            build_host_chat_agent()
+        return result
     if args == ['build', 'mappings']:
         return minecraft_data.build_reviewed_mappings(BUILDS, REPO, say, run_command)
     if args == ['build', 'draft-mappings']:
@@ -5595,15 +5677,15 @@ def main(argv: list[str]) -> int:
                       XDG_CACHE_HOME=str(cache), PIP_CACHE_DIR=str(cache / 'pip'),
                       PYTHONDONTWRITEBYTECODE='1')
     tempfile.tempdir = str(temporary)
-    stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S-%f')
+    started_utc = dt.datetime.now(dt.timezone.utc).isoformat()
     logged_argv=list(argv)
     # Redact before creating filenames, receipts, or emitting logs; also redact invalid attempts.
-    if len(argv)==3 and argv[0]=='publish' and argv[1] not in ('world','atlas','domain','craftmaster','content'):
+    if len(argv)==3 and argv[0]=='publish' and argv[1] not in ('world','atlas','domain','craftmaster','content','sdk','assets','stories'):
         logged_argv[2]='[REDACTED]'
     if len(argv)==5 and argv[:3]==['all','linux','publish']:
         logged_argv[4]='[REDACTED]'
     label = re.sub(r'[^A-Za-z0-9_.-]+', '_', '-'.join(logged_argv or ['help']))[:100].strip('.') or 'command'
-    basename = f'{stamp}-{os.getpid()}-' + label
+    basename = label
     log = LOGS / (basename + '.log')
     result = LOGS / (basename + '.json')
     # Stream stderr/stdout live while teeing persistent output, including CMake.
@@ -5641,6 +5723,8 @@ def main(argv: list[str]) -> int:
                 f' ({time.monotonic() - started:.1f}s)')
             sys.stdout, sys.stderr = original_out, original_err
     write_json(result, {'command': logged_argv, 'exit_code': code, 'log': str(log),
+                        'started_utc': started_utc,
+                        'finished_utc': dt.datetime.now(dt.timezone.utc).isoformat(),
                         'seconds': round(time.monotonic() - started, 3)})
     print('[CRAFTMASTER] Log: ' + str(log), flush=True)
     return code

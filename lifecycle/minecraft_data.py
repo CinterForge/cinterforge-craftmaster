@@ -8,6 +8,8 @@ saves/CinterForge/ReferenceData. Offline compiler guests receive only that
 reference directory, independently of their native Java world discovery.
 """
 from __future__ import annotations
+
+from lifecycle.application_paths import application_root, projects_root
 import csv
 import errno
 import hashlib
@@ -314,7 +316,7 @@ def mac_jdk_paths(builds: Path):
         raise RuntimeError('Standalone Java server provisioning requires a native macOS host')
     architecture, pin = MAC_JDK_PINS[platform.machine()]
     filename = f'OpenJDK25U-jdk_{architecture}_mac_hotspot_25.0.5.1_2.tar.gz'
-    root = builds / 'Toolchains/Java/mac' / architecture / MAC_JDK_VERSION
+    root = application_root() / 'Toolchains/Java/mac' / architecture / MAC_JDK_VERSION
     return root, filename, pin
 
 
@@ -1373,15 +1375,17 @@ def craftu_runtime_sources(builds: Path, authored: Path):
     """Verified construction inputs from Setup; no authoring checkout on the host."""
     from data.craftu_construct import craftu_content_project, resolve_campus
     project = craftu_content_project(authored, builds)
-    models = Path(os.environ.get('CINTER_CRAFTU_MODELS') or builds/'Assets/Mosaicary').resolve()
+    from lifecycle.application_paths import application_root
+    assets = application_root()/'Assets'
+    models = Path(os.environ.get('CINTER_CRAFTU_MODELS') or assets/'Mosaicary').resolve()
     if project is None:
         # Unrelated converter-only builds remain supported. A deployment with
         # current authoring inputs must carry the complete construction closure.
         return {}
-    resolved = resolve_campus(project, models, builds/'Assets')
-    return _craftu_construction_sources(project, models, builds/'Assets/Mosaicary/Structures',
-                                       resolved=resolved, generated=builds/'CinterForgeCraftMaster/Intermediates/CraftUResolved',
-                                       assets=builds/'Assets')
+    resolved = resolve_campus(project, models, assets)
+    return _craftu_construction_sources(project, models, builds/'Applications/CinterForgeCraftMaster/Intermediates/Mosaicary/Structures',
+                                       resolved=resolved, generated=builds/'Applications/CinterForgeCraftMaster/Intermediates/CraftUResolved',
+                                       assets=assets)
 
 
 def _craftu_construction_sources(project: Path, models: Path, structures: Path, *, resolved=None, generated=None, assets=None):
@@ -1486,7 +1490,7 @@ def verify_craftu_deployment_sources(data: Path, declared: dict):
         return expected
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         raise RuntimeError('Incomplete CraftU content payload at '+str(root)+': '+str(exc)+
-                           '; run ./Cinter publish content on the authoring machine') from exc
+                           '; run ./Cinter publish sdk on the authoring machine') from exc
 
 
 CONTENT_SCHEMA = 'cinterforge.craftmaster.content.v1'
@@ -1539,6 +1543,11 @@ def verify_content(directory: Path, engine: Path):
                            + '; extra=' + repr(extra) + '; modified=' + repr(modified))
     closure = verify_craftu_deployment_sources(data, files)
     expected = set(closure) | set(content_members(data))
+    sdk = data/'Projects/RuntimeSDK'
+    if sdk.exists():
+        from lifecycle import runtime_sdk
+        members = runtime_sdk.release_members(directory, root=sdk)
+        expected.update('data/Projects/RuntimeSDK/'+name for name in members)
     if expected != set(files): raise RuntimeError('Unexpected content file inventory')
     for name in ('help','give','construct','construct_testgrounds','cancel'):
         path = data/'java_object_datapack/data/cinter/function'/ (name+'.mcfunction')
@@ -1547,7 +1556,7 @@ def verify_content(directory: Path, engine: Path):
 
 
 def content_root(builds: Path):
-    return builds/'CinterForgeCraftMaster/Content'
+    return builds/'Applications/CinterForgeCraftMaster/Content'
 
 
 def active_content(builds: Path, fallback: Path):
@@ -1676,7 +1685,7 @@ def store_content_distribution(directory, archive, revision):
     return record
 
 
-def install_content(builds, engine, archive, revision, report=print):
+def install_content(builds, engine, archive, revision, report=print, *, require_sdk=False):
     """Verify a portable content package, then atomically select it. No world edits."""
     if not isinstance(revision,str) or not re.fullmatch(r'[a-f0-9]{64}',revision): raise ValueError('Invalid content revision')
     root=content_root(builds)
@@ -1687,6 +1696,8 @@ def install_content(builds, engine, archive, revision, report=print):
         pending=Path(temp)/'Revision'; pending.mkdir()
         content_artifacts().extract_regular_zip(archive, pending, report, limit=CONTENT_LIMIT, ignore_metadata=True)
         verify_content(pending,engine)
+        if require_sdk and not (pending/'data/Projects/RuntimeSDK/Manifest.json').is_file():
+            raise RuntimeError('Published SDK archive is missing RuntimeSDK; publish sdk first')
         if digest(archive)!=revision: raise RuntimeError('Content archive changed during verification')
         destination=root/revision
         if destination.is_symlink(): raise RuntimeError('Linked content revision')
@@ -1695,6 +1706,10 @@ def install_content(builds, engine, archive, revision, report=print):
             except OSError:
                 if not destination.is_dir(): raise
         verify_content(destination,engine)
+        sdk = destination/'data/Projects/RuntimeSDK'
+        if sdk.is_dir():
+            from lifecycle import runtime_sdk
+            runtime_sdk.stage(builds, source=sdk)
         if (root/'Active.json').is_symlink(): raise RuntimeError('Linked content pointer')
         json_write(root/'Active.json',{'sha256':revision})
     report('CraftU content activated: '+revision+'; use cinter:construct_craftu or cinter:reload_content in the Java console')
@@ -1702,7 +1717,7 @@ def install_content(builds, engine, archive, revision, report=print):
 
 
 def content_prefix(channel):
-    if channel not in ('beta','release'): raise ValueError('Content channel must be beta or release')
+    if channel not in ('internal','beta','release'): raise ValueError('SDK channel must be internal, beta or release')
     return 'CinterForgeCraftMaster/Content'+('/beta' if channel=='beta' else '')
 
 
@@ -1776,7 +1791,7 @@ def project_scope(names, selection):
 
 def project_sync_receipt(builds, channel):
     projects_prefix(channel)  # validate channel before forming the filename
-    return builds / 'CinterForgeCraftMaster' / 'Sync' / ('Stories-' + channel + '.json')
+    return builds / 'Applications/CinterForgeCraftMaster' / 'Sync' / ('Stories-' + channel + '.json')
 
 
 def project_sync_baseline(builds, channel):
@@ -1812,7 +1827,7 @@ def compare_sync_files(local, remote, previous):
 def story_sync_status(builds, channel, open_url, origin, *, selection=None):
     with open_url(origin.rstrip('/') + '/' + projects_prefix(channel) + '/Projects.json') as response:
         remote = validate_project_manifest(json.load(response))
-    root = builds / 'InteractiveFiction' / 'Projects'
+    root = projects_root()
     local = project_manifest(project_files(root, allow_empty=True))['files'] if root.exists() else {}
     previous = project_sync_baseline(builds, channel)
     scope = project_scope(local.keys() | remote.keys() | previous.keys(), selection)
@@ -1832,7 +1847,7 @@ def restore_projects(builds, channel, open_url, origin, report=print, *, selecti
     base = origin.rstrip('/') + '/' + projects_prefix(channel)
     with open_url(base + '/Projects.json') as response:
         files = validate_project_manifest(json.load(response))
-    root = builds / 'InteractiveFiction' / 'Projects'
+    root = projects_root()
     root.mkdir(parents=True, exist_ok=True)
     if root.resolve() != root.absolute():
         raise RuntimeError('Linked Projects directory')
@@ -1951,16 +1966,16 @@ def download_content_archive(open_url, base, record, archive, report):
     report(f'Download verified: {total:,} bytes')
 
 
-def setup_content(builds, engine, target, *, local_directory=None, interserver_url=None, report=print, private_reader=None):
+def setup_content(builds, engine, target, *, local_directory=None, interserver_url=None, report=print, private_reader=None, sdk=False):
     """Consumer path for local distributions, public CDN, or authenticated InterServer."""
     if target=='local':
-        directory=local_directory or builds/'Assets/CraftUContent'
+        directory=local_directory or builds/'Applications/CinterForgeCraftMaster/RuntimeSDK/Distribution'
         if any(p.is_symlink() for p in (directory, directory/'catalog.json', directory/'Content.zip')):
             raise RuntimeError('Linked local content distribution')
         record=content_catalog(json_read(directory/'catalog.json'))
         archive=directory/'Content.zip'
         if archive.is_symlink() or content_receipt(archive)!=record: raise RuntimeError('Local distribution checksum mismatch')
-        return install_content(builds,engine,archive,record['sha256'],report)
+        return install_content(builds,engine,archive,record['sha256'],report, **({'require_sdk': True} if sdk else {}))
     logout=None
     if target in ('internal','beta','release'):
         artifacts=content_artifacts()
@@ -2014,8 +2029,8 @@ def setup_content(builds, engine, target, *, local_directory=None, interserver_u
             archive=Path(temp)/'Content.zip'
             record=download_content_catalog(open_url,base)
             download_content_archive(open_url,base,record,archive,report)
-            installed = install_content(builds,engine,archive,record['sha256'],report)
-            if target in ('internal', 'beta', 'release'):
+            installed = install_content(builds,engine,archive,record['sha256'],report, **({'require_sdk': True} if sdk else {}))
+            if not sdk and target in ('internal', 'beta', 'release'):
                 restore_projects(builds, target, open_url, artifacts.PUBLIC_WORLD_ORIGIN, report, protect_edits=True)
             return installed
     finally:
@@ -2024,7 +2039,7 @@ def setup_content(builds, engine, target, *, local_directory=None, interserver_u
             except (OSError,RuntimeError): report('InterServer session logout could not be confirmed; session expires automatically')
 
 
-def installed_content_setup(engine, state, target, local_directory=None, interserver_url=None):
+def installed_content_setup(engine, state, target, local_directory=None, interserver_url=None, *, sdk=False):
     """Validate the packaged runtime before any content installation."""
     manifest_path=engine.parent/'manifest.json'
     if manifest_path.is_symlink(): raise RuntimeError('Linked CraftMaster Stage manifest')
@@ -2034,7 +2049,7 @@ def installed_content_setup(engine, state, target, local_directory=None, interse
         path=engine/name
         if path.is_symlink() or digest(path)!=manifest['files'].get('data/'+name):
             raise RuntimeError('CraftMaster runtime checksum mismatch: '+name)
-    return setup_content(state,engine,target,local_directory=local_directory,interserver_url=interserver_url)
+    return setup_content(state,engine,target,local_directory=local_directory,interserver_url=interserver_url,sdk=sdk)
 
 
 def installed_story_attach(engine: Path, project: Path, world: Path):
@@ -2069,13 +2084,14 @@ if __name__ == '__main__':
     # Installed application commands delegate to the same owner implementation.
     try:
         engine = Path(__file__).resolve().parent
-        if len(sys.argv) == 6 and sys.argv[1] == 'setup-content':
+        if len(sys.argv) == 6 and sys.argv[1] in ('setup-content', 'setup-sdk'):
             installed_content_setup(engine, Path(sys.argv[2]).resolve(), sys.argv[3],
-                                    Path(sys.argv[4]) if sys.argv[4] else None, sys.argv[5] or None)
+                                    Path(sys.argv[4]) if sys.argv[4] else None, sys.argv[5] or None,
+                                    sdk=sys.argv[1]=='setup-sdk')
         elif len(sys.argv) == 5 and sys.argv[1:3] == ['story', 'attach']:
             target = installed_story_attach(engine, Path(sys.argv[3]), Path(sys.argv[4]))
             print('World Story resources: ' + str(target), flush=True)
         else:
-            raise ValueError('Expected setup-content or story attach <project> <Java-save>')
+            raise ValueError('Expected setup-sdk or story attach <project> <Java-save>')
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
         raise SystemExit('CraftMaster command failed: ' + str(exc)) from None

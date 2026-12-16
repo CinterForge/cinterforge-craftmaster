@@ -18,7 +18,7 @@ Inputs resolved beside --build-rules-from:
   minecraft_wiki_block_states_flat.csv
   --resources: standalone CraftMaster data/Resources.json
 
-Outputs in Builds/CinterForgeCraftMaster/Data/ReviewedMappings/:
+Outputs in Builds/Applications/CinterForgeCraftMaster/Data/ReviewedMappings/:
   ResourcesNew.json
   ResourcesNew.final_engine_report.json
   ResourcesNew.final_engine_report.xlsx

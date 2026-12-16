@@ -194,7 +194,7 @@ def shared_sdk_root(project=None, *, data=None):
         root = Path(data)/'Projects/RuntimeSDK'
     elif local.name == 'lifecycle' and (local.parent/'Cinter').is_file():
         builds = Path(os.environ.get('CINTER_BUILDS_ROOT') or local.parent.parent/'Builds')
-        root = builds/'CinterForgeCraftMaster/RuntimeSDK/Stage/RuntimeSDK'
+        root = builds/'Applications/CinterForgeCraftMaster/RuntimeSDK/Stage/RuntimeSDK'
     else:
         # Installed controller modules live either in data/ or data/lifecycle/.
         root = (local.parent if local.name == 'lifecycle' else local)/'Projects/RuntimeSDK'

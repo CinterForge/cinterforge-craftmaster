@@ -10,11 +10,11 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 def artifact(builds):
-    return Path(builds) / 'CinterForgeCraftMaster/RuntimeSDK/Build'
+    return Path(builds) / 'Applications/CinterForgeCraftMaster/RuntimeSDK/Build'
 
 
 def distribution(builds):
-    return Path(builds) / 'CinterForgeCraftMaster/RuntimeSDK/Stage/RuntimeSDK'
+    return Path(builds) / 'Applications/CinterForgeCraftMaster/RuntimeSDK/Stage/RuntimeSDK'
 
 
 def _debris(path):
@@ -123,7 +123,6 @@ def build(builds):
 def stage(builds, *, source=None):
     """Promote the verified Build (or its sealed native copy), never rebuild."""
     import tempfile
-    from lifecycle.driver import cleanup_craftu_site_scratch
     source = Path(source) if source is not None else artifact(builds)
     members = release_members(builds, root=source)
     target = distribution(builds).absolute()
@@ -169,7 +168,7 @@ def stage(builds, *, source=None):
             raise
     finally:
         if not preserve_previous:
-            cleanup_craftu_site_scratch(scratch, label='RuntimeSDK Stage')
+            shutil.rmtree(scratch)
     return {'changed': True, 'path': str(target)}
 
 

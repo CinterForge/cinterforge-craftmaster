@@ -10,6 +10,12 @@ def test_capture_and_bounded_tail(tmp_path):
     with server_logs.capture(tmp_path) as path:
         print('CraftMaster startup')
         assert server_logs.tail(path)['text'] == 'CraftMaster startup\n'
+    assert path == tmp_path / 'management.log'
+    with server_logs.capture(tmp_path) as second:
+        assert second == path
+        print('Second startup')
+    assert path.read_text() == 'Second startup\n'
+    assert list(tmp_path.glob('*.log')) == [path]
     path.write_bytes(b'old\n' * server_logs.MAX_BYTES + b'newest\n')
     result = server_logs.tail(path)
     assert result['truncated'] and result['text'].endswith('newest\n')
@@ -21,7 +27,7 @@ def test_capture_and_bounded_tail(tmp_path):
 
 
 def test_management_log_routes_during_operation(tmp_path):
-    manager = Mock(); manager._world_settings.return_value = {}
+    manager = Mock(); manager.app = 'CinterForgeCraftMaster'; manager._world_settings.return_value = {}
     manager._log_path.return_value = tmp_path/'bedrock.log'
     manager.install_log = tmp_path/'install.log'
     control = driver.CraftMasterManagement('linux', tmp_path/'bin', tmp_path, manager)
@@ -58,7 +64,7 @@ def test_management_log_routes_during_operation(tmp_path):
 
 def test_bedrock_prelaunch_failure_is_visible_in_live_console(tmp_path, monkeypatch):
     import pytest
-    manager = Mock(); manager._world_settings.return_value = {}
+    manager = Mock(); manager.app = 'CinterForgeCraftMaster'; manager._world_settings.return_value = {}
     manager.status.return_value = {'running': False}
     path = tmp_path/'bedrock.log'; path.write_text('OLD RUN: Server started.\n')
     manager._log_path.return_value = path
@@ -84,7 +90,7 @@ def test_bedrock_prelaunch_failure_is_visible_in_live_console(tmp_path, monkeypa
 
 
 def test_bedrock_launch_progress_and_retry(tmp_path, monkeypatch):
-    manager = Mock(); manager._world_settings.return_value = {}
+    manager = Mock(); manager.app = 'CinterForgeCraftMaster'; manager._world_settings.return_value = {}
     manager.status.return_value = {'running': False}
     path = tmp_path/'bedrock.log'; manager._log_path.return_value = path
     control = driver.CraftMasterManagement('linux', tmp_path/'bin', tmp_path, manager)
@@ -132,12 +138,12 @@ def test_installed_bedrock_start_uses_installed_runtime(tmp_path, monkeypatch):
     """Installed Start must never consult developer Setup or extract a ZIP."""
     state = tmp_path/'InstalledState'
     monkeypatch.setattr(driver, 'BUILDS', state)
-    monkeypatch.setattr(driver, 'ROOT', state/'CinterForgeCraftMaster')
+    monkeypatch.setattr(driver, 'ROOT', state/'Applications/CinterForgeCraftMaster')
     monkeypatch.setattr(driver, 'INSTALLED_SERVERS', tmp_path/'Servers')
     monkeypatch.setattr(driver, '_runtime_env_arch', lambda target: 'x64')
     for name in ('read_setup_receipt', 'verified_runtime_env', 'cached_host_runtime'):
         monkeypatch.setattr(driver, name, Mock(side_effect=AssertionError(name)))
-    env = state/'CinterForgeServer/Installed/linux/x64/RuntimeEnv'
+    env = state/'Applications/Runtime/linux/x64/RuntimeEnv'
     launcher = env/'python/bin/cinter-python'
     launcher.parent.mkdir(parents=True); launcher.touch(); launcher.chmod(0o755)
     engine = env/'python/iftoolchain/CinterForgeServer/cf/ifserver/engine'
@@ -148,7 +154,7 @@ def test_installed_bedrock_start_uses_installed_runtime(tmp_path, monkeypatch):
     (env/'terminal-install.json').write_text(json.dumps({
         'schema':'cinterforge.terminal.server-environment.v1',
         'artifact':{'platform':'linux','arch':'x64'}}))
-    manager = Mock(); manager._world_settings.return_value = {}
+    manager = Mock(); manager.app = 'CinterForgeCraftMaster'; manager._world_settings.return_value = {}
     manager.status.return_value = {'running':False}
     manager._log_path.return_value = tmp_path/'bedrock.log'
     manager.run_root = tmp_path/'Run'

@@ -19,7 +19,7 @@ launch.set('customWorkingDirectory',str(root))
 exe=launch.find('PathRunnable')
 if exe is None:
     raise SystemExit('No PathRunnable')
-exe.set('FilePath',str(builds/'CinterForgeCraftMaster/Intermediates/XcodeDebug/CinterForgeCraftMaster'))
+exe.set('FilePath',str(builds/'Applications/CinterForgeCraftMaster/Intermediates/XcodeDebug/CinterForgeCraftMaster'))
 arguments=['convert','--world',str(world),'--dimensions','all','--data-dir',str(world.parent/'CinterForge/ReferenceData/Runtime/mac/data')]
 args=launch.find('CommandLineArguments')
 if args is None:

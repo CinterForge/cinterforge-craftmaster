@@ -55,10 +55,11 @@ def append(path, message):
 def capture(directory):
     """Mirror the management service's own output; do not read global journals."""
     directory.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-%f')
-    path = directory / f'managed-craftmaster-{stamp}-{os.getpid()}.log'
+    path = directory / 'management.log'
     lock = threading.RLock()
-    with path.open('x', encoding='utf-8') as stream:
+    if path.is_symlink():
+        raise OSError('Linked managed log: ' + str(path))
+    with path.open('w', encoding='utf-8') as stream:
         class Tee:
             def __init__(self, original): self.original = original
             def write(self, data):

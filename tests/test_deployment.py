@@ -32,6 +32,48 @@ def test_reject_bad_target(raw,monkeypatch):
     with pytest.raises(ValueError): dep.target('testhost')
 
 
+def test_provision_native_logs_for_service_account(monkeypatch):
+    monkeypatch.setattr(dep, 'targets', lambda: {'testhost': {'host': 'example.org'}})
+    ssh = dep.SSH(dep.target('testhost'), driver)
+    commands = []
+    monkeypatch.setattr(ssh, 'run', lambda script, label: commands.append((script, label)))
+    ssh.provision()
+    script, label = commands[0]
+    assert label == 'Provision Linux host'
+    log_root = ssh.data + '/Logs'
+    owned = next(line for line in script.splitlines()
+                 if line.startswith('install -d -m 0750 -o '))
+    assert f'-o {dep.ACCOUNT} -g {dep.ACCOUNT}' in owned
+    assert log_root in owned.split()
+    assert f'runuser -u {dep.ACCOUNT} -- test -w {log_root}' in script
+    assert f'runuser -u {dep.ACCOUNT} -- test -x {log_root}' in script
+    assert 'install -d -m 0755 ' + ssh.install in script
+    assert 'chown -R' not in script
+
+
+@pytest.mark.parametrize('journal_fails', [False, True])
+def test_failed_deployment_prints_journal_without_retry(monkeypatch, journal_fails):
+    monkeypatch.setattr(dep, 'targets', lambda: {'testhost': {'host': 'example.org'}})
+    ssh = dep.SSH(dep.target('testhost'), Mock())
+    calls = []
+    failure = subprocess.CalledProcessError(1, ['publish'])
+
+    def run(script, label):
+        calls.append((script, label))
+        if label == 'Remote publish':
+            raise failure
+        if journal_fails:
+            raise subprocess.CalledProcessError(1, ['journalctl'])
+
+    monkeypatch.setattr(ssh, 'run', run)
+    with pytest.raises(subprocess.CalledProcessError) as caught:
+        ssh.operation('/opt/controller', 'publish', 'fixture')
+    assert caught.value is failure
+    assert [label for _, label in calls] == [
+        'Remote publish', 'Management service journal after failed deployment']
+    assert calls[1][0] == f'journalctl -u {dep.SERVICE} -n 100 --no-pager'
+
+
 def test_pack_extract_and_progress(tmp_path):
     source=tmp_path/'source';source.write_bytes(b'x'*2097152)
     archive=tmp_path/'archive.zip';messages=[]
@@ -446,14 +488,14 @@ def test_content_channel_publisher_commits_after_package_verification(tmp_path,m
     monkeypatch.setattr(r2,'_put_file',put); monkeypatch.setattr(r2,'_get_file',get)
     monkeypatch.setattr(driver.urllib.request,'urlopen',cdn)
     for channel in ('beta','release'):
-        driver.publish_content_channel(channel)
+        driver.publish_content_channel(channel, projects=False)
         prefix=cm.content_prefix(channel); package=prefix+'/'+record['sha256']+'.zip'; catalog=prefix+'/catalog.json'
         assert json.loads(store[catalog])==record
         assert events.index(('put',package))<events.index(('get',package))<events.index(('cdn',package))<events.index(('put',catalog))<events.index(('cdn',catalog))
     prior=dict(store)
     def corrupt(req,timeout): return io.BytesIO(b'corrupt')
     monkeypatch.setattr(driver.urllib.request,'urlopen',corrupt)
-    with pytest.raises(RuntimeError,match='checksum mismatch'): driver.publish_content_channel('beta')
+    with pytest.raises(RuntimeError,match='checksum mismatch'): driver.publish_content_channel('beta', projects=False)
     assert store==prior
 
 
@@ -806,7 +848,7 @@ def test_controller_package_from_developer_and_installed_layout(tmp_path, monkey
     shutil.copytree(stage, data/'ServerSDK')
     owner = data/'ServerSDK/Bedrock/CinterForgeBedrockAccess.py'
     shutil.copy2(owner, data/'CinterForgeBedrockAccess.py')
-    state = tmp_path/'TerminalState'
+    state = tmp_path/'CinterForge'
     state.mkdir()
     monkeypatch.setattr(driver, 'REPO', package)
     monkeypatch.setattr(driver, 'BUILDS', state)
@@ -1346,3 +1388,29 @@ def test_pull_new_world_and_unpublish_all_saves(tmp_path,monkeypatch):
         assert (recovery/name/record['archive']).is_file()
     assert (result/'edited.txt').read_text()=='latest remote save'
     assert dep.saved_hosted_world(source) is None
+
+
+def test_server_sdk_interserver_installs_sealed_stage_without_touching_release(tmp_path):
+    from lifecycle import runtime_api
+    from zipfile import ZipFile
+    import hashlib
+    cfg={'dataRoot':str(tmp_path/'State')}
+    root=tmp_path/'State'
+    live=root/'Release/data/ServerSDK/__init__.py'
+    live.parent.mkdir(parents=True); live.write_bytes(b'live')
+    archive=tmp_path/'ServerSDK.zip'
+    def package(payload, corrupt=False):
+        with ZipFile(archive,'w') as z:
+            z.writestr('ServerSDK/__init__.py',payload)
+            z.writestr('ServerSDK/Manifest.json',json.dumps({'schema':'cinterforge.server-sdk.v1',
+                'files':{'__init__.py':hashlib.sha256(b'bad' if corrupt else payload).hexdigest()}}))
+    package(b'first')
+    dep._install_server_sdk(cfg,archive,dep.digest(archive))
+    stage=runtime_api.server_sdk_root(root/'Builds')
+    assert (stage/'__init__.py').read_bytes()==b'first'
+    package(b'bad update',True)
+    with pytest.raises(ValueError,match='manifest mismatch'):
+        dep._install_server_sdk(cfg,archive,dep.digest(archive))
+    assert (stage/'__init__.py').read_bytes()==b'first'
+    assert live.read_bytes()==b'live'
+    assert list(stage.parent.iterdir())==[stage]

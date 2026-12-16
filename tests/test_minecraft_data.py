@@ -73,7 +73,7 @@ class ReferenceDataTest(unittest.TestCase):
     def test_repository_content_commands_do_not_require_stage(self):
         with tempfile.TemporaryDirectory() as temp:
             builds = Path(temp) / 'Builds'
-            root = builds / 'CinterForgeCraftMaster'
+            root = builds / 'Applications/CinterForgeCraftMaster'
             with patch.object(driver, 'BUILDS', builds), patch.object(driver, 'ROOT', root), \
                     patch.dict(os.environ, {'CINTER_CRAFTMASTER_REFERENCE_ROOT': '',
                                             'CINTERFORGE_SETUP_DISABLE_UPLOADS': '0'}), \
@@ -94,14 +94,14 @@ class ReferenceDataTest(unittest.TestCase):
         from data import craftu_construct as c
         with tempfile.TemporaryDirectory() as temp:
             builds = Path(temp) / 'Builds'
-            projects = builds / 'InteractiveFiction/Projects'
+            projects = builds.parent / 'CinterForge/Projects'
             owner = projects / 'STORY-CraftMaster-University'
             lobby = projects / 'STORY-Lets-All-Go-to-the-Lobby'
             dracula = projects / 'STORY-Dracula'
             for project in (owner, lobby, dracula):
                 (project / 'Data').mkdir(parents=True)
                 (project / 'Data/layout.json').write_text('{}')
-            with patch.dict(os.environ, {'CINTER_WORLD_PROJECT': '', 'CINTER_CRAFTU_PROJECT': ''}), \
+            with patch.dict(os.environ, {'CINTER_WORLD_PROJECT': '', 'CINTER_CRAFTU_PROJECT': '', 'CINTERFORGE_PROJECTS_ROOT': str(projects)}), \
                     patch.object(driver, 'BUILDS', builds), \
                     patch.object(c, 'prepare_structures', return_value={'variants': 1}) as prepare:
                 self.assertEqual(c.project_content_data(driver.REPO, builds), owner / 'Data')
@@ -126,18 +126,18 @@ class ReferenceDataTest(unittest.TestCase):
             builds = Path(directory)
             local = builds/'OwnerSDK'
             shutil.copytree(sdk,local,ignore=shutil.ignore_patterns('__pycache__','.DS_Store','._*','Intermediates','Build','Index'))
-            lobby = builds/'InteractiveFiction/Projects'/canonical.name
+            lobby = builds/'Projects'/canonical.name
             shutil.copytree(canonical,lobby,ignore=shutil.ignore_patterns('__pycache__','.DS_Store','._*','Intermediates','Build','Index','Game','Site'))
-            staged = builds/'CinterForgeServer/ServerSDK/Stage/ServerSDK'
+            staged = builds/'Applications/CinterForgeServer/ServerSDK/Stage/ServerSDK'
             shutil.copytree(server_sdk_root(driver.BUILDS),staged)
             shutil.copytree(distribution(driver.BUILDS),distribution(builds))
             for story in ('STORY-Dracula','STORY-Candlewood'):
-                path=builds/'InteractiveFiction/Projects'/story/'Data'
+                path=builds/'Projects'/story/'Data'
                 path.mkdir(parents=True); (path/'layout.json').write_text('{}')
             (lobby/'Source/Intermediates').mkdir()
             (lobby/'Source/Intermediates/stale.json').write_text('{}')
             (lobby/'Source/.DS_Store').write_text('noise')
-            with patch.dict(os.environ,{'CINTER_BUILDS_ROOT':str(builds),'CINTERFORGE_ASSETS_ROOT':str(builds/'Assets'),'CINTERFORGE_PROJECTS_ROOT':'','CINTER_CRAFTU_PROJECT':'','CINTER_WORLD_PROJECT':''}), patch.object(driver,'BUILDS',builds), patch.object(owner,'craftmaster_assets',return_value=local):
+            with patch.dict(os.environ,{'CINTER_BUILDS_ROOT':str(builds),'CINTERFORGE_ASSETS_ROOT':str(builds/'Assets'),'CINTERFORGE_PROJECTS_ROOT':str(builds/'Projects'),'CINTER_CRAFTU_PROJECT':'','CINTER_WORLD_PROJECT':''}), patch.object(driver,'BUILDS',builds), patch.object(owner,'craftmaster_assets',return_value=local):
                 standalone=m.authored_runtime_sources(authored,driver.DATA,builds)
                 shared=local/'Java'
                 self.assertEqual(standalone['java_object_resources/pack.mcmeta'],shared/'java_object_resources/pack.mcmeta')
@@ -455,7 +455,7 @@ class ReferenceDataTest(unittest.TestCase):
         inputs=m.craftu_runtime_sources(driver.BUILDS,authored)
         self.assertIn('craftu_construction/Project/Data/layout.json',inputs)
         self.assertIn('craftu_construction/Mosaicary/MosaicaryStructures.zip',inputs)
-        test_root=driver.BUILDS/'CinterForgeCraftMaster/Tests';test_root.mkdir(parents=True,exist_ok=True)
+        test_root=driver.BUILDS/'Applications/CinterForgeCraftMaster/Tests';test_root.mkdir(parents=True,exist_ok=True)
         with tempfile.TemporaryDirectory(dir=test_root) as temp:
             root=Path(temp); stage=root/'Stage/linux'; staged=stage/'data'; isolated=root/'EmptyBuilds'
             isolated.mkdir(); world=root/'World';world.mkdir()
@@ -606,7 +606,7 @@ print('Pack and plan verified:',count)
         with tempfile.TemporaryDirectory() as temp:
             scratch = Path(temp)
             builds = scratch/'Builds'
-            projects = builds/'InteractiveFiction/Projects'
+            projects = builds/'Projects'
             page = projects/'STORY-CraftMaster-University/Data/craftu/index.html'
             page.parent.mkdir(parents=True)
             page.write_text('<html>Campus</html>')
@@ -644,7 +644,7 @@ print('Pack and plan verified:',count)
             def open_url(request, **kwargs):
                 url = request if isinstance(request,str) else request.full_url
                 return io.BytesIO(remote[unquote(urlsplit(url).path.lstrip('/'))])
-            with patch.object(driver, 'BUILDS', builds), patch.object(r2,'_put_file',side_effect=put), \
+            with patch.dict(os.environ, {'CINTERFORGE_PROJECTS_ROOT': str(projects)}), patch.object(driver, 'BUILDS', builds), patch.object(r2,'_put_file',side_effect=put), \
                     patch.object(r2,'_list_remote',side_effect=listing), patch.object(r2,'purge_bucket_cache'), \
                     patch.object(m.urllib.request,'urlopen',side_effect=open_url):
                 driver.publish_projects('beta', {}, scratch)
@@ -664,7 +664,8 @@ print('Pack and plan verified:',count)
                 driver.publish_projects('release', {}, scratch)
                 self.assertIn('InteractiveFiction/Projects/STORY-CraftMaster-University/Data/craftu/index.html',remote)
                 restored = scratch/'Restored'
-                local = restored/'InteractiveFiction/Projects/LOCAL/notes.txt'
+                local = restored/'Projects/LOCAL/notes.txt'
+                os.environ['CINTERFORGE_PROJECTS_ROOT'] = str(restored/'Projects')
                 local.parent.mkdir(parents=True); local.write_text('keep')
                 restored_root = m.restore_projects(restored,'beta',open_url,a.PUBLIC_WORLD_ORIGIN,lambda _:None)
                 self.assertEqual((restored_root/page.relative_to(projects)).read_bytes(),page.read_bytes())
@@ -686,7 +687,7 @@ print('Pack and plan verified:',count)
         with tempfile.TemporaryDirectory() as temp:
             scratch = Path(temp)
             builds = scratch/'Builds'
-            root = builds/'InteractiveFiction/Projects'
+            root = builds/'Projects'
             page = root/'STORY-Test/index.html'
             page.parent.mkdir(parents=True)
             page.write_bytes(b'original')
@@ -708,7 +709,7 @@ print('Pack and plan verified:',count)
             def open_url(request, **kwargs):
                 url = request if isinstance(request,str) else request.full_url
                 return io.BytesIO(store[unquote(urlsplit(url).path.lstrip('/'))])
-            with patch.object(driver,'BUILDS',builds), patch.object(r2,'_put_file',side_effect=put), \
+            with patch.dict(os.environ, {'CINTERFORGE_PROJECTS_ROOT': str(root)}), patch.object(driver,'BUILDS',builds), patch.object(r2,'_put_file',side_effect=put), \
                     patch.object(r2,'_list_remote',side_effect=listing), patch.object(r2,'purge_bucket_cache'), \
                     patch.object(m.urllib.request,'urlopen',side_effect=open_url):
                 prefix = 'InteractiveFiction/beta/'
@@ -766,7 +767,7 @@ print('Pack and plan verified:',count)
             self.skipTest('Optional authored CraftU inputs absent')
         archive=driver.build_content()
         revision=m.digest(archive)
-        test_root=driver.BUILDS/'CinterForgeCraftMaster/Tests'; test_root.mkdir(parents=True,exist_ok=True)
+        test_root=driver.BUILDS/'Applications/CinterForgeCraftMaster/Tests'; test_root.mkdir(parents=True,exist_ok=True)
         with tempfile.TemporaryDirectory(dir=test_root) as temp:
             root=Path(temp); builds=root/'Builds'; builds.mkdir()
             world=root/'World'; world.mkdir(); hosting=root/'Hosting'; hosting.mkdir()
@@ -797,7 +798,7 @@ print('Pack and plan verified:',count)
                                  ('java_server.py',authored/'java_server.py')):
                 shutil.copyfile(source,engine/name); files['data/'+name]=m.digest(engine/name)
             m.json_write(engine.parent/'manifest.json',{'schema':'cinterforge.craftmaster.stage.v1','files':files})
-            state=root/'TerminalState'; state.mkdir()
+            state=root/'CinterForge'; state.mkdir()
             env=dict(os.environ,PYTHONPATH='',CINTER_BUILDS_ROOT='',CINTER_CRAFTU_PROJECT='',CINTER_CRAFTU_MODELS='')
             result=subprocess.run([sys.executable,'-I','-B','-c',
                 'import sys,runpy; sys.path.insert(0,sys.argv[1]); sys.argv=sys.argv[2:]; runpy.run_path(sys.argv[0],run_name="__main__")',
@@ -821,7 +822,7 @@ print('Pack and plan verified:',count)
             self.assertEqual(pointer.read_bytes(),before)
             with patch.dict(sys.modules,{'minecraft_data':m,'world_artifacts':world_artifacts}):
                 j=runpy.run_path(str(authored/'java_server.py'))
-            with patch.dict(os.environ,{'CINTER_TERMINAL_RUNTIME_MODE':'installed','CINTER_TERMINAL_STATE_ROOT':str(state),'CINTER_BUILDS_ROOT':str(builds)}):
+            with patch.dict(os.environ,{'CINTER_TERMINAL_RUNTIME_MODE':'installed','CINTER_TERMINAL_WRITABLE_ROOT':str(state),'CINTER_BUILDS_ROOT':str(builds)}):
                 self.assertEqual(j['selected_content'](hosting,engine),m.content_root(state)/revision/'data')
             j['install_addon_data'](world,self.project_data)
             j['install_mosaicary_pack'](world,hosting,data)
@@ -846,7 +847,7 @@ print('Pack and plan verified:',count)
         import gzip
         import struct
         from zipfile import ZipFile
-        test_root=driver.BUILDS/'CinterForgeCraftMaster'/'Tests'
+        test_root=driver.BUILDS/'Applications/CinterForgeCraftMaster'/'Tests'
         test_root.mkdir(parents=True,exist_ok=True)
         with tempfile.TemporaryDirectory(dir=test_root) as temp:
             root=Path(temp); builds=root/'Builds'; models=builds/'Assets'/'Mosaicary'; folder=models/'Models'/'Example'
@@ -875,7 +876,7 @@ print('Pack and plan verified:',count)
             with patch.dict(sys.modules, {'minecraft_data': m, 'world_artifacts': world_artifacts}):
                 cache=runpy.run_path(str(driver.REPO/'data/java_server.py'))['mosaicary_cache']
             with patch.dict(os.environ,{'CINTER_BUILDS_ROOT':str(builds)}):
-                self.assertEqual(cache(builds/'CinterForgeCraftMaster'/'Run')[0],models/'MosaicaryStructures.zip')
+                self.assertEqual(cache(builds/'Applications/CinterForgeCraftMaster'/'Run')[0],models/'MosaicaryStructures.zip')
                 story=root/'Story'; (story/'Data').mkdir(parents=True); (story/'Data'/'layout.json').write_text('{}')
                 with patch.dict(os.environ,{'CINTER_WORLD_PROJECT':'','CINTER_CRAFTU_PROJECT':str(story)}):
                     self.assertEqual(c.inputs(root),(story,models))
@@ -896,7 +897,7 @@ print('Pack and plan verified:',count)
             self.assertNotEqual(first_bytes,(directory/entry['sections'][0]['file']).read_bytes())
             # No sibling project is required: Setup and a staged Java host use
             # the same Server-owned Builds project and its requested scale.
-            canonical=builds/'InteractiveFiction/Projects/STORY-CraftMaster-University'
+            canonical=builds/'Projects/STORY-CraftMaster-University'
             (canonical/'Data/java_object_datapack').mkdir(parents=True)
             (canonical/'Data/java_object_datapack/pack.mcmeta').write_bytes(pack_meta.read_bytes())
             (canonical/'Data/layout.json').write_text(json.dumps({'placements':[
@@ -904,7 +905,7 @@ print('Pack and plan verified:',count)
             with patch.object(driver,'BUILDS',builds), patch.dict(os.environ,{'CINTER_BUILDS_ROOT':str(builds),'CINTER_WORLD_PROJECT':'','CINTER_CRAFTU_PROJECT':'','CINTER_CRAFTU_MODELS':''}):
                 scaled=driver.setup_mosaicary_structures()
                 self.assertEqual((scaled['variants'],scaled['converted']),(2,1))
-                self.assertEqual(c.inputs(builds/'CinterForgeCraftMaster/Run'),(canonical,models))
+                self.assertEqual(c.inputs(builds/'Applications/CinterForgeCraftMaster/Run'),(canonical,models))
                 self.assertIn('Example/Asset.schem@2x1x2',c.load_structure_index(directory)['variants'])
                 with patch.dict(os.environ,{'CINTER_WORLD_PROJECT':'','CINTER_CRAFTU_PROJECT':str(root/'NoStory')}):
                     with self.assertRaisesRegex(ValueError,'Configured CraftU project missing'):
@@ -935,7 +936,7 @@ print('Pack and plan verified:',count)
         from zipfile import ZipFile
         from lifecycle import world_artifacts
         import runpy, sys
-        test_root=driver.BUILDS/'CinterForgeCraftMaster/Tests'; test_root.mkdir(parents=True,exist_ok=True)
+        test_root=driver.BUILDS/'Applications/CinterForgeCraftMaster/Tests'; test_root.mkdir(parents=True,exist_ok=True)
         with tempfile.TemporaryDirectory(dir=test_root) as temp:
             builds=Path(temp); assets=builds/'Assets'; models=assets/'Mosaicary'
             base=models/'Models/Existing/Asset.schem'; base.parent.mkdir(parents=True)
@@ -1098,7 +1099,7 @@ print('Pack and plan verified:',count)
         from data import craftu_construct as c
         import gzip, struct, shutil
         from zipfile import ZipFile
-        test_root=driver.BUILDS/'CinterForgeCraftMaster/Tests'; test_root.mkdir(parents=True,exist_ok=True)
+        test_root=driver.BUILDS/'Applications/CinterForgeCraftMaster/Tests'; test_root.mkdir(parents=True,exist_ok=True)
         with tempfile.TemporaryDirectory(dir=test_root) as temp:
             builds=Path(temp); assets=builds/'Assets'; models=assets/'Mosaicary'
             base=models/'Models/Base/Asset.schem'; base.parent.mkdir(parents=True)
@@ -3443,8 +3444,8 @@ class BedrockOwnershipTest(unittest.TestCase):
         from data import CinterForgeBedrockAccess as a
         with tempfile.TemporaryDirectory() as temp:
             builds = Path(temp)
-            guest = builds / 'CinterForgeServer/Dependencies/LinuxKit/mac/arm64'
-            run = builds / 'Run/Bedrock/CinterForgeCraftMaster'
+            guest = builds / 'Applications/CinterForgeServer/Dependencies/LinuxKit/mac/arm64'
+            run = builds / 'Servers/Run/Bedrock/CinterForgeCraftMaster'
             run.mkdir(parents=True)
             for name in ('CinterBDSVM', 'cinter-bds-kernel', 'cinter-bds-initrd.img',
                          'cinter-bds-cmdline', 'GuestRuntime/glibc-x86_64/ld-linux-x86-64.so.2',

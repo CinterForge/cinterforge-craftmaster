@@ -19,7 +19,7 @@ class LocalSSH:
         (remote/'Incoming').mkdir(parents=True)
     def capture_operation(self, controller, action, kind):
         assert action=='library-report'
-        return json.dumps(ls.inventory(ls.library_root(self.root/'Builds',kind),kind,missing_ok=True)).encode()
+        return json.dumps(ls.inventory(self.root/'Projects' if kind == 'stories' else self.root/'Builds'/ls.ROOTS[kind],kind,missing_ok=True)).encode()
     def upload(self, path):
         dst=self.root/'Incoming'/path.name; shutil.copyfile(path,dst); self.uploaded.append(path.name)
         return str(dst),dep.digest(dst)
@@ -37,7 +37,12 @@ class LocalSSH:
 
 @pytest.mark.parametrize('kind', ['assets','stories'])
 def test_identical_r2_and_server_roundtrip(tmp_path,monkeypatch,kind):
-    builds=tmp_path/'Builds'; root=ls.library_root(builds,kind); root.mkdir(parents=True)
+    builds=tmp_path/'Builds'
+    monkeypatch.setenv('CINTERFORGE_ROOT', str(tmp_path/'CinterForge'))
+    monkeypatch.delenv('CINTERFORGE_PROJECTS_ROOT', raising=False)
+    root=ls.library_root(builds,kind); root.mkdir(parents=True)
+    assert root == tmp_path/'CinterForge'/ls.ROOTS[kind]
+    write(builds, 'Assets/LegacyOnly.png', b'not part of the native library')
     name='Schematics/LightPost.schem' if kind=='assets' else 'STORY-Test/Data/layout.json'
     gone='Schematics/Old.schem' if kind=='assets' else 'STORY-Test/Data/old.json'
     new='Schematics/New.schem' if kind=='assets' else 'STORY-Test/Data/new.json'
@@ -64,12 +69,12 @@ def test_identical_r2_and_server_roundtrip(tmp_path,monkeypatch,kind):
                    if backend=='beta' else ls.ServerTransport(ssh,'controller',kind,scratch,lambda s:None))
         return ls.synchronize(src,local_builds,kind,backend,transport,action,scratch,selection=selection,report=lambda s:None)
     run('publish','beta'); run('publish','server')
-    remote=ls.library_root(ssh.root/'Builds',kind)
+    remote=ssh.root/'Projects' if kind == 'stories' else ssh.root/'Builds'/ls.ROOTS[kind]
     prefix='cinterforge/assets/beta' if kind=='assets' else 'InteractiveFiction/beta/Projects'
     index=prefix+'/index.json' if kind=='assets' else 'InteractiveFiction/beta/Projects.json'
     assert json.loads(store[index])==ls.inventory(root,kind)==ls.inventory(remote,kind)
     assert store[prefix+'/'+name]==(remote/name).read_bytes()==b'one'
-    assert not any('DS_Store' in k or '__MACOSX' in k or '._copy' in k for k in store)
+    assert not any('DS_Store' in k or '__MACOSX' in k or '._copy' in k or 'LegacyOnly.png' in k for k in store)
     # No unchanged file transfer.
     events.clear(); ssh.uploaded.clear(); run('publish','beta'); run('publish','server')
     assert not events and not ssh.uploaded
@@ -80,7 +85,7 @@ def test_identical_r2_and_server_roundtrip(tmp_path,monkeypatch,kind):
     assert json.loads(store[index])==ls.inventory(root,kind)==ls.inventory(remote,kind)
     assert prefix+'/'+gone not in store and not (remote/gone).exists()
     # A different author downloads directly from the server, then uploads an edit.
-    b=tmp_path/'OtherBuilds'; r=ls.library_root(b,kind)
+    b=tmp_path/'OtherBuilds'; r=tmp_path/'OtherCinterForge'/ls.ROOTS[kind]
     run('setup','server',r,b); assert ls.inventory(r,kind)==ls.inventory(remote,kind)
     write(r,name,b'three'); (r/new).unlink(); run('publish','server',r,b)
     status=run('report','server'); assert status['counts']['download']==2
@@ -94,9 +99,103 @@ def test_identical_r2_and_server_roundtrip(tmp_path,monkeypatch,kind):
     assert (root/name).read_bytes()==b'local' and (remote/name).read_bytes()==b'remote'
 
 
-def test_selected_asset_does_not_remove_other_assets(tmp_path):
+@pytest.mark.parametrize('kind', ['assets', 'stories', 'content'])
+def test_internal_publish_and_setup_use_native_library(tmp_path, monkeypatch, kind):
+    builds = tmp_path / 'Builds'
+    author = tmp_path / 'Author' / 'CinterForge'
+    recipient = tmp_path / 'Recipient' / 'CinterForge'
+    monkeypatch.setattr(driver, 'BUILDS', builds)
+    monkeypatch.setattr(driver, 'ROOT', tmp_path / 'CraftMaster')
+    driver.ROOT.mkdir()
+    monkeypatch.setenv('CINTERFORGE_ROOT', str(author))
+    monkeypatch.delenv('CINTERFORGE_PROJECTS_ROOT', raising=False)
+    monkeypatch.delenv('CINTERFORGE_SETUP_DISABLE_UPLOADS', raising=False)
+    name = 'Artwork/Cover.png' if kind == 'assets' else 'STORY-Test/Data/layout.json'
+    content_files = ('Registry/Input/Example/Cards.csv',
+                      'Registry/RawData/Example/source.json',
+                     'Registry/Output/Cards.zip', 'Registry/UCReg/RawImages/image.jpg',
+                     'Registry/UCReg/Database/data.db', 'Registry/UCReg/RawData/old.json',
+                     'RAG/corpus/records.jsonl')
+    excluded_files = ('Intermediates/RAG/generated.json', 'RegistryBackup/file.json',
+                      'RAGBackup/file.json', 'Logs/Registry/update.log')
+    local_logs = ('Registry/Logs/update.log', 'Registry/UCReg/registry_cron.log',
+                  'RAG/minecraft/datagen_attempt_1.log', 'RAG/minecraft/logs/latest.log')
+    if kind == 'content':
+        name='SharedCode/compile.sh'
+        for folder in ls.CONTENT_FOLDERS:
+            (builds/folder).mkdir(parents=True,exist_ok=True)
+        write(builds,name,b'authored content').chmod(0o755)
+        write(builds,'Applications/DoNotSync.bin',b'generated')
+        assert ls.CONTENT_FOLDERS == ('Templates', 'SharedCode', 'Lagomorph', 'Research',
+                                          'Registry', 'RAG')
+        for rel in (*content_files, *excluded_files, *local_logs):
+            path = builds / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(rel.encode())
+    else:
+        write(author / ls.ROOTS[kind], name, b'authored content')
+    write(builds, 'Assets/LegacyOnly.png', b'legacy content')
+    store = {}
+
+    def cloudflare_config(bucket):
+        assert bucket == 'cdn-assets-dev'
+        return {'object_prefix': 'cinterforge'}
+
+    def request(cfg, method, key):
+        assert method == 'GET'
+        if key not in store:
+            raise HTTPError(key, 404, 'Missing', {}, None)
+        return 200, {}, store[key]
+
+    def get(cfg, key, path, expected_size):
+        assert len(store[key]) == expected_size
+        write(path.parent, path.name, store[key])
+
+    monkeypatch.setattr(driver, 'cloudflare_config', cloudflare_config)
+    monkeypatch.setattr(r2, '_request', request)
+    monkeypatch.setattr(r2, '_put_file', lambda cfg, key, path: store.update({key: path.read_bytes()}))
+    monkeypatch.setattr(r2, '_get_file', get)
+    monkeypatch.setattr(r2, '_cache_purge_settings', lambda cfg: None)
+    monkeypatch.setattr(r2, 'purge_bucket_cache', lambda cfg: None)
+    driver.dispatch(['publish', kind, 'internal'])
+    assert any(key.endswith('/' + name) for key in store)
+    assert not any('LegacyOnly.png' in key for key in store)
+
+    monkeypatch.setenv('CINTERFORGE_ROOT', str(recipient))
+    monkeypatch.setattr(driver, 'BUILDS', tmp_path / 'RecipientBuilds')
+    driver.dispatch(['setup', kind, 'internal'])
+    destination = driver.BUILDS/name if kind=='content' else recipient/ls.ROOTS[kind]/name
+    assert destination.read_bytes() == b'authored content'
+    if kind=='content':
+        assert destination.stat().st_mode & 0o777 == 0o755
+        assert not (driver.BUILDS/'Applications/DoNotSync.bin').exists()
+        assert all((driver.BUILDS/folder).is_dir() for folder in ls.CONTENT_FOLDERS)
+        assert set(store) == ({'cinterforge/BuildsContent/index.json', 'cinterforge/BuildsContent/Files/'+name} |
+                              {'cinterforge/BuildsContent/Files/'+rel for rel in content_files})
+        transfers_before=dict(store)
+        driver.dispatch(['setup','content','internal'])
+        assert store==transfers_before
+        for rel in content_files:
+            assert (driver.BUILDS / rel).read_bytes() == rel.encode()
+        for rel in local_logs:
+            assert not (driver.BUILDS / rel).exists()
+            assert ls.ignored('content', rel)
+        for rel in ('Applications/Bad', 'Registry', 'RAG', *excluded_files):
+            assert not (driver.BUILDS / rel).is_file()
+            bad = ls.manifest('content', {rel: {'sha256': 'a'*64, 'bytes': 1, 'mode': 0o644}})
+            with pytest.raises(ValueError, match='Outside Builds content scope'):
+                ls.validate('content', bad)
+        for rel in ('RegistryBackup', 'RAGBackup', 'Intermediates/RAG', 'Logs'):
+            bad = ls.manifest('content', {rel + '/': ls.DIR})
+            with pytest.raises(ValueError, match='Outside Builds content scope'):
+                ls.validate('content', bad)
+    assert not (driver.BUILDS / 'Assets').exists()
+
+
+def test_selected_asset_does_not_remove_other_assets(tmp_path, monkeypatch):
+    monkeypatch.setenv('CINTERFORGE_ROOT', str(tmp_path/'CinterForge'))
     builds=tmp_path/'Builds'; root=ls.library_root(builds,'assets'); write(root,'Schematics/A.schem',b'a'); write(root,'Images/B.png',b'b')
-    ssh=LocalSSH(tmp_path/'server'); remote=ls.library_root(ssh.root/'Builds','assets')
+    ssh=LocalSSH(tmp_path/'server'); remote=ssh.root/'Builds/Assets'
     for index,selection in enumerate([None,'Schematics/A.schem']):
         scratch=tmp_path/f'work-{index}'; scratch.mkdir()
         if selection: (root/selection).unlink(); (root/'Images/B.png').unlink()
@@ -122,9 +221,10 @@ def test_cli_stacked_targets_and_selection(monkeypatch):
     assert calls==[('assets','publish','beta','Schematics/A.schem'),('assets','publish','interserver','Schematics/A.schem')]
 
 
-def test_explicit_replace_scoped_conflict_and_finder_directory(tmp_path):
+def test_explicit_replace_scoped_conflict_and_finder_directory(tmp_path, monkeypatch):
+    monkeypatch.setenv('CINTERFORGE_ROOT', str(tmp_path/'CinterForge'))
     builds=tmp_path/'Builds'; root=ls.library_root(builds,'assets'); write(root,'Schematics/Old/A.schem',b'a'); write(root,'Images/B.png',b'b')
-    ssh=LocalSSH(tmp_path/'server'); remote=ls.library_root(ssh.root/'Builds','assets')
+    ssh=LocalSSH(tmp_path/'server'); remote=ssh.root/'Builds/Assets'
     def run(i, action='publish', **opts):
         scratch=tmp_path/f'work-{i}'; scratch.mkdir()
         return ls.synchronize(root,builds,'assets','server',ls.ServerTransport(ssh,'controller','assets',scratch,lambda _:None),action,scratch,report=lambda _:None,**opts)
@@ -138,27 +238,32 @@ def test_explicit_replace_scoped_conflict_and_finder_directory(tmp_path):
     assert ls.inventory(remote,'assets')==ls.inventory(root,'assets')
 
 
-def test_content_publish_syncs_sources_before_same_archive_activation(tmp_path,monkeypatch):
-    builds=tmp_path/'Builds'; archive=write(builds,'Assets/CraftUContent/Content.zip',b'archive fixture')
-    write(builds,'InteractiveFiction/Projects/STORY-Test/Data/layout.json',b'layout')
-    monkeypatch.setattr(driver,'BUILDS',builds); monkeypatch.setattr(dep,'targets',lambda:{'interserver':{}})
+def test_sdk_publish_uses_one_archive_without_syncing_source_libraries(tmp_path,monkeypatch):
+    from lifecycle import runtime_sdk
+    builds=tmp_path/'Builds'
+    archive=write(builds,'Applications/CinterForgeCraftMaster/RuntimeSDK/Distribution/Content.zip',b'archive fixture')
+    monkeypatch.setattr(driver,'BUILDS',builds)
+    monkeypatch.setattr(dep,'targets',lambda:{'interserver':{}})
     events=[]
-    monkeypatch.setattr(driver,'build_content',lambda:events.append(('build',)) or archive)
-    def sync(d,kind,action,dest,**opts):
-        assert opts['expected_local']==ls.inventory(ls.library_root(builds,kind),kind)
-        assert opts['require_equal'] is True
-        events.append(('sync',kind,dest))
-    monkeypatch.setattr(ls,'operation',sync)
+    monkeypatch.setattr(runtime_sdk,'require_current',lambda *a,**kw:pytest.fail('Publish must not reopen SDK authoring inputs'))
+    def build():
+        events.append(('build',))
+        return archive
+    monkeypatch.setattr(driver,'build_content',build)
+    monkeypatch.setattr(ls,'operation',lambda *a,**kw:pytest.fail('SDK must not sync authored libraries'))
     monkeypatch.setattr(driver,'publish_content_channel',lambda channel,**opts:events.append(('r2',channel,opts['archive'],opts['projects'])))
     monkeypatch.setattr(dep,'local',lambda d,a,name,**opts:events.append(('server',name,opts['content_archive'])))
-    driver.dispatch(['publish','content','beta','interserver'])
-    assert events==[('build',),('sync','assets','beta'),('sync','stories','beta'),('sync','assets','interserver'),('sync','stories','interserver'),('r2','beta',archive,False),('server','interserver',archive)]
-    # A source conflict must not activate new runtime content.
+    driver.dispatch(['publish','sdk','internal','beta','release','interserver'])
+    assert events==[('build',),('r2','internal',archive,False),('r2','beta',archive,False),('r2','release',archive,False),('server','interserver',archive)]
+    for channel in ('beta','release','interserver'):
+        with pytest.raises(ValueError,match='internal only'):
+            driver.dispatch(['publish','content',channel])
     events.clear()
-    def fail(*args,**kw): raise RuntimeError('conflict')
-    monkeypatch.setattr(ls,'operation',fail)
-    with pytest.raises(RuntimeError,match='conflict'): driver.dispatch(['publish','content','beta','interserver'])
-    assert events==[('build',)]
+    monkeypatch.setattr(driver.minecraft_data,'setup_content',lambda *a,**kw:events.append((a[2],kw)))
+    monkeypatch.setattr(driver,'story_reader',lambda c:'private reader')
+    driver.dispatch(['setup','sdk','internal'])
+    assert events==[('internal',{'private_reader':'private reader','sdk':True})]
+
 
 
 def test_stack_application_publishes_exact_artifacts(tmp_path,monkeypatch):
@@ -178,3 +283,57 @@ def test_stack_application_publishes_exact_artifacts(tmp_path,monkeypatch):
     driver.publish_destinations(['internal','beta','interserver'])
     checksum=driver.sha(distribution/'CinterForgeCraftMaster-linux.zip')
     assert events==[('package','linux'),('controller',),('publish','internal',checksum),('publish','beta',checksum),('deploy','interserver',checksum)]
+
+
+def test_sdk_publish_reads_only_sealed_stage(tmp_path, monkeypatch):
+    from lifecycle import runtime_sdk
+    from data import craftu_construct
+    builds = tmp_path/'Builds'
+    root = builds/'Applications/CinterForgeCraftMaster'
+    stage = root/'Stage/mac'
+    names = ('data/craftu_construction/Project/Data/layout.json',
+             'data/java_object_datapack/pack.mcmeta',
+             'data/Projects/RuntimeSDK/Manifest.json')
+    files = {name: write(stage, name, name.encode()) for name in names}
+    hashes = {name: driver.sha(path) for name, path in files.items()}
+    write(stage, 'manifest.json', json.dumps({'schema':'cinterforge.craftmaster.stage.v1',
+         'platform':'mac','version':driver.VERSION,'files':hashes}).encode())
+    monkeypatch.setattr(driver, 'BUILDS', builds)
+    monkeypatch.setattr(driver, 'ROOT', root)
+    monkeypatch.setattr(driver, 'native_target', lambda:'mac')
+    def forbidden(*args, **kwargs):
+        pytest.fail('SDK Publish must not open authored Projects or run Setup')
+    monkeypatch.setattr(craftu_construct, 'craftu_content_project', forbidden)
+    monkeypatch.setattr(runtime_sdk, 'require_current', forbidden)
+    monkeypatch.setattr(driver, 'setup_mosaicary_structures', forbidden)
+    monkeypatch.setattr(driver.minecraft_data, 'verify_craftu_deployment_sources',
+                        lambda data, declared: {names[0]:declared[names[0]]})
+    monkeypatch.setattr(driver.minecraft_data, 'content_members',
+                        lambda data: {names[1]:files[names[1]]})
+    monkeypatch.setattr(runtime_sdk, 'release_members',
+                        lambda builds, *, root: {'Manifest.json':files[names[2]]})
+    assert driver.staged_sdk_content() == (files, hashes)
+    files[names[1]].write_bytes(b'changed')
+    with pytest.raises(RuntimeError, match='Invalid SDK Stage member'):
+        driver.staged_sdk_content()
+
+
+def test_sdk_structure_preparation_uses_native_assets_and_owned_intermediates(tmp_path, monkeypatch):
+    from data import craftu_construct
+    native = tmp_path/'Native'
+    builds = tmp_path/'Builds'
+    models = native/'Assets/Mosaicary/Models'
+    models.mkdir(parents=True)
+    monkeypatch.setenv('CINTERFORGE_ROOT', str(native))
+    monkeypatch.delenv('CINTER_CRAFTU_MODELS', raising=False)
+    monkeypatch.setattr(driver, 'BUILDS', builds)
+    monkeypatch.setattr(craftu_construct, 'craftu_content_project', lambda *args: None)
+    seen = []
+    def prepare(models, project, builds, log, *, assets, structures):
+        seen.append((models, assets, structures))
+        return {'prepared': True}
+    monkeypatch.setattr(craftu_construct, 'prepare_structures', prepare)
+    assert driver.setup_mosaicary_structures() == {'prepared': True}
+    assert seen == [(models.parent, native/'Assets',
+                     builds/'Applications/CinterForgeCraftMaster/Intermediates/Mosaicary/Structures')]
+    assert not (builds/'Assets').exists()

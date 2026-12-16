@@ -37,7 +37,7 @@ CADDY_SHA256 = '5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb
 CADDY_ASSET = f'caddy_{CADDY_VERSION}_linux_amd64.tar.gz'
 CADDY_URL = f'https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/{CADDY_ASSET}'
 RESERVED = {'internal', 'beta', 'release', 'dryrun', 'all', 'mac', 'linux', 'win',
-            'world', 'worlds', 'assets', 'stories', 'atlas', 'data', 'content', 'local', 'status', 'craftmaster', 'cinterforge-craftmaster'}
+            'world', 'worlds', 'assets', 'stories', 'atlas', 'data', 'content', 'sdk', 'local', 'status', 'craftmaster', 'cinterforge-craftmaster'}
 NAME = re.compile(r'[a-z][a-z0-9_-]{0,47}')
 PATH = re.compile(r'/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*')
 PORTS = {'craftmaster': 20330, 'java': 25565, 'bedrock': 19132, 'javaResourcePack': 20331}
@@ -498,7 +498,11 @@ apt-get install -y --no-install-recommends python3 ca-certificates curl libstdc+
 python3 -c 'import sys; assert sys.version_info >= (3,11), "Python 3.11 or newer required"'
 '''+f'''if ! id {ACCOUNT} >/dev/null 2>&1; then useradd --system --user-group --home-dir {q(self.data+'/Home')} --shell /usr/sbin/nologin {ACCOUNT}; fi
 install -d -m 0755 {q(self.install)} {q(self.install+'/Controllers')} {q(self.install+'/Releases')} {q(self.data)}
-install -d -m 0750 -o {ACCOUNT} -g {ACCOUNT} {q(self.data+'/Builds')} {q(self.data+'/Worlds')} {q(self.data+'/Backups')} {q(self.data+'/Home')} {q(self.data+'/BedrockSaves')}
+install -d -m 0750 -o {ACCOUNT} -g {ACCOUNT} {q(self.data+'/Builds')} {q(self.data+'/Worlds')} {q(self.data+'/Backups')} {q(self.data+'/Home')} {q(self.data+'/BedrockSaves')} {q(self.data+'/Logs')}
+# The management listener writes native application logs as the service account.
+# Verify access before downloading or installing a new application release.
+runuser -u {ACCOUNT} -- test -w {q(self.data+'/Logs')}
+runuser -u {ACCOUNT} -- test -x {q(self.data+'/Logs')}
 install -d -m 0750 -g {ACCOUNT} {q(self.incoming)}
 if [ ! -e {q(self.install+'/Deployment.json')} ]; then
   printf '%s\\n' {q(json.dumps({'installRoot':self.install,'dataRoot':self.data},sort_keys=True))} > {q(self.install+'/Deployment.json')}
@@ -528,7 +532,18 @@ done
         settings={k:self.cfg[k] for k in ('installRoot','dataRoot','sourceChannel','worlds','acceptJavaEula','acceptBedrockEula','javaMemoryMiB','publicHost','host','adminHttpsProxy')}
         return 'cd '+shlex.quote(controller)+'; exec python3 -B -m lifecycle.deployment '+shlex.join([action,json.dumps(settings,separators=(',',':')),*args])
     def operation(self,controller,action,*args):
-        self.run(self.operation_script(controller,action,*args),'Remote '+action)
+        try:
+            self.run(self.operation_script(controller,action,*args),'Remote '+action)
+        except subprocess.CalledProcessError:
+            if action == 'publish':
+                # Report startup errors even when the published controller has
+                # already restored the previous release. Preserve the failure.
+                try:
+                    self.run(f'journalctl -u {SERVICE} -n 100 --no-pager',
+                             'Management service journal after failed deployment')
+                except (OSError, subprocess.CalledProcessError) as error:
+                    self.d.say('Could not read management service journal: '+str(error))
+            raise
     def capture_operation(self,controller,action,*args):
         with heartbeat('Remote '+action,self.d.say):
             return subprocess.check_output(self.command(self.operation_script(controller,action,*args)),**self.process_options())
@@ -560,7 +575,7 @@ def package_controller(driver, archive):
     """The same controller closure for direct and published deployment."""
     data = driver.REPO/'data'
     # Installed management.py binds REPO to the native package and BUILDS to
-    # writable TerminalState. Build ships the owner controller and ServerSDK
+    # the writable CinterForge root. Build ships the owner controller and ServerSDK
     # under data/; only the developer lifecycle consumes the owner Stage.
     from lifecycle.runtime_api import server_sdk_members, server_sdk_root
     if driver.INSTALLED_RESOURCES is not None:
@@ -597,7 +612,7 @@ def local(driver, action, name, world=None, *, saved=False, host_locked=False, a
         from lifecycle.discord_lobby import publisher_config
         discord = publisher_config(driver.REPO, driver.BUILDS, config_path())
         driver.say('Discord lobby authorization: existing lobby receipt found' if discord else
-                   'Discord lobby authorization: no local provider; retaining any existing private deployment configuration')
+                   'Discord lobby authorization: no locally provisioned lobby; retaining any existing private deployment configuration')
         if application_archive is None:
             with heartbeat('package Linux Stage', driver.say):
                 artifact = driver.package('linux', deployment=True)
@@ -637,6 +652,11 @@ def local(driver, action, name, world=None, *, saved=False, host_locked=False, a
                     raise RuntimeError('Application deployed and on-host TLS verified, but public HTTPS verification failed; '+str(exc)) from exc
             cfg['adminHttpsProxy']=True
             driver.say('Public HTTPS administration verified: https://'+cfg['publicHost']+'/')
+        elif action=='server-sdk':
+            if content_archive is None:
+                raise ValueError('ServerSDK archive required')
+            remote,sha=ssh.upload(content_archive)
+            ssh.operation(controller,'server-sdk',remote,sha)
         elif action=='content':
             artifact=content_archive if content_archive is not None else driver.build_content()
             remote,sha=ssh.upload(artifact)
@@ -1280,8 +1300,9 @@ def _say(message):
 
 def _env(cfg):
     data=Path(cfg['dataRoot']); builds=data/'Builds'
-    temp=builds/'CinterForgeCraftMaster/Intermediates/Temp'; temp.mkdir(parents=True,exist_ok=True)
+    temp=builds/'Applications/CinterForgeCraftMaster/Intermediates/Temp'; temp.mkdir(parents=True,exist_ok=True)
     os.environ.update(HOME=str(data/'Home'), CINTER_BUILDS_ROOT=str(builds),
+                      CINTERFORGE_ROOT=str(data), CINTERFORGE_PROJECTS_ROOT=str(data/'Projects'),
                       CINTER_CRAFTMASTER_SAVES_ROOT=str(data/'Worlds'),
                       CINTER_CRAFTMASTER_BEDROCK_SAVES_ROOT=str(data/'BedrockSaves'),
                       CINTER_DEPLOY_JAVA_MEMORY_MIB=str(cfg['javaMemoryMiB']),
@@ -1849,6 +1870,36 @@ def _install_content(cfg, archive, revision):
     minecraft_data.store_content_distribution(minecraft_data.content_root(builds)/'Distribution',archive,revision)
 
 
+def _install_server_sdk(cfg, archive, revision):
+    """Install the verified owner SDK Stage, never overwrite a live release."""
+    from lifecycle import runtime_api, world_artifacts
+    if digest(archive) != revision:
+        raise RuntimeError('ServerSDK archive checksum mismatch')
+    builds = Path(cfg['dataRoot'])/'Builds'
+    target = builds/'Applications/CinterForgeServer/ServerSDK/Stage/ServerSDK'
+    if any(p.is_symlink() for p in (target, *target.parents)):
+        raise RuntimeError('Linked ServerSDK Stage')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='ServerSDK-', dir=target.parent) as tmp:
+        scratch = Path(tmp)
+        pending = scratch/'Extracted'; pending.mkdir()
+        world_artifacts.extract_regular_zip(archive, pending, _say)
+        source = pending/'ServerSDK'
+        if set(p.name for p in pending.iterdir()) != {'ServerSDK'}:
+            raise RuntimeError('Unexpected ServerSDK archive members')
+        runtime_api.server_sdk_members(source)
+        previous = scratch/'Previous'
+        if target.exists():
+            os.replace(target, previous)
+        try:
+            os.replace(source, target)
+        except BaseException:
+            if previous.exists():
+                os.replace(previous, target)
+            raise
+    _say('ServerSDK Stage installed: '+str(target)+'; live application unchanged')
+
+
 def remote(action,cfg,args):
     if action.startswith('_'):
         _env(cfg)
@@ -1856,6 +1907,7 @@ def remote(action,cfg,args):
             from lifecycle.library_sync import remote_sync
             return remote_sync(cfg,action.removeprefix('_library-'),*args)
         if action=='_content': return _install_content(cfg,Path(args[0]),args[1])
+        if action=='_server-sdk': return _install_server_sdk(cfg,Path(args[0]),args[1])
         if action=='_setup': return _setup_runtime(cfg)
         if action=='_verify-runtime': return _verify_runtime()
         if action=='_world': return _world(cfg,Path(args[0]),args[1],json.loads(args[2]))
@@ -1921,6 +1973,10 @@ def remote(action,cfg,args):
             transfer=Path(cfg['dataRoot'])/'Backups'/('Library-'+args[0])
             if transfer.resolve()!=transfer or not transfer.is_dir(): raise RuntimeError('Unsafe library transfer path')
             (transfer/'Delta.zip').unlink(missing_ok=True); transfer.rmdir(); return
+        if action=='server-sdk':
+            archive=_incoming(cfg,*args)
+            _as_service(cfg,'_server-sdk',str(archive),args[1])
+            archive.unlink(); return
         if action=='content':
             archive=_incoming(cfg,*args)
             _as_service(cfg,'_content',str(archive),args[1])

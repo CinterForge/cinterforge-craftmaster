@@ -649,156 +649,51 @@ static bool CinterForgeIsDebugStorageMode()
 #endif
 }
 
-static bool CinterForgeLooksLikeInnerStorageRoot(const std::filesystem::path &path)
-{
-    if (path.empty())
-        return false;
-
-    // Defensive: if somebody supplied/Steam returned the already-inner path, it
-    // is usually .../CinterForge/CinterForge. Do not append CinterForge again,
-    // even before the folder has been created.
-    std::string leaf = path.filename().string();
-    std::string parent = path.parent_path().filename().string();
-    if (leaf == "CinterForge" && parent == "CinterForge")
-        return true;
-
-    std::error_code ec;
-    if (!std::filesystem::is_directory(path, ec))
-        return false;
-
-    // The inner runtime storage root is where mutable app data lives:
-    //   <install>/CinterForge/DLC
-    //   <install>/CinterForge/Progress
-    // Source/Debug uses Builds instead and does not reach this Release helper.
-    if (std::filesystem::is_directory(path / "DLC", ec) ||
-        std::filesystem::is_directory(path / "Progress", ec) ||
-        std::filesystem::is_directory(path / "DeletedDLCs", ec))
-        return true;
-
-    return false;
-}
-
-static std::filesystem::path CinterForgeStorageRootFromSteamInstallDir(const std::filesystem::path &steamInstallDir)
-{
-    // Steam's app install dir is normally the outer product folder:
-    //   .../steamapps/common/CinterForge
-    // Runtime mutable product data lives in the inner CinterForge folder:
-    //   .../steamapps/common/CinterForge/CinterForge
-    //
-    // Some local Release/Steam test launches can hand us the inner folder
-    // already. Appending again produces .../CinterForge/CinterForge/CinterForge,
-    // which makes Python look at an empty Progress/jobs tree and wrong DLC path.
-    if (CinterForgeLooksLikeInnerStorageRoot(steamInstallDir))
-        return steamInstallDir;
-    return steamInstallDir / "CinterForge";
-}
-
 static bool CinterForgeGetEnvPath(const char *name, std::filesystem::path &outPath)
 {
     const char *value = getenv(name);
-    if (!value || !value[0])
-        return false;
+    if (!value || !value[0]) return false;
     outPath = std::filesystem::path(value);
     return true;
 }
 
-static bool CinterForgeGetSteamAppInstallDirPath(std::filesystem::path &outInstallDir)
+static bool CinterForgeGetApplicationRoot(std::filesystem::path &outInstallDir)
 {
-
-#if !CINTERFORGE_FULL_APP
-    if (!SteamApps())
-        return false;
-
-    AppId_t appId = 4032160;
-    if (SteamUtils())
-    {
-        AppId_t currentAppId = SteamUtils()->GetAppID();
-        if (currentAppId != 0)
-            appId = currentAppId;
+    std::filesystem::path root;
+    if (const char *configured = std::getenv("CINTERFORGE_ROOT")) {
+        if (*configured) root = configured;
     }
-
-    char folder[4096] = {0};
-    const uint32 copied = SteamApps()->GetAppInstallDir(appId, folder, sizeof(folder));
-    if (copied == 0 || folder[0] == 0)
-        return false;
-
-    outInstallDir = std::filesystem::path(folder);
+    if (root.empty()) {
+#if defined(_WIN32)
+        if (const char *data = std::getenv("LOCALAPPDATA")) root = std::filesystem::path(data) / "CinterForge";
+#elif defined(__APPLE__)
+        if (const char *home = std::getenv("HOME")) root = std::filesystem::path(home) / "Library/Application Support/CinterForge";
+#else
+        if (const char *data = std::getenv("XDG_DATA_HOME")) {
+        if (*data) root = std::filesystem::path(data) / "CinterForge";
+        }
+        if (root.empty()) if (const char *home = std::getenv("HOME")) root = std::filesystem::path(home) / ".local/share/CinterForge";
 #endif
+    }
+    if (!root.is_absolute() || std::filesystem::is_symlink(root)) return false;
+    for (const auto &part : root.lexically_normal())
+        if (part == "steamapps") return false;
+    outInstallDir = root;
     return true;
 }
 
-#if defined(__APPLE__) || defined(MACOSX)
-static bool CinterForgeGetMacBundleInstallDir(std::filesystem::path &outInstallDir)
-{
-    CFBundleRef bundle = CFBundleGetMainBundle();
-    if (!bundle)
-        return false;
-
-    CFURLRef bundleUrl = CFBundleCopyBundleURL(bundle);
-    if (!bundleUrl)
-        return false;
-
-    CFStringRef bundlePathRef = CFURLCopyFileSystemPath(bundleUrl, kCFURLPOSIXPathStyle);
-    CFRelease(bundleUrl);
-    if (!bundlePathRef)
-        return false;
-
-    char bundlePath[4096] = {0};
-    const Boolean converted = CFStringGetCString(
-        bundlePathRef,
-        bundlePath,
-        sizeof(bundlePath),
-        kCFStringEncodingUTF8);
-    CFRelease(bundlePathRef);
-    if (!converted || bundlePath[0] == 0)
-        return false;
-
-    // Steam installs the bundle and mutable product folders as siblings:
-    //   <Steam library>/steamapps/common/CinterForge/CinterForge.app
-    //   <Steam library>/steamapps/common/CinterForge/CinterForge
-    //   <Steam library>/steamapps/common/CinterForge/Cards
-    // Derive the outer install directory from the running bundle itself so the
-    // result is independent of the Steam library volume or mount point.
-    outInstallDir = std::filesystem::path(bundlePath).parent_path();
-    return !outInstallDir.empty();
-}
-#endif
-
 bool GetCinterForgeSteamAppInstallRoot(std::string &installRoot)
 {
-    std::filesystem::path installDir;
-#if defined(__APPLE__) || defined(MACOSX)
-    // Release-in-tree should use the real installed Steam app directory when
-    // Steam can provide it. Installed production on an alternate volume can
-    // still recover deterministically from the running bundle location when
-    // the Steam lookup is unavailable.
-    if (!CinterForgeGetSteamAppInstallDirPath(installDir) &&
-        !CinterForgeGetMacBundleInstallDir(installDir))
-        return false;
-#else
-    if (!CinterForgeGetSteamAppInstallDirPath(installDir))
-        return false;
-#endif
-    installRoot = CinterForgeEnsureTrailingSeparator(installDir);
+    std::filesystem::path root;
+    if (!CinterForgeGetApplicationRoot(root)) return false;
+    installRoot = CinterForgeEnsureTrailingSeparator(root);
     return true;
 }
 
 static bool CinterForgeGetReleaseStorageRoot(std::filesystem::path &outStorageRoot, std::string *outReason = nullptr)
 {
-    // Release uses only the Steam app install directory, even when launched
-    // from Xcode/DerivedData. Never infer storage from the running bundle.
-    std::filesystem::path steamInstallDir;
-    if (!CinterForgeGetSteamAppInstallDirPath(steamInstallDir))
-    {
-        if (outReason)
-            *outReason = "SteamApps()->GetAppInstallDir did not return the CinterForge installation";
-        return false;
-    }
-
-    outStorageRoot = CinterForgeStorageRootFromSteamInstallDir(steamInstallDir);
-    if (outReason)
-        *outReason = "SteamApps()->GetAppInstallDir";
-    return true;
+    if (outReason) *outReason = "Native CinterForge application root";
+    return CinterForgeGetApplicationRoot(outStorageRoot);
 }
 
 static void CinterForgeSetNativeStorageEnvironment(const std::filesystem::path &storageRoot, const std::filesystem::path &steamInstallDir = std::filesystem::path())
@@ -810,12 +705,12 @@ static void CinterForgeSetNativeStorageEnvironment(const std::filesystem::path &
     SetEnvironmentVariableA("CINTERFORGE_BUILD_MODE", mode.c_str());
     SetEnvironmentVariableA("CINTERFORGE_INSTALL_STORAGE_ROOT", storage.c_str());
     if (!steamInstall.empty())
-        SetEnvironmentVariableA("CINTERFORGE_STEAM_APP_INSTALL_DIR", steamInstall.c_str());
+        SetEnvironmentVariableA("CINTERFORGE_ROOT", steamInstall.c_str());
 #else
     setenv("CINTERFORGE_BUILD_MODE", mode.c_str(), 1);
     setenv("CINTERFORGE_INSTALL_STORAGE_ROOT", storage.c_str(), 1);
     if (!steamInstall.empty())
-        setenv("CINTERFORGE_STEAM_APP_INSTALL_DIR", steamInstall.c_str(), 1);
+        setenv("CINTERFORGE_ROOT", steamInstall.c_str(), 1);
 #endif
 }
 
@@ -840,7 +735,7 @@ static bool CinterForgeFindInstalledDlcTemplatesPath(std::filesystem::path &outT
         }
     }
 
-    std::filesystem::path candidate = storageRoot / "DLC" / "PlugIns" / "Templates";
+    std::filesystem::path candidate = storageRoot / "PlugIns" / "Templates";
     if (CinterForgeIsDirectoryPath(candidate))
     {
         outTemplatesPath = candidate;
@@ -916,7 +811,7 @@ void GetCinterForgeInstallPath(std::string &installPath)
     }
 
     std::filesystem::path steamInstallDir;
-    CinterForgeGetSteamAppInstallDirPath(steamInstallDir);
+    CinterForgeGetApplicationRoot(steamInstallDir);
     CinterForgeSetNativeStorageEnvironment(storageRoot, steamInstallDir);
 
     cachedInstallPath = CinterForgeEnsureTrailingSeparator(storageRoot);
@@ -926,8 +821,8 @@ void GetCinterForgeInstallPath(std::string &installPath)
     if (!steamInstallDir.empty())
         fprintf(stderr, "[CinterForgeStorage] Steam app install dir: %s\n", steamInstallDir.string().c_str());
     fprintf(stderr, "[CinterForgeStorage] active storage root: %s (%s)\n", cachedInstallPath.c_str(), reason.c_str());
-    fprintf(stderr, "[CinterForgeStorage] DLC Models root: %s\n", (storageRoot / "DLC" / "Models").string().c_str());
-    fprintf(stderr, "[CinterForgeStorage] DLC PlugIns root: %s\n", (storageRoot / "DLC" / "PlugIns").string().c_str());
+    fprintf(stderr, "[CinterForgeStorage] DLC Models root: %s\n", (storageRoot / "Models").string().c_str());
+    fprintf(stderr, "[CinterForgeStorage] DLC PlugIns root: %s\n", (storageRoot / "PlugIns").string().c_str());
 }
 
 bool CinterForgeIsDebugBuildStorageMode()
@@ -1008,7 +903,7 @@ void GetCinterForgeDlcModelsPath(std::string &modelsPath)
 {
     std::string installPath;
     GetCinterForgeInstallPath(installPath);
-    std::filesystem::path root = std::filesystem::path(installPath) / "DLC" / "Models";
+    std::filesystem::path root = std::filesystem::path(installPath) / "Models";
     std::error_code ec;
     std::filesystem::create_directories(root, ec);
     modelsPath = CinterForgeEnsureTrailingSeparator(root);
@@ -1036,10 +931,10 @@ static std::string CinterForgeSanitizeDlcFolderName(const std::string &rawName)
         clean.erase(clean.begin());
     while (!clean.empty() && clean.back() == '/')
         clean.pop_back();
-    const std::string prefix = "DLC/Models/";
+    const std::string prefix = "Models/";
     if (clean.rfind(prefix, 0) == 0)
         clean = clean.substr(prefix.size());
-    const std::string buildsPrefix = "Builds/DLC/Models/";
+    const std::string buildsPrefix = "Builds/Models/";
     if (clean.rfind(buildsPrefix, 0) == 0)
         clean = clean.substr(buildsPrefix.size());
     if (clean.find("..") != std::string::npos || clean.empty())
@@ -1070,7 +965,7 @@ static std::string CinterForgeDebugDlcStatusJson(const std::string &appId, const
     const bool deleted = !cleanFolder.empty() && CinterForgePathHasPayload(deletedPath);
     // Debug DLC management is deliberately disk-only.  Do not ask Steam here:
     // Debug simulates install/uninstall by moving model folders between
-    // DLC/Models and Intermediates/DeletedDLCs, and status is the current disk
+    // Models and Intermediates/DeletedDLCs, and status is the current disk
     // scan result.  Release/Production Steam ownership is handled by the native
     // bridge, not by these Debug helpers.  Debug never reports Buy: developers
     // are always allowed to restore/copy a local payload and rescan.
@@ -1129,7 +1024,7 @@ bool CinterForgeDebugInstallDlc(const std::string &appId, const std::string &mod
         // Debug install is a deterministic restore operation.  Reporting success
         // without a live or quarantined payload leaves the UI polling forever for
         // a state that cannot become installed.  A developer may copy/build the
-        // payload into DLC/Models and rescan, but Install itself must fail loudly.
+        // payload into Models and rescan, but Install itself must fail loudly.
         outJson = CinterForgeDebugDlcStatusJson(appId, cleanFolder, "install", false,
                                                 "No local DLC payload is available to install. Run the DLC build/copy step, then rescan.");
         return false;
@@ -1984,7 +1879,7 @@ bool CinterForgeHandleDlcBridgeMessage(const std::string &type, const rapidjson:
         std::string installRootText;
         GetCinterForgeInstallPath(installRootText);
         const std::filesystem::path storageRoot = std::filesystem::path(installRootText);
-        const std::filesystem::path modelsRoot = storageRoot / "DLC" / "Models";
+        const std::filesystem::path modelsRoot = storageRoot / "Models";
         std::vector<std::string> folders;
         std::vector<std::string> cards;
 
@@ -1992,7 +1887,7 @@ bool CinterForgeHandleDlcBridgeMessage(const std::string &type, const rapidjson:
         // The runtime PlugIns manifest is rebuilt from authoritative payload state;
         // its entry.source paths identify installed Model Pack folders exactly.
         // Do not infer installation from arbitrary sibling model directories.
-        const std::filesystem::path installedManifestPath = storageRoot / "DLC" / "PlugIns" / ".cinterforge_installed_plugins.json";
+        const std::filesystem::path installedManifestPath = storageRoot / "PlugIns" / "cinterforge_installed_plugins.json";
         rapidjson::Document installedManifest;
         if (CinterForgeReadJsonDocument(installedManifestPath, installedManifest) &&
             installedManifest.IsObject() && installedManifest.HasMember("entries") && installedManifest["entries"].IsArray())
@@ -2020,7 +1915,7 @@ bool CinterForgeHandleDlcBridgeMessage(const std::string &type, const rapidjson:
                 std::string folderName;
 
                 // Absolute Debug paths can be compared directly.  Relative
-                // manifest refs use Builds/DLC/Models/<Pack>/Cards/<card>;
+                // manifest refs use Builds/Models/<Pack>/Cards/<card>;
                 // extract the component immediately following Models.
                 for (std::filesystem::path cursor = sourcePath; !cursor.empty(); cursor = cursor.parent_path())
                 {
@@ -2385,7 +2280,7 @@ void GetCinterForgeCardsPath(std::string &cardsPath)
     // If Steam is unavailable in a non-Steam dev launch, fall back to the active
     // storage root to preserve old standalone behavior.
     std::filesystem::path steamInstallDir;
-    if (CinterForgeGetSteamAppInstallDirPath(steamInstallDir) && !steamInstallDir.empty())
+    if (CinterForgeGetApplicationRoot(steamInstallDir) && !steamInstallDir.empty())
     {
         cardsRoot = steamInstallDir / "Cards";
     }
@@ -4664,7 +4559,7 @@ bool ResolvePath(std::string &srcPath)
             // Template-card runtime assets come from the active build behavior.
             // Debug can fall back to source Builds/Templates. Release is Production:
             // installed Pack templates should be materialized under the Steam
-            // storage root at DLC/PlugIns/Templates.
+            // storage root at PlugIns/Templates.
             std::string templatesPath;
             CinterForgeGetTemplatesRuntimePath(templatesPath);
             std::string relativeTemplatePath = decodedPartialPath;

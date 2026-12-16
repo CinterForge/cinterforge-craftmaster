@@ -45,10 +45,10 @@ On the authoring Mac, the repositories are siblings under `~/Source`. `Builds` i
       Mosaicary/Structures/                  # Generated templates and Index.json
       Mosaicary/MosaicaryStructures.zip       # Generated native structure datapack
       CraftUContent/Content.zip               # Verified content release
-      craftu/index.html                      # Portable University website (after Stage or Build content)
+      craftu/index.html                      # Portable University website (after Stage or SDK publication)
 ```
 
-`CINTER_WORLD_PROJECT` selects the complete project directory. If exactly one project in the fixed `Builds/InteractiveFiction/Projects/` directory contains `Data/layout.json`, it is selected automatically. With multiple candidates, explicitly configure the project. `CINTER_CRAFTU_PROJECT` remains an environment-variable alias. `CINTER_CRAFTU_MODELS` can point at a different Mosaicary root containing `Models/`. Neither is needed with the normal paths above. All four authored content folders must be inside the project Data directory, not copied back into CraftMaster. Use the default shared Builds paths for macOS-managed Linux/Windows compiler guests; host-only absolute overrides are not automatically mapped into those guests. Build materializes verified runtime copies with the existing relative paths. Do not manually edit the generated structure cache or the installed release. For a coherent application snapshot, finish authoring edits before Build. Test and Publish operate on the completed Stage; they do not rehash or audit the authoring tree. The complete current repository already supports this layout.
+`CINTER_WORLD_PROJECT` selects the complete project directory. If exactly one project in the fixed `CinterForge/Projects/` directory contains `Data/layout.json`, it is selected automatically. With multiple candidates, explicitly configure the project. `CINTER_CRAFTU_PROJECT` remains an environment-variable alias. `CINTER_CRAFTU_MODELS` can point at a different Mosaicary root containing `Models/`. Neither is needed with the normal paths above. All four authored content folders must be inside the project Data directory, not copied back into CraftMaster. Use the default shared Builds paths for macOS-managed Linux/Windows compiler guests; host-only absolute overrides are not automatically mapped into those guests. Build materializes verified runtime copies with the existing relative paths. Do not manually edit the generated structure cache or the installed release. For a coherent application snapshot, finish authoring edits before Build. Test and Publish operate on the completed Stage; they do not rehash or audit the authoring tree. The complete current repository already supports this layout.
 
 ## 2. The quick editing loop
 
@@ -60,11 +60,13 @@ For existing live native signs, direct-slot books, chest stacks, or indexed vill
 From `~/Source/cinterforge-craftmaster`, after the one-time application upgrade:
 
 ```bash
-./Cinter build content
-./Cinter publish content interserver
+./Cinter setup mac
+./Cinter build mac
+./Cinter stage mac
+./Cinter publish sdk interserver
 ```
 
-The first command is optional when publishing: Publish builds and validates the content again. Build content runs the existing schematic converter, reuses cached unchanged templates, packages the project records and all four project-owned content folders, verifies archive hashes and generates a complete construction plan without touching a world. Publish transfers the small content ZIP over the existing configured SSH connection. It does not build C++, stage Linux, upload a world or stop Java. The ZIP is also in the normal `Builds/Assets` publication tree; the direct InterServer command itself uses SSH, not a Cloudflare download.
+Use your native target in place of `mac` when needed. Setup and Build prepare the existing construction resources; Stage seals a runtime copy. Publish packages and verifies only that Stage, generates the construction plan without touching a world, and transfers the archive over the configured SSH connection. Publish does not open the authored project or asset library, build C++, upload a world, or stop Java.
 
 In the running **InterServer CraftMaster Java console**, select/host `CinterForge University`, then:
 
@@ -90,7 +92,7 @@ Do not enter Minecraft commands into the macOS shell. The console command syntax
 
 Watch for `Content plan verified`, `CraftU content activated`, and `Live CraftU content verified` (or the already-loaded revision), followed by construction progress. If the bundle changes Java resource-pack textures or models, stop and restart Java once to advertise the new pack to clients before applying it. Never bypass a failed validation.
 
-For a local test against a current compatible native Stage use `./Cinter publish content local` instead of `interserver`, then the same Java console commands. Keep a disposable local University world for experimentation.
+For a local test against a current compatible native Stage use `./Cinter publish sdk local` instead of `interserver`, then the same Java console commands. Keep a disposable local University world for experimentation.
 
 ### Content Setup and Publish from CinterForge Terminal
 
@@ -98,18 +100,18 @@ After installing the compatible CraftMaster application and Terminal update, use
 
 | Command | Purpose |
 | --- | --- |
-| `craftmaster publish content local` | Build/validate the authored project, write the local distribution and activate it in the authoring host's CraftMaster state. |
-| `craftmaster publish content interserver` | Build and transfer the content to the configured InterServer over its existing authenticated SSH connection; activate it there. |
-| `craftmaster publish content beta` | Publish the content revision and complete InteractiveFiction Projects tree to the public beta channel. |
-| `craftmaster publish content release` | Publish the content revision and complete InteractiveFiction Projects tree to the public release channel. |
-| `craftmaster setup content local` | Verify and activate the existing local distribution; no build. |
-| `craftmaster setup content interserver` | Download the explicitly published InterServer revision over HTTPS using the existing administrator password; verify and activate locally. |
-| `craftmaster setup content beta` | Download and activate beta content; restore the complete published Projects tree. No R2 credentials. |
-| `craftmaster setup content release` | Download and activate release content; restore the complete published Projects tree. No R2 credentials. |
+| `craftmaster publish sdk local` | Package/validate the sealed native Stage, write the local distribution and activate it in the authoring host's CraftMaster state. |
+| `craftmaster publish sdk interserver` | Package and transfer the staged content to the configured InterServer over its existing authenticated SSH connection; activate it there. |
+| `craftmaster publish sdk beta` | Publish the content revision and verified RuntimeSDK to the public beta channel. |
+| `craftmaster publish sdk release` | Publish the content revision and verified RuntimeSDK to the public release channel. |
+| `craftmaster setup sdk local` | Verify and activate the existing local distribution; no build. |
+| `craftmaster setup sdk interserver` | Download the explicitly published InterServer revision over HTTPS using the existing administrator password; verify and activate locally. |
+| `craftmaster setup sdk beta` | Download and activate beta content; install the verified RuntimeSDK. No R2 credentials. |
+| `craftmaster setup sdk release` | Download and activate release content; install the verified RuntimeSDK. No R2 credentials. |
 
-Publish requires the authoring project, assets and the selected CraftMaster checkout beside the DevTools Builds directory. Setup needs only a compatible installed runtime. The local distribution consists of `Builds/Assets/CraftUContent/Content.zip` and `catalog.json`; both files are required. An installed Terminal reads these from its writable state `Assets/CraftUContent/` or the explicitly selected Assets library, and installs into its own writable application state rather than modifying the authoring library or the installed binary. The shell lifecycle uses the native Stage and its normal Builds state. InterServer Setup uses the configured deployment's public HTTPS host from the existing config; on a consumer without the deployment config, set `CINTER_CRAFTMASTER_INTERSERVER_URL` to the HTTPS origin. Its administrator password is prompted without echo, never included in the command or log. Public beta/release require no password on the consumer; only publish content cleared for public redistribution.
+Publish requires a verified native Stage and the selected CraftMaster checkout beside the DevTools Builds directory. Setup/Build before Stage consume the authoring inputs. Setup needs only a compatible installed runtime. The local distribution consists of `Builds/Applications/CinterForgeCraftMaster/RuntimeSDK/Distribution/Content.zip` and `catalog.json`; both files are required. Terminal reads the local SDK distribution from the selected developer Builds folder, and installs into its own writable application state rather than modifying the authoring library or the installed binary. The shell lifecycle uses the native Stage and its normal Builds state. InterServer Setup uses the configured deployment's public HTTPS host from the existing config; on a consumer without the deployment config, set `CINTER_CRAFTMASTER_INTERSERVER_URL` to the HTTPS origin. Its administrator password is prompted without echo, never included in the command or log. Public beta/release require no password on the consumer; only publish sdk cleared for public redistribution.
 
-Public content publication also publishes the individual files of `Builds/InteractiveFiction/Projects/` into the `cinterforge` bucket at `InteractiveFiction/beta/Projects/` (beta) or `InteractiveFiction/Projects/` (release). The adjacent `Projects.json` lists file checksums and sizes for explicit Setup. Browser entry point: `https://cinterforge.ucreg.io/InteractiveFiction/beta/Projects/STORY-CraftMaster-University/Data/craftu/index.html`. Publish transfers new or changed objects, captures one stable file at a time, and records the checksum of the bytes actually uploaded. Local changes after capture are picked up on the next publication; unstable files are reported as deferred. This is not a whole-project atomic snapshot. Setup restores changed or missing published files, replacing changed published paths but preserving unrelated local-only files. Local and InterServer content commands do not contact this public project distribution. Only publish projects cleared for public redistribution.
+SDK publication does not synchronize editable Projects or Assets. Use `publish stories internal` and `publish assets internal` for those libraries. SDK Setup installs the sealed runtime bundle, not editable Story files.
 
 Explicit Setup and Publish verify content checksums. The content manifest does not bind content to a particular application hash; Java launch does not audit Stage, JDK, JAR, content inventories or content/engine compatibility. Content may be modified after installation. A real launch error is reported by Minecraft; content-pack preparation errors are logged without blocking Java launch. Existing EULA and concurrent-world access protection remain. Integrity checks belong to the explicit lifecycle, not normal Java startup. It does not install a native application, download schematics separately, compile Inform, stop game servers or modify a Minecraft world. After setup use the Java console reload/reconstruct process above (restart Java first if the client resource pack changed). InterServer retrieval and public CDN publication need live acceptance; the source/installer tests are offline.
 
@@ -163,7 +165,7 @@ Fills are inclusive cuboids and can use `world_top` or `world_bottom` for Y. Nam
 
 The v2 planner does not relocate, auto-align to nearby floors, avoid buildings, skip overlaps, or invent interior lighting. Author the lights, beds, equipment, signs and workstations explicitly in `things`. Missing/unusable individual references and rejected native commands are warnings; valid remaining commands continue. Unsafe file paths, corrupt generated packages, incompatible content, lost server connectivity and cancellation still stop the operation. Plan counters count attempted commands, with separate warning totals, not proof that every block exists in-game. `map_marker` on an explicitly placed oak sign may declare a marker `type`, `name` and relative `bounds_xz`; these are converted to world-coordinate sign metadata. Automatically generated building labels are no longer part of v2.
 
-Fill rows may specify `strict: true` to suppress immediate native block/shape updates. New assets belong under `Builds/Assets/Schematics` or `Builds/Assets/Mosaicary/Models`; refer to them via `path`. Content publication automatically converts referenced Sponge `.schem` files to `.nbt` and verifies the native structure archive. No manual NBT conversion is needed. Atlas asset upload and library/collection management are deferred.
+Fill rows may specify `strict: true` to suppress immediate native block/shape updates. New assets belong under `CINTERFORGE_ROOT/Assets/Schematics` or `CINTERFORGE_ROOT/Assets/Mosaicary/Models`; refer to them via `path`. Native Setup converts referenced Sponge `.schem` files to `.nbt` and verifies the native structure archive. No manual NBT conversion is needed. Atlas asset upload and library/collection management are deferred.
 
 ### Project-owned Minecraft scripts
 
@@ -202,26 +204,26 @@ The data consumed by Minecraft is separate from the compiled Z-machine story:
 - `Data/map.json`: generated Inform map, preserved separately from authored placement.
 - `Data/craftu/item-artwork.json`: item artwork, native representation and Java give-function references.
 
-Edit the compact authored JSON directly. Existing Atlas records remain readable; asset uploads and new authoring UI are deferred. The compiler's logical graph and authored Minecraft records are not automatically synchronized. Use Inform Build/Play for narrative changes; validate any corresponding Minecraft design changes in Atlas. Adding/removing authored records through the UI is deferred. Stable IDs and existing links must be preserved. Use `./Cinter build content` to validate the current complete design, assets and construction before publishing.
+Edit the compact authored JSON directly. Existing Atlas records remain readable; asset uploads and new authoring UI are deferred. The compiler's logical graph and authored Minecraft records are not automatically synchronized. Use Inform Build/Play for narrative changes; validate any corresponding Minecraft design changes in Atlas. Adding/removing authored records through the UI is deferred. Stable IDs and existing links must be preserved. Use `./Cinter build sdk` to validate the current complete design, assets and construction before publishing.
 
 ## 5. Editing Minecraft functions and objects
 
-In the University project, edit the authored pack files under `Data/java_object_datapack/data/`. Public functions are under `cinter/function/`, internal implementation under `cinterforge/function/`. Minecraft commands inside `.mcfunction` files omit the leading slash. Keep public function names and the controller's storage protocol intact. For an ordinary function edit, publish content and run `cinter:reload_content`; a full reconstruction is unnecessary unless the change affects objects already placed in the campus.
+In the University project, edit the authored pack files under `Data/java_object_datapack/data/`. Public functions are under `cinter/function/`, internal implementation under `cinterforge/function/`. Minecraft commands inside `.mcfunction` files omit the leading slash. Keep public function names and the controller's storage protocol intact. For an ordinary function edit, publish sdk and run `cinter:reload_content`; a full reconstruction is unnecessary unless the change affects objects already placed in the campus.
 
 Models, textures and item definitions live under `Data/java_object_resources/assets/cinterforge/`. Use the existing `Data/craftu/item-artwork.json` registry to link artwork to current item IDs. Publish content for these changes too, but restart Java to deliver the new client resource pack. Existing player inventory or already placed objects may need explicit replacement; publishing does not automatically migrate them.
 
-The portable University directory is `Builds/Assets/craftu/index.html` after Stage or Build content. The content ZIP contains the complete authored website, both Java packs and the Bedrock resource pack (including derived icons). The existing Assets publication workflow publishes the portable website. Java datapacks can reload live; changes to client models/textures require a Java restart. Bedrock resource activation and Java-to-Bedrock gameplay parity remain separate work.
+The portable University directory is `Builds/Applications/CinterForgeCraftMaster/RuntimeSDK/Distribution/craftu/index.html` after Stage or SDK publication. The content ZIP contains the complete authored website, both Java packs and the Bedrock resource pack (including derived icons). The SDK publication includes the portable website resources. Java datapacks can reload live; changes to client models/textures require a Java restart. Bedrock resource activation and Java-to-Bedrock gameplay parity remain separate work.
 
 ## 6. Which operation do I need?
 
 | Change | Action |
 | --- | --- |
-| Move/swap a native building or edit a supported placement | Edit `layout.json`; publish content; explicitly reconstruct. |
-| Edit an existing price, professor or fixture record | Edit matching records; publish content; reconstruct. Keep story source synchronized. |
-| Change an authored Minecraft function | Publish content; reload Java datapacks. |
-| Add/change model geometry or inventory texture | Update source asset/registry; publish content; restart Java if the resource pack changed. |
-| Edit story | Inform Build/Play; manually reconcile any Minecraft data changes, then publish content if needed. |
-| Change construction stages, scripts, rotation, elevation or physical overrides | Edit `layout.json` and/or project `.mcfunction` files; publish content and reconstruct. |
+| Move/swap a native building or edit a supported placement | Edit `layout.json`; run native Setup/Build/Stage, then publish sdk; explicitly reconstruct. |
+| Edit an existing price, professor or fixture record | Edit matching records; run native Setup/Build/Stage, then publish sdk; reconstruct. Keep story source synchronized. |
+| Change an authored Minecraft function | Run native Build/Stage, publish sdk; reload Java datapacks. |
+| Add/change model geometry or inventory texture | Update source asset/registry; run native Setup/Build/Stage, then publish sdk; restart Java if the resource pack changed. |
+| Edit story | Inform Build/Play; manually reconcile any Minecraft data changes, then publish sdk if needed. |
+| Change construction stages, scripts, rotation, elevation or physical overrides | Edit `layout.json` and/or project `.mcfunction` files; publish sdk and reconstruct. |
 | Add/remove supported characters, rooms or items | Add explicit layout records; add descriptive definitions only when needed for narrative or gameplay references. |
 | Change the entire saved world or preserve arbitrary manual builds | Normal world Save/Push/Pull, not content publishing. |
 | Update converter/controller/management code | Normal Setup, Build, Stage, application Publish. |
@@ -245,7 +247,7 @@ The authoring machine needs the current CraftMaster repository, the current Univ
 
 Use a new password rather than one exposed in a pasted log. Start Java on InterServer, select the University world and use the content workflow above. Do not publish/push the world again just to install content. Design can operate Minecraft and test from a normal client; publishing requires access to the configured authoring host and SSH credentials. Operator privileges are required for Minecraft chat commands. A layout change is not automatically safe for a populated world.
 
-If the builder reports an inventory mismatch or a missing reference, reconcile the named record and its links. Do not alter hashes to bypass archive integrity checks. If it reports invalid bounds or missing models, fix the authored placement metadata. If the receiver reports an engine mismatch, deploy the compatible application once before publishing content. If Java reload fails, inspect the Java log; the controller restores the previous datapack files and requests a reload, but this is not a world rollback. Prior content revisions are retained under `Builds/CinterForgeCraftMaster/Content/<sha256>`; `Active.json` identifies the selected revision. There is not yet a public rollback command. Re-publish known-good source content to return to it; restore a world backup if terrain has already changed.
+If the builder reports an inventory mismatch or a missing reference, reconcile the named record and its links. Do not alter hashes to bypass archive integrity checks. If it reports invalid bounds or missing models, fix the authored placement metadata. If the receiver reports an engine mismatch, deploy the compatible application once before publishing content. If Java reload fails, inspect the Java log; the controller restores the previous datapack files and requests a reload, but this is not a world rollback. Prior content revisions are retained under `Builds/Applications/CinterForgeCraftMaster/Content/<sha256>`; `Active.json` identifies the selected revision. There is not yet a public rollback command. Re-publish known-good source content to return to it; restore a world backup if terrain has already changed.
 
 ## 8. Acceptance status
 
@@ -253,7 +255,7 @@ The package builder, archive closure checks, activation, simulated Java reload a
 
 ### Filesystem metadata is never content
 
-Finder `.DS_Store` files may appear at any depth, at any time, including after content activation. Exclude them from discovery, payload inventories, manifests, hashes, copying, packaging and verification. Treat AppleDouble `._*`, `__MACOSX` archive sidecars and the Finder custom folder icon `Icon\r` (literal carriage return) the same way. Exclude these metadata entries before portable filename validation. This must be consistent on both the producer and consumer sides: a user must not need to remove Finder metadata to start a server or republish content. Do not relax integrity checks for actual payload files, path traversal, symlinks or special files. Regression tests must inject metadata after publication and verify that real missing, extra and modified files are still rejected.
+Finder `.DS_Store` files may appear at any depth, at any time, including after content activation. Exclude them from discovery, payload inventories, manifests, hashes, copying, packaging and verification. Treat AppleDouble `._*`, `__MACOSX` archive sidecars and the Finder custom folder icon `Icon\r` (literal carriage return) the same way. Exclude these metadata entries before portable filename validation. This must be consistent on both the producer and consumer sides: a user must not need to remove Finder metadata to start a server or republish sdk. Do not relax integrity checks for actual payload files, path traversal, symlinks or special files. Regression tests must inject metadata after publication and verify that real missing, extra and modified files are still rejected.
 
 ### Project Portfolio
 

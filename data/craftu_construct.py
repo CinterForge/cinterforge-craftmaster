@@ -120,11 +120,8 @@ def shared_java_data(runtime_root, builds=None):
 
 def authored_projects_root(runtime_root, builds=None):
     """One explicit developer Projects collection, otherwise the standard location."""
-    configured = os.environ.get('CINTERFORGE_PROJECTS_ROOT')
-    root = Path(configured).expanduser() if configured else builds_root(runtime_root, builds)/'InteractiveFiction/Projects'
-    if not root.is_absolute() or any(p.is_symlink() for p in (root, *root.parents)):
-        raise ValueError('Unsafe Projects root: '+str(root))
-    return root
+    from lifecycle.application_paths import projects_root
+    return projects_root()
 
 
 def canonical_lobby(runtime_root, builds=None):
@@ -161,7 +158,7 @@ def story_project(story_id, runtime_root, data_root, projects_root=None):
         # Explicit authoring selections remain available through projects_root.
         project = bundled_lobby(data_root)
     else:
-        project = builds_root(runtime_root)/'InteractiveFiction/Projects'/story_id
+        project = authored_projects_root(runtime_root)/story_id
     if (not project.is_dir() or any(p.is_symlink() for p in (project,*project.parents))
             or not (authored_member(authored_root(project), 'world.json')).is_file() or not (authored_member(authored_root(project), 'layout.json')).is_file()):
         raise ValueError('Bound Story project unavailable: '+str(project))
@@ -173,7 +170,7 @@ def story_project(story_id, runtime_root, data_root, projects_root=None):
 def project_content_data(runtime_root, builds=None):
     project = craftu_content_project(runtime_root, builds)
     if project is None:
-        raise RuntimeError('Configure the shared CraftU content project under Builds/InteractiveFiction/Projects or set CINTER_CRAFTU_PROJECT')
+        raise RuntimeError('Configure the shared CraftU content project under CinterForge/Projects or set CINTER_CRAFTU_PROJECT')
     return authored_root(project)
 
 
@@ -1013,14 +1010,18 @@ def utility_templates(directory, models, placements=(), *, paths=None, light_pos
     return result
 
 
-def prepare_structures(models,project,builds,log=print,*,pack_meta=None):
-    directory=structure_root(models,builds); models_dir=models/'Models'
+def prepare_structures(models,project,builds,log=print,*,pack_meta=None,assets=None,structures=None):
+    # Native lifecycle supplies the authored Assets and generated output roots.
+    # Explicit authoring fixtures retain their isolated roots.
+    assets = Path(assets) if assets is not None else Path(builds)/'Assets'
+    directory = Path(structures) if structures is not None else structure_root(models,builds)
+    models_dir = models/'Models'
     sources={p.relative_to(models_dir).as_posix():p for p in sorted(models_dir.rglob('*.schem'))
              if p.is_file() and not filesystem_metadata(p.relative_to(models_dir))}
     scales={relative:{(1,1,1)} for relative in sources}
     campus_placements=[]
     if project is not None and (authored_member(authored_root(project), 'layout.json')).is_file():
-        campus,paths,_=resolve_campus(project,models,Path(builds)/'Assets')
+        campus,paths,_=resolve_campus(project,models,assets)
         campus_placements=campus['placements']
         for p in campus_placements:
             relative=p['source_name']+'/Asset.schem'
@@ -1097,7 +1098,7 @@ def prepare_structures(models,project,builds,log=print,*,pack_meta=None):
     post=None
     if project is not None and (authored_member(authored_root(project), 'layout.json')).is_file() and 'resolved_light_post' in campus:
         info=campus['resolved_light_post']
-        actual,cells,version=light_post_model(light_post_asset(Path(builds)/'Assets',config),info['spacing'])
+        actual,cells,version=light_post_model(light_post_asset(assets,config),info['spacing'])
         if {**actual,'path':info['path']}!=info:
             raise ValueError('Light post schematic changed during Setup')
         post=(info,cells,version)

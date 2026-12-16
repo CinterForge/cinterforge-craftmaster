@@ -30,6 +30,45 @@ class StageProvenanceTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_host_chat_agent_build_and_offline_guest_copy(self):
+        from lifecycle import runtime_api
+        from zipfile import ZipFile
+        java = shutil.which('java')
+        if not java or not Path(java).resolve().with_name('javac').is_file():
+            self.skipTest('JDK required for portable agent compilation')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root/'ChatAgent.java'
+            actual = driver.REPO.parent/'CinterForgeServer/ServerSDK/Java/ChatAgent.java'
+            shutil.copy2(actual, source)
+            with (patch.object(driver, 'ROOT', root),
+                  patch.object(runtime_api, 'server_sdk_members', return_value={'Java/ChatAgent.java': source}),
+                  patch.object(driver.platform, 'system', return_value='Linux'),
+                  patch.object(driver.java_runtime, 'verify_jdk', return_value=Path(java).resolve()),
+                  patch.object(driver.minecraft_data, 'build_data')):
+                driver.dispatch(['build', 'data'])
+                jar, receipt = driver.host_chat_agent_paths()
+                self.assertTrue(receipt.is_file())
+                with ZipFile(jar) as archive:
+                    member = archive.read('cinterforge/nativechat/ChatAgent.class')
+                    self.assertEqual(member[:8], bytes.fromhex('cafebabe0000003d'))
+                dest = root/'guest.jar'
+                with (patch.dict(os.environ, {'CINTER_CRAFTMASTER_REFERENCE_ROOT': '/craftmaster-reference'}),
+                      patch.object(driver.java_runtime, 'verify_jdk', side_effect=AssertionError('Guest JDK must not be used')),
+                      patch.object(driver, 'compile_chat_agent', side_effect=AssertionError('Guest compile'))):
+                    driver.copy_host_chat_agent(source, dest)
+                    self.assertEqual(dest.read_bytes(), jar.read_bytes())
+                    source.write_bytes(source.read_bytes()+b'\n// Changed')
+                    with self.assertRaisesRegex(RuntimeError, 'does not match'):
+                        driver.copy_host_chat_agent(source, dest)
+                    shutil.copy2(actual, source)
+                    jar.write_bytes(b'corrupt')
+                    with self.assertRaisesRegex(RuntimeError, 'does not match'):
+                        driver.copy_host_chat_agent(source, dest)
+                    receipt.unlink()
+                    with self.assertRaisesRegex(RuntimeError, 'Missing host Java chat agent'):
+                        driver.copy_host_chat_agent(source, dest)
+
     def test_invalid_explicit_leveldb_checkout_invalidates_setup_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -145,7 +184,7 @@ class StageProvenanceTest(unittest.TestCase):
             for path in (owner/'Cinter', owner/'requirements.txt', owner/'cf/io/CinterIO.py', producer):
                 path.parent.mkdir(parents=True, exist_ok=True); path.write_text('fixture')
             with (patch.object(driver, 'REPO', repo), patch.object(driver, 'BUILDS', root/'Builds'),
-                  patch.object(driver, 'ROOT', root/'Builds/CinterForgeCraftMaster'),
+                  patch.object(driver, 'ROOT', root/'Builds/Applications/CinterForgeCraftMaster'),
                   patch.object(driver, 'native_target', return_value='linux'),
                   patch.object(CinterForgeJava, 'native_target', return_value=('linux', 'x64')),
                   patch.object(driver.urllib.request, 'urlopen', side_effect=AssertionError('no download'))):
@@ -291,7 +330,7 @@ class StageProvenanceTest(unittest.TestCase):
             # The ordinary sibling Builds layout needs no Assets override.
             with patch.dict(os.environ, {}, clear=True):
                 self.assertEqual(runtime_sdk.distribution(root/'Builds'),
-                                 root/'Builds/CinterForgeCraftMaster/RuntimeSDK/Stage/RuntimeSDK')
+                                 root/'Builds/Applications/CinterForgeCraftMaster/RuntimeSDK/Stage/RuntimeSDK')
             source = root/'README.md'
             source.write_bytes(b'old')
             with (patch.object(runtime_sdk, 'build_members', return_value={'README.md': b'new'}),
@@ -343,8 +382,8 @@ class StageProvenanceTest(unittest.TestCase):
             builds = root/'Builds'
             # Use the actual owner SDK sources, but no pre-existing RuntimeSDK
             # distribution in this fixture. The Server owner is already staged.
-            server = driver.BUILDS/'CinterForgeServer/ServerSDK/Stage/ServerSDK'
-            shutil.copytree(server, builds/'CinterForgeServer/ServerSDK/Stage/ServerSDK')
+            server = driver.BUILDS/'Applications/CinterForgeServer/ServerSDK/Stage/ServerSDK'
+            shutil.copytree(server, builds/'Applications/CinterForgeServer/ServerSDK/Stage/ServerSDK')
             from data.craftu_construct import canonical_lobby
             projects = canonical_lobby(driver.REPO, driver.BUILDS).parent
             with (patch.dict(os.environ, {'CINTERFORGE_PROJECTS_ROOT': str(projects)}),
@@ -479,7 +518,7 @@ class StageProvenanceTest(unittest.TestCase):
                 from html.parser import HTMLParser
                 from urllib.parse import urlsplit, unquote
                 import json
-                site = root / 'Assets/craftu'
+                site = root / 'RuntimeSDK/Distribution/craftu'
                 staged_data = root / 'Stage/linux/data'
                 self.assertTrue((site / 'index.html').is_file())
                 self.assertEqual((site / 'offline-assets.js').read_bytes(),
@@ -854,7 +893,7 @@ class HostedRuntimeTest(unittest.TestCase):
                 test = seal()
                 with (patch.object(driver, '_runtime_env_arch', return_value=arch),
                       patch.object(driver, 'read_setup_receipt', return_value={'server_runtime_env': {'test': test}}),
-                      patch.object(driver, 'ROOT', root/'Builds/CinterForgeCraftMaster')):
+                      patch.object(driver, 'ROOT', root/'Builds/Applications/CinterForgeCraftMaster')):
                     scratch = root/'extracted'; scratch.mkdir()
                     result = driver.extract_host_runtime(archive, target, scratch)
                     self.assertEqual(result.read_bytes(), data)
@@ -1143,7 +1182,7 @@ def test_published_standalone_host_without_owner_checkout(tmp_path, monkeypatch)
     builds = tmp_path / 'Builds'; builds.mkdir()
     monkeypatch.setattr(driver, 'REPO', repo)
     monkeypatch.setattr(driver, 'BUILDS', builds)
-    monkeypatch.setattr(driver, 'ROOT', builds / 'CinterForgeCraftMaster')
+    monkeypatch.setattr(driver, 'ROOT', builds / 'Applications/CinterForgeCraftMaster')
     monkeypatch.setattr(driver, '_runtime_env_arch', lambda target: 'arm64' if target == 'mac' else 'x64')
     for host in ('mac', 'linux', 'win'):
         target = 'win' if host == 'win' else 'linux'
@@ -1266,7 +1305,7 @@ def test_published_standalone_host_without_owner_checkout(tmp_path, monkeypatch)
             assert (deployed/'prepare.py').read_bytes()==b'prepare'
         archive,cache=driver._hosting_paths(host,arch,entry['sha256'])
         if host=='mac':
-            guest=builds/'CinterForgeServer/Dependencies/LinuxKit/mac/arm64'
+            guest=builds/'Applications/CinterForgeServer/Dependencies/LinuxKit/mac/arm64'
             assert (guest/'CinterBDSVM').stat().st_mode & 0o777 == 0o755
             assert (guest/'CinterBDSVM').read_bytes()==b'CinterBDSVM'
             assert (cache/'guest/.DS_Store').is_file()
@@ -1694,7 +1733,7 @@ class CraftMasterManagementTest(unittest.TestCase):
         from zipfile import ZipFile
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp); builds=root/'Builds'; folder=builds/'Assets/MCAddons/Pack';folder.mkdir(parents=True)
-            work=builds/'CinterForgeCraftMaster';work.mkdir(); world=root/'world';world.mkdir(); other=root/'other';other.mkdir()
+            work=builds/'Applications/CinterForgeCraftMaster';work.mkdir(); world=root/'world';world.mkdir(); other=root/'other';other.mkdir()
             inner=io.BytesIO()
             with ZipFile(inner,'w') as zip:
                 zip.writestr('manifest.json',json.dumps({'header':{'uuid':'11111111-1111-1111-1111-111111111111','version':[1,0,0]},'modules':[{'type':'data'}]}))

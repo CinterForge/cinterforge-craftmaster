@@ -118,7 +118,11 @@ def test_publisher_uses_existing_receipt_and_only_bot_secret(tmp_path,monkeypatc
     repo=tmp_path/'craftmaster';repo.mkdir();builds=tmp_path/'Builds';receipts=builds/'Discord/Lobbies';receipts.mkdir(parents=True)
     path=tmp_path/'cfdev.json';monkeypatch.setenv('CINTERFORGE_CFDEV_CONFIG',str(path))
     path.write_text(json.dumps({'providers':{'discord_dev':{'enabled':False,'env':{'CINTERFORGE_DISCORD_DEV_CLIENT_ID':'1','CINTERFORGE_DISCORD_DEV_BOT_TOKEN':'fixture-secret','CINTERFORGE_DISCORD_DEV_CLIENT_SECRET':'never-transfer'}}}}))
-    with pytest.raises(ValueError,match='receipt'): dl.publisher_config(repo,builds,path)
+    assert dl.publisher_config(repo,builds,path) is None
+    # An absent optional lobby must not prevent deployment; invalid receipts still fail.
+    (receipts/'1-3.json').write_text('{}')
+    with pytest.raises(ValueError,match='Invalid existing Discord lobby receipt'):
+        dl.publisher_config(repo,builds,path)
     (receipts/'1-3.json').write_text(json.dumps({k:v for k,v in CFG.items() if k!='bot_token'}))
     assert dl.publisher_config(repo,builds,path)==CFG
     (receipts/'1-8.json').write_text(json.dumps({**{k:v for k,v in CFG.items() if k!='bot_token'},'channel_id':'8'}))

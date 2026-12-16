@@ -53,7 +53,7 @@ def server_sdk_root(builds=None):
     if configured:
         return Path(configured)
     builds = Path(builds or os.environ.get('CINTER_BUILDS_ROOT') or Path(__file__).resolve().parents[2]/'Builds')
-    return builds/'CinterForgeServer/ServerSDK/Stage/ServerSDK'
+    return builds/'Applications/CinterForgeServer/ServerSDK/Stage/ServerSDK'
 
 
 def load_server_sdk(root):

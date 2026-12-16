@@ -10,7 +10,7 @@ All authored People use one menu contract. A person without merchandise has Talk
 
 ## Native UI inspection (read-only)
 
-From the CraftMaster repository with the project under `Builds/InteractiveFiction/Projects`, generate the console command for an online player:
+From the CraftMaster repository with the project under `CinterForge/Projects`, generate the console command for an online player:
 
 ```sh
 ./Cinter npc preview java STORY-Lets-All-Go-to-the-Lobby cinter PlayerName

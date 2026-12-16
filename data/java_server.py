@@ -1002,7 +1002,7 @@ def craftu_construction_inputs(root, data_dir=None):
 
 
 def selected_content(root, fallback):
-    builds=(os.environ.get('CINTER_TERMINAL_STATE_ROOT') if os.environ.get('CINTER_TERMINAL_RUNTIME_MODE')=='installed' else None) or os.environ.get('CINTER_BUILDS_ROOT')
+    builds=(os.environ.get('CINTER_TERMINAL_WRITABLE_ROOT') if os.environ.get('CINTER_TERMINAL_RUNTIME_MODE')=='installed' else None) or os.environ.get('CINTER_BUILDS_ROOT')
     if not builds:
         builds=next((p for p in Path(root).resolve().parents if p.name=='Builds'),None)
     if builds is None: return fallback

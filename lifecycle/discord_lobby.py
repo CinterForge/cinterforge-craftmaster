@@ -44,7 +44,7 @@ def validate_config(config):
 
 
 def publisher_config(repo, builds, deployment_config):
-    """Read the same developer config and canonical receipt as Companion."""
+    """Import an existing Companion lobby, if provisioned independently."""
     explicit = os.environ.get('CINTERFORGE_CFDEV_CONFIG')
     home = Path.home()
     paths = [Path(explicit).expanduser()] if explicit else [
@@ -79,6 +79,10 @@ def publisher_config(repo, builds, deployment_config):
                 receipts.append(config)
             except (ValueError, OSError, KeyError, TypeError):
                 raise ValueError('Invalid existing Discord lobby receipt') from None
+        if not receipts:
+            # Companion lobby provisioning is independent of application deployment.
+            # The remote publisher retains any existing private configuration.
+            return None
         if len(receipts) != 1:
             raise ValueError('Expected exactly one existing Companion lobby receipt in Builds/Discord/Lobbies; refusing to create or guess a lobby')
         return receipts[0]

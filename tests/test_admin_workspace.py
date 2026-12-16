@@ -19,7 +19,7 @@ def describe_sdk_event(project, payload):
 
 
 def owner(tmp_path, monkeypatch):
-    monkeypatch.setattr(driver,'ROOT',tmp_path/'Builds/CinterForgeCraftMaster')
+    monkeypatch.setattr(driver,'ROOT',tmp_path/'Builds/Applications/CinterForgeCraftMaster')
     monkeypatch.delenv('CINTER_DEPLOY_PUBLIC_HOST',raising=False)
     manager=Mock();manager._world_settings.return_value={};manager.status.return_value={'running':False}
     manager.run_root=tmp_path/'Run';manager.run_root.mkdir()
@@ -305,7 +305,7 @@ def test_installed_java_start_http(tmp_path, monkeypatch, scenario):
     if scenario not in ('unbound','missing-java','no-eula'):
         (world/'CinterForge').mkdir()
         (world/'CinterForge/WorldDesign.json').write_text('{"story_id":"STORY-Lets-All-Go-to-the-Lobby"}')
-    env = state/'CinterForgeServer/Installed/linux/x64/RuntimeEnv'
+    env = state/'Applications/Runtime/linux/x64/RuntimeEnv'
     launcher = env/'python/bin/cinter-python'
     if scenario in ('bound','stale-project'):
         launcher.parent.mkdir(parents=True); launcher.write_bytes(b'disposable interpreter fixture'); launcher.chmod(0o755)
@@ -1469,7 +1469,8 @@ def test_live_npc_transactions_and_native_dialogs(tmp_path, monkeypatch, edition
     from cf.ifserver.engine.story_session import StoryProduct
     from copy import deepcopy
     import shutil
-    compiled_project = driver.BUILDS/'InteractiveFiction/Projects'/project.name
+    from lifecycle.application_paths import projects_root
+    compiled_project = projects_root()/project.name
     old = StoryProduct.from_project(compiled_project)
     assert (compiled_project/old.receipt['source_entry']).read_bytes() == (project/old.receipt['source_entry']).read_bytes()
     pinned = tmp_path/'sdk-previous'/'Product'

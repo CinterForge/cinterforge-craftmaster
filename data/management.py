@@ -30,6 +30,7 @@ def main():
     # Driver state uses its existing layout, rooted outside the app payload.
     os.environ['CINTER_BUILDS_ROOT'] = str(state)
     os.environ['CINTER_CRAFTMASTER_INSTALLED_SERVERS'] = str(servers)
+    os.environ['CINTER_CRAFTMASTER_LOG_ROOT'] = str(servers.parent / 'Logs/CinterForgeCraftMaster')
     os.environ['CINTER_CRAFTMASTER_SAVES_ROOT'] = str(args.java_saves.absolute())
     for key in ('CINTER_WORLD_PROJECT', 'CINTER_CRAFTU_PROJECT', 'CINTER_DEPLOY_PUBLIC_HOST',
                 'CINTER_DEPLOY_DIRECT_BEDROCK', 'CINTER_CRAFTMASTER_REFERENCE_ROOT'):
@@ -39,8 +40,8 @@ def main():
     from lifecycle import driver
     driver.REPO = package
     driver.INSTALLED_SERVERS = servers
-    # Installed controller lives at Builds/CinterForgeCraftMaster/<target>/data.
-    # Keep immutable application resources separate from writable TerminalState.
+    # Installed controller lives at Builds/Applications/CinterForgeCraftMaster/<target>/data.
+    # Keep immutable application resources separate from the writable CinterForge root.
     resources = package.parent.parent
     if package.parent.name != 'CinterForgeCraftMaster' or resources.name != 'Builds':
         raise RuntimeError('Invalid installed CraftMaster resource layout: ' + str(package))
