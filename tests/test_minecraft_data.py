@@ -48,6 +48,11 @@ class ReferenceDataTest(unittest.TestCase):
                     source = driver.REPO / 'data' / name
                 shutil.copyfile(source, stage / name)
                 files['data/' + name] = m.digest(stage / name)
+            pin = dict(m._java_pin(), version='26.4.1', metadata_sha1='1'*40,
+                       metadata_url='https://piston-meta.mojang.com/v1/packages/'+'1'*40+'/26.4.1.json',
+                       server_sha1='2'*40)
+            m.json_write(stage / 'JavaRelease.json', pin)
+            files['data/JavaRelease.json'] = m.digest(stage / 'JavaRelease.json')
             (stage.parent / 'manifest.json').write_text(json.dumps({
                 'schema': 'cinterforge.craftmaster.stage.v1', 'files': files}))
             script = """
@@ -63,6 +68,7 @@ for location, staged in ((source / 'lifecycle', False), (stage, True)):
     provider = owner.provider(location, staged=staged)
     assert provider.application_root() == expected
     assert provider.projects_root() == expected / 'Projects'
+    assert provider.JAVA_VERSION == ('26.4.1' if staged else '26.4')
 assert 'lifecycle.application_paths' not in sys.modules
 (stage / 'application_paths.py').write_text('changed')
 try:
@@ -2489,6 +2495,104 @@ console.log('Assembled Bedrock imports, native transport, forms, inventory and p
             (m.reference_root(builds) / m.REFERENCE_NAMES[0]).write_text('invalid')
             with self.assertRaisesRegex(RuntimeError, 'not provisioned'):
                 m.setup_references(builds, print, offline=True)
+
+    def test_stable_java_patch_setup_verifies_and_persists_selection(self):
+        previous = m._java_pin()
+        self.addCleanup(m._select_java_pin, previous)
+        server = b'official server fixture'
+        server_hash = m.hashlib.sha1(server).hexdigest()
+        metadata = json.dumps({
+            'id': '26.4.1', 'type': 'release', 'javaVersion': {'majorVersion': 25},
+            'downloads': {'server': {'sha1': server_hash,
+                'url': f'https://piston-data.mojang.com/v1/objects/{server_hash}/server.jar'}}
+        }).encode()
+        metadata_hash = m.hashlib.sha1(metadata).hexdigest()
+        metadata_url = f'https://piston-meta.mojang.com/v1/packages/{metadata_hash}/26.4.1.json'
+        manifest = {'latest': {'release': '26.4.1', 'snapshot': '26.5-snapshot-1'},
+                    'versions': [{'id': '26.4.1', 'type': 'release',
+                                  'url': metadata_url, 'sha1': metadata_hash}]}
+        def acquire(url, path, log, *, sha1=None, **kwargs):
+            payload = metadata if url == metadata_url else server
+            self.assertEqual(m.hashlib.sha1(payload).hexdigest(), sha1)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+        def datagen(command, *, cwd, stage):
+            reports = cwd / 'datagen/reports'
+            m.json_write(reports / 'blocks.json', {'minecraft:fixture': {
+                'states': [{'id': 0, 'default': True}]}})
+            m.json_write(reports / 'registries.json', {
+                'minecraft:block': {'entries': {'minecraft:fixture': {}}},
+                'minecraft:entity_type': {'entries': {'minecraft:fixture': {}}},
+                'minecraft:block_entity_type': {'entries': {'minecraft:fixture': {}}}})
+        builds = Path('/unused-builds')
+        with (patch.object(m.urllib.request, 'urlopen', return_value=io.BytesIO(json.dumps(manifest).encode())),
+              patch.object(m, '_download', side_effect=acquire),
+              patch.object(m, 'java_command', return_value='java')):
+            result = m.setup_java(builds, lambda _: None, datagen)
+        self.assertEqual(result['version'], '26.4.1')
+        selected = m._java_pin()
+        self.assertEqual(m.json_read(m.java_release_path()), selected)
+        self.assertEqual(m.digest(m.java_root(builds) / 'minecraft_server_26.4.1.jar', 'sha1'), server_hash)
+        # A separate Build/Stage process resolves the persisted pin without HTTP.
+        m._select_java_pin(previous)
+        with patch.object(m.urllib.request, 'urlopen', side_effect=AssertionError('offline network')):
+            m._load_java_pin()
+            self.assertEqual(m._java_pin(), selected)
+            self.assertEqual(m.setup_java(builds, lambda _: None, datagen, offline=True), result)
+
+    def test_java_patch_setup_failure_keeps_previous_selection(self):
+        previous = m._java_pin()
+        self.addCleanup(m._select_java_pin, previous)
+        selected = dict(previous, version='26.4.1', metadata_sha1='1'*40,
+                        metadata_url='https://piston-meta.mojang.com/v1/packages/'+'1'*40+'/26.4.1.json',
+                        server_sha1='2'*40)
+        m.json_write(m.java_release_path(), previous)
+        with (patch.object(m, 'discover_java_release', return_value=selected),
+              patch.object(m, '_setup_selected_java', side_effect=RuntimeError('datagen failed'))):
+            with self.assertRaisesRegex(RuntimeError, 'datagen failed'):
+                m.setup_java(Path('/unused-builds'), lambda _: None, None)
+        self.assertEqual(m._java_pin(), previous)
+        self.assertEqual(m.json_read(m.java_release_path()), previous)
+
+    def test_java_discovery_rejects_snapshots_new_release_train_and_downgrade(self):
+        for version, kind, message in (
+                ('26.4.1-rc-4', 'snapshot', 'Not a stable'),
+                ('26.5', 'release', 'compatibility review'),
+                ('26.3', 'release', 'refusing downgrade'),
+                ('26.4.1', 'snapshot', 'one stable version')):
+            with self.subTest(version=version, kind=kind):
+                manifest = {'latest': {'release': version}, 'versions': [{'id': version, 'type': kind}]}
+                with (patch.object(m.urllib.request, 'urlopen', return_value=io.BytesIO(json.dumps(manifest).encode())),
+                      patch.object(m, '_download') as download):
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        m.discover_java_release(Path('/unused-builds'), lambda _: None)
+                    download.assert_not_called()
+
+    def test_java_current_release_ignores_snapshot_without_downloading(self):
+        pin = m._java_pin()
+        manifest = {'latest': {'release': pin['version'], 'snapshot': '26.4.1-rc-4'},
+                    'versions': [{'id': pin['version'], 'type': 'release',
+                                  'sha1': pin['metadata_sha1'], 'url': pin['metadata_url']}]}
+        with (patch.object(m.urllib.request, 'urlopen', return_value=io.BytesIO(json.dumps(manifest).encode())),
+              patch.object(m, '_download') as download):
+            self.assertEqual(m.discover_java_release(Path('/unused-builds'), lambda _: None), pin)
+            download.assert_not_called()
+
+    def test_developer_server_jar_cache_only_never_downloads(self):
+        from data import CinterForgeJava as owner
+        root = m.data_root() / 'TestServer'
+        cached = m.data_root() / 'owner.jar'
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        cached.write_bytes(b'verified server')
+        with (patch.object(m, 'SERVER_SHA1', m.digest(cached, 'sha1')),
+              patch.object(m, '_download') as download):
+            target = owner.server_jar(root, m, acquire=True, cached=cached, cache_only=True)
+            self.assertEqual(target.read_bytes(), cached.read_bytes())
+            target.write_bytes(b'corrupt')
+            cached.unlink()
+            with self.assertRaisesRegex(RuntimeError, 'Verified local Minecraft Java'):
+                owner.server_jar(root, m, acquire=True, cached=cached, cache_only=True)
+            download.assert_not_called()
 
     def test_offline_setup_never_downloads(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(m,'_download') as download:

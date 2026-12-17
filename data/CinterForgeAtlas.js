@@ -205,7 +205,12 @@
         let blocked = false, failed = '', generation = 0, pending = false, loading = false, leaving = false;
         function visible() {
             if (leaving || document.hidden) return false;
-            try { if (window.frameElement && !window.frameElement.getClientRects().length) return false; } catch (_) { }
+            if (window.parent === window) return true;
+            // A native Terminal frame has a different origin. Do not read its DOM.
+            try {
+                if (!document.referrer || new URL(document.referrer).origin !== location.origin) return true;
+                if (window.frameElement && !window.frameElement.getClientRects().length) return false;
+            } catch (_) { }
             return true;
         }
         function remember() {

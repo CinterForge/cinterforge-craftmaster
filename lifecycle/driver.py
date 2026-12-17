@@ -961,6 +961,12 @@ def read_setup_receipt(target: str) -> dict:
         raise RuntimeError('Setup receipt does not match target/version: ' + str(path))
     if doc.get('schema') != 'cinterforge.craftmaster.setup.v1':
         raise RuntimeError('Invalid Setup receipt: ' + str(path))
+    release = minecraft_data.java_release_path()
+    if release.is_file():
+        java = doc.get('reference_data', {}).get('java', {})
+        if (java.get('version') != minecraft_data.JAVA_VERSION or
+                java.get('server_sha1') != minecraft_data.SERVER_SHA1):
+            raise RuntimeError('Minecraft Java release changed; rerun Setup for ' + target)
     return doc
 
 
@@ -1227,6 +1233,65 @@ def copy_host_chat_agent(source: Path, destination: Path) -> None:
     say('Verified host-compiled Java chat agent: '+str(destination))
 
 
+def mac_native_cmake_configuration() -> tuple[dict[str, str], dict[str, str]]:
+    """Use the active Xcode/Apple toolchain as one coherent native SDK.
+
+    CMake's implicit SDK selection can pick Command Line Tools while clang
+    resolves libc++ from Xcode. In particular, FindZLIB can then export the
+    other SDK's usr/include ahead of libc++. Do not inherit Xcode build-phase
+    search paths or compiler flags from the enclosing application target.
+    """
+    env = os.environ.copy()
+    for name in ('SDKROOT', 'CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH',
+                 'OBJC_INCLUDE_PATH', 'LIBRARY_PATH', 'COMPILER_PATH',
+                 'GCC_EXEC_PREFIX', 'CC', 'CXX', 'CFLAGS', 'CXXFLAGS',
+                 'CPPFLAGS', 'LDFLAGS', 'OBJCFLAGS', 'OBJCXXFLAGS'):
+        env.pop(name, None)
+
+    def locate(*args: str) -> Path:
+        result = subprocess.check_output(['/usr/bin/xcrun', '--sdk', 'macosx', *args],
+                                         env=env, text=True).strip()
+        if not result:
+            raise RuntimeError('xcrun returned no path for ' + ' '.join(args))
+        # Preserve the clang++ driver name even if it is a link to clang.
+        return Path(result)
+
+    sdk = locate('--show-sdk-path').resolve()
+    cc = locate('--find', 'clang')
+    cxx = locate('--find', 'clang++')
+    if not all(path.is_file() for path in (sdk / 'usr/include/stdio.h',
+                                          sdk / 'usr/lib/libc++.tbd', cc, cxx)):
+        raise RuntimeError('Incomplete native macOS toolchain: ' + str(sdk))
+    env['SDKROOT'] = str(sdk)
+    return env, {'CMAKE_OSX_SYSROOT': str(sdk), 'CMAKE_C_COMPILER': str(cc),
+                 'CMAKE_CXX_COMPILER': str(cxx)}
+
+
+def mac_cmake_cache_matches(fields: dict[str, str], configuration: dict[str, str]) -> bool:
+    """Retire only an incompatible generated CMake cache and its objects."""
+    for name, expected in configuration.items():
+        actual = next((value for key, value in fields.items()
+                       if key.split(':', 1)[0] == name), '')
+        if not actual:
+            return False
+        if name == 'CMAKE_OSX_SYSROOT':
+            if Path(actual).resolve() != Path(expected).resolve():
+                return False
+        elif actual != expected:
+            return False
+    sdk = Path(configuration['CMAKE_OSX_SYSROOT'])
+    # Old FindZLIB or other find_package entries can survive reconfiguration.
+    # Reject any reference to another Apple macOS SDK in this native cache.
+    for key, value in fields.items():
+        if key.startswith(('CMAKE_HOME_DIRECTORY:', 'CMAKE_CACHEFILE_DIR:')):
+            continue
+        for match in re.finditer(r'(/[^;\n]*?/SDKs/MacOSX[^/;\s]*\.sdk)(?=/|;|$)', value):
+            path = Path(match.group(1))
+            if path.resolve() != sdk.resolve():
+                return False
+    return True
+
+
 def build(target: str) -> None:
     # An attempted but unsuccessful Build must never authorize Stage/Test to
     # reuse the preceding executable. Preserve old binary bytes for diagnosis.
@@ -1264,6 +1329,9 @@ def build(target: str) -> None:
     else:
         compile_chat_agent(agent_source, agent_jar)
     resource_hashes['JavaChatAgent.jar'] = sha(agent_jar)
+    native_env, native_config = (mac_native_cmake_configuration()
+                                 if target == 'mac' and native_target() == 'mac'
+                                 and not setup_doc['cross_toolchain'] else (None, {}))
     source = ROOT / 'Intermediates' / target
     # A Terminal-managed source migration changes the native CMake source
     # directory. Never reuse a cache tied to the old sibling checkout.
@@ -1276,8 +1344,9 @@ def build(target: str) -> None:
         home = fields.get('CMAKE_HOME_DIRECTORY:INTERNAL')
         leveldb = next((value for key, value in fields.items() if key.startswith('CINTER_LEVELDB_SOURCE:')), None)
         if (home != str(REPO) or (leveldb is not None and leveldb != setup_doc['leveldb_source'])
-                or previous.get('native_source_sha256') != native_identity):
-            say('Resetting obsolete CMake intermediates for changed native inputs or checkout: ' + str(source))
+                or previous.get('native_source_sha256') != native_identity
+                or (native_config and not mac_cmake_cache_matches(fields, native_config))):
+            say('Resetting obsolete CMake intermediates for changed native inputs, checkout or SDK: ' + str(source))
             shutil.rmtree(source)
     source.mkdir(parents=True, exist_ok=True)
     # Build explicitly configures CMake before every compile. On host-shared
@@ -1286,6 +1355,9 @@ def build(target: str) -> None:
     # Keep dependency discovery and reconfiguration in this explicit step.
     args = [setup_doc['cmake'], '-S', str(REPO), '-B', str(source),
             '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_SUPPRESS_REGENERATION=ON']
+    args.extend('-D' + key + '=' + value for key, value in native_config.items())
+    if native_config:
+        say('Native macOS SDK: ' + native_config['CMAKE_OSX_SYSROOT'])
     args.append('-DCINTER_LEVELDB_SOURCE=' + setup_doc['leveldb_source'])
     args.append('-DCINTER_CRAFTMASTER_BUILD_DATA=' + str(build_data))
     if setup_doc.get('libarchive'):
@@ -1296,10 +1368,10 @@ def build(target: str) -> None:
     if setup_doc['cross_toolchain']:
         args.append('-DCMAKE_TOOLCHAIN_FILE=' + setup_doc['cross_toolchain'])
     say('Build START ' + target + ': configure')
-    run_command(args, stage=f'{target} CMake configure')
+    run_command(args, stage=f'{target} CMake configure', env=native_env)
     say('Build WORKING ' + target + ': compiling')
     run_command([setup_doc['cmake'], '--build', str(source), '--config', 'Release', '--parallel', '4'],
-                stage=f'{target} native compile')
+                stage=f'{target} native compile', env=native_env)
     candidates = [source / target_exe(target), source / 'Release' / target_exe(target)]
     binary = next((p for p in candidates if p.is_file()), None)
     if binary is None:
@@ -5358,7 +5430,7 @@ def dispatch(args: list[str]) -> None:
               '       ./Cinter setup|build|stage|test|all [mac|linux|win|all] [world name]\n'
               '       ./Cinter publish world ["<worldname>" <internal|beta|release|all>]\n'
               '       ./Cinter publish atlas "<worldname>" <internal|beta|release|all>\n'
-              '       ./Cinter setup data | setup status mac|linux|win | build data | build mappings | build draft-mappings\n'
+              '       ./Cinter setup data | setup java | setup status mac|linux|win | build data | build mappings | build draft-mappings\n'
               '       ./Cinter status resources mac|linux|win (Build-time resource freshness)\n'
               '       ./Cinter setup worlds [internal|beta|release ["<worldname>" [<sha256>]]]\n'
               '       ./Cinter worlds [internal|beta|release|local]\n'
@@ -5553,8 +5625,9 @@ def dispatch(args: list[str]) -> None:
                     deployment.local(sys.modules[__name__], 'setup', candidate)
                 return deployment.local(sys.modules[__name__], 'publish', candidate, admin_password=admin_password)
             return deployment.local(sys.modules[__name__], operation, candidate, world)
-    if args == ['setup', 'data']:
-        setup_mosaicary_structures()
+    if args in (['setup', 'data'], ['setup', 'java']):
+        if args[1] == 'data':
+            setup_mosaicary_structures()
         return setup_minecraft_data(native_target(), offline=os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') == '1')
     if args[:2] == ['setup', 'status']:
         # Host-side status reads completed Setup receipts; no resource scan.

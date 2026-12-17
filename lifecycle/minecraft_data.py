@@ -2,7 +2,7 @@
 
 Extracted from Plugins/RAG/craftmaster/build_minecraft_rag.py's Mojang
 acquisition and net.minecraft.data.Main path. No RAG indexing is required.
-Setup obtains pinned upstream inputs; Build validates and inventories them
+Setup resolves verified stable patch releases; Build validates and inventories them
 without network access. On native hosts reference data lives under Java
 saves/CinterForge/ReferenceData. Offline compiler guests receive only that
 reference directory, independently of their native Java world discovery.
@@ -51,6 +51,9 @@ JAVA_VERSION = '26.4'
 VERSION_SHA1 = 'f28593f100192e4ff35c66734d29aad86fc7afd8'
 VERSION_URL = f'https://piston-meta.mojang.com/v1/packages/{VERSION_SHA1}/{JAVA_VERSION}.json'
 SERVER_SHA1 = '61082a6d523bb729ae1e775a0c3c74bdee576c27'
+JAVA_RELEASE_MANIFEST = 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json'
+JAVA_RELEASE_RECEIPT = 'JavaRelease.json'
+JAVA_RELEASE_TRAIN = '26.4'
 REPORT_NAMES = ('blocks.json', 'registries.json')
 REFERENCE_NAMES = ('AuxValueToBlockStateMap.md', 'IntrinsicBlockStatesList.md',
                    'BlockStateAndTraitListings.md')
@@ -174,6 +177,114 @@ def data_root() -> Path:
     if root.is_symlink() or root.parent.is_symlink() or (root.parent / 'level.dat').exists():
         raise RuntimeError('Unsafe CraftMaster reference workspace: ' + str(root))
     return _outside_builds(root)
+
+
+def java_release_path() -> Path:
+    return data_root() / 'Java' / JAVA_RELEASE_RECEIPT
+
+
+def _java_pin() -> dict:
+    return {'version': JAVA_VERSION, 'metadata_sha1': VERSION_SHA1,
+            'metadata_url': VERSION_URL, 'server_sha1': SERVER_SHA1}
+
+
+def _patch_version(version: str) -> tuple[int, ...]:
+    if not isinstance(version, str) or not re.fullmatch(r'[0-9]+\.[0-9]+(?:\.[0-9]+)?', version):
+        raise RuntimeError(f'Not a stable Minecraft Java version: {version!r}')
+    return tuple(int(part) for part in version.split('.'))
+
+
+def _validate_java_pin(pin: dict) -> dict:
+    if not isinstance(pin, dict) or set(pin) != set(_java_pin()):
+        raise RuntimeError('Invalid Minecraft Java release receipt')
+    version = pin['version']
+    if _patch_version(version)[:2] != _patch_version(JAVA_RELEASE_TRAIN):
+        raise RuntimeError(f'Minecraft Java {version} requires a compatibility review')
+    for name in ('metadata_sha1', 'server_sha1'):
+        if not isinstance(pin[name], str) or not re.fullmatch(r'[0-9a-f]{40}', pin[name]):
+            raise RuntimeError(f'Invalid Minecraft Java release {name}')
+    url = f"https://piston-meta.mojang.com/v1/packages/{pin['metadata_sha1']}/{version}.json"
+    if pin['metadata_url'] != url:
+        raise RuntimeError('Minecraft Java release metadata is not an official Mojang package URL')
+    return pin
+
+
+def _select_java_pin(pin: dict) -> None:
+    global JAVA_VERSION, VERSION_SHA1, VERSION_URL, SERVER_SHA1
+    pin = _validate_java_pin(pin)
+    JAVA_VERSION = pin['version']
+    VERSION_SHA1 = pin['metadata_sha1']
+    VERSION_URL = pin['metadata_url']
+    SERVER_SHA1 = pin['server_sha1']
+
+
+def _read_java_pin(path: Path) -> dict:
+    if path.is_symlink():
+        raise RuntimeError(f'Linked Minecraft Java release receipt: {path}')
+    return _validate_java_pin(json_read(path))
+
+
+def _load_java_pin() -> None:
+    # A packaged controller uses its own sealed version, not a developer's
+    # mutable reference cache. Both staged module layouts share the receipt.
+    paths = [_here / JAVA_RELEASE_RECEIPT]
+    if _here.name == 'lifecycle':
+        paths.append(_here.parent / JAVA_RELEASE_RECEIPT)
+        if (_here.parent / 'Cinter').is_file():
+            paths = [java_release_path()]
+    for path in paths:
+        if path.exists() or path.is_symlink():
+            _select_java_pin(_read_java_pin(path))
+            break
+
+
+_load_java_pin()
+
+
+def discover_java_release(builds: Path, log) -> dict:
+    """Resolve the latest official stable patch; no snapshots or implicit major upgrades."""
+    request = urllib.request.Request(JAVA_RELEASE_MANIFEST,
+                                     headers={'User-Agent': 'CinterForgeCraftMaster/0.2'})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        manifest = json.load(response)
+    latest = manifest['latest']['release']
+    version = _patch_version(latest)
+    entries = [entry for entry in manifest['versions'] if entry['id'] == latest]
+    if len(entries) != 1 or entries[0].get('type') != 'release':
+        raise RuntimeError('Mojang latest release does not identify one stable version')
+    current = _java_pin()
+    if version[:2] != _patch_version(JAVA_RELEASE_TRAIN):
+        if version < _patch_version(current['version']):
+            raise RuntimeError(f'Mojang release {latest} is older than selected {current["version"]}; refusing downgrade')
+        raise RuntimeError(f'Minecraft Java {latest} is available; new release train requires compatibility review')
+    if version < _patch_version(current['version']):
+        raise RuntimeError(f'Mojang release {latest} is older than selected {current["version"]}; refusing downgrade')
+    entry = entries[0]
+    metadata_sha1 = entry['sha1']
+    metadata_url = entry['url']
+    if not isinstance(metadata_sha1, str) or not re.fullmatch(r'[0-9a-f]{40}', metadata_sha1):
+        raise RuntimeError('Invalid official Minecraft version metadata checksum')
+    if metadata_url != f'https://piston-meta.mojang.com/v1/packages/{metadata_sha1}/{latest}.json':
+        raise RuntimeError('Unexpected official Minecraft version metadata URL')
+    if latest == current['version']:
+        if metadata_sha1 != current['metadata_sha1'] or metadata_url != current['metadata_url']:
+            raise RuntimeError('Mojang changed metadata for the selected Java release; review required')
+        log(f'Minecraft Java latest stable release: {latest} (current)')
+        return current
+    log(f'Minecraft Java stable update: {current["version"]} -> {latest}')
+    metadata_path = data_root() / 'Java' / latest / 'version.json'
+    _download(metadata_url, metadata_path, log, sha1=metadata_sha1)
+    metadata = json_read(metadata_path)
+    if metadata['id'] != latest or metadata.get('type') != 'release':
+        raise RuntimeError('Official Minecraft version metadata does not match the stable release')
+    if metadata['javaVersion']['majorVersion'] != 25:
+        raise RuntimeError(f'Minecraft Java {latest} requires a different JDK; compatibility review required')
+    server = metadata['downloads']['server']
+    pin = _validate_java_pin({'version': latest, 'metadata_sha1': metadata_sha1,
+                              'metadata_url': metadata_url, 'server_sha1': server['sha1']})
+    if server['url'] != f"https://piston-data.mojang.com/v1/objects/{server['sha1']}/server.jar":
+        raise RuntimeError('Unexpected official Minecraft server download URL')
+    return pin
 
 
 def java_root(builds: Path) -> Path:
@@ -384,6 +495,25 @@ def setup_mac_jdk(builds: Path, log, *, offline=False) -> dict:
 
 
 def setup_java(builds: Path, log, run, *, offline=False) -> dict:
+    if offline:
+        return _setup_selected_java(builds, log, run, offline=True)
+    previous = _java_pin()
+    selected = discover_java_release(builds, log)
+    _select_java_pin(selected)
+    try:
+        result = _setup_selected_java(builds, log, run)
+        # Do not advertise a new release until its JAR and generated reports
+        # are verified. Old versioned directories remain intact.
+        if selected != previous:
+            json_write(java_release_path(), selected)
+            log(f'Minecraft Java {selected["version"]} verified and selected')
+        return result
+    except BaseException:
+        _select_java_pin(previous)
+        raise
+
+
+def _setup_selected_java(builds: Path, log, run, *, offline=False) -> dict:
     try:
         result = verify_java(builds)
         log(f"Java {JAVA_VERSION} data cache verified: {result['blocks']} blocks, {result['states']} states")
@@ -1325,6 +1455,11 @@ def authored_runtime_sources(authored: Path, names, builds=None, *, runtime_sdk=
     for name, path in server_sdk_members(server_sdk_root(builds)).items():
         sources['ServerSDK/'+name] = path
     sources['CinterForgeBedrockAccess.py'] = server_sdk_root(builds)/'Bedrock/CinterForgeBedrockAccess.py'
+    release = java_release_path()
+    if release.exists() or release.is_symlink():
+        if _read_java_pin(release) != _java_pin():
+            raise RuntimeError('Minecraft Java release changed during Build; run Build again')
+        sources[JAVA_RELEASE_RECEIPT] = release
     # Ship the existing management controller, not a second desktop report.
     # The same lifecycle modules also serve the standalone/deployed console.
     for path in sorted((authored.parent / 'lifecycle').glob('*.py')):

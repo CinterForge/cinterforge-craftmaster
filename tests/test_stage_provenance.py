@@ -30,6 +30,39 @@ class StageProvenanceTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_mac_native_configuration_uses_one_sdk_for_configure_and_compile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sdk = root / 'Xcode.app/SDKs/MacOSX27.0.sdk'
+            cc, cxx = root / 'clang', root / 'clang++'
+            for path in (sdk / 'usr/include/stdio.h', sdk / 'usr/lib/libc++.tbd', cc):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            cxx.symlink_to(cc)
+            with (patch.dict(os.environ, {'DEVELOPER_DIR': str(root / 'Xcode.app'),
+                                         'SDKROOT': '/wrong/sdk', 'CPATH': '/wrong/include',
+                                         'CPLUS_INCLUDE_PATH': '/wrong/cxx', 'CXXFLAGS': '-I/wrong'}),
+                  patch.object(driver.subprocess, 'check_output', side_effect=[str(sdk), str(cc), str(cxx)]) as probe):
+                env, config = driver.mac_native_cmake_configuration()
+                for call in probe.call_args_list:
+                    self.assertNotIn('CPATH', call.kwargs['env'])
+                    self.assertNotIn('CPLUS_INCLUDE_PATH', call.kwargs['env'])
+                    self.assertNotIn('CXXFLAGS', call.kwargs['env'])
+                self.assertEqual(env['SDKROOT'], str(sdk))
+                self.assertEqual(env['DEVELOPER_DIR'], str(root / 'Xcode.app'))
+                self.assertEqual(os.environ['SDKROOT'], '/wrong/sdk')
+                self.assertEqual(config, {'CMAKE_OSX_SYSROOT': str(sdk),
+                                         'CMAKE_C_COMPILER': str(cc), 'CMAKE_CXX_COMPILER': str(cxx)})
+            fields = {key + ':PATH': value for key, value in config.items()}
+            self.assertTrue(driver.mac_cmake_cache_matches(fields, config))
+            fields['ZLIB_INCLUDE_DIR:PATH'] = str(sdk / 'usr/include')
+            self.assertTrue(driver.mac_cmake_cache_matches(fields, config))
+            fields['ZLIB_INCLUDE_DIR:PATH'] = '/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include'
+            self.assertFalse(driver.mac_cmake_cache_matches(fields, config))
+            fields.pop('ZLIB_INCLUDE_DIR:PATH')
+            fields['CMAKE_OSX_SYSROOT:PATH'] = '/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk'
+            self.assertFalse(driver.mac_cmake_cache_matches(fields, config))
+
     def test_host_chat_agent_build_and_offline_guest_copy(self):
         from lifecycle import runtime_api
         from zipfile import ZipFile

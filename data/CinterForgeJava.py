@@ -61,8 +61,11 @@ def provider(data: Path, *, staged=True):
         if manifest.get('schema') != 'cinterforge.craftmaster.stage.v1':
             raise RuntimeError('Invalid CraftMaster Stage receipt')
         import hashlib
-        for name in ('minecraft_data.py', 'application_paths.py', 'story_paths.py',
-                     'world_artifacts.py', 'java_server.py', 'JavaGenerate.mcfunction', 'CinterForgeJava.py'):
+        names = ('minecraft_data.py', 'application_paths.py', 'story_paths.py',
+                 'world_artifacts.py', 'java_server.py', 'JavaGenerate.mcfunction', 'CinterForgeJava.py')
+        if (data / 'JavaRelease.json').exists() or 'data/JavaRelease.json' in manifest.get('files', {}):
+            names += ('JavaRelease.json',)
+        for name in names:
             path = data / name
             if path.is_symlink() or not path.is_file():
                 raise RuntimeError('Missing packaged Java controller resource: ' + name)
@@ -222,7 +225,7 @@ def provision_jdk(root, target, arch, cm, *, execute=False):
     return verify_jdk(root,target,arch,cm,execute=execute)
 
 
-def server_jar(root, cm, *, acquire=False, cached=None):
+def server_jar(root, cm, *, acquire=False, cached=None, cache_only=False):
     root = Path(root).absolute()
     if any(p.is_symlink() for p in (root,*root.parents)):
         raise RuntimeError('Linked Java server runtime path')
@@ -242,6 +245,8 @@ def server_jar(root, cm, *, acquire=False, cached=None):
                 raise RuntimeError('Cached Java server JAR changed during copy')
             os.replace(pending,target)
     else:
+        if cache_only:
+            raise RuntimeError(f'Verified local Minecraft Java {cm.JAVA_VERSION} JAR unavailable; run CraftMaster Setup')
         metadata = root/'version.json'
         cm._download(cm.VERSION_URL,metadata,log,sha1=cm.VERSION_SHA1)
         info = cm.json_read(metadata)
