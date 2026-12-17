@@ -112,7 +112,8 @@ def test_internal_publish_and_setup_use_native_library(tmp_path, monkeypatch, ki
     monkeypatch.delenv('CINTERFORGE_PROJECTS_ROOT', raising=False)
     monkeypatch.delenv('CINTERFORGE_SETUP_DISABLE_UPLOADS', raising=False)
     name = 'Artwork/Cover.png' if kind == 'assets' else 'STORY-Test/Data/layout.json'
-    content_files = ('RAG/corpus/records.jsonl',
+    content_files = ('Templates/SVG/Test.svg', 'Templates/RAG/cinter/records.jsonl',
+                     'RAG/corpus/records.jsonl',
                      'SharedCode/Steam/steamworks_sdk_163/sdk/public/steam/steam_api.h',
                      'SharedCode/Steam/steamworks_sdk_163/sdk/redistributable_bin/steam_api.dll',
                      'SharedCode/CraftMaster/ui/www/index.html')
@@ -126,7 +127,9 @@ def test_internal_publish_and_setup_use_native_library(tmp_path, monkeypatch, ki
                       'Registry/Output/Cards.zip', 'Registry/UCReg/RawImages/image.jpg',
                       'Registry/UCReg/Database/data.db', 'Registry/UCReg/RawData/old.json',
                       'SharedCode/Deprecated/Instacard/Registry/Baseball/2017/TOPP/1939/description.md')
-    excluded_files = ('Intermediates/RAG/generated.json', 'RegistryBackup/file.json',
+    excluded_files = ('Templates/Output/CONV-CINTER.jpg', 'Templates/Installers/LAGOMORPH-Food.jpg',
+                      'Templates/Manifest/template_generation_report.json', 'Lagomorph/Original --> Classic',
+                      'Intermediates/RAG/generated.json', 'RegistryBackup/file.json',
                       'RAGBackup/file.json', 'Logs/Registry/update.log')
     local_logs = ('Registry/Logs/update.log', 'Registry/UCReg/registry_cron.log',
                   'RAG/minecraft/datagen_attempt_1.log', 'RAG/minecraft/logs/latest.log')
@@ -299,7 +302,7 @@ def test_internal_publish_and_setup_use_native_library(tmp_path, monkeypatch, ki
         for rel in local_logs:
             assert not (driver.BUILDS / rel).exists()
             assert ls.ignored('content', rel)
-        for rel in ('Applications/Bad', 'RAG', *excluded_files):
+        for rel in ('Applications/Bad', 'RAG', *excluded_files[4:]):
             assert not (driver.BUILDS / rel).is_file()
             bad = ls.manifest('content', {rel: {'sha256': 'a'*64, 'bytes': 1, 'mode': 0o644}})
             with pytest.raises(ValueError, match='Outside Builds content scope'):
@@ -569,10 +572,10 @@ def test_content_incremental_publication(tmp_path, monkeypatch, scenario):
     root = tmp_path / 'Builds'
     for folder in library.CONTENT_FOLDERS:
         (root / folder).mkdir(parents=True)
-    first = 'Lagomorph/first.txt'
-    second = 'Templates/second.svg'
+    first = 'Research/first.txt'
+    second = 'Templates/SVG/second.svg'
     (root / first).write_bytes(b'first bytes')
-    (root / second).write_bytes(b'second bytes')
+    write(root, second, b'second bytes')
     cfg = {'bucket': 'cdn-assets-dev', 'object_prefix': 'cdn-assets-dev',
            'endpoint_url': 'https://fixture.invalid'}
     prefix = 'cdn-assets-dev/BuildsContent/Files/'
@@ -704,3 +707,17 @@ def test_content_incremental_publication(tmp_path, monkeypatch, scenario):
     gets.clear()
     publish()
     assert not puts and not gets
+
+
+def test_content_excludes_legacy_generated_templates_and_lagomorph(tmp_path):
+    retained = ('Templates/SVG/Current.svg', 'Templates/RAG/cinter/records.jsonl')
+    obsolete = ('Templates/Output/CONV-CINTER.jpg', 'Templates/Installers/LAGOMORPH-Food.jpg',
+                'Templates/Manifest/old.json', 'Templates/Legacy.jpg', 'Lagomorph/Old --> Name')
+    for name in retained + obsolete:
+        write(tmp_path, name, b'fixture')
+    local = ls.inventory(tmp_path, 'content')
+    assert set(local['files']) == set(retained)
+    receipt = {'sha256': 'a' * 64, 'bytes': 1, 'mode': 0o644}
+    legacy = ls.manifest('content', {name: receipt for name in retained + obsolete})
+    assert set(ls.validate('content', legacy)['files']) == set(retained)
+    assert all((tmp_path / name).is_file() for name in obsolete)

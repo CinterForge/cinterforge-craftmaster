@@ -66,6 +66,13 @@ def ignored(kind, name):
         return True
     if kind == 'content':
         parts = name.split('/')
+        # Terminal owns the resource-fork-aware Lagomorph source snapshot.
+        # Plugins owns generated Templates; only canonical SVG and RAG inputs
+        # are shared through this private library. Filter legacy receipts too.
+        if parts[0] == 'Lagomorph':
+            return True
+        if parts[0] == 'Templates' and len(parts) > 1 and parts[1] not in ('SVG', 'RAG'):
+            return True
         # Both the current warehouse and the historical Instacard warehouse
         # are outside private Content synchronization. Preserve other SharedCode.
         if (parts[0] == 'Registry' or
