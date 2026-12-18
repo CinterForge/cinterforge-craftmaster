@@ -9,8 +9,30 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import platform
 import sys
 import threading
+
+
+def resource_root(package: Path, target: str, *, mode: str, developer_builds: str | None) -> Path:
+    """Bind the exact owner resource closure for the selected runtime mode."""
+    if target not in ('mac', 'linux', 'win') or package.name != target:
+        raise RuntimeError('Invalid CraftMaster target layout: ' + str(package))
+    if mode == 'developer':
+        if not developer_builds:
+            raise RuntimeError('Developer CraftMaster requires the explicit sibling Builds root')
+        builds = Path(developer_builds)
+        if (not builds.is_absolute() or builds.name != 'Builds' or
+                any(p.is_symlink() for p in (builds, *builds.parents)) or
+                package != builds / 'Applications/CinterForgeCraftMaster/Stage' / target):
+            raise RuntimeError('Invalid developer CraftMaster resource layout: ' + str(package))
+        # Server owner resources are siblings of the CraftMaster owner, not
+        # children of its Stage. Keep the verified native package unchanged.
+        return builds / 'Applications'
+    resources = package.parent.parent
+    if package.parent.name != 'CinterForgeCraftMaster' or resources.name != 'Builds':
+        raise RuntimeError('Invalid installed CraftMaster resource layout: ' + str(package))
+    return resources
 
 
 def main():
@@ -21,6 +43,12 @@ def main():
     args = parser.parse_args()
     data = Path(__file__).resolve().parent
     package = data.parent
+    target = {'Darwin': 'mac', 'Linux': 'linux', 'Windows': 'win'}[platform.system()]
+    # Capture the development binding before CINTER_BUILDS_ROOT is repurposed
+    # as the writable controller state. Never infer development from a path.
+    resources = resource_root(package, target,
+                              mode=os.environ.get('CINTER_TERMINAL_RUNTIME_MODE', 'installed'),
+                              developer_builds=os.environ.get('CINTER_BUILDS_ROOT'))
     state = args.state.absolute()
     servers = args.servers.absolute()
     for path in (state, servers, args.java_saves.absolute()):
@@ -40,14 +68,11 @@ def main():
     from lifecycle import driver
     driver.REPO = package
     driver.INSTALLED_SERVERS = servers
-    # Installed controller lives at Builds/Applications/CinterForgeCraftMaster/<target>/data.
-    # Keep immutable application resources separate from the writable CinterForge root.
-    resources = package.parent.parent
-    if package.parent.name != 'CinterForgeCraftMaster' or resources.name != 'Builds':
-        raise RuntimeError('Invalid installed CraftMaster resource layout: ' + str(package))
     driver.INSTALLED_RESOURCES = resources
     os.environ['CINTER_CRAFTMASTER_INSTALLED_RESOURCES'] = str(resources)
-    target = driver.native_target()
+    print('[CRAFTMASTER] Admin resources: ' + str(resources), flush=True)
+    if driver.native_target() != target:
+        raise RuntimeError('CraftMaster controller target differs from host')
     binary = package / 'bin' / driver.target_exe(target)
     stop = threading.Event()
 

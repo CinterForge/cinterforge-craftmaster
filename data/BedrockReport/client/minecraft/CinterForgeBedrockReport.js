@@ -53,6 +53,22 @@
       try{dialog.showModal();cancel.focus();}catch(error){dialog.remove();reject(error);}
     });
   }
+  function requestPublicationChoice(publication, canUpdate) {
+    return new Promise((resolve,reject)=>{
+      const dialog=document.createElement('dialog');
+      dialog.style.cssText='width:min(90vw,540px);max-height:90vh;overflow:auto;padding:24px;color:#e6eef8;background:#172639;border:1px solid #6687a9;border-radius:8px';
+      dialog.setAttribute('aria-label','Choose world revision');
+      const heading=document.createElement('h2');heading.textContent='Choose world revision';
+      const note=document.createElement('p');note.textContent=(publication.message||'Cloudflare revision differs from local.')+(canUpdate?' The previous local world will be backed up if you update.':'');
+      const controls=document.createElement('div');controls.style.cssText='display:flex;flex-wrap:wrap;justify-content:flex-end;gap:12px;margin-top:24px';
+      const choices=[['Cancel','cancel'],['Start local world','local']];
+      if(canUpdate)choices.push(['Update and Start','update']);
+      for(const [label,value] of choices){const button=document.createElement('button');button.type='button';button.textContent=label;button.onclick=()=>dialog.close(value);controls.append(button);}
+      dialog.addEventListener('close',()=>{const choice=dialog.returnValue;dialog.remove();resolve(choice==='local'||(canUpdate&&choice==='update')?choice:null);},{once:true});
+      dialog.append(heading,note,controls);document.body.append(dialog);
+      try{dialog.showModal();controls.firstChild.focus();}catch(error){dialog.remove();reject(error);}
+    });
+  }
   function hostingStatus(message,error=false){
     const note=$('hosting-note');if(note){note.textContent=message;note.classList.toggle('error',error);}
     report(message,error);
@@ -987,8 +1003,8 @@
       const world=currentId();void operation('Pulling and publishing complete world…',async()=>{const r=await management('pull-publish',{world,target,channel});return r.message;});
     };
     const change=(edition,stop)=>{
-      if(!stop&&adminWorkspace&&hasDraft(edition)&&!confirm('Start using saved '+edition+' properties? Unsaved edits will not be applied.'))return;
       return operation('Changing '+edition+' server state…',async()=>{
+        if(!stop&&adminWorkspace&&hasDraft(edition)&&!await requestHostingConfirmation('Start server','Start using saved '+edition+' properties? Unsaved edits will not be applied.','Start server'))return 'Start cancelled; unsaved properties retained.';
         const world=currentId();let request={edition,world};let r=await management(stop?'stop':'start',request);
         if(!stop&&r.bedrock_eula){
           const terms=r.bedrock_eula;
@@ -997,10 +1013,9 @@
         }
         if(r.bedrock_eula)throw new Error('Bedrock consent was not recorded; retry Start.');
         for(let attempt=0;r.publication&&attempt<3;attempt++){
-          const p=r.publication;let choice;
-          if(p.status==='update'&&!inventory.running&&confirm('A different Cloudflare '+p.channel+' revision is available. Update and Start? The previous local world will be backed up. Cancel to choose whether to use local.'))choice='update';
-          else if(confirm((p.message||'Cloudflare revision differs from local.')+'\nStart using the existing local world without downloading?'))choice='local';
-          else return 'Start cancelled.';
+          const p=r.publication;
+          const choice=await requestPublicationChoice(p,p.status==='update'&&!inventory.running);
+          if(!choice)return 'Start cancelled.';
           r=await management('start',{...request,publication_choice:choice,revision:p.revision});
         }
         if(r.publication)throw new Error('Cloudflare revision changed during confirmation; retry Start.');

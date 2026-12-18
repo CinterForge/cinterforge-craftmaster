@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 from contextlib import contextmanager, ExitStack
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import tempfile
 import zipfile
@@ -1345,7 +1346,18 @@ def native_world_scan(binary, data, world, map_only, cancelled):
                '--dimensions', 'all', '--no-open']
     if map_only:
         command.append('--map-only')
-    process = subprocess.Popen(command)
+    log('Native scan command: ' + repr(command))
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, encoding='utf-8', errors='replace', bufsize=1)
+    diagnostic = deque(maxlen=12)
+    def read_scan_output():
+        for line in process.stdout:
+            line = line.strip()
+            if line:
+                diagnostic.append(line[:1024])
+                log('Native scan: ' + line)
+    reader = threading.Thread(target=read_scan_output, daemon=True)
+    reader.start()
     try:
         if hasattr(os, 'setpriority'):
             try:
@@ -1356,8 +1368,11 @@ def native_world_scan(binary, data, world, map_only, cancelled):
             if cancelled():
                 raise RuntimeError('Scan yielded to server load or cancellation')
             time.sleep(.2)
+        reader.join()
         if process.returncode:
-            raise RuntimeError('Native scan failed: exit ' + str(process.returncode))
+            detail = ' | '.join(diagnostic)[-4096:]
+            raise RuntimeError('Native scan failed: exit ' + str(process.returncode) +
+                               (': ' + detail if detail else ' (no process output)'))
         if before != java_region_inventory(world):
             raise RuntimeError('Java regions changed during scan; retry')
         # The controller writes the actual source generation before save-on,
@@ -1386,6 +1401,8 @@ def native_world_scan(binary, data, world, map_only, cancelled):
             try: process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill(); process.wait()
+        reader.join()
+        process.stdout.close()
 
 
 def essentials_help():

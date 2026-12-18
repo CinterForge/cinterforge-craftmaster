@@ -2598,7 +2598,14 @@ def standalone_manager(target):
             if not (display / 'enabled').is_file() or not (display / 'standalone.json').is_file():
                 raise RuntimeError('Standalone Endstone preparation incomplete; refusing bare BDS')
             if self.platform == 'mac':
-                return mac_bedrock_run_command(self.resources, self.run_root)
+                # The shared ServerSDK launcher takes Builds, whereas installed
+                # provider lookup takes the directory containing Server owners.
+                # Dev management deliberately binds that directory to Applications.
+                guest_builds = self.resources
+                if (INSTALLED_RESOURCES is not None and guest_builds.name == 'Applications'
+                        and guest_builds.parent.name == 'Builds'):
+                    guest_builds = guest_builds.parent
+                return mac_bedrock_run_command(guest_builds, self.run_root)
             if direct_bedrock_host():
                 from lifecycle.deployment import configure_bedrock_network
                 configure_bedrock_network(self.run_root)
@@ -3376,7 +3383,7 @@ class CraftMasterManagement:
         root = self.java_root; _, arch = java_runtime.native_target()
         installed = INSTALLED_SERVERS is not None
         if installed and not minecraft_data.java_eula_accepted(root):
-            raise RuntimeError('Java is not installed for this application. Run java install in Terminal to review the EULA and install it.')
+            raise RuntimeError(f'Java EULA receipt missing or invalid: {root / "eula-acceptance.json"}. Run java install in Terminal to review the EULA and install it.')
         try:
             prepared = java_runtime.launch_runtime(root, minecraft_data, target=self.target, arch=arch,
                 setup_mac_builds=BUILDS if self.target == 'mac' and not installed else None)

@@ -54,6 +54,44 @@ def test_bedrock_start_requests_explicit_consent(tmp_path, monkeypatch):
     assert control.start_bedrock.call_count == 2
 
 
+def test_embedded_start_revision_dialog():
+    """Exercise actual JavaScript choices without native browser confirm()."""
+    import shutil, subprocess
+    from pathlib import Path
+    node = shutil.which('node')
+    if not node: pytest.skip('JavaScript test runner unavailable')
+    source = (Path(__file__).resolve().parents[1] / 'data/BedrockReport/client/minecraft/CinterForgeBedrockReport.js').read_text()
+    dialog = source[source.index('  function requestPublicationChoice('):source.index('  function hostingStatus(')]
+    change = source[source.index('    const change=(edition,stop)=>'):source.index('    setupWorkspace();',source.index('    const change=(edition,stop)=>'))]
+    js = r"""
+const assert=require('node:assert/strict');
+let active, calls=[], decision='local', available=true, running=false, draft=false;
+class Element {
+  constructor(tag){this.tag=tag;this.children=[];this.returnValue='';this.style={};}
+  append(...items){this.children.push(...items);} setAttribute(){} focus(){} remove(){active=null;}
+  get firstChild(){return this.children[0];}
+  addEventListener(name,cb){this[name+'Handler']=cb;}
+  close(value){this.returnValue=value;this.closeHandler();}
+  showModal(){active=this; const buttons=this.children.at(-1).children; const button=buttons.find(b=>b.textContent===({'local':'Start local world','update':'Update and Start','cancel':'Cancel'}[decision])); assert(button); queueMicrotask(()=>button.onclick());}
+}
+const document={createElement:tag=>new Element(tag),body:{append(){}}};
+const adminWorkspace=true,hasDraft=()=>draft,currentId=()=> 'world';
+const requestHostingConfirmation=async()=>true;
+const requestBedrockConsent=async()=>{throw Error('unexpected EULA');};
+const inventory={get running(){return running;}};
+const management=async(action,request)=>{calls.push({action,request});return calls.length===1?{publication:{status:available?'update':'unavailable',revision:'r1',message:'Different revision'}}:{};};
+const operation=async(message,fn)=>fn();
+const confirm=()=>{throw Error('native confirm called');};
+""" + dialog + change + r"""
+(async()=>{
+ for(const choice of ['local','update','cancel']){decision=choice;calls=[];const result=await change('java',false);assert.equal(calls.length,choice==='cancel'?1:2);if(choice!=='cancel'){assert.equal(calls[1].request.publication_choice,choice);assert.equal(calls[1].request.revision,'r1');}else assert.equal(result,'Start cancelled.');assert.equal(active,null);}
+ available=false;decision='local';calls=[];await change('java',false);assert.equal(calls[1].request.publication_choice,'local');
+ available=true;running=true;decision='local';calls=[];await change('java',false);assert.equal(calls[1].request.publication_choice,'local');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+"""
+    subprocess.run([node, '-e', js], check=True, timeout=15)
+
+
 def test_atlas_cached_player_profile_readonly(tmp_path):
     import base64
     from lifecycle.admin_players import Players
@@ -2582,3 +2620,70 @@ def test_portable_entity_native_catalog_and_scripts(tmp_path, monkeypatch):
     write('java_object_resources/assets/cinterforge/items/story/coin.json',{})
     with pytest.raises(ValueError,match='Conflicting native entity pack member'):
         minecraft_data.story_item_pack_inputs(project)
+
+
+@pytest.mark.parametrize('mode', ['developer', 'installed'])
+def test_management_controller_accepts_exact_stage_or_sealed_resources(tmp_path, mode):
+    """Run the actual staged entrypoint in isolated Python, not a mocked resolver."""
+    import os, shutil, subprocess, sys, platform
+    target = {'Darwin': 'mac', 'Linux': 'linux', 'Windows': 'win'}[platform.system()]
+    builds = tmp_path / 'Builds'
+    resources = builds / 'Applications' if mode == 'developer' else builds
+    package = (resources / 'CinterForgeCraftMaster/Stage' / target if mode == 'developer'
+               else resources / 'CinterForgeCraftMaster' / target)
+    data = package / 'data'
+    lifecycle = data / 'lifecycle'
+    lifecycle.mkdir(parents=True)
+    shutil.copy2(driver.REPO / 'data/management.py', data / 'management.py')
+    (lifecycle / '__init__.py').touch()
+    # The boundary fixture records the real launch arguments; no Minecraft
+    # runtime, native executable, or server listener is required for this test.
+    (lifecycle / 'driver.py').write_text("""import json, os
+from pathlib import Path
+def native_target(): return %r
+def target_exe(target): return 'CinterForgeCraftMaster.exe' if target == 'win' else 'CinterForgeCraftMaster'
+def start_craftmaster(*, installed, bind_address, stop_event):
+    print(json.dumps({'resources': str(INSTALLED_RESOURCES), 'repo': str(REPO),
+        'binary': str(installed[0]), 'data': str(installed[1]), 'bind': bind_address,
+        'state': os.environ['CINTER_BUILDS_ROOT'], 'servers': str(INSTALLED_SERVERS)}))
+""" % target)
+    state = tmp_path / 'writable'
+    servers = state / 'Servers'
+    env = dict(os.environ, CINTER_TERMINAL_RUNTIME_MODE=mode, CINTER_BUILDS_ROOT=str(builds))
+    argv = [sys.executable, '-I', '-B', str(data/'management.py'), '--state', str(state),
+            '--servers', str(servers), '--java-saves', str(tmp_path/'saves')]
+    result = subprocess.run(argv, cwd=package, env=env, input='', text=True, capture_output=True, check=True)
+    record = json.loads(result.stdout.splitlines()[-1])
+    assert record['resources'] == str(resources)
+    assert record['repo'] == str(package) and record['data'] == str(data)
+    assert record['binary'] == str(package/'bin'/('CinterForgeCraftMaster.exe' if target == 'win' else 'CinterForgeCraftMaster'))
+    assert record['state'] == str(state) and record['servers'] == str(servers)
+    assert record['bind'] == '127.0.0.1'
+    env['CINTER_TERMINAL_RUNTIME_MODE'] = 'installed' if mode == 'developer' else 'developer'
+    result = subprocess.run(argv, cwd=package, env=env, input='', text=True, capture_output=True)
+    assert result.returncode != 0 and 'Invalid ' in result.stderr and 'resource layout' in result.stderr
+    if mode == 'developer':
+        env['CINTER_TERMINAL_RUNTIME_MODE'] = mode
+        env['CINTER_BUILDS_ROOT'] = str(tmp_path/'other/Builds')
+        result = subprocess.run(argv, cwd=package, env=env, input='', text=True, capture_output=True)
+        assert result.returncode != 0 and 'Invalid developer CraftMaster resource layout' in result.stderr
+
+
+def test_developer_management_mac_guest_uses_builds_not_applications(tmp_path, monkeypatch):
+    from data import CinterForgeBedrockAccess as access
+    builds = tmp_path/'Builds'
+    resources = builds/'Applications'
+    resources.mkdir(parents=True)
+    state = tmp_path/'state'; state.mkdir()
+    monkeypatch.setenv('CINTERFORGE_ROOT', str(state))
+    monkeypatch.setattr(driver, 'BUILDS', state)
+    monkeypatch.setattr(driver, 'INSTALLED_SERVERS', state/'Servers')
+    monkeypatch.setattr(driver, 'INSTALLED_RESOURCES', resources)
+    launcher = Mock(return_value=(['launcher'], {}))
+    monkeypatch.setattr(access, 'mac_bedrock_run_command', launcher)
+    manager = driver.standalone_manager('mac')
+    display = manager.run_root/'.cinter/display-runtime'; display.mkdir(parents=True)
+    for name in ('enabled', 'standalone.json'): (display/name).touch()
+    assert manager.resources == resources
+    assert manager._run_command() == (['launcher'], {})
+    launcher.assert_called_once_with(builds, manager.run_root)

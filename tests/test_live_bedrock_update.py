@@ -98,3 +98,18 @@ def test_managed_java_conversion_never_stops_or_copies_world(tmp_path):
     scan.assert_called_once_with(row,map_only=True,update=None)
     assert verify.call_args.kwargs['map_only']
     stop.assert_not_called()
+
+
+def test_native_scan_failure_keeps_process_diagnostic(tmp_path, capsys):
+    with patch.dict(sys.modules, {'minecraft_data':minecraft_data, 'world_artifacts':world_artifacts}):
+        module = runpy.run_path(str(driver.REPO/'data/java_server.py'))
+    world, region, root = fixture_world(tmp_path)
+    data = tmp_path/'data'; data.mkdir()
+    (data/'BedrockUpdate.json').write_text(json.dumps({'converter_nice': 0}))
+    binary = tmp_path/'scanner'
+    binary.write_text('#!/bin/sh\necho "Required CraftMaster assets missing" >&2\nexit 1\n')
+    binary.chmod(0o755)
+    with pytest.raises(RuntimeError, match='Native scan failed: exit 1: Required CraftMaster assets missing'):
+        module['native_world_scan'](binary, data, world, False, lambda: False)
+    assert 'Native scan: Required CraftMaster assets missing' in capsys.readouterr().out
+    assert not (root/'JavaSourceFiles.json').exists()

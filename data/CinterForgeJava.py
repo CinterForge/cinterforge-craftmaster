@@ -180,19 +180,44 @@ def verify_jdk(root, target, arch, cm, *, execute=False):
     return java
 
 
-def provision_jdk(root, target, arch, cm, *, execute=False):
+def provision_jdk(root, target, arch, cm, *, execute=False, cached_archive=None):
+    """Install the pinned runtime, optionally from an offline Mac Setup archive."""
     try:
         return verify_jdk(root,target,arch,cm,execute=execute)
     except VERIFY_ERRORS:
         pass
     path = _root(root,target,arch)
     path.mkdir(parents=True,exist_ok=True)
-    entry = _asset(target,arch,cm)
+    if cached_archive is not None:
+        if target != 'mac':
+            raise ValueError('Offline Setup archive adoption requires macOS')
+        # The owner already pins the exact Mac archive; no metadata lookup or
+        # network fallback is permitted when adopting the developer runtime.
+        _, pin = cm.MAC_JDK_PINS['arm64' if arch == 'aarch64' else 'x86_64']
+        entry = {'filename': archive_name(target, arch), 'sha256': pin}
+    else:
+        entry = _asset(target,arch,cm)
     archive = path/entry['filename']
+    if archive.is_symlink():
+        raise RuntimeError('Linked Java archive destination')
     def validate(p):
         if cm.digest(p) != entry['sha256']:
             raise RuntimeError('Temurin archive SHA-256 mismatch')
-    cm._download(entry['url'],archive,log,validator=validate)
+    if cached_archive is not None:
+        cached_archive = Path(cached_archive).absolute()
+        if (any(p.is_symlink() for p in (cached_archive, *cached_archive.parents)) or
+                not cached_archive.is_file()):
+            raise RuntimeError('Verified local Mac Setup JDK archive unavailable: ' + str(cached_archive))
+        validate(cached_archive)
+        if not archive.is_file() or cm.digest(archive) != entry['sha256']:
+            with tempfile.TemporaryDirectory(prefix='JavaArchive-', dir=path) as tmp:
+                pending_archive = Path(tmp)/entry['filename']
+                shutil.copy2(cached_archive, pending_archive)
+                validate(pending_archive)
+                os.replace(pending_archive, archive)
+        log('Using verified local Mac Setup JDK archive: ' + str(cached_archive))
+    else:
+        cm._download(entry['url'],archive,log,validator=validate)
     with tempfile.TemporaryDirectory(prefix='Java-',dir=path) as tmp:
         pending = Path(tmp)/'Runtime';pending.mkdir()
         log('Extracting verified '+entry['filename'])
