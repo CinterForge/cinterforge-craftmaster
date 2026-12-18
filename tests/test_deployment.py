@@ -1419,3 +1419,31 @@ def test_server_sdk_interserver_installs_sealed_stage_without_touching_release(t
     assert (stage/'__init__.py').read_bytes()==b'first'
     assert live.read_bytes()==b'live'
     assert list(stage.parent.iterdir())==[stage]
+
+
+def test_management_transport_detects_existing_https(monkeypatch):
+    monkeypatch.setattr(dep, 'targets', lambda: {'testhost': {'host': 'example.org'}})
+    ssh = dep.SSH(dep.target('testhost'), driver)
+    messages = []
+    monkeypatch.setattr(driver, 'say', messages.append)
+    monkeypatch.setattr(dep.subprocess, 'check_output', lambda *args, **kwargs: 'https')
+    ssh.detect_https()
+    ssh.report_url()
+    assert messages[-1] == 'CraftMaster management: https://example.org/'
+    monkeypatch.setattr(dep.subprocess, 'check_output', lambda *args, **kwargs: 'http')
+    ssh.detect_https()
+    ssh.report_url()
+    assert messages[-1] == 'CraftMaster management: http://example.org:20330/'
+
+
+def test_deployment_controller_owners_are_separate(tmp_path, monkeypatch):
+    monkeypatch.setattr(dep, 'targets', lambda: {'testhost': {'host': 'example.org'}})
+    ssh = dep.SSH(dep.target('testhost'), driver)
+    monkeypatch.setattr(dep, 'package_controller', lambda driver, path: path.write_bytes(b'authoring'))
+    monkeypatch.setattr(ssh, 'upload', lambda path: ('/srv/cinterforge/Incoming/controller.zip', 'a'*64))
+    commands = []
+    monkeypatch.setattr(ssh, 'run', lambda script, label: commands.append(script))
+    assert ssh.controller(tmp_path) == ssh.install + '/Controllers/Deployment'
+    assert ssh.controller(tmp_path, tmp_path/'Published.zip') == ssh.install + '/Controllers/PublishedDeployment'
+    assert ssh.install + '/Controllers/Deployment' in commands[1]
+    assert ssh.install + '/Controllers/PublishedDeployment' in commands[3]

@@ -62,34 +62,39 @@ if(!world.java.online&&!world.bedrock.online)status.textContent='Servers are off
 class RangeHandler(SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header('Cache-Control', 'no-store')
+        self.send_header('Accept-Ranges', 'bytes')
         super().end_headers()
 
     def send_head(self):
         self.byte_range = None
         path = Path(self.translate_path(self.path))
-        requested = self.headers.get('Range')
+        requested = self.headers.get('Range') if self.command == 'GET' and not self.headers.get('If-Range') else None
         if not requested or not path.is_file():
             return super().send_head()
-        match = re.fullmatch(r'bytes=(\d*)-(\d*)', requested)
-        if not match or not (match.group(1) or match.group(2)) or (not match.group(1) and path.suffix.lower() != '.mp3'):
-            self.send_error(416, 'Unsupported byte range')
-            return None
-        length = path.stat().st_size
-        start = int(match.group(1)) if match.group(1) else max(0, length - int(match.group(2)))
-        stop = min(int(match.group(2)) if match.group(1) and match.group(2) else length - 1, length - 1)
+        stream = path.open('rb')
+        length = os.fstat(stream.fileno()).st_size
+        match = re.fullmatch(r'bytes=([0-9]*)-([0-9]*)', requested)
+        start, stop = length, length - 1
+        if match and any(match.groups()):
+            first, last = match.groups()
+            try:
+                start = int(first) if first else max(0, length - int(last))
+                stop = min(int(last) if first and last else length - 1, length - 1)
+            except ValueError:
+                start = length
         if start >= length or stop < start:
+            stream.close()
             self.send_response(416)
             self.send_header('Content-Range', f'bytes */{length}')
+            self.send_header('Content-Length', '0')
             self.end_headers()
             return None
-        stream = path.open('rb')
         stream.seek(start)
         self.byte_range = (start, stop)
         self.send_response(206)
         self.send_header('Content-Type', self.guess_type(str(path)))
         self.send_header('Content-Range', f'bytes {start}-{stop}/{length}')
         self.send_header('Content-Length', str(stop - start + 1))
-        self.send_header('Accept-Ranges', 'bytes')
         self.end_headers()
         return stream
 

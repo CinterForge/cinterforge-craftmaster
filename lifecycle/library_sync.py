@@ -22,8 +22,8 @@ from lifecycle import minecraft_data as md, world_artifacts as wa
 
 SCHEMAS = {'assets': 'cinterforge.assets-files.v1', 'stories': md.PROJECTS_SCHEMA}
 ROOTS = {'assets': 'Assets', 'stories': 'Projects'}
-CONTENT_FOLDERS = ('Templates', 'SharedCode', 'Lagomorph', 'Research',
-                   'RAG')
+# Lagomorph is synchronized by Terminal's metadata-preserving private snapshot.
+CONTENT_FOLDERS = ('Templates', 'SharedCode', 'Research', 'RAG')
 SCHEMAS['content'] = 'cinterforge.builds-content.v1'
 
 
@@ -139,7 +139,7 @@ def inventory(root, kind, *, missing_ok=False):
     for parent, names, leaves in os.walk(root, followlinks=False, onerror=fail):
         base = Path(parent)
         if kind == 'content':
-            # Prune unrelated subtrees at every depth, outside the five content roots.
+            # Prune unrelated subtrees at every depth, outside the shared content roots.
             # Retain exact scope roots and ancestors even if they are invalid files,
             # so the existing validation reports a malformed source rather than
             # treating it as absent.

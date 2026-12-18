@@ -525,10 +525,15 @@ done
  test -f {q(stamp)}; test ! -L {q(stamp)}
  test "$(cat {q(stamp)})" = {q(json.dumps({'installRoot':self.install,'dataRoot':self.data},sort_keys=True))}
 """,'Verify configured deployment host')
+        destination=self.install+'/Controllers/Deployment'
         if archive is None:
             archive = scratch/'Controller.zip'
             package_controller(self.d, archive)
-        remote,sha=self.upload(archive); destination=self.install+'/Controllers/Deployment'
+        else:
+            # The release controller and authoring controller can differ; do
+            # not alternate replacements of the same directory.
+            destination=self.install+'/Controllers/PublishedDeployment'
+        remote,sha=self.upload(archive)
         q=shlex.quote
         self.run('python3 -c '+q(BOOTSTRAP)+' '+shlex.join([remote,sha,destination])+'; rm -- '+q(remote),'Install controller')
         return destination
@@ -558,6 +563,16 @@ done
         data=subprocess.check_output(self.command('python3 -c '+shlex.quote(script)+' '+shlex.join([path,str(limit)])),timeout=60,**self.process_options())
         if len(data)>limit: raise RuntimeError('Oversized hosted report or thumbnail')
         return data
+
+    def detect_https(self):
+        """Resolve existing deployment state, not the bootstrap config default."""
+        script = (f'if systemctl is-active --quiet {HTTPS_SERVICE}; then printf https; '
+                  'else printf http; fi')
+        scheme = subprocess.check_output(self.command(script), text=True,
+                                         **self.process_options()).strip()
+        if scheme not in ('http', 'https'):
+            raise RuntimeError('Invalid management transport state')
+        self.cfg['adminHttpsProxy'] = scheme == 'https'
 
     def report_url(self, *, launch=False, hostname=None):
         url=('https://'+self.cfg['publicHost']+'/' if self.cfg.get('adminHttpsProxy') else 'http://'+(hostname or self.cfg['publicHost'])+':20330/')
@@ -683,7 +698,7 @@ def local(driver, action, name, world=None, *, saved=False, host_locked=False, a
             require_closed_java_save(source)
             if action=='world':
                 _local_push(ssh,driver,controller,source,scratch)
-                ssh.report_url();return
+                ssh.detect_https();ssh.report_url();return
             # World artifact scratch follows the existing save-local publication contract.
             owned=source/'CinterForge'
             if owned.is_symlink() or not owned.is_dir(): raise RuntimeError('World needs completed CraftMaster data')
@@ -697,6 +712,8 @@ def local(driver, action, name, world=None, *, saved=False, host_locked=False, a
             remote,sha=ssh.upload(fixture)
             ssh.operation(controller,'test',remote,sha)
         else: raise ValueError('Invalid deployment operation')
+        if action != 'publish':
+            ssh.detect_https()
     ssh.report_url(launch=action=='publish')
 
 

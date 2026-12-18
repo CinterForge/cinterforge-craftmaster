@@ -139,8 +139,7 @@ def test_internal_publish_and_setup_use_native_library(tmp_path, monkeypatch, ki
             (builds/folder).mkdir(parents=True,exist_ok=True)
         write(builds,name,b'authored content').chmod(0o755)
         write(builds,'Applications/DoNotSync.bin',b'generated')
-        assert ls.CONTENT_FOLDERS == ('Templates', 'SharedCode', 'Lagomorph', 'Research',
-                                          'RAG')
+        assert ls.CONTENT_FOLDERS == ('Templates', 'SharedCode', 'Research', 'RAG')
         for rel in (*content_files, *registry_files, *excluded_files, *local_logs):
             path = builds / rel
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -721,3 +720,9 @@ def test_content_excludes_legacy_generated_templates_and_lagomorph(tmp_path):
     legacy = ls.manifest('content', {name: receipt for name in retained + obsolete})
     assert set(ls.validate('content', legacy)['files']) == set(retained)
     assert all((tmp_path / name).is_file() for name in obsolete)
+    for folder in ls.CONTENT_FOLDERS:
+        (tmp_path/folder).mkdir(exist_ok=True)
+    doc = ls.inventory(tmp_path, 'content')
+    ls.require_content_folders(doc, 'Published library')
+    assert 'Lagomorph' not in doc['directories']
+    assert (tmp_path/'Lagomorph/Old --> Name').read_bytes() == b'fixture'

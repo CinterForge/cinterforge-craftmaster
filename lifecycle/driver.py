@@ -5581,6 +5581,7 @@ def dispatch(args: list[str]) -> None:
         archive = build_content()
         archive_hash = sha(archive)
         for d in destinations:
+            say(f'SDK publication destination: {d}; SHA-256={archive_hash}')
             if sha(archive) != archive_hash:
                 raise RuntimeError('SDK archive changed during publication')
             if d in CHANNELS:
@@ -5590,9 +5591,10 @@ def dispatch(args: list[str]) -> None:
                                              local_directory=ROOT/'RuntimeSDK/Distribution')
             else:
                 deployment.local(sys.modules[__name__], 'content', d, content_archive=archive)
+            say(f'SDK publication PASS: {d}; SHA-256={archive_hash}')
         return
     if len(args)==2 and args[1]=='content':
-        raise ValueError('Use setup or publish content internal for the six Builds folders')
+        raise ValueError('Use setup or publish content internal for the shared Builds folders')
     if len(args)>=2 and args[1]=='content':
         raise ValueError('Builds content synchronization is internal only')
     if len(args)==3 and args[0]=='deploy-serversdk':
