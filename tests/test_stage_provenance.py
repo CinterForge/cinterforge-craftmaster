@@ -1731,6 +1731,10 @@ class CraftMasterManagementTest(unittest.TestCase):
                 def get(path):
                     conn.request('GET',path); response=conn.getresponse(); return response.status,response.read()
                 self.assertEqual(json.loads(get(prefix+'test-state')[1]),{'phase':'waiting'})
+                active = preview.hosted_inventory(admin_access=True)['java_worlds'][0]
+                self.assertEqual(active['atlas_url'],prefix)
+                self.assertTrue(active['atlas_ready'] and active['atlas_updating'])
+                self.assertIsNone(preview.hosted_inventory()['java_worlds'][0]['atlas_url'])
                 self.assertIn(b'Preparing live map',get(prefix)[1]); self.assertIn(b"fetch('test-state'",get(prefix)[1])
                 manifest.write_text(json.dumps({'dimensions':[{'name':'Overworld','state':'rendering'}]}))
                 state=json.loads(get(prefix+'test-state')[1]); self.assertEqual(state['phase'],'live')
@@ -1745,6 +1749,7 @@ class CraftMasterManagementTest(unittest.TestCase):
                 live.phase='failed'; self.assertEqual(json.loads(get(prefix+'test-state')[1]),{'phase':'failed'})
                 final=output/'Worlds/Candlewood'; final.mkdir(parents=True)
                 (final/'Candlewood.htm').write_text(viewer_html('Candlewood')); (final/'Candlewood.pff').write_bytes(b'fixture')
+                (final/'Candlewood.mcworld').write_bytes(b'fixture')
                 for name in viewer_assets:
                     (final/name).write_bytes(b'old exported viewer')
                 with (patch.object(driver,'hosted_world_catalog',return_value=catalog),
@@ -1753,6 +1758,12 @@ class CraftMasterManagementTest(unittest.TestCase):
                     control.action('convert',{'id':key})
                 state=json.loads(get(prefix+'test-state')[1]); self.assertEqual(state['phase'],'complete')
                 self.assertEqual(state['url'],'/atlas/'+key+'/Worlds/Candlewood/Candlewood.htm'); self.assertEqual(get(state['url'])[0],200)
+                failed = preview.begin_live_conversion(row)
+                failed.failure_message = 'CPU limit exceeded'; failed.phase = 'failed'
+                fallback = json.loads(get(prefix+'test-state')[1])
+                self.assertEqual(fallback,{'phase':'failed','message':'CPU limit exceeded','previous_url':state['url']})
+                inactive = preview.hosted_inventory(admin_access=True)['java_worlds'][0]
+                self.assertEqual(inactive['atlas_url'],state['url']); self.assertFalse(inactive['atlas_updating'])
                 for name in viewer_assets:
                     self.assertEqual(get('/atlas/'+key+'/Worlds/Candlewood/'+name),
                                      (200,(driver.REPO/'data'/name).read_bytes()))

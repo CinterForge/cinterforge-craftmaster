@@ -28,6 +28,7 @@ class BedrockUpdate:
         self.message = ''
         self.next_check = 0.0
         self.map_only = False
+        self.paused_worlds = {}
 
     def state(self):
         return {'enabled': self.enabled, 'map_enabled':self.map_enabled, 'supported': self.supported,
@@ -40,15 +41,33 @@ class BedrockUpdate:
             self.phase, self.message = phase, message
             self.report('Bedrock update: ' + message)
 
-    def capacity(self, *, starting):
+    def capacity_reason(self, *, starting):
         sample = self.resources.snapshot()
         cpu = (sample.get('cpu') or {}).get('percent')
         available = (sample.get('memory') or {}).get('available')
         storage = (sample.get('storage') or {}).get('available')
         threshold = self.policy['start_cpu_percent' if starting else 'pause_cpu_percent']
-        return (cpu is not None and cpu < threshold and available is not None
-                and available >= self.policy['minimum_available_memory_mib'] * 1048576
-                and storage is not None and storage >= self.policy['minimum_free_storage_mib'] * 1048576)
+        reasons = []
+        if cpu is None: reasons.append('CPU measurement unavailable')
+        elif cpu >= threshold: reasons.append(f'CPU {cpu}% (limit {threshold}%)')
+        for name, value, key in (('available memory', available, 'minimum_available_memory_mib'),
+                                 ('free storage', storage, 'minimum_free_storage_mib')):
+            minimum = self.policy[key]
+            if value is None: reasons.append(name + ' measurement unavailable')
+            elif value < minimum * 1048576:
+                reasons.append(f'{name} {value / 1048576:.0f} MiB (minimum {minimum} MiB)')
+        return '; '.join(reasons)
+
+    def capacity(self, *, starting):
+        return not self.capacity_reason(starting=starting)
+
+    def pause(self, world_id, reason):
+        self.paused_worlds[world_id] = reason
+        self.set_phase('paused', reason + '; automatic scans paused. Re-enable automatic updates to resume.')
+
+    def resume(self):
+        self.paused_worlds.clear()
+        self.next_check = 0.0
 
     def begin(self, world_id, *, map_only=False):
         self.world_id = world_id

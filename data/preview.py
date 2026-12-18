@@ -346,6 +346,7 @@ class TestPreview:
         self.bind_address = '0.0.0.0' if hosted else '127.0.0.1'
         self.port = port
         self.phase = 'waiting'
+        self.failure_message = ''
         self.started_ns = time.time_ns()
         self.server = None
         self.thread = None
@@ -361,7 +362,10 @@ class TestPreview:
         if self.phase == 'complete':
             return {'phase': 'complete', 'url': '/Worlds/' + quote(self.export, safe='') + '/' + quote(self.export + '.htm', safe='')}
         if self.phase == 'failed':
-            return {'phase': 'failed'}
+            result = {'phase': 'failed'}
+            if self.failure_message:
+                result['message'] = self.failure_message
+            return result
         manifest = self.maps / 'LiveMap.json'
         try:
             # A previous conversion is not readiness for the current run.
@@ -778,11 +782,15 @@ class TestPreview:
         selected = self.management.inventory() if self.management else {}
         for key, entry in self.catalog.items():
             atlas = entry['atlas']
+            live = self.live_conversions.get(key) if self.management and (owner_access or admin_access) else None
+            updating = bool(live and live.phase not in ('complete', 'failed'))
             rows.append({'id': key, 'command_name': entry['name'], 'name': entry['name'],
                          'edition': entry['edition'], 'current': key == selected.get('selected'), 'downloadable': False,
                          'thumbnail': entry['icon'] is not None or bool(atlas and atlas.hosted_thumbnail()),
-                         'atlas_ready': atlas is not None,
-                         'atlas_url': '/atlas/' + key + atlas.state()['url'] if atlas else None})
+                         'atlas_ready': updating or atlas is not None,
+                         'atlas_updating': updating,
+                         'atlas_url': ('/atlas/' + key + '/live/' if updating else
+                                       '/atlas/' + key + atlas.state()['url'] if atlas else None)})
         if self.management and (owner_access or admin_access):
             # Only explicit HostedAtlas snapshots can be linked publicly, never live admin Atlas URLs.
             for item in rows:
@@ -1354,6 +1362,10 @@ class TestPreview:
                                 if 'url' in state:
                                     prefix = '/atlas/' + key if state['phase'] == 'complete' else live_scope
                                     state['url'] = prefix + state['url']
+                                if state['phase'] == 'failed':
+                                    previous = listener.catalog.get(key, {}).get('atlas')
+                                    if previous and previous.completed_atlas():
+                                        state['previous_url'] = '/atlas/' + key + previous.state()['url']
                                 body = json.dumps(state).encode('utf-8')
                                 self.send_response(200); self.send_header('Content-Type', 'application/json')
                                 self.send_header('Content-Length', str(len(body))); self.end_headers(); return io.BytesIO(body)
@@ -1419,7 +1431,7 @@ class TestPreview:
                     body = b'''<!doctype html><html><head><meta charset="utf-8"><title>CraftMaster Test Preview</title>
 <style>html,body{margin:0;height:100%;background:#101927;color:white;font:16px system-ui}iframe{width:100%;height:100%;border:0}p{padding:20px}</style></head>
 <body><p id="status">Preparing live map... the conversion will appear here.</p><iframe id="map" hidden title="CraftMaster live map"></iframe>
-<script>const frame=document.querySelector('#map'),status=document.querySelector('#status');let loaded=false,busy=false;async function poll(){if(busy)return;busy=true;try{const r=await fetch('test-state',{cache:'no-store'}),s=await r.json();if(s.phase==='live'&&!loaded){loaded=true;frame.src=s.url;frame.hidden=false;status.hidden=true;}if(s.phase==='complete'){let dim='';try{const path=frame.contentWindow.location.pathname;dim=path.includes('/Nether/')?'nether':path.includes('/End/')?'end':'';}catch(_){}location.replace(s.url+(dim?'?dimension='+dim:''));}if(s.phase==='failed'){status.hidden=false;status.textContent='Conversion failed; see the Test console.';frame.hidden=true;}}catch(e){if(!loaded)status.textContent='Waiting for the CraftMaster test preview server...';}finally{busy=false;}}setInterval(poll,1000);poll();</script></body></html>'''
+<script>const frame=document.querySelector('#map'),status=document.querySelector('#status');let loaded=false,busy=false;async function poll(){if(busy)return;busy=true;try{const r=await fetch('test-state',{cache:'no-store'}),s=await r.json();if(s.phase==='live'&&!loaded){loaded=true;frame.src=s.url;frame.hidden=false;status.hidden=true;}if(s.phase==='complete'){let dim='';try{const path=frame.contentWindow.location.pathname;dim=path.includes('/Nether/')?'nether':path.includes('/End/')?'end':'';}catch(_){}location.replace(s.url+(dim?'?dimension='+dim:''));}if(s.phase==='failed'){status.hidden=false;status.textContent=s.message||'Conversion failed; see the server log.';frame.hidden=true;if(s.previous_url){const link=document.createElement('a');link.href=s.previous_url;link.textContent='Open existing Atlas (may be stale)';link.style.cssText='display:block;color:#a8d5ff;margin-top:12px';status.append(link);}}}catch(e){if(!loaded)status.textContent='Waiting for the CraftMaster test preview server...';}finally{busy=false;}}setInterval(poll,1000);poll();</script></body></html>'''
                     ctype = 'text/html; charset=utf-8'
                 elif unquote(path) == '/Maps/' + owner.world + '/MapPlayers.json':
                     try: body=json.dumps(map_players(owner.maps, persist=not owner.hosted)).encode('utf-8')

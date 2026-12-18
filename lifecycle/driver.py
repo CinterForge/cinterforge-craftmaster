@@ -3609,9 +3609,10 @@ class CraftMasterManagement:
                 cancelled = update.cancel.is_set()
                 if not update.force.is_set() and now >= next_sample:
                     next_sample = now + update.policy['sample_interval_seconds']
-                    if not update.capacity(starting=False):
+                    reason = update.capacity_reason(starting=False)
+                    if reason:
                         cancelled = True
-                        update.set_phase('waiting', 'Load increased; yielding and restoring Java autosaving')
+                        update.set_phase('waiting', 'Yielding and restoring Java autosaving: ' + reason)
                 if cancelled:
                     self.java.stdin.write(f'cinter:scan_cancel {request}\n'.encode('ascii'))
                     self.java.stdin.flush()
@@ -3774,7 +3775,9 @@ class CraftMasterManagement:
                     raise RuntimeError('Completed Atlas unavailable')
                 live.phase = 'complete'
         except Exception as exc:
-            if live is not None: live.phase = 'failed'
+            if live is not None:
+                live.failure_message = ((update.message + '; ') if update is not None and update.phase == 'waiting' else '') + str(exc)
+                live.phase = 'failed'
             failure = exc
         # Fail the operation and leave Bedrock stopped if deployment or the
         # associated Story reset failed. Never launch a partially reset game.
@@ -3819,6 +3822,9 @@ class CraftMasterManagement:
             row = self.world(self.java_key)
             if not row.get('export'):
                 return
+            if row['id'] in update.paused_worlds:
+                update.pause(row['id'], update.paused_worlds[row['id']])
+                return
             map_dirty = update.map_enabled and java_regions_changed(Path(row['path']), row['export'], map_only=True)
             bedrock_dirty = update.enabled and java_regions_changed(Path(row['path']), row['export'])
             if not map_dirty and not bedrock_dirty:
@@ -3838,8 +3844,12 @@ class CraftMasterManagement:
                         self.convert_and_resume(row, automatic=True, map_only=map_only)
                     update.set_phase('complete', 'Atlas updated; Bedrock unchanged' if map_only else 'Bedrock archive and Atlas updated to the scanned save')
                 except Exception as exc:
-                    phase = 'waiting' if update.phase == 'waiting' else ('idle' if update.cancel.is_set() else 'failed')
-                    update.set_phase(phase, str(exc))
+                    # An aborted pass is not a successful update. Do not loop over
+                    # the same large save, repeatedly disabling Java autosaving.
+                    reason = str(exc)
+                    if update.phase == 'waiting':
+                        reason = update.message + '; ' + reason
+                    update.pause(row['id'], reason)
                 finally:
                     update.next_check = time.monotonic() + update.policy['check_interval_seconds']
             update.worker = threading.Thread(target=work, name='CraftMaster Bedrock update', daemon=True)
@@ -4041,6 +4051,8 @@ class CraftMasterManagement:
                     update.enabled = payload['enabled']
                 self.manager._save_world_settings({**self.manager._world_settings(), 'auto_bedrock_update':update.enabled,
                                                    'auto_map_update':update.map_enabled})
+                if payload['enabled']:
+                    update.resume()
                 update.set_phase('idle', 'Automatic updates: Atlas '+('on' if update.map_enabled else 'off')+
                                  ', Bedrock '+('on' if update.enabled else 'off'))
             elif action == 'story-attach-world':

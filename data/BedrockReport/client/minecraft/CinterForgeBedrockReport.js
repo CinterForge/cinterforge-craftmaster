@@ -799,11 +799,11 @@
     top.onclick=()=>{if(play)location.assign('minecraft://connect?serverUrl='+encodeURIComponent(bedrock.host)+'&serverPort='+bedrock.port);else downloadSave(world);};
     const map=slot('button','map',true);map.disabled=!world.atlas_ready;map.setAttribute('aria-label','Open Atlas of '+world.command_name);
     if(world.thumbnail){const img=document.createElement('img');img.src='/api/bedrock/world/icon?id='+encodeURIComponent(world.id);img.alt='';map.append(img);}
-    const label=document.createElement('span');label.textContent='Map';map.append(label);map.onclick=()=>{if(world.atlas_url)navigateWorld(world.atlas_url);};
+    const label=document.createElement('span');label.textContent=world.atlas_updating?'Live Map':'Map';map.append(label);map.onclick=()=>{if(world.atlas_url)navigateWorld(world.atlas_url);};
     const details=slot('button','details'),title=document.createElement('strong'),state=document.createElement('small');title.textContent=world.command_name;
     details.classList.add('world-selection');details.dataset.worldId=world.id;details.setAttribute('aria-pressed',String(!!world.current));details.setAttribute('aria-label','Select '+world.command_name);details.disabled=!canSelect;
     details.addEventListener('click',event=>{event.stopPropagation();if(canSelect)void selectCard(world);});
-    state.textContent=(world.edition==='java'?'Java':'Bedrock')+' · '+(world.atlas_ready?'Atlas available':'No Atlas')+(world.public_atlas_url?' · Shared Atlas':'');details.append(title,state);details.title=!canSelect&&inventory.running?'Stop both servers to switch worlds':state.textContent;
+    state.textContent=(world.edition==='java'?'Java':'Bedrock')+' · '+(world.atlas_updating?'Atlas updating':world.atlas_ready?'Atlas available':'No Atlas')+(world.public_atlas_url?' · Shared Atlas':'');details.append(title,state);details.title=!canSelect&&inventory.running?'Stop both servers to switch worlds':state.textContent;
     for(const edition of ['java','bedrock']){const node=slot('button',edition,true),conn=connection(edition),status=document.createElement('small'),name=edition==='java'?'Java':'Bedrock';node.textContent=name;status.className='slot-edition-state';status.textContent=(online(edition)?'Online':'Offline')+' · Copy';node.classList.toggle('online',online(edition));node.append(status);node.disabled=!conn||!world.current||(edition==='java'&&world.edition!=='java');node.title=node.disabled?'Set this world current to connect':'Copy '+name+' server address';node.onclick=()=>{if(!conn)return;if(copyServerAddress(conn.address,name))report(edition==='java'?'Copied '+conn.address+'. Open Minecraft Java → Multiplayer → Add Server and paste the address.':'Copied '+conn.address+'. Open Minecraft Bedrock → Play → Servers → Add Server; enter '+conn.host+' and port '+conn.port+'.');};}
     slot('div','brand').textContent='CRAFTMASTER · CINTERFORGE';
     return card;
@@ -819,7 +819,7 @@
     const title=document.createElement('h3');title.textContent=world.command_name;info.append(title);
     const state=document.createElement('div');state.className='state';
     if(hosted){
-      state.textContent=world.atlas_ready?'Atlas available':'No completed Atlas';
+      state.textContent=world.atlas_updating?'Atlas updating':world.atlas_ready?'Atlas available':'No completed Atlas';
     }else if(world.edition==='java'){
       state.textContent=world.conversion?.ready?'Bedrock up to date':
         !world.conversion?.has_conversion?'Not converted to Bedrock':
