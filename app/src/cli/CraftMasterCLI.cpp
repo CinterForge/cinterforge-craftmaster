@@ -20,6 +20,7 @@
 #include "../FormatSupport/minecraft/MCWorldExportNaming.h"
 
 namespace fs = std::filesystem;
+int CraftMasterIdentifireCLI(int argc, char** argv);
 int CraftMasterConvertNative(const std::string& javaPath);
 int CraftMasterVerifyJavaSpawn(const std::string&,const std::string&,int);
 int CraftMasterRefreshMapPlayers(const std::string&,const std::string&);
@@ -244,6 +245,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::string command = argv[1];
+    if (command == "identifire") return CraftMasterIdentifireCLI(argc, argv);
     if (command == "generate" || command == "serve") return runJavaServer(argc, argv);
     if (command == "--version" || command == "version") {
         std::cout << "CinterForgeCraftMaster 0.2.0\n";

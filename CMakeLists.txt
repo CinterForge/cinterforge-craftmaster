@@ -43,6 +43,9 @@ list(REMOVE_ITEM MC_SOURCES
   "${MC}/MCPlayers.cpp" "${MC}/MCWorlds.cpp" "${MC}/MCSchematic.cpp")
 add_executable(CinterForgeCraftMaster
   app/src/cli/CraftMasterCLI.cpp
+  app/src/cli/CraftMasterIdentifireCLI.cpp
+  app/src/Core/CinterForgeCardRecognitionIndex.cpp
+  app/src/Core/CraftMasterCardRecognitionRanking.cpp
   app/src/cli/CraftMasterNative.cpp
   app/src/cli/CraftMasterDirectoryCLI.cpp
   app/src/cli/CraftMasterZipCLI.cpp

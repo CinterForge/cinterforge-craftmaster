@@ -2450,12 +2450,21 @@ void GetCinterForgeScansPath(std::string &docPath)
 }
 void GetCinterForgeProgressPath(std::string &docPath)
 {
-    GetCinterForgeDataPath(docPath);
-#if WIN32
-    docPath += "Progress\\";
-#else
-    docPath += "Progress/";
-#endif
+    std::filesystem::path root;
+    if (!CinterForgeGetApplicationRoot(root))
+        throw std::runtime_error("Cannot resolve native CinterForge Progress root");
+    const auto path = root / "Progress";
+    if (std::filesystem::is_symlink(path) || (std::filesystem::exists(path) && !std::filesystem::is_directory(path)))
+        throw std::runtime_error("Unsafe CinterForge Progress directory: " + path.string());
+    docPath = CinterForgeEnsureTrailingSeparator(path);
+}
+
+static std::string CraftMasterRuntimeLogDirectory()
+{
+    std::filesystem::path root;
+    if (!CinterForgeGetApplicationRoot(root))
+        throw std::runtime_error("Cannot resolve native CraftMaster log root");
+    return CinterForgeEnsureTrailingSeparator(root / "Logs" / "CinterForgeCraftMaster");
 }
 void GetMinecraftPath(std::string &minecraftPath)
 {
@@ -2975,8 +2984,7 @@ static std::string get_timestamp()
 
 int MCClearLog()
 {
-    std::string path;
-    GetCinterForgeProgressPath(path);
+    std::string path = CraftMasterRuntimeLogDirectory();
     MCCreateDirectory(path);
     path += std::string("craftmaster_log.txt");
     if (FileExists(path))
@@ -3007,8 +3015,7 @@ int MCLog(std::string message, std::string statePath)
         fclose(f);
     }
 
-    std::string cmPath;
-    GetCinterForgeProgressPath(cmPath);
+    std::string cmPath = CraftMasterRuntimeLogDirectory();
     MCCreateDirectory(cmPath);
     cmPath += std::string("craftmaster_log.txt");
     FILE *f2 = fopen(cmPath.c_str(), "ab");
@@ -4595,7 +4602,7 @@ bool ResolvePath(std::string &srcPath)
         std::string step = srcPath.substr(srcPath.find("aistep?") + 7);
         GetCinterForgeProgressPath(progressPath);
 
-        const std::string decodedProgressPath = urlDecode(progressPath);
+        const std::string decodedProgressPath = CinterForgeEnsureTrailingSeparator(std::filesystem::path(urlDecode(progressPath)) / "Images");
         const std::string jpgPath = decodedProgressPath + std::string("step_") + step + std::string(".jpg");
         const std::string pngPath = decodedProgressPath + std::string("step_") + step + std::string(".png");
 
@@ -4612,7 +4619,7 @@ bool ResolvePath(std::string &srcPath)
         std::string progressPath;
         GetCinterForgeProgressPath(progressPath);
         std::string ai_command = srcPath.substr(srcPath.find("/ai?") + 4);
-        srcPath = progressPath + ai_command + std::string(".jpg");
+        srcPath = (std::filesystem::path(progressPath) / "Images" / (ai_command + ".jpg")).string();
     }
     if (srcPath[0] == '~')
     {
