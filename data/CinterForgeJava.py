@@ -54,7 +54,7 @@ def log(message):
     print('[Java] ' + str(message), flush=True)
 
 
-def provider(data: Path, *, staged=True):
+def provider(data: Path, *, staged=True, reference_root: Path | None = None):
     """Load the owning implementation; do not copy or modify its pins."""
     if staged:
         manifest = json.loads((data.parent / 'manifest.json').read_text('utf-8'))
@@ -73,8 +73,14 @@ def provider(data: Path, *, staged=True):
                 actual = hashlib.file_digest(f, 'sha256').hexdigest()
             if actual != manifest.get('files', {}).get('data/' + name):
                 raise RuntimeError('CraftMaster Java resource checksum mismatch: ' + name)
+    if staged and reference_root is not None:
+        raise ValueError('Packaged Java provider cannot use mutable reference data')
     spec = importlib.util.spec_from_file_location('_cinter_java_data', data / 'minecraft_data.py')
     module = importlib.util.module_from_spec(spec)
+    if reference_root is not None:
+        # Terminal's managed build HOME may differ from its login user's saves.
+        # Bind the same explicit owner reference root used by its Setup subprocess.
+        module._native_reference_root = Path(reference_root)
     spec.loader.exec_module(module)
     if staged and module.MAC_JDK_VERSION != VERSION:
         raise RuntimeError('CraftMaster Java version pins differ; rebuild the owner')

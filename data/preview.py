@@ -740,8 +740,8 @@ class TestPreview:
             html = html.replace('</header>', '<a id="atlas-public-edit" href="/admin/edit/' + edit_key + '">Edit</a></header>', 1)
         return html
 
-    def story_site(self, key):
-        """Locate the already-generated website of the explicitly bound Story.
+    def story_project(self, key):
+        """Locate the explicitly bound Story project.
 
         Local authoring only: do not expose arbitrary project files or treat a
         stale generated site as the current build. The path comes from the
@@ -764,6 +764,22 @@ class TestPreview:
         config = json.loads(regular(project, project_member(project, 'world.json')).read_text('utf-8'))
         if config.get('story_id') != story:
             raise ValueError('Bound project identity mismatch')
+        return project, config
+
+    def story_game(self, key):
+        from lifecycle.story_sessions import regular
+        project, _ = self.story_project(key)
+        game = project / ('Game' if (project / 'Game').exists() else 'Play')
+        manifest = json.loads(regular(project, game.name + '/manifest.json').read_text('utf-8'))
+        if (manifest.get('schema'), manifest.get('kind'), manifest.get('story_id'), manifest.get('entry')) != (
+                'cinterforge.if.packs.v4', 'playable-pack', project.name, 'index.html'):
+            raise ValueError('Build the bound Story Game first')
+        regular(project, game.name + '/index.html')
+        return game
+
+    def story_site(self, key):
+        from lifecycle.story_sessions import regular
+        project, config = self.story_project(key)
         manifest = json.loads(regular(project, 'Site/site-manifest.json').read_text('utf-8'))
         # The existing Server-generated manifest identifies its Inform source.
         source = config.get('source')
@@ -814,6 +830,11 @@ class TestPreview:
                                     item['website_url']='/story-site/'+item['id']+'/index.html'
                                 except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                                     item['website_status']='Build and stage the bound Story website first.'
+                                try:
+                                    self.story_game(item['id'])
+                                    item['game_url']='/story-game/'+item['id']+'/index.html'
+                                except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                                    item['game_status']='Build the bound Story Game first.'
                 except (OSError,ValueError,AttributeError): pass
                 if not self.safe_component(folder.name) or not self.safe_component(export): continue
                 archive=folder/'CinterForge/Worlds'/export/(export+'.mcworld')
@@ -1147,7 +1168,7 @@ class TestPreview:
                         self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8')
                         self.send_header('Content-Length',str(len(body)));self.end_headers();return io.BytesIO(body)
                     self.send_error(403);return None
-                if owner.management and path.startswith('/story-site/'):
+                if owner.management and path.startswith(('/story-site/', '/story-game/')):
                     # The built website is authored HTML/JS. Isolate its origin
                     # exactly as for the existing sandboxed pack gallery, so it
                     # cannot read or issue privileged Admin requests.
@@ -1157,8 +1178,9 @@ class TestPreview:
                     try:
                         if len(parts) < 4 or not re.fullmatch(r'[0-9a-f]{24}', parts[2]) or any(not owner.safe_component(p) for p in parts[3:]):
                             raise ValueError('Invalid site asset')
-                        site = owner.story_site(parts[2])
-                        if parts[3:] == ['__cinter_revision']:
+                        is_game = parts[1] == 'story-game'
+                        site = owner.story_game(parts[2]) if is_game else owner.story_site(parts[2])
+                        if not is_game and parts[3:] == ['__cinter_revision']:
                             body = hashlib.sha256((site/'site-manifest.json').read_bytes()).hexdigest().encode('ascii')
                             self.send_response(200); self.send_header('Content-Type','text/plain')
                             self.send_header('Access-Control-Allow-Origin','null')
@@ -1168,7 +1190,9 @@ class TestPreview:
                         if not owner.safe_file(file):
                             raise ValueError('Site asset unavailable')
                         content = file.read_bytes() if file.suffix.lower() in ('.html','.htm') else None
-                        if content is not None:
+                        if content is not None and is_game:
+                            stream = io.BytesIO(content)
+                        elif content is not None:
                             revision = hashlib.sha256((site/'site-manifest.json').read_bytes()).hexdigest()
                             # Same local, read-only sandbox; no privileged host APIs or credentials.
                             script = ('<script>(function(){var Revision='+json.dumps(revision)+';'
@@ -1184,14 +1208,18 @@ class TestPreview:
                         else:
                             stream = file.open('rb')
                     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
-                        self.send_error(404, 'Build and stage the bound Story website first'); return None
+                        self.send_error(404, 'Build and stage the bound Story output first'); return None
                     self.send_response(200)
                     self.send_header('Content-Type', self.guess_type(str(file)))
                     self.send_header('Content-Length', str(len(content) if content is not None else file.stat().st_size))
                     self.send_header('Cache-Control','no-store')
                     self.send_header('X-Content-Type-Options', 'nosniff')
                     self.send_header('Access-Control-Allow-Origin', 'null')
-                    self.send_header('Content-Security-Policy', "sandbox allow-scripts allow-downloads; form-action 'none'; base-uri 'none'; object-src 'none'")
+                    scope = 'http://' + self.headers['Host'] + '/' + parts[1] + '/' + parts[2] + '/'
+                    if not is_game:
+                        self.send_header('Content-Security-Policy', "sandbox allow-scripts allow-downloads; form-action 'none'; base-uri 'none'; object-src 'none'")
+                    else:
+                        self.send_header('Content-Security-Policy', "sandbox allow-scripts allow-downloads; default-src 'none'; script-src " + scope + " 'unsafe-inline' 'wasm-unsafe-eval'; style-src " + scope + " 'unsafe-inline'; img-src " + scope + " data: blob:; font-src " + scope + " data:; media-src " + scope + " blob: data:; connect-src " + scope + "; worker-src " + scope + " blob:; frame-src " + scope + "; form-action 'none'; base-uri 'none'; object-src 'none'")
                     self.end_headers(); return stream
                 if path in ('/server-log/', '/api/craftmaster/logs'):
                     if not owner.management_authorized(self):

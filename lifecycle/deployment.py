@@ -611,6 +611,18 @@ def package_controller(driver, archive):
     files={'lifecycle/'+p.name:p for p in lifecycle.glob('*.py')}
     files.update({'data/'+p.name:p for p in data.glob('*.py')})
     files['data/PublishedWorlds.json']=data/'PublishedWorlds.json'
+    # A remote controller has no authoring saves/reference cache. Carry the
+    # exact verified Java release selection next to lifecycle/minecraft_data.py
+    # so Setup, runtime verification and the long-lived service resolve it.
+    cm = driver.minecraft_data
+    release = (data / cm.JAVA_RELEASE_RECEIPT if driver.INSTALLED_RESOURCES is not None
+               else cm.java_release_path())
+    if release.exists() or release.is_symlink():
+        if cm._read_java_pin(release) != cm._java_pin():
+            raise RuntimeError('Minecraft Java release changed while packaging controller; retry publication')
+        files['lifecycle/' + cm.JAVA_RELEASE_RECEIPT] = release
+    elif cm._java_pin() != cm._JAVA_BASE_PIN:
+        raise RuntimeError('Missing selected Minecraft Java release receipt: ' + str(release))
     sdk = server_sdk_members(sdk_root)
     member = 'Bedrock/CinterForgeBedrockAccess.py'
     if member not in sdk:
@@ -619,6 +631,26 @@ def package_controller(driver, archive):
     zip_files(files, archive, driver.say)
     return {'filename': archive.name, 'bytes': archive.stat().st_size,
             'sha256': digest(archive), 'version': driver.VERSION}
+
+
+def validate_java_archive_pair(application, controller, cm):
+    """Reject stale/mismatched published pairs before contacting the VPS."""
+    def pin(archive, member):
+        with ZipFile(archive) as payload:
+            matches = [info for info in payload.infolist() if info.filename == member]
+            if not matches:
+                return dict(cm._JAVA_BASE_PIN)
+            if len(matches) != 1 or matches[0].file_size > 4096:
+                raise RuntimeError('Invalid Java release receipt in ' + str(archive))
+            return cm._validate_java_pin(json.loads(payload.read(matches[0])))
+    stage = pin(application, 'CinterForgeCraftMaster/data/' + cm.JAVA_RELEASE_RECEIPT)
+    control = pin(controller, 'lifecycle/' + cm.JAVA_RELEASE_RECEIPT)
+    if stage != control:
+        raise RuntimeError(f'Minecraft Java application {stage["version"]} differs from deployment controller '
+                           f'{control["version"]}; republish both from the current Stage')
+    if cm._patch_version(stage['version']) < cm._patch_version(cm.JAVA_VERSION):
+        raise RuntimeError(f'Refusing Minecraft Java publication downgrade {cm.JAVA_VERSION} -> {stage["version"]}')
+    return stage
 
 
 def local(driver, action, name, world=None, *, saved=False, host_locked=False, admin_password=None, content_archive=None, application_archive=None, controller_archive=None):
@@ -636,6 +668,8 @@ def local(driver, action, name, world=None, *, saved=False, host_locked=False, a
             with heartbeat('package Linux Stage', driver.say):
                 artifact = driver.package('linux', deployment=True)
                 application_archive = driver.ROOT/'Distribution'/artifact['filename']
+        if controller_archive is not None:
+            validate_java_archive_pair(application_archive, controller_archive, driver.minecraft_data)
     from lifecycle import deployment_registry as registry
     registration=registry.settings(config_path(),driver) if config_path().is_file() and action in ('domain','unpublish') else None
     if action in ('domain','unpublish'):
@@ -1696,7 +1730,17 @@ def _publish(cfg, archive, expected, verifier, discord=None):
         scratch=Path(tmp)
         pending=scratch/'Release';pending.mkdir()
         extract(archive,pending,_say,limit=2*1024**3)
-        _stage(pending);pending.chmod(0o755)
+        _, pending_data = _stage(pending)
+        from lifecycle import minecraft_data
+        selected = minecraft_data.require_packaged_java_pin(pending_data)
+        # A previously deployed patch is never silently replaced by an older
+        # Java selection. This runs before swapping any live application files.
+        if active.is_file():
+            _, previous_data = _stage(_release(cfg))
+            previous = minecraft_data.packaged_java_pin(previous_data)
+            if minecraft_data._patch_version(selected['version']) < minecraft_data._patch_version(previous['version']):
+                raise RuntimeError(f'Refusing Minecraft Java downgrade {previous["version"]} -> {selected["version"]}')
+        pending.chmod(0o755)
         pending_controller=scratch/'Controller'
         shutil.copytree(controller,pending_controller)
         pending_controller.chmod(0o755)

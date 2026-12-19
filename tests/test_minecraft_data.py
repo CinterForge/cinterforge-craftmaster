@@ -2540,6 +2540,22 @@ console.log('Assembled Bedrock imports, native transport, forms, inventory and p
             self.assertEqual(m._java_pin(), selected)
             self.assertEqual(m.setup_java(builds, lambda _: None, datagen, offline=True), result)
 
+    def test_java_owner_provider_uses_explicit_native_reference_root(self):
+        from data import CinterForgeJava as owner
+        selected = dict(m._java_pin(), version='26.4.1', metadata_sha1='1'*40,
+                        metadata_url='https://piston-meta.mojang.com/v1/packages/'+'1'*40+'/26.4.1.json',
+                        server_sha1='2'*40)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            reference = root/'ActualSaves/CinterForge/ReferenceData'
+            m.json_write(reference/'Java/JavaRelease.json', selected)
+            # The host process can have a synthetic HOME or saves override.
+            with patch.dict(os.environ, {'HOME': str(root/'SyntheticHome'),
+                                         'CINTER_CRAFTMASTER_SAVES_ROOT': str(root/'WrongSaves')}):
+                cm = owner.provider(driver.REPO/'lifecycle', staged=False, reference_root=reference)
+                self.assertEqual(cm._java_pin(), selected)
+                self.assertEqual(cm.java_root(None), reference/'Java/26.4.1')
+
     def test_java_patch_setup_failure_keeps_previous_selection(self):
         previous = m._java_pin()
         self.addCleanup(m._select_java_pin, previous)

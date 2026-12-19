@@ -116,6 +116,50 @@
     } else location.assign(url);
   }
 
+  // Only the Publish workspace supplies its own full mode bar. Other
+  // Admin surfaces, including direct browser visits, retain this one.
+  const embeddedPublish = parent !== window && new URLSearchParams(location.search).get('publish_embed') === '1' && /^http:\/\/(?:127\.0\.0\.1|localhost):[0-9]+$/.test(navigationParent);
+  let publishMode = 'admin';
+  const publishBar = $('publish-modes'), publishContent = $('publish-content');
+  if (embeddedPublish && publishBar) publishBar.hidden = true;
+  function publishURL(mode) {
+    const world = selectedWorld();
+    const value = mode === 'map' ? world?.atlas_url : mode === 'site' ? world?.website_url : world?.game_url;
+    if (!value) return '';
+    const prefix = {map:'atlas',site:'story-site',game:'story-game'}[mode];
+    try {
+      const url = new URL(value, location.origin);
+      return url.origin === location.origin && !url.username && !url.password && new RegExp('^/'+prefix+'/[a-f0-9]{24}/').test(url.pathname) ? url.href : '';
+    } catch (_) { return ''; }
+  }
+  function updatePublishModes() {
+    if (!adminWorkspace) return;
+    const urls = Object.fromEntries(['map','site','game'].map(mode => [mode,publishURL(mode)]));
+    if (embeddedPublish) {
+      if (publishBar) publishBar.hidden = true;
+      parent.postMessage({type:'cinterforge-admin-world',website:urls.site,map:urls.map,game:urls.game,story:selectedWorld()?.story_id || ''},navigationParent);
+      return;
+    }
+    if (!publishBar || !publishContent) return;
+    publishBar.hidden = false;
+    for (const [mode, url] of Object.entries(urls)) {
+      const control = publishBar.querySelector('[data-publish-mode="'+mode+'"]');
+      control.disabled = !url;
+      control.title = url ? 'Open built '+mode : 'No built '+mode+' for the current world';
+    }
+  }
+  if (adminWorkspace && !embeddedPublish && publishBar && publishContent) {
+    publishBar.addEventListener('click', event => {
+      const mode = event.target.closest('[data-publish-mode]')?.dataset.publishMode;
+      if (!mode || (mode !== 'admin' && !publishURL(mode))) return;
+      publishMode = mode;
+      for (const control of publishBar.querySelectorAll('[data-publish-mode]')) control.setAttribute('aria-pressed',String(control.dataset.publishMode===mode));
+      $('admin-layout').hidden = mode !== 'admin';
+      publishContent.hidden = mode === 'admin';
+      if (mode !== 'admin') publishContent.src = publishURL(mode);
+      else publishContent.removeAttribute('src');
+    });
+  }
   const binding = adminWorkspace && parent !== window &&
     /^http:\/\/(?:127\.0\.0\.1|localhost):[0-9]+$/.test(parentOrigin) &&
     /^STORY-[A-Za-z0-9_-]+$/.test(context.get('story') || '') &&
@@ -966,6 +1010,7 @@
     if(sequence!==refreshSequence)return;
     inventory=next;
     render();
+    updatePublishModes();
   }
   if(managed){
     const serverControls=$('server-controls'), operatorControls=$('operator-controls');

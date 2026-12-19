@@ -1389,6 +1389,10 @@ def test_bound_story_website_http(tmp_path, monkeypatch):
         'source_sha256': hashlib.sha256(source.read_bytes()).hexdigest()}))
     (site / 'index.html').write_text('<html>Bound Story Website</html>')
     (site / 'style.css').write_text('body { color: black; }')
+    game = project / 'Game'
+    game.mkdir()
+    (game / 'manifest.json').write_text(json.dumps({'schema':'cinterforge.if.packs.v4', 'kind':'playable-pack', 'story_id':project.name, 'entry':'index.html'}))
+    (game / 'index.html').write_text('<html>Bound Story Game</html>')
     (world / 'CinterForge').mkdir()
     (world / 'CinterForge/WorldDesign.json').write_text(json.dumps({'story_id': project.name}))
     manager._world_settings.return_value = {'management_story_projects': {control.selected: str(project)}}
@@ -1407,6 +1411,12 @@ def test_bound_story_website_http(tmp_path, monkeypatch):
         response, body = get(route + 'style.css')
         assert response.status == 200 and b'color: black' in body
         assert get(route + '../Data/world.json')[0].status == 404
+        game_route = '/story-game/' + control.selected + '/'
+        response, body = get(game_route + 'index.html')
+        assert response.status == 200 and b'Bound Story Game' in body
+        assert 'sandbox allow-scripts' in response.getheader('Content-Security-Policy')
+        assert get(game_route + '../Data/world.json')[0].status == 404
+        assert get(game_route + 'index.html', {'X-Forwarded-For': '192.0.2.1'})[0].status == 403
         assert get(route + 'index.html', {'X-Forwarded-For': '192.0.2.1'})[0].status == 403
         source.write_text('Changed source')
         assert get(route + 'index.html')[0].status == 404

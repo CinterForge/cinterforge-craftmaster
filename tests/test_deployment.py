@@ -833,6 +833,86 @@ def test_delete_remembered_hosting_profile(tmp_path,monkeypatch):
     assert [p['name'] for p in dep.hosting_profiles()]==['developer']
 
 
+@pytest.mark.parametrize('installed', [False, True])
+def test_deployment_controller_carries_selected_java_patch(tmp_path, monkeypatch, installed):
+    """The remote controller must not revert to the source compatibility pin."""
+    import shutil
+    import sys
+    from lifecycle import runtime_api
+    cm = driver.minecraft_data
+    previous = cm._java_pin()
+    selected = dict(previous, version='26.4.1', metadata_sha1='1'*40,
+                    metadata_url='https://piston-meta.mojang.com/v1/packages/'+'1'*40+'/26.4.1.json',
+                    server_sha1='2'*40)
+    try:
+        cm._select_java_pin(selected)
+        monkeypatch.setenv('CINTER_CRAFTMASTER_SAVES_ROOT', str(tmp_path/'Saves'))
+        cm.json_write(cm.java_release_path(), selected)
+        if installed:
+            package = tmp_path/'Installed'
+            data = package/'data'
+            shutil.copytree(driver.REPO/'data', data, ignore=shutil.ignore_patterns('__pycache__', '.DS_Store'))
+            shutil.copytree(driver.REPO/'lifecycle', data/'lifecycle', ignore=shutil.ignore_patterns('__pycache__', '.DS_Store'))
+            cm.json_write(data/cm.JAVA_RELEASE_RECEIPT, selected)
+            monkeypatch.setattr(driver, 'REPO', package)
+            monkeypatch.setattr(driver, 'INSTALLED_RESOURCES', package)
+        # This test exercises the controller archive, independently of a real
+        # ServerSDK build. The existing integration test covers SDK verification.
+        owner = driver.REPO/'data/CinterForgeBedrockAccess.py'
+        monkeypatch.setattr(runtime_api, 'server_sdk_members', lambda root: {
+            'Bedrock/CinterForgeBedrockAccess.py': owner})
+        archive = tmp_path/'Controller.zip'
+        dep.package_controller(driver, archive)
+        with ZipFile(archive) as zipped:
+            assert json.loads(zipped.read('lifecycle/JavaRelease.json')) == selected
+        remote = tmp_path/'Remote'
+        remote.mkdir()
+        dep.extract(archive, remote, lambda _: None)
+        # Deliberately use an unrelated host saves root, which cannot carry
+        # the authoring receipt; the extracted package is authoritative.
+        env = dict(__import__('os').environ, CINTER_CRAFTMASTER_SAVES_ROOT=str(tmp_path/'OtherSaves'))
+        subprocess.run([sys.executable, '-B', '-c',
+                        'from lifecycle import minecraft_data as m; '
+                        'assert m.JAVA_VERSION == "26.4.1"; '
+                        'assert m.SERVER_SHA1 == "2"*40'], cwd=remote, env=env, check=True)
+        stage = tmp_path/'Stage/data'
+        stage.mkdir(parents=True)
+        with pytest.raises(RuntimeError, match='Stage 26.4 differs from selected 26.4.1'):
+            cm.require_packaged_java_pin(stage)
+        cm.json_write(stage/cm.JAVA_RELEASE_RECEIPT, selected)
+        assert cm.require_packaged_java_pin(stage) == selected
+    finally:
+        cm._select_java_pin(previous)
+
+
+def test_published_java_archive_pair_rejects_rollback_and_controller_mismatch(tmp_path):
+    cm = driver.minecraft_data
+    previous = cm._java_pin()
+    selected = dict(previous, version='26.4.1', metadata_sha1='1'*40,
+                    metadata_url='https://piston-meta.mojang.com/v1/packages/'+'1'*40+'/26.4.1.json',
+                    server_sha1='2'*40)
+    app = tmp_path/'Application.zip'
+    control = tmp_path/'Controller.zip'
+    def write_pair(app_pin, control_pin):
+        for archive, member, pin in ((app, 'CinterForgeCraftMaster/data/JavaRelease.json', app_pin),
+                                     (control, 'lifecycle/JavaRelease.json', control_pin)):
+            with ZipFile(archive, 'w') as out:
+                if pin is not None:
+                    out.writestr(member, json.dumps(pin))
+    try:
+        cm._select_java_pin(selected)
+        write_pair(selected, None)
+        with pytest.raises(RuntimeError, match='differs from deployment controller'):
+            dep.validate_java_archive_pair(app, control, cm)
+        write_pair(None, None)
+        with pytest.raises(RuntimeError, match='publication downgrade'):
+            dep.validate_java_archive_pair(app, control, cm)
+        write_pair(selected, selected)
+        assert dep.validate_java_archive_pair(app, control, cm) == selected
+    finally:
+        cm._select_java_pin(previous)
+
+
 def test_controller_package_from_developer_and_installed_layout(tmp_path, monkeypatch):
     import re
     import shutil

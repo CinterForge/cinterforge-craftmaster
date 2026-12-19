@@ -54,6 +54,9 @@ SERVER_SHA1 = '61082a6d523bb729ae1e775a0c3c74bdee576c27'
 JAVA_RELEASE_MANIFEST = 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json'
 JAVA_RELEASE_RECEIPT = 'JavaRelease.json'
 JAVA_RELEASE_TRAIN = '26.4'
+# Compatibility fallback for Stage/controller archives produced before JavaRelease.json.
+_JAVA_BASE_PIN = {'version': JAVA_VERSION, 'metadata_sha1': VERSION_SHA1,
+                  'metadata_url': VERSION_URL, 'server_sha1': SERVER_SHA1}
 REPORT_NAMES = ('blocks.json', 'registries.json')
 REFERENCE_NAMES = ('AuxValueToBlockStateMap.md', 'IntrinsicBlockStatesList.md',
                    'BlockStateAndTraitListings.md')
@@ -165,6 +168,13 @@ def java_saves_root() -> Path:
 
 
 def data_root() -> Path:
+    native_reference = globals().get('_native_reference_root')
+    if native_reference is not None:
+        if (not native_reference.is_absolute() or native_reference.is_symlink()
+                or native_reference.parent.is_symlink()
+                or (native_reference.parent / 'level.dat').exists()):
+            raise RuntimeError('Unsafe CraftMaster native reference workspace: ' + str(native_reference))
+        return _outside_builds(native_reference)
     override = os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT')
     if override:
         if os.environ.get('CINTER_CRAFTMASTER_DATA_OFFLINE') != '1':
@@ -222,6 +232,22 @@ def _read_java_pin(path: Path) -> dict:
     if path.is_symlink():
         raise RuntimeError(f'Linked Minecraft Java release receipt: {path}')
     return _validate_java_pin(json_read(path))
+
+
+def packaged_java_pin(data: Path) -> dict:
+    """Resolve a sealed application data pin, never the host's mutable cache."""
+    receipt = data / JAVA_RELEASE_RECEIPT
+    if receipt.exists() or receipt.is_symlink():
+        return _read_java_pin(receipt)
+    return dict(_JAVA_BASE_PIN)
+
+
+def require_packaged_java_pin(data: Path) -> dict:
+    selected = packaged_java_pin(data)
+    if selected != _java_pin():
+        raise RuntimeError(f'Minecraft Java Stage {selected["version"]} differs from selected '
+                           f'{JAVA_VERSION}; rebuild and stage CraftMaster before publishing')
+    return selected
 
 
 def _load_java_pin() -> None:

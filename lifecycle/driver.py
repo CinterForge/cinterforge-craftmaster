@@ -5055,6 +5055,9 @@ def package(target: str, *, allow_wine: bool = False, deployment: bool = False) 
     if deployment and target != 'linux':
         raise ValueError('Named deployment requires Linux Stage')
     binary, data = validate_staged(target)
+    # A valid but older Stage must not be republished after Java Setup selects
+    # a newer patch. The separate deployment controller carries the same pin.
+    minecraft_data.require_packaged_java_pin(data)
     manifest_bytes = (staging / 'manifest.json').read_bytes()
     stage_manifest = json.loads(manifest_bytes)
     members = set(stage_manifest['files']) | {'manifest.json'}
