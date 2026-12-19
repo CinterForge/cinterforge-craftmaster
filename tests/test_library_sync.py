@@ -311,6 +311,28 @@ def test_internal_publish_and_setup_use_native_library(tmp_path, monkeypatch, ki
             with pytest.raises(ValueError, match='Outside Builds content scope'):
                 ls.validate('content', bad)
     assert not (driver.BUILDS / 'Assets').exists()
+    # The same internal protocol is used by Terminal and CraftMaster. Old
+    # published indexes (including Kevin's RAG conflicts) must not abort Setup.
+    if kind == 'assets':
+        index = 'cinterforge/assets/index.json'
+        prefix = 'cinterforge/assets/'
+    elif kind == 'content':
+        index = 'cinterforge/BuildsContent/index.json'
+        prefix = 'cinterforge/BuildsContent/Files/'
+    receipt = ls.receipt_path(driver.BUILDS, kind, 'internal')
+    doc = json.loads(store[index]); doc.pop('modified_ns', None)
+    base = json.loads(receipt.read_text()); base.pop('modified_ns', None)
+    receipt.write_text(json.dumps(base))
+    local_data = b'local changed revision'; remote_data = b'remote changed revision'
+    destination.write_bytes(local_data)
+    doc['files'][name].update(sha256=hashlib.sha256(remote_data).hexdigest(), bytes=len(remote_data))
+    store[index] = json.dumps(doc).encode(); store[prefix+name] = remote_data
+    unchanged = dict(store)
+    driver.dispatch(['setup', kind, 'internal'])
+    assert destination.read_bytes() == remote_data
+    assert (receipt.parent/'Recovered'/kind/hashlib.sha256(local_data).hexdigest()/name).read_bytes() == local_data
+    driver.dispatch(['setup', kind, 'internal'])
+    assert store == unchanged
 
 
 def test_selected_asset_does_not_remove_other_assets(tmp_path, monkeypatch):
@@ -692,7 +714,7 @@ def test_content_incremental_publication(tmp_path, monkeypatch, scenario):
         assert puts == [index]
         assert not gets
 
-    assert json.loads(store[index]) == library.inventory(root, 'content')
+    assert json.loads(store[index]) == library.inventory(root, 'content', with_times=True)
     puts.clear()
     gets.clear()
     publish()
