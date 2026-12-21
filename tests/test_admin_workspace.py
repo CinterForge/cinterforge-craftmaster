@@ -1423,6 +1423,59 @@ def test_bound_story_website_http(tmp_path, monkeypatch):
         conn.close()
 
 
+@pytest.mark.parametrize('edition', ['java', 'bedrock'])
+def test_initial_discovery_awards_after_committed_place_observation(tmp_path, monkeypatch, edition):
+    from types import SimpleNamespace
+    from lifecycle import story_sessions
+    from lifecycle.npc_ui import LiveNpcSession, NativeNpcHost
+    monkeypatch.syspath_prepend(str(driver.REPO.parent/'CinterForgeServer'))
+    from cf.ifserver.engine.native_game import compile_native_profile
+    from cf.ifserver.engine.story_session import StorySession
+    profile = compile_native_profile('"Discovery" by CinterForge\nUse scoring.\nThe maximum score is 1.\n'
+        'A room has a text called location-key.\nA thing has a text called thing-key.\n'
+        'The Hall is a room.\nThe location-key of the Hall is "hall".\nThe player is in the Hall.\n'
+        'The token is a thing carried by the player.\nThe thing-key of the token is "token".\n')
+    assert not profile['diagnostics'], profile['diagnostics']
+    product = SimpleNamespace(profile=profile, story_id='STORY-Discovery', identity='fixture', project=None,
+                              receipt={'compiler_world':{'identity_resolved':True}})
+    worker = story_sessions.LiveStoryWorker.__new__(story_sessions.LiveStoryWorker)
+    worker.session = StorySession(product, player_id='Alice', session_id='live', provisional=True)
+    path = tmp_path/'Alice.json'
+    inventory = Mock()
+    session = LiveNpcSession(tmp_path, worker, path, inventory, Mock(), edition=edition)
+    host = NativeNpcHost.__new__(NativeNpcHost)
+    host.project = tmp_path
+    host.active_places = {}
+    host.join = Mock()
+    host.session = Mock(return_value=session)
+    host.present_room = Mock()
+    monkeypatch.setattr(story_sessions, 'catalog_rows', lambda *_: {'hall':{}})
+    events = []
+    def emit(kind, player, **fields):
+        if kind == 'card_awarded':
+            assert fields['card'] in json.loads(path.read_text())['earned_cards']
+        events.append((kind, player, fields))
+    host.emit = emit
+    host.place_enter('Alice', 'hall')
+    assert worker.request('state', {})['score'] == 0
+    assert {(fields['card']['category'], fields['card']['entity_id'])
+            for kind, _, fields in events if kind == 'card_awarded'} == {('places','hall'),('things','token')}
+    assert not any(kind == 'score_changed' for kind, _, _ in events)
+    assert host.present_room.call_args.args[1]['first_visit'] is True
+    # Repeated observation and a resumed session do not duplicate awards.
+    host.place_enter('Alice', 'hall')
+    worker.close()
+    worker = story_sessions.LiveStoryWorker.__new__(story_sessions.LiveStoryWorker)
+    worker.session = StorySession(product, player_id='Alice', session_id='live', provisional=True)
+    host.session.return_value = LiveNpcSession(tmp_path, worker, path, inventory, Mock(), edition=edition)
+    host.active_places.clear()
+    host.place_enter('Alice', 'hall')
+    assert len([kind for kind, _, _ in events if kind == 'card_awarded']) == 2
+    assert inventory.call_count == 1
+    assert host.present_room.call_args.args[1]['first_visit'] is False
+    worker.close()
+
+
 @pytest.mark.parametrize("edition,enhanced", [("java",False),("java",True),("bedrock",False),("bedrock",True)])
 def test_live_npc_transactions_and_native_dialogs(tmp_path, monkeypatch, edition, enhanced):
     """Exercise the actual authored Lobby rules through the shared session.
@@ -1441,7 +1494,8 @@ def test_live_npc_transactions_and_native_dialogs(tmp_path, monkeypatch, edition
     from cf.ifserver.engine.story_session import StorySession
     from data.craftu_construct import canonical_lobby
     project = canonical_lobby(driver.REPO,driver.BUILDS)
-    source = project/'Source/Lets All Go to the Lobby.inform/Source/story.ni'
+    from data.story_paths import authored_member, authored_root
+    source = project / json.loads(authored_member(authored_root(project), 'world.json').read_text('utf-8'))['source']
     profile = compile_native_profile(source.read_text('utf-8'))
     assert not profile['diagnostics']
     product = SimpleNamespace(profile=profile, story_id=project.name, identity='fixture',project=project,
@@ -1590,7 +1644,7 @@ def test_live_npc_transactions_and_native_dialogs(tmp_path, monkeypatch, edition
             assert action!='native-event', 'Baseline gameplay must never request an authored action'
             if action=='event':events.append(payload)
             if action=='dialog-definition':
-                return json.loads((project/'Source/Dialogs'/(payload['name']+'.json')).read_text())
+                return json.loads((authored_member(authored_root(project), 'Dialogs')/(payload['name']+'.json')).read_text())
             kind=expected[payload['type']] if action=='native-event' else None
             expression='__CinterForgeDispatch('+json.dumps({k:v for k,v in payload.items() if k!='_snapshot'})+','+json.dumps(payload.get('_snapshot'))+','+json.dumps(kind)+')'
             return json.loads(subprocess.check_output([node,'-e',scripts+'console.log('+expression+');'],text=True))
@@ -1623,6 +1677,10 @@ def test_live_npc_transactions_and_native_dialogs(tmp_path, monkeypatch, edition
     host.world=tmp_path/'StoryWorld'
     bind_design(host.world,project.name,[100,64,200])
     host.place_enter('Carol','outside');assert scores[-1]==1
+    assert {(c['category'],c['entity_id']) for c in worker.request('state',{})['earned_cards']} == {
+        ('places','outside'),('things','gold-coin')}
+    assert {(e['card']['category'],e['card']['entity_id']) for e in events if e['type']=='card_awarded'} == {
+        ('places','outside'),('things','gold-coin')}
     assert worker.request('room-presentation',{})['first_visit'] is False
     assert host.room_status['Carol']=='Flatland'
     if edition=='java':
@@ -1647,7 +1705,7 @@ def test_live_npc_transactions_and_native_dialogs(tmp_path, monkeypatch, edition
         assert bedrock_poll_npcs(host,log,0)==log.stat().st_size
         state=worker.request('state',{})
         assert state['score']==2 and scores[-1]==2
-        assert {(c['category'],c['entity_id']) for c in state['earned_cards']}=={('things','gold-coin'),('places','lobby')}
+        assert {(c['category'],c['entity_id']) for c in state['earned_cards']}=={('things','gold-coin'),('places','outside'),('places','lobby')}
         assert json.loads(session.path.read_text())['score']==2
         assert host.room_status['Carol']=='Lobby'
         assert any(e['type']=='score_changed' and e['score']==2 and e['delta']==1 for e in events)
@@ -1778,7 +1836,9 @@ def test_live_npc_transactions_and_native_dialogs(tmp_path, monkeypatch, edition
     assert scores[-1]==5 and physical['gold-coin']==1
     choose({'kind':'buy','item':'graphic-novel'})
     assert scores[-1]==6 and physical['gold-coin']==0
-    assert len(worker.request('state',{})['earned_cards'])==7
+    assert len(worker.request('state',{})['earned_cards'])==8
+    awards=[event['card'] for event in events if event['type']=='card_awarded']
+    assert len(awards)==len({(c['category'],c['entity_id']) for c in awards})==8
     changes=[event for event in events if event['type']=='score_changed']
     assert [e['score'] for e in changes]==[2,3,4,5,6]
     assert all(e['delta']==1 and e['maximum_score']==6 and e['_snapshot']['Score']==e['score'] for e in changes)

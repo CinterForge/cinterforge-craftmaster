@@ -814,13 +814,16 @@ class NativeNpcHost:
         if old:self.place_exit(player,old)
         self.active_places[player]=place
         self.emit('place_enter',player,place=place)
-        self.emit_transition(player,before,after)
+        entry = None
         if after.get('room') == place:
             entry = transition.get('room_entry') if transition else None
             if entry is None:
-                entry = session.worker.request('room-presentation',{})
-                if entry['first_visit']:
-                    entry = session.transition('prepare-room-visit',{})['room_entry']
+                entry = session.transition('prepare-room-visit',{})['room_entry']
+                after = session.worker.request('state',{})
+        # Initial physical observation is also a committed transition. Emit
+        # after it, otherwise starting Place/Thing awards are silently lost.
+        self.emit_transition(player,before,after)
+        if entry is not None:
             self.present_room(player,entry)
 
     def place_exit(self, player, place):
@@ -1121,8 +1124,8 @@ class NativeNpcHost:
         before = session.worker.request('state',{})
         menu = session.open(person)
         after = session.worker.request('state',{})
-        # The existing semantic achievement ledger identifies first credited encounters.
-        # An uncredited Person has no durable first-meeting observation yet.
+        # The shared discovery ledger identifies first committed encounters,
+        # whether or not the author awards points for this Person.
         old = {(row['category'],row['entity_id']) for row in before.get('earned_cards',[])}
         if ('people',person) not in old and any(row['category']=='people' and row['entity_id']==person for row in after.get('earned_cards',[])):
             self.emit('player_meet',player,person=person)
