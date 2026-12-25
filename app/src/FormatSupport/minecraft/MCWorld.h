@@ -19,6 +19,13 @@
 /*
 	
 */
+struct MCBiomeRegion {
+    std::string type;
+    int anchorX=0, anchorY=0, anchorZ=0; // saved quart coordinates
+    int x=0, y=0, z=0; // representative block coordinates
+    uint64_t samples=0;
+};
+
 struct MCChunkRenderTask
 {
     MCChunk* chunk;
@@ -148,6 +155,17 @@ private:
     std::vector<MCStructure*>               fStructures;
     std::vector<MCVillageInfo*>             fVillages;
     std::vector<MCVillageEntityPoint>       fIndexedVillagers;
+    std::vector<MCBiomeRun>                 fBiomeRuns;
+    size_t                                 fBiomeChunks=0, fBiomeIncomplete=0;
+    std::vector<MCGeneratedStructure> fGeneratedStructures;
+    size_t fStructureIncomplete=0;
+    std::vector<MCGeneratedStructure> fBuildCandidates;
+    size_t fBuildIncomplete=0;
+    void WriteBuildPOIs(FILE* f);
+    void GatherRegionTerrainPOIs(MCRegion& region);
+    void GatherChunkTerrainPOIs(MCChunk& chunk);
+    void WriteGeneratedStructurePOIs(FILE* f);
+    void WriteBiomePOIs(FILE* f, const std::string& previousPath);
      
 public:
     
@@ -178,6 +196,8 @@ public:
     
 public:
     //Accumulator
+    std::vector<MCBiomeRegion> CollectBiomeRegions(const std::vector<MCBiomeRegion>& previous = {});
+    const std::vector<MCGeneratedStructure>& GeneratedStructures() const { return fGeneratedStructures; }
     void ResetPOICollections();
     void AccumulatePOIsFromChunk(
         MCChunk* chunk,
@@ -187,6 +207,8 @@ public:
         std::vector<MCVillageEntityPoint>& villagerPoints,
         std::vector<MCVillageEntityPoint>& ironGolemPoints);
     bool                        WritePOIsOnly(std::string partialPath, MCDimension dim);
+    std::vector<MCGeneratedStructure> CollectBuildCandidates() const;
+    static constexpr const char* RegionPOISchema = "CraftMasterPOI/11";
     static std::string          EncodeRegionPOIs(MCRegion& region, const std::string& fingerprint);
     bool                        AppendRegionPOIs(const std::string& encoded, const std::string& fingerprint,
                                                 std::vector<MCVillageEntityPoint>& villagers,

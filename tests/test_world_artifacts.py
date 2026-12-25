@@ -942,6 +942,40 @@ class MapAnnotationAndRetryTest(unittest.TestCase):
                 conn.request('GET',target)
                 response=conn.getresponse();self.assertEqual(response.status,200)
                 self.assertEqual(json.loads(response.read())['village:overworld:16:-32']['name'],'Everwake')
+                # A villager name is a world-local annotation keyed by stable
+                # entity identity, not position or a modification of the save.
+                merchant = 'villager:00000001000000020000000300000004'
+                headers = {'Origin':preview.url.rstrip('/'),'Content-Type':'application/json'}
+                for body, expected in (({'key':merchant,'name':'Edwin'},200),
+                                       ({'key':merchant,'name':'Edwin Ash'},200),
+                                       ({'key':merchant,'number':4},400),
+                                       ({'key':merchant,'name':'Edwin','hidden':True},400),
+                                       ({'key':'villager:../x','name':'Invalid'},400)):
+                    conn.request('POST',target,json.dumps(body),headers)
+                    response=conn.getresponse();self.assertEqual(response.status,expected);response.read()
+                conn.request('GET',target)
+                response=conn.getresponse();self.assertEqual(response.status,200)
+                self.assertEqual(json.loads(response.read())[merchant],{'name':'Edwin Ash'})
+                biome = 'biome:overworld:minecraft:forest:-4:-3:0'
+                for body, expected in (({'key':biome,'name':'Blackwood'},200),
+                                       ({'key':biome,'name':'Old Blackwood'},200),
+                                       ({'key':biome,'bounds':None},400),
+                                       ({'key':'biome:moon:minecraft:forest:0:0:0','name':'Invalid'},400)):
+                    conn.request('POST',target,json.dumps(body),headers)
+                    response=conn.getresponse();self.assertEqual(response.status,expected);response.read()
+                conn.request('GET',target)
+                response=conn.getresponse();self.assertEqual(response.status,200)
+                self.assertEqual(json.loads(response.read())[biome],{'name':'Old Blackwood'})
+                structure = 'structure:overworld:minecraft:stronghold:-2:3'
+                for body, expected in (({'key':structure,'name':'The Deep Keep'},200),
+                                       ({'key':structure,'name':'Deep Keep'},200),
+                                       ({'key':structure,'bounds':None},400),
+                                       ({'key':'structure:moon:minecraft:stronghold:0:0','name':'Invalid'},400)):
+                    conn.request('POST',target,json.dumps(body),headers)
+                    response=conn.getresponse();self.assertEqual(response.status,expected);response.read()
+                conn.request('GET',target)
+                response=conn.getresponse();self.assertEqual(response.status,200)
+                self.assertEqual(json.loads(response.read())[structure],{'name':'Deep Keep'})
                 key = 'place-order:overworld'
                 order = ['village:overworld:16:-32', 'village:overworld:0:0']
                 headers = {'Origin':preview.url.rstrip('/'),'Content-Type':'application/json'}

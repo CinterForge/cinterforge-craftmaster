@@ -159,12 +159,14 @@ def map_annotations(folder: Path, edit=None):
             else:
                 if 'order' in edit:
                     raise ValueError('Invalid place order key')
-                if not isinstance(key, str) or not re.fullmatch(r'(?:village:[a-z]+:-?\d+:-?\d+|player:[0-9a-f-]{32,36})', key):
+                if not isinstance(key, str) or not re.fullmatch(r'(?:village:[a-z]+:-?\d+:-?\d+|player:[0-9a-f-]{32,36}|villager:[0-9a-f]{32}|biome:(?:overworld|nether|end):[a-z0-9_.:/-]{1,256}:-?\d{1,8}:-?\d{1,4}:-?\d{1,8}|structure:(?:overworld|nether|end):[a-z0-9_.:/-]{1,256}:-?\d{1,7}:-?\d{1,7})', key):
                     raise ValueError('Invalid POI key')
+                if key.startswith(('villager:', 'biome:', 'structure:')) and set(edit) != {'key', 'name'}:
+                    raise ValueError('Person, biome and structure annotations support names only')
                 item = dict(data.get(key, {}))
                 if 'name' in edit:
                     if not isinstance(edit['name'], str) or len(edit['name']) > 120 or key.startswith('player:'):
-                        raise ValueError('Invalid village name')
+                        raise ValueError('Invalid POI name')
                     item['name'] = edit['name']
                 if 'color' in edit:
                     if not isinstance(edit['color'], str) or not re.fullmatch(r'#[0-9a-fA-F]{6}', edit['color']):

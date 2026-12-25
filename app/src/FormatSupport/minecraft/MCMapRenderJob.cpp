@@ -2395,7 +2395,7 @@ void MCMapRenderJob::WorkerMainStreaming()
             std::string cachedPOI;
             const bool poiRead=MCStreamReadText(poiFile.string(),cachedPOI);
             // Check the complete header (including newline) and terminal marker.
-            const std::string poiHeader="CraftMasterPOI/5 "+poiFingerprint+"\n";
+            const std::string poiHeader=std::string(MCWorld::RegionPOISchema)+" "+poiFingerprint+"\n";
             const bool poiNeedsDecode=!poiRead || cachedPOI.compare(0,poiHeader.size(),poiHeader)!=0 ||
                 cachedPOI.size()<4 || cachedPOI.compare(cachedPOI.size()-4,4,"END\n")!=0;
             poiReceipts.emplace(fileName,POIReceipt{poiFile,poiFingerprint,source.path});

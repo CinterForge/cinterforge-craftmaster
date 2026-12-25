@@ -24,6 +24,7 @@ int CraftMasterIdentifireCLI(int argc, char** argv);
 int CraftMasterConvertNative(const std::string& javaPath);
 int CraftMasterVerifyJavaSpawn(const std::string&,const std::string&,int);
 int CraftMasterRefreshMapPlayers(const std::string&,const std::string&);
+int CraftMasterTestAtlasMerchants();
 #ifdef _WIN32
 static void setEnv(const char* k, const std::string& v) { _putenv_s(k, v.c_str()); }
 #else
@@ -322,6 +323,7 @@ int main(int argc, char** argv) {
             std::cerr << "Bedrock .mcworld naming contract failed\n";
             return 1;
         }
+        if (CraftMasterTestAtlasMerchants()!=0) return 1;
         std::cout << "CraftMaster CLI assets and export-name rules: PASS\n";
         return 0;
     }

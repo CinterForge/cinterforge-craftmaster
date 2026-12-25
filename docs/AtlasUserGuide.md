@@ -46,9 +46,9 @@ The Atlas is divided into three areas:
 
 | Area | What you'll find |
 | --- | --- |
-| Left panel | People and Places — your players and detected villages. |
+| Left panel | People — players, villagers and wandering traders; Places — villages, biomes, generated structures and possible Builds; Things — Portfolio, Signs, Books, Chests and CinterForge objects. |
 | Center map | Interactive terrain, player markers, village boundaries and a miniature navigation map. |
-| Right panel | Selected village information and searchable content across all ten indexed layers. |
+| Right panel | Selected village information and searchable content, including saved merchant trades. |
 
 On desktop, the world title includes the indexed villager population across detected villages, mapped Overworld bounding area (including unexplored gaps), and earliest recorded village discovery date. These are snapshot statistics; the discovery date is not the world creation date. Unknown data stays Unknown. The extra statistics are hidden on phones in both orientations, and the whole header remains hidden during GPS.
 
@@ -56,7 +56,7 @@ Drag the divider between the map and the right panel to make more room for your 
 
 ### Explore all three dimensions
 
-Use the dimension buttons at the top of the Atlas to switch between the **Overworld**, **Nether** and **The End**. Each dimension has its own terrain and miniature map. The dimension thumbnails become available as the corresponding maps are generated.
+Use the dimension buttons at the top of the Atlas to switch between the **Overworld**, **Nether** and **The End**. Each dimension has its own terrain and miniature map. Switching completed map dimensions preserves the corresponding horizontal center and physical zoom, within the renderer’s zoom limits. The Nether uses eight Overworld blocks per Nether block; the End uses unscaled coordinates for visual comparison only (there is no corresponding portal-coordinate rule). Native XYZ values, POI locations and teleport coordinates are never scaled. The dimension thumbnails become available as the corresponding maps are generated.
 
 - **Pan:** drag the main map or use the four arrow buttons at the left of the bottom toolbar. Each click moves one quarter of the current view in that direction.
 - **Zoom:** scroll over the terrain or use the **+** and **−** buttons to zoom around the center of the map.
@@ -64,11 +64,19 @@ Use the dimension buttons at the top of the Atlas to switch between the **Overwo
 - **Navigate:** click a location in the small map at the upper-left to center the main map there.
 - **Locate:** click a player or village in the left panel to frame its position in the current dimension.
 - **Coordinates:** hover over the map to see X, Y and Z in the status bar. Y is shown when terrain height is available.
-- **Teleport:** double-click a terrain location on desktop, or single-tap terrain on a touch screen. Dragging, pinching and editing bounds do not copy. The status bar confirms a successful copy, with no dialog. If the terrain height is unavailable or the browser denies clipboard access, the status bar reports the failure instead of claiming success. Run the command in the corresponding Minecraft dimension.
+- **Teleport:** double-click a terrain location on desktop, or single-tap terrain on a touch screen. Dragging, pinching and editing bounds do not copy. The status bar confirms a successful copy, with no dialog. If the terrain height is unavailable or the browser denies clipboard access, the status bar reports the failure instead of claiming success. Paste the copied dimension-aware Java command into Minecraft chat. The command contains the actual destination dimension and native block coordinates.
 
 The ungenerated areas blend into the parchment background rather than appearing as black borders. Zoom in close and follow the rivers, roads and buildings you recognize from your adventures.
 
 During processing, **Follow active** (when available) lets you follow the dimension currently being converted.
+
+## Trade search and named inhabitants
+
+In the existing Atlas **People** panel, open **Villagers** (grouped by village) or **Wandering Traders**. Expand a name to inspect the merchant; use Go To to locate its last indexed position, or TP to copy its dimension-aware command. Atlas generates a stable name from a villager's UUID unless the entity already has a custom name. In **Edit** mode, use **Edit** beside an inhabitant to persist a name override in the existing world map annotations. This does not modify the live Minecraft entity. Entities without a stable UUID cannot receive persistent generated names or overrides.
+
+Open **Trades** in the right panel and search an item (for example `Mending`). **Filter** selects Buy items / Sell items and order by availability, primary emerald price, or trader name. Each matching offer displays both input stacks, output quantity, enchantments, remaining uses, output units and saved location. Expand a villager's or wandering trader's **name** in the People tree to see their saved trade inventory, profession, location, stock, Go To and TP. The number next to each name is its indexed offer count. The Villagers search uses the same inventory rendering. The map's Trades overlay marks indexed merchants with offers.
+
+Use the usual **Update Map** action after Minecraft saves its entity data. The incremental converter refreshes derived POI caches for the new trade format while retaining valid terrain tiles. After Atlas-Trade-Fix-01, the first Update automatically refreshes the previously incomplete trade index (modern Java omits default item counts and trade usage fields); no manual cache removal or world replacement is needed. These are **saved Java Edition observations**, not live trading sessions: the current in-game offer, player-specific discounts, restocks or a wandering trader's departure may differ. The estimate for primary emerald costs includes saved demand and special price, with the emerald stack limit; other inputs show base price. No direct trading, teleport or entity renaming is performed by the browser. Native Bedrock trade indexing and real Java/Bedrock acceptance are still outstanding.
 
 ## People — where did everyone go?
 
@@ -95,6 +103,22 @@ Select a village in the Places list to zoom to it. The right panel also displays
 In Edit mode, select a village and click **Edit bounds**. Enter the four integer coordinates and save. Alternatively, drag an edge or corner of the selected village on the main map; release to review the new coordinates in the same Save/Cancel dialog. Escape during a drag cancels the draft. The main outline, preview, area, and Village searches use the saved rectangle; expand it to include outlying structures and their indexed contents. **Reset to detected bounds** removes the manual override without changing the village name, color, or visibility. Overrides are saved with the existing world-local map annotations, keyed by dimension and bell location. The detected POI remains unchanged. A moved or removed bell may result in a new village identity; bounds do not migrate automatically. Shared/read-only maps display saved bounds but cannot change them.
 
 The preview stays focused on the selected village while you explore elsewhere on the main map.
+
+## Places — Biomes
+
+Expand **Places → Biomes**, then a folder such as Plains, Forest or Cherry Grove. Each entry is a distinct connected biome region from the saved Java terrain, including cave and custom biome types where present. Folders combine the indexed dimensions; every entry shows its dimension and representative XYZ. Names are generated from the same vocabulary as villages and can be edited in Edit mode. An existing name follows its retained identity when the region grows. If regions merge, the first surviving anchor is kept; if they split, the region containing the old anchor keeps the name. Other annotations are retained in the save's map annotation file.
+
+Click a name or **Go To** to center the existing map. Use **Surface TP** in the selected Overworld to copy the ordinary surface-height teleport command; this is not a teleport into a cave, and surface safety is not guaranteed. Other dimensions offer Go To, not a blind teleport to an underground sample. The **Biomes** search tab searches names and biome types with the existing dimension filter and pagination. No biome raster, overlay or boundary rendering is generated.
+
+After updating to a biome-capable converter, update the world map once to populate the biome index. The existing POI cache is refreshed for its new schema; later clean updates reuse it. Only terrain actually saved in the world is indexed. Modern Java section palettes are supported; legacy numeric biome storage and independent Bedrock scanning are not yet supported. The list reports incomplete/unsupported saved chunks rather than inventing their biome types.
+
+## Places — Generated structures
+
+Expand **Places → Structures → Generated**, then a structure type folder. The saved Java structure start identifies each place, independently of its changing bounds. Names use the existing village vocabulary plus the structure type; Edit mode allows persistent renames without modifying the Minecraft save. Existing structure-block records are preserved separately.
+
+A generated structure is indexed from saved generation metadata, including the union of its piece bounding boxes. Each entry shows inclusive minimum and maximum XYZ, dimension, and width × height × depth in blocks. **Go To** frames the bounds in the current dimension or switches to the structure's center in another dimension. **Surface TP** is available in the selected Overworld and copies a surface command, not a guaranteed safe landing or a teleport into an underground structure. Use the **Structures** search tab to find a named place or type.
+
+Update the map after installing this increment. The existing POI cache refreshes once for the new schema; subsequent clean updates reuse its records. Invalid starts, reference-only entries and incomplete boxes do not become structures. Missing metadata is reported as partial coverage. Generation bounds describe the original generation, not necessarily the current surviving building. Independent Bedrock indexing, player-built detection, editable extraction bounds, full-height buffered extraction, Voxel import/refinement and AR anchoring are not included yet.
 
 ## Search your world
 
@@ -131,7 +155,7 @@ Each sign has **Go to Map** and **Copy TP**, making it easy to find the original
 
 ![Books tab showing discovered book titles, their locations and navigation controls](images/atlas-books.png)
 
-Find written stories, journals and notes by searching book text or titles. Click a title to open the book reader and read its indexed contents, including the author when recorded. Books without a title appear as **Untitled book**.
+Find written stories, journals and notes by searching book text or titles. Click a title to open the book reader and read its indexed contents, including the author when recorded. Books without a title show their saved item type. Written books and book-and-quill pages are readable; ordinary and enchanted book stacks appear with their actual item type and quantity, with no invented pages.
 
 Use **Filter** to search by author or narrow the results to a dimension. CraftMaster indexes supported saved books in locations such as chests, barrels and lecterns; it is not an inventory of every book a player may be carrying.
 
@@ -213,3 +237,20 @@ Graphic Novels, Collections and Magazine Racks have their own small overlay indi
 ### Find your CinterForge objects
 
 Update the world to regenerate its POI index. Search and display all ten saved Java object layers: Chests, Signs, Books, Terminals, Cards, Binders, Graphic Novels, Collections, Magazine Racks, and CinterForge Arcades. Terminals and Arcades mark placed objects; Cinter and his egg are excluded. Tagged items in saved storage are indexed recursively (including Collection → Binder → Card), with their containing block coordinates, count, and nested slot path. The Graphic Novel tab searches the saved text and author. These indexes describe saved Java world data, not live Bedrock inventories.
+
+## Things and Builds
+
+**Things** groups the existing saved-world objects into Portfolio (opens the existing world gallery when available), Signs, Books, Chests, and CinterForge → Collection Boxes, Terminals, Binders, Cards, Graphic Novels and Magazine Racks. Expand a folder to see individual indexed records, Go To and copy TP. Books and Graphic Novels open the existing reader; Chests expand to show saved item slots. The right-side search and map overlays remain available. Stored objects point to their container, not a separate placed block.
+
+**Places → Builds** lists possible player constructions from saved Java block palettes. The conservative initial detector looks for at least 12 manufactured-material blocks per chunk (e.g. planks, glass, bricks, stairs, doors, rails), merges adjoining candidate bounds and excludes evidence overlapping known generated structures. This is a heuristic, not provenance or complete building geometry: natural/generated materials can create false positives; small, stone-only, or village-overlapping builds may be missed; nearby builds can merge. Bounds describe the detected evidence, not the complete extraction. The left tree groups Builds by containing village and provides one Go To button per candidate (plus Edit in Edit mode); use the Builds search tab for the existing Overworld Surface TP option. Names use the first candidate chunk as the anchor, so major topology changes can change the identity.
+
+After deploying the update, use the ordinary **Update** on the world card. Derived region POI cache schema 11 refreshes older records automatically; unchanged regions reuse the new cache on later updates. No save modification or cache deletion. Modern Java palettes are supported; unsupported chunks are indicated as partial coverage. Bedrock detection, bound refinement, extraction with vertical slice/buffer and AR origin are not yet implemented.
+
+
+## Village folders and dimension navigation
+
+People, Places and Things are open on a fresh load. All child folders initially remain collapsed; folder choices and scroll position survive metadata refresh. Drag either vertical divider to resize the adjoining panel (keyboard arrows, Home and End work too). Builds, Signs, Books and Chests have village folders based on the same dimension and actual village bounds; entries outside any village are grouped under Outside villages for that dimension. Expand a village folder to materialize its saved rows and expand a chest to inspect inventory. Build names are plain text, with a single Go To action in the tree. Existing manual names and annotations remain authoritative.
+
+Book indexing now covers saved vanilla book stacks, written/writable books with modern or legacy content, and books in item frames and item displays. Displayed books are read-only; untagged ordinary/enchanted books have no readable pages. Custom tagged objects retain their existing CinterForge categories. Update the world normally to refresh the derived index (schema 11); there is no world reset or manual cache removal. This reads saved Java data, not a live player inventory or independent Bedrock world scanner.
+
+Atlas normalizes known Java and Bedrock dimension names for player markers. Following a live player between completed dimensions preserves comparative zoom and uses the actual new position. Clicking an offline saved player in another available dimension navigates there. Terrain double-click and Copy TP use the same dimension-qualified Java command, for example `/execute in minecraft:the_nether run tp @s 12 65 -20` and `/execute in minecraft:the_end run tp @s 12 65 -20`. Bedrock live position replies are supported; the clipboard command is still the documented Java syntax, not an edition-specific Bedrock command. A Nether terrain surface may be on its roof, and any copied position may be unsafe; inspect and adjust before use. Live positions, actual clipboard behavior and dimension switching require real hosted acceptance.

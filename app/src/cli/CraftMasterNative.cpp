@@ -345,6 +345,150 @@ void ReadInitialSpawn(const nbt_node* data,double (&pos)[3]) {
 }
 // Read-only smoke gate using the existing Java NBT reader. The real server
 // must have saved the title and initial spawn, not merely accepted stdin.
+// Exercise the actual merchant NBT reader and versioned incremental POI
+// cache from the ordinary native self-test. No user save is touched.
+int CraftMasterTestAtlasMerchants() {
+    auto compound=[](const char* name,MCNodeList fields) {
+        auto* n=new MCCompoundNode; n->SetName(name); n->SetValue(fields); return n;
+    };
+    auto list=[](const char* name,nbt_type type,MCNodeList entries) {
+        auto* n=new MCListNode; n->SetName(name); n->SetListType(type); n->SetValue(entries); return n;
+    };
+    auto str=[](const char* name,const char* value) {
+        auto* n=new MCStringNode; n->SetName(name); n->SetValue(value); return n;
+    };
+    auto number=[](const char* name,int value) {
+        auto* n=new MCIntNode; n->SetName(name); n->SetValue(value); return n;
+    };
+    auto real=[](const char* name,double value) {
+        auto* n=new MCDoubleNode; n->SetName(name); n->SetValue(value); return n;
+    };
+    auto uuid=[](int seed) {
+        auto* n=new MCIntArrayNode; n->SetName("UUID"); int value[]={seed,2,3,4}; n->SetValue(value,4); return n;
+    };
+    auto position=[&](){return list("Pos",TAG_DOUBLE,{real("",-12.25),real("",64.0),real("",32.75)});};
+    auto stack=[&](const char* key,const char* id,int count) {return compound(key,{str("id",id),number("count",count)});};
+    auto* enchant=compound("minecraft:stored_enchantments",{number("minecraft:mending",1)});
+    auto* output=compound("sell",{str("id","minecraft:enchanted_book"),number("count",1),compound("components",{enchant})});
+    auto* offer=compound("",{stack("buy","minecraft:emerald",12),stack("buyB","minecraft:book",1),output,number("uses",3),number("maxUses",8),number("demand",2),number("specialPrice",-1),real("priceMultiplier",0.05)});
+    auto* defaultOffer=compound("",{compound("buy",{str("id","minecraft:emerald")}),compound("buyB",{str("id","minecraft:book")}),compound("sell",{str("id","minecraft:bookshelf")})});
+    auto* unusedOffer=compound("",{stack("buy","minecraft:paper",24),compound("sell",{str("id","minecraft:emerald")}),number("maxUses",16)});
+    auto* invalidOffer=compound("",{stack("buy","minecraft:emerald",0),stack("sell","minecraft:book",1)});
+    auto* villager=compound("",{str("id","minecraft:villager"),uuid(1),position(),str("CustomName","{\"text\":\"Edwin\"}"),compound("VillagerData",{str("profession","minecraft:librarian"),str("type","minecraft:plains"),number("level",3)}),compound("Offers",{list("Recipes",TAG_COMPOUND,{offer,defaultOffer,unusedOffer,invalidOffer})})});
+    auto* traderOffer=compound("",{stack("buy","minecraft:emerald",6),stack("sell","minecraft:blue_ice",1),number("uses",5),number("maxUses",5)});
+    auto* trader=compound("",{str("id","minecraft:wandering_trader"),uuid(5),position(),compound("Offers",{list("Recipes",TAG_COMPOUND,{traderOffer})})});
+    auto* golem=compound("",{str("id","minecraft:iron_golem"),position()});
+    auto* root=compound("",{list("Entities",TAG_COMPOUND,{villager,trader,golem})});
+    MCNodeList roots={root};
+    MCRegion region; region.SetLocation(0,0);
+    auto* chunk=new MCChunk; region.chunks[0][0]=chunk;
+    chunk->SetNodes(root->GetNodeMap(),roots);
+    std::vector<MCVillageEntityPoint> merchants,golems;
+    region.GetVillageEntityPoints(merchants,golems);
+    auto valid=[&](const auto& people,const auto& guards) {
+        if(people.size()!=2 || guards.size()!=1) return false;
+        const auto& v=people[0]; const auto& t=people[1];
+        if(v.name!="Edwin" || v.uuid!="00000001000000020000000300000004" || v.x!=-13 || v.y!=64 || v.z!=32 || v.level!=3 || v.wandering || v.trades.size()!=3 || !t.wandering || t.trades.size()!=1) return false;
+        const auto& a=v.trades[0];const auto& b=t.trades[0];
+        const auto& defaults=v.trades[1]; const auto& unused=v.trades[2];
+        if(defaults.buy.count!=1 || defaults.buyB.count!=1 || defaults.sell.count!=1 || defaults.uses!=0 || defaults.maxUses!=4 || defaults.sell.id!="minecraft:bookshelf" || unused.buy.count!=24 || unused.sell.count!=1 || unused.buyB.count!=0 || unused.uses!=0 || unused.maxUses!=16) return false;
+        return a.buy.id=="minecraft:emerald" && a.buy.count==12 && a.buyB.id=="minecraft:book" && a.buyB.count==1 && a.sell.id=="minecraft:enchanted_book" && a.sell.enchantments=="minecraft:mending 1" && a.maxUses-a.uses==5 && a.demand==2 && a.specialPrice==-1 && std::abs(a.priceMultiplier-0.05)<1e-6 && b.sell.id=="minecraft:blue_ice" && b.maxUses==b.uses;
+    };
+    if(!valid(merchants,golems)) {std::cerr<<"Atlas merchant NBT self-test failed\n";return 1;}
+    const auto encoded=MCWorld::EncodeRegionPOIs(region,"atlas-fixture");
+    MCWorld indexed; merchants.clear();golems.clear();
+    if(!indexed.AppendRegionPOIs(encoded,"atlas-fixture",merchants,golems) || !valid(merchants,golems)) {std::cerr<<"Atlas merchant cache self-test failed\n";return 1;}
+    auto oldCache=encoded; oldCache.replace(0,std::string(MCWorld::RegionPOISchema).size(),"CraftMasterPOI/8");
+    if(indexed.AppendRegionPOIs(oldCache,"atlas-fixture",merchants,golems) || merchants.size()!=2 || golems.size()!=1) {std::cerr<<"Stale trade cache was accepted\n";return 1;}
+    if(indexed.AppendRegionPOIs(encoded.substr(0,encoded.size()-4),"atlas-fixture",merchants,golems) || merchants.size()!=2 || golems.size()!=1) {std::cerr<<"Truncated Atlas merchant cache was accepted\n";return 1;}
+    std::cout<<"Atlas merchant NBT and incremental cache: PASS\n";
+    auto* page=compound("",{str("raw","A discovered journal")});
+    auto* book=compound("Book",{str("id","written_book"),compound("components",{compound("written_book_content",{compound("title",{str("raw","Candlewood journal")}),str("author","Author"),list("pages",TAG_COMPOUND,{page})})})});
+    auto* lectern=compound("",{str("id","minecraft:lectern"),number("x",10),number("y",64),number("z",12),book});
+    auto* chest=compound("",{str("id","minecraft:chest"),number("x",13),number("y",64),number("z",15),list("Items",TAG_COMPOUND,{compound("",{str("id","minecraft:book"),number("count",3)}),compound("",{str("id","minecraft:enchanted_book")})})});
+    auto* frame=compound("",{str("id","minecraft:item_frame"),position(),compound("Item",{str("id","minecraft:writable_book"),compound("tag",{list("pages",TAG_STRING,{str("","Frame notes")})})})});
+    auto* bookRoot=compound("",{list("block_entities",TAG_COMPOUND,{lectern,chest}),list("Entities",TAG_COMPOUND,{frame})});
+    MCNodeList bookRoots={bookRoot}; MCRegion bookRegion;bookRegion.SetLocation(0,0);auto* bookChunk=new MCChunk;bookRegion.chunks[0][0]=bookChunk;bookChunk->SetNodes(bookRoot->GetNodeMap(),bookRoots);
+    std::vector<MCChest*> bookSources;bookRegion.GetChestList(bookSources);
+    bool booksOK=bookSources.size()==3 && bookSources[0]->contents.size()==1 && bookSources[1]->contents.size()==2 && bookSources[2]->contents.size()==1;
+    if(booksOK) {
+        const auto& journal=bookSources[0]->contents[0]; const auto& ordinary=bookSources[1]->contents[0];const auto& notes=bookSources[2]->contents[0];
+        booksOK=journal.fBlockName=="minecraft:written_book" && journal.fCount==1 && journal.bookTitle=="Candlewood journal" && journal.bookPages==std::vector<std::string>{"A discovered journal"} && ordinary.fCount==3 && MCJavaBookID(ordinary.fBlockName)=="minecraft:book" && !bookSources[2]->ordinaryChest && bookSources[2]->x==-13 && notes.bookPages==std::vector<std::string>{"Frame notes"};
+    }
+    for(auto* source:bookSources)delete source;
+    if(!booksOK){std::cerr<<"Atlas book storage/display self-test failed\n";return 1;}
+    MCWorld bookWorld;merchants.clear();golems.clear();
+    if(!bookWorld.AppendRegionPOIs(MCWorld::EncodeRegionPOIs(bookRegion,"books"),"books",merchants,golems)){std::cerr<<"Atlas book cache self-test failed\n";return 1;}
+    std::cout<<"Atlas book storage, display, and incremental cache: PASS\n";
+    // Exercise negative coordinates, mixed palettes with padded long arrays,
+    // cave/custom types, disconnected regions, cross-region merging and IDs.
+    auto terrain=[&](MCRegion& owner,int slot,int chunkX,bool mixed) {
+        auto* y=new MCByteNode; y->SetName("Y"); y->SetValue(-1);
+        MCNodeList fields={list("palette",TAG_STRING,{str("","minecraft:forest")})};
+        if (mixed) {
+            delete fields[0];
+            fields={list("palette",TAG_STRING,{str("","minecraft:forest"),str("","example:cave"),str("","minecraft:plains"),str("","minecraft:desert"),str("","minecraft:ocean")})};
+            // Three bits, 21 entries per long, and unused bits at the end.
+            int64 packed[4]={1,0,0,1}; // first and last sample, disconnected
+            auto* data=new MCLongArrayNode; data->SetName("data"); data->SetValue(packed,4); fields.push_back(data);
+        }
+        auto* section=compound("",{y,compound("biomes",fields)});
+        auto* tree=compound("",{list("sections",TAG_COMPOUND,{section})});
+        MCNodeList roots={tree}; auto* chunk=new MCChunk;
+        chunk->xPos=chunkX; chunk->zPos=0; chunk->SetNodes(tree->GetNodeMap(),roots); owner.chunks[0][slot]=chunk;
+    };
+    MCRegion east,west; east.SetLocation(0,0); west.SetLocation(-1,0);
+    terrain(east,0,0,true); terrain(east,2,2,false); terrain(west,31,-1,false);
+    const auto a=MCWorld::EncodeRegionPOIs(east,"east"), b=MCWorld::EncodeRegionPOIs(west,"west");
+    MCWorld biomeWorld; merchants.clear(); golems.clear();
+    if (!biomeWorld.AppendRegionPOIs(a,"east",merchants,golems)) return 1;
+    const auto before=biomeWorld.CollectBiomeRegions();
+    auto sampleCount=[](const auto& rs,const std::string& type) {uint64_t n=0; for (const auto& r:rs) if (r.type==type) n+=r.samples; return n;};
+    if (before.size()!=4 || sampleCount(before,"minecraft:forest")!=126 || sampleCount(before,"example:cave")!=2) {std::cerr<<"Atlas biome decoding failed\n";return 1;}
+    if (!biomeWorld.AppendRegionPOIs(b,"west",merchants,golems)) return 1;
+    const auto after=biomeWorld.CollectBiomeRegions(before);
+    bool stable=false;
+    for (const auto& prior:before) if (prior.type=="minecraft:forest" && prior.samples==62)
+        for (const auto& r:after) if (r.type==prior.type && r.samples==126 && r.anchorX==prior.anchorX && r.anchorY==prior.anchorY && r.anchorZ==prior.anchorZ) stable=true;
+    if (!stable || after.size()!=4 || sampleCount(after,"minecraft:forest")!=190 || sampleCount(after,"example:cave")!=2) {std::cerr<<"Atlas biome region merge/identity failed\n";return 1;}
+    for (const auto& r:after) if (r.y>=0 || r.y< -16) {std::cerr<<"Atlas biome negative Y failed\n";return 1;}
+    if (biomeWorld.AppendRegionPOIs(b.substr(0,b.size()-4),"west",merchants,golems) || sampleCount(biomeWorld.CollectBiomeRegions(),"minecraft:forest")!=190) {std::cerr<<"Truncated biome cache was accepted\n";return 1;}
+    std::cout<<"Atlas biome NBT, cross-region merge, disconnected regions and stable anchors: PASS\n";
+    auto bb=[](std::initializer_list<int> values) {
+        auto* n=new MCIntArrayNode; n->SetName("BB"); std::vector<int> b(values);n->SetValue(b.data(),b.size());return n;
+    };
+    auto* start=compound("minecraft:stronghold",{str("id","minecraft:stronghold"),number("ChunkX",-2),number("ChunkZ",3),
+        list("Children",TAG_COMPOUND,{compound("",{bb({-40,-30,48,-16,0,61})}),compound("",{bb({-20,-20,60,3,9,80})})})});
+    auto* invalid=compound("minecraft:village_plains",{str("id","INVALID")});
+    auto* malformed=compound("example:bad",{str("id","example:bad"),bb({0,2,0,0,1,0})});
+    auto* rootStructure=compound("",{compound("structures",{compound("starts",{start,invalid,malformed}),compound("References",{})})});
+    MCRegion structures;structures.SetLocation(-1,0);auto* structureChunk=new MCChunk;
+    structures.chunks[3][30]=structureChunk;structureChunk->xPos=-2;structureChunk->zPos=3;
+    MCNodeList structureNodes={rootStructure};structureChunk->SetNodes(rootStructure->GetNodeMap(),structureNodes);
+    std::vector<MCGeneratedStructure> found;
+    if (structureChunk->GetGeneratedStructures(found) || found.size()!=1 || found[0].type!="minecraft:stronghold" || found[0].chunkX!=-2 || found[0].chunkZ!=3 || found[0].minX!=-40 || found[0].minY!=-30 || found[0].maxX!=3 || found[0].maxY!=9 || found[0].maxZ!=80) {std::cerr<<"Generated structure bounds/invalid start test failed\n";return 1;}
+    auto cache=MCWorld::EncodeRegionPOIs(structures,"structures");MCWorld structureWorld;merchants.clear();golems.clear();
+    if (!structureWorld.AppendRegionPOIs(cache,"structures",merchants,golems) || structureWorld.GeneratedStructures().size()!=1 || structureWorld.GeneratedStructures()[0].minY!=-30) {std::cerr<<"Structure cache test failed\n";return 1;}
+    if (structureWorld.AppendRegionPOIs(cache.substr(0,cache.size()-4),"structures",merchants,golems) || structureWorld.GeneratedStructures().size()!=1) {std::cerr<<"Truncated structure cache accepted\n";return 1;}
+    std::cout<<"Atlas generated structure starts, child union, invalid starts and cache: PASS\n";
+    auto buildChunk=[&](MCRegion& owner,int slot,int cx,const std::string& material) {
+        auto* sec=compound("",{number("Y",4),compound("block_states",{list("palette",TAG_STRING,{str("",material.c_str())})})});
+        auto* root=compound("",{list("sections",TAG_COMPOUND,{sec})});
+        auto* chunk=new MCChunk;chunk->xPos=cx;chunk->zPos=0;MCNodeList nodes={root};chunk->SetNodes(root->GetNodeMap(),nodes);owner.chunks[0][slot]=chunk;
+    };
+    MCRegion buildEast,buildWest;buildEast.SetLocation(0,0);buildWest.SetLocation(-1,0);
+    buildChunk(buildEast,0,0,"minecraft:oak_planks");buildChunk(buildWest,31,-1,"minecraft:glass");buildChunk(buildEast,2,2,"minecraft:stone");
+    MCWorld buildWorld;
+    auto eastCache=MCWorld::EncodeRegionPOIs(buildEast,"build-east"), westCache=MCWorld::EncodeRegionPOIs(buildWest,"build-west");
+    if (!buildWorld.AppendRegionPOIs(eastCache,"build-east",merchants,golems) || !buildWorld.AppendRegionPOIs(westCache,"build-west",merchants,golems)) return 1;
+    const auto builds=buildWorld.CollectBuildCandidates();
+    if (builds.size()!=1 || builds[0].minX!=-16 || builds[0].maxX!=15 || builds[0].minY!=64 || builds[0].maxY!=79) {std::cerr<<"Atlas build candidate merge/natural control failed\n";return 1;}
+    if (buildWorld.AppendRegionPOIs(westCache.substr(0,westCache.size()-4),"build-west",merchants,golems)) return 1;
+    std::cout<<"Atlas build material, cross-region merge, natural control and cache: PASS\n";
+
+    return 0;
+}
+
 int CraftMasterVerifyJavaSpawn(const std::string& levelPath,const std::string& name,int y) {
     try {
         NBTTree tree(nbt_parse_path(levelPath.c_str()),nbt_free);

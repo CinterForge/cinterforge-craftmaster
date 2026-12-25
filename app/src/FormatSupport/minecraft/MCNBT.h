@@ -395,6 +395,7 @@ std::string MCNBTString(MCNode* node);
 std::string MCNBTText(MCNode* node);
 double MCNBTNumber(MCNode* node);
 bool MCJavaStorageEntity(MCNodeMap& fields);
+std::string MCJavaBookID(const std::string& id);
 // Native little-endian NBT conversion; unrepresented source data is counted
 // by type instead of being silently copied as incompatible Java NBT.
 struct MCBedrockEntityRecords {
@@ -418,6 +419,8 @@ class MCChest : public MCTileEntity {
     std::string             villageName;
 	
 };
+
+bool MCJavaBookDisplay(MCNodeMap& fields, MCChest& book);
 
 class MCVillageInfo : public MCTileEntity {
 public:

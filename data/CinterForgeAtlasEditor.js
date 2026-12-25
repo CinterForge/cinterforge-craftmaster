@@ -489,7 +489,7 @@
         function liveButton(kind, object) {
             if (!active || !liveKinds.has(kind)) return null;
             if (kind === 'villagers' && !object.uuid) return null;
-            if (kind === 'books' && (!object.item || object.path !== String(object.slot))) return null;
+            if (kind === 'books' && (!['minecraft:written_book','minecraft:writable_book'].includes(object.item) || !['lectern','container'].includes(object.target) || object.path !== String(object.slot))) return null;
             if (kind === 'chests' && (!Number.isInteger(object.slot) || !object.nativeItem)) return null;
             return button('Edit live', () => editLive(kind, object));
         }

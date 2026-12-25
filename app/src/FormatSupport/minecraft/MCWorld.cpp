@@ -26,7 +26,10 @@
 #include <memory>
 #include <locale>
 #include <filesystem>
+#include <cmath>
 #include <ctime>
+#include <numeric>
+#include <tuple>
 #include <fstream>
 #include "CraftMaster/FormatSupport/rapidjson/include/rapidjson/document.h"
 #if defined(__GLIBC__)
@@ -987,21 +990,7 @@ bool MCWorld::GenerateDepthAndBlockIDs(MCDimension dim)
     }
     memset(blockIDImage.pixels, 0, bytesToAllocate);
 
-    for (size_t i = 0; i < fSigns.size(); i++)
-        delete fSigns[i];
-    fSigns.clear();
-
-    for (size_t i = 0; i < fChests.size(); i++)
-        delete fChests[i];
-    fChests.clear();
-
-    for (size_t i = 0; i < fStructures.size(); i++)
-        delete fStructures[i];
-    fStructures.clear();
-
-    for (size_t i = 0; i < fVillages.size(); i++)
-        delete fVillages[i];
-    fVillages.clear();
+    ResetPOICollections();
 
     std::vector<MCVillageEntityPoint> allVillagerPoints;
     std::vector<MCVillageEntityPoint> allIronGolemPoints;
@@ -1018,6 +1007,7 @@ bool MCWorld::GenerateDepthAndBlockIDs(MCDimension dim)
         fRegionList[i]->GetStructureList(fStructures);
         fRegionList[i]->GetVillageList(fVillages);
         fRegionList[i]->GetVillageEntityPoints(allVillagerPoints, allIronGolemPoints);
+        GatherRegionTerrainPOIs(*fRegionList[i]);
     }
 
     AssignVillageEntitiesToVillages(fVillages, allVillagerPoints, allIronGolemPoints);
@@ -1121,6 +1111,7 @@ void MCWorld::AssignVillageEntitiesToVillages(std::vector<MCVillageInfo *> &vill
 
     for (size_t i = 0; i < villagerPoints.size(); i++)
     {
+        if (villagerPoints[i].wandering) continue; // Traders are not village residents.
         int bestIndex = -1;
         int64_t bestDistSq = villageAttachDistanceSq + 1;
         bool authored=false;
@@ -2480,6 +2471,9 @@ bool MCWorld::WritePOIsJSON(std::string partialPath)
     }
 
     fprintf(f, "{\n");
+    WriteBiomePOIs(f, previousPath);
+    WriteGeneratedStructurePOIs(f);
+    WriteBuildPOIs(f);
 
     /****************************************
      * VILLAGES
@@ -2546,7 +2540,18 @@ bool MCWorld::WritePOIsJSON(std::string partialPath)
     for(const auto& p:fIndexedVillagers) {
         const auto split=p.extra.find('|'), end=p.extra.rfind('|');
         const std::string profession=split!=std::string::npos&&end>split?p.extra.substr(split+1,end-split-1):"none";
-        fprintf(f,"%s{\"x\":%d,\"y\":%d,\"z\":%d,\"name\":\"%s\",\"uuid\":\"%s\",\"profession\":\"%s\"}",firstVillager?"":" ,",p.x,p.y,p.z,JSONEscape(p.name).c_str(),JSONEscape(p.uuid).c_str(),JSONEscape(profession).c_str());
+        fprintf(f,"%s{\"x\":%d,\"y\":%d,\"z\":%d,\"name\":\"%s\",\"uuid\":\"%s\",\"profession\":\"%s\",\"wandering\":%s,\"level\":%d,\"trades\":[",firstVillager?"":" ,",p.x,p.y,p.z,JSONEscape(p.name).c_str(),JSONEscape(p.uuid).c_str(),JSONEscape(profession).c_str(),p.wandering?"true":"false",p.level);
+        auto item=[&](const MCTradeItem& a) {
+            fprintf(f,"{\"item\":\"%s\",\"count\":%d,\"enchantments\":\"%s\"}",JSONEscape(a.id).c_str(),a.count,JSONEscape(a.enchantments).c_str());
+        };
+        for(size_t j=0;j<p.trades.size();++j) {
+            const auto& t=p.trades[j];
+            fprintf(f,"%s{\"buy\":",j?",":""); item(t.buy);
+            fprintf(f,",\"buyB\":"); item(t.buyB);
+            fprintf(f,",\"sell\":"); item(t.sell);
+            fprintf(f,",\"uses\":%d,\"maxUses\":%d,\"demand\":%d,\"specialPrice\":%d,\"priceMultiplier\":%.9g}",t.uses,t.maxUses,t.demand,t.specialPrice,t.priceMultiplier);
+        }
+        fprintf(f,"]}");
         firstVillager=false;
     }
     fprintf(f,"]");
@@ -2649,16 +2654,18 @@ bool MCWorld::WritePOIsJSON(std::string partialPath)
             if(!chest) continue;
             auto emit=[&](const std::string& kind,const std::string& size,const std::string& path,int count,const MCSlot* slot){
                 if(!first) fprintf(f,",\n"); first=false;
-                std::string title=slot?slot->bookTitle:std::string();
+                std::string title=slot?ExtractTextComponentString(slot->bookTitle):std::string();
+                const bool displayed=chest->entityID=="minecraft:item_frame" || chest->entityID=="minecraft:glow_item_frame" || chest->entityID=="minecraft:item_display";
+                const char* target=displayed?"display":(chest->entityID=="minecraft:lectern" || chest->entityID=="Lectern")?"lectern":"container";
                 fprintf(f,"    {\"x\":%d,\"y\":%d,\"z\":%d,\"dx\":%d,\"dz\":%d,\"kind\":\"%s\",\"size\":\"%s\",\"path\":\"%s\",\"slot\":%d,\"count\":%d,\"placed\":%s,\"title\":\"%s\",\"author\":\"%s\",\"item\":\"%s\",\"target\":\"%s\",\"pages\":[",chest->x,chest->y,chest->z,chest->objectDX,chest->objectDZ,JSONEscape(kind).c_str(),JSONEscape(size).c_str(),JSONEscape(path).c_str(),slot?slot->fSlot:-1,count,slot?"false":"true",JSONEscape(title).c_str(),JSONEscape(slot?slot->bookAuthor:std::string()).c_str(),
                     JSONEscape(slot ? slot->fBlockName : std::string()).c_str(),
-                    (chest->entityID == "minecraft:lectern" || chest->entityID == "Lectern") ? "lectern" : "container");
+                    target);
                 if(slot) for(size_t i=0;i<slot->bookPages.size();++i) fprintf(f,"%s\"%s\"",i?",":"",JSONEscape(ExtractTextComponentString(slot->bookPages[i])).c_str());
                 fprintf(f,"]}");
             };
             if(*layer.second && chest->objectKind==layer.second) emit(chest->objectKind,chest->objectSize,"",1,nullptr);
             auto visit=[&](auto&& self,const MCSlot& slot)->void {
-                bool ordinaryBook=slot.objectKind.empty() && (slot.fBlockName=="minecraft:written_book" || slot.fBlockName=="minecraft:writable_book");
+                bool ordinaryBook=slot.objectKind.empty() && !MCJavaBookID(slot.fBlockName).empty();
                 if((*layer.second && slot.objectKind==layer.second ) || (!*layer.second && ordinaryBook)) emit(slot.objectKind,slot.objectSize,slot.slotPath,slot.fCount,&slot);
                 for(const auto& child:slot.nested) self(self,child);
             };
@@ -3255,21 +3262,7 @@ bool MCWorld::GenerateMapFromBlockIDBufferRect(MCDimension dim, const MCRect &pi
 
 void MCWorld::GatherPOIsFromAllRegionsOnDisk(MCDimension dim)
 {
-    for (size_t i = 0; i < fSigns.size(); i++)
-        delete fSigns[i];
-    fSigns.clear();
-
-    for (size_t i = 0; i < fChests.size(); i++)
-        delete fChests[i];
-    fChests.clear();
-
-    for (size_t i = 0; i < fStructures.size(); i++)
-        delete fStructures[i];
-    fStructures.clear();
-
-    for (size_t i = 0; i < fVillages.size(); i++)
-        delete fVillages[i];
-    fVillages.clear();
+    ResetPOICollections();
 
     std::vector<MCVillageEntityPoint> allVillagerPoints;
     std::vector<MCVillageEntityPoint> allIronGolemPoints;
@@ -3301,6 +3294,7 @@ void MCWorld::GatherPOIsFromAllRegionsOnDisk(MCDimension dim)
         region->GetStructureList(fStructures);
         region->GetVillageList(fVillages);
         region->GetVillageEntityPoints(allVillagerPoints, allIronGolemPoints);
+        GatherRegionTerrainPOIs(*region);
 
         delete region;
 #if defined(__GLIBC__)
@@ -3422,6 +3416,199 @@ bool MCWorld::RegenerateWorldImageFromBlockIDs(MCDimension dim)
     return true;
 }
 
+void MCWorld::GatherChunkTerrainPOIs(MCChunk& chunk)
+{
+    ++fBiomeChunks;
+    if (!chunk.GetBiomeRuns(fBiomeRuns)) ++fBiomeIncomplete;
+    if (!chunk.GetGeneratedStructures(fGeneratedStructures)) ++fStructureIncomplete;
+    if (!chunk.GetBuildCandidates(fBuildCandidates)) ++fBuildIncomplete;
+}
+
+void MCWorld::GatherRegionTerrainPOIs(MCRegion& region)
+{
+    for (auto& row:region.chunks) for (auto* chunk:row) if (chunk) GatherChunkTerrainPOIs(*chunk);
+}
+
+std::vector<MCGeneratedStructure> MCWorld::CollectBuildCandidates() const
+{
+    // Exclude evidence intersecting known generated starts. This is conservative:
+    // real construction within a generated village may also be excluded.
+    std::map<std::pair<int,int>,MCGeneratedStructure> cells;
+    for (const auto& p:fBuildCandidates) {
+        bool generated=false;
+        for (const auto& g:fGeneratedStructures) {
+            if (p.minX<=g.maxX && p.maxX>=g.minX && p.minY<=g.maxY && p.maxY>=g.minY && p.minZ<=g.maxZ && p.maxZ>=g.minZ) { generated=true; break; }
+        }
+        if (!generated) cells.emplace(std::make_pair(p.chunkX,p.chunkZ),p);
+    }
+    std::vector<MCGeneratedStructure> result;
+    auto near=[](const auto& a,const auto& b) {
+        return a.minX<=b.maxX+2 && a.maxX+2>=b.minX && a.minZ<=b.maxZ+2 && a.maxZ+2>=b.minZ && a.minY<=b.maxY+2 && a.maxY+2>=b.minY;
+    };
+    while (!cells.empty()) {
+        auto first=cells.begin(); auto bounds=first->second;
+        std::vector<MCGeneratedStructure> queue{bounds}; cells.erase(first);
+        for (size_t i=0;i<queue.size();++i) {
+            const auto p=queue[i];
+            bounds.minX=std::min(bounds.minX,p.minX); bounds.maxX=std::max(bounds.maxX,p.maxX);
+            bounds.minY=std::min(bounds.minY,p.minY); bounds.maxY=std::max(bounds.maxY,p.maxY);
+            bounds.minZ=std::min(bounds.minZ,p.minZ); bounds.maxZ=std::max(bounds.maxZ,p.maxZ);
+            for (const auto& d:std::vector<std::pair<int,int>>{{-1,0},{1,0},{0,-1},{0,1}}) {
+                auto it=cells.find({p.chunkX+d.first,p.chunkZ+d.second});
+                if (it!=cells.end() && near(p,it->second)) { queue.push_back(it->second); cells.erase(it); }
+            }
+        }
+        result.push_back(bounds);
+    }
+    return result;
+}
+
+void MCWorld::WriteBuildPOIs(FILE* f)
+{
+    fprintf(f,"  \"buildCoverage\": {\"chunks\":%zu,\"incompleteChunks\":%zu},\n  \"builds\": [\n",fBiomeChunks,fBuildIncomplete);
+    bool first=true;
+    for (const auto& p:CollectBuildCandidates()) {
+        fprintf(f,"%s    {\"type\":\"minecraft:build\",\"startChunk\":[%d,%d],\"bounds\":[%d,%d,%d,%d,%d,%d],\"x\":%d,\"y\":%d,\"z\":%d}",first?"":",\n",p.chunkX,p.chunkZ,p.minX,p.minY,p.minZ,p.maxX,p.maxY,p.maxZ,p.minX+(p.maxX-p.minX)/2,p.minY+(p.maxY-p.minY)/2,p.minZ+(p.maxZ-p.minZ)/2);
+        first=false;
+    }
+    fprintf(f,"\n  ],\n");
+}
+
+void MCWorld::WriteGeneratedStructurePOIs(FILE* f)
+{
+    // One start per type/owning chunk. Deterministic order across cache hits.
+    std::map<std::tuple<std::string,int,int>,MCGeneratedStructure> starts;
+    for (const auto& p:fGeneratedStructures) {
+        auto it=starts.emplace(std::make_tuple(p.type,p.chunkX,p.chunkZ),p);
+        if (!it.second) {
+            auto& b=it.first->second;
+            b.minX=std::min(b.minX,p.minX);b.minY=std::min(b.minY,p.minY);b.minZ=std::min(b.minZ,p.minZ);
+            b.maxX=std::max(b.maxX,p.maxX);b.maxY=std::max(b.maxY,p.maxY);b.maxZ=std::max(b.maxZ,p.maxZ);
+        }
+    }
+    fprintf(f,"  \"structureCoverage\": {\"chunks\":%zu,\"incompleteChunks\":%zu},\n  \"generatedStructures\": [\n",fBiomeChunks,fStructureIncomplete);
+    bool first=true;
+    for (const auto& entry:starts) {
+        const auto& p=entry.second;
+        const int x=p.minX+(p.maxX-p.minX)/2, y=p.minY+(p.maxY-p.minY)/2, z=p.minZ+(p.maxZ-p.minZ)/2;
+        fprintf(f,"%s    {\"type\":\"%s\",\"startChunk\":[%d,%d],\"x\":%d,\"y\":%d,\"z\":%d,\"bounds\":[%d,%d,%d,%d,%d,%d]}",first?"":",\n",JSONEscape(p.type).c_str(),p.chunkX,p.chunkZ,x,y,z,p.minX,p.minY,p.minZ,p.maxX,p.maxY,p.maxZ);
+        first=false;
+    }
+    fprintf(f,"\n  ],\n");
+}
+
+std::vector<MCBiomeRegion> MCWorld::CollectBiomeRegions(const std::vector<MCBiomeRegion>& previous)
+{
+    // Merge six-connected samples across chunk and region boundaries. Work on
+    // compact vertical spans, not a full 3D array or a raster of the world.
+    auto& runs=fBiomeRuns;
+    std::sort(runs.begin(),runs.end(),[](const auto& a,const auto& b) {
+        return std::tie(a.x,a.z,a.minY,a.maxY,a.type)<std::tie(b.x,b.z,b.minY,b.maxY,b.type);
+    });
+    const size_t n=runs.size();
+    std::vector<size_t> parents(n);
+    std::vector<unsigned char> rank(n,0);
+    std::iota(parents.begin(),parents.end(),size_t(0));
+    auto root=[&](size_t i) { while (parents[i]!=i) { parents[i]=parents[parents[i]]; i=parents[i]; } return i; };
+    auto join=[&](size_t a,size_t b) {
+        a=root(a); b=root(b); if (a==b) return;
+        if (rank[a]<rank[b]) std::swap(a,b);
+        parents[b]=a; if (rank[a]==rank[b]) ++rank[a];
+    };
+    using Column=std::pair<int,int>;
+    auto column=[](const MCBiomeRun& b) { return Column(b.x,b.z); };
+    auto start=[&](Column key) {
+        return size_t(std::lower_bound(runs.begin(),runs.end(),key,[&](const auto& b,const Column& c){return column(b)<c;})-runs.begin());
+    };
+    for (size_t i=0;i<n;) {
+        const auto c=column(runs[i]);
+        size_t end=i+1; while (end<n && column(runs[end])==c) ++end;
+        for (size_t a=i+1;a<end;++a)
+            if (runs[a-1].type==runs[a].type && runs[a-1].maxY+1==runs[a].minY) join(a-1,a);
+        for (const Column& other:{Column(c.first-1,c.second),Column(c.first,c.second-1)}) {
+            size_t a=i,b=start(other);
+            while (a<end && b<n && column(runs[b])==other) {
+                if (runs[a].maxY<runs[b].minY) {++a; continue;}
+                if (runs[b].maxY<runs[a].minY) {++b; continue;}
+                if (runs[a].type==runs[b].type) join(a,b);
+                if (runs[a].maxY<runs[b].maxY) ++a; else ++b;
+            }
+        }
+        i=end;
+    }
+    struct Region {
+        int ax=0,ay=0,az=0, cx=0,cy=0,cz=0;
+        bool oldAnchor=false;
+        uint64_t count=0;
+        double sx=0,sy=0,sz=0, distance=std::numeric_limits<double>::infinity();
+        std::string type;
+    };
+    std::map<size_t,Region> regions;
+    for (size_t i=0;i<n;++i) {
+        const auto& b=runs[i]; auto& region=regions[root(i)];
+        if (!region.count) {region.ax=b.x;region.ay=b.minY;region.az=b.z;region.type=b.type;}
+        const uint64_t count=b.maxY-b.minY+1;
+        region.count+=count;
+        region.sx+=double(b.x)*count; region.sz+=double(b.z)*count;
+        region.sy+=(double(b.minY)+b.maxY)*0.5*count;
+    }
+    // Existing identities survive growth even if the geometric center moves.
+    // On a merge, retain the lexicographically first surviving anchor; on a
+    // split, only the component containing the old anchor retains that ID.
+    for (const auto& p:previous) {
+        const int x=p.anchorX,y=p.anchorY,z=p.anchorZ; const Column c(x,z);
+        for (size_t i=start(c);i<n && column(runs[i])==c;++i) {
+            const auto& b=runs[i]; if (b.type!=p.type || y<b.minY || y>b.maxY) continue;
+            auto& region=regions.at(root(i));
+            if (!region.oldAnchor || std::tie(x,z,y)<std::tie(region.ax,region.az,region.ay)) {
+                region.ax=x; region.ay=y; region.az=z; region.oldAnchor=true;
+            }
+            break;
+        }
+    }
+    // Choose an actual sample nearest the centroid, not an empty midpoint
+    // between disconnected arms. This is a map location, not a safe spawn.
+    for (auto& entry:regions) { auto& r=entry.second; r.sx/=r.count; r.sy/=r.count; r.sz/=r.count; }
+    for (size_t i=0;i<n;++i) {
+        const auto& b=runs[i]; auto& r=regions.at(root(i));
+        const int y=std::clamp(int(std::round(r.sy)),b.minY,b.maxY);
+        const double dx=b.x-r.sx,dy=y-r.sy,dz=b.z-r.sz,d=dx*dx+dy*dy+dz*dz;
+        if (d<r.distance) {r.distance=d;r.cx=b.x;r.cy=y;r.cz=b.z;}
+    }
+    std::vector<MCBiomeRegion> result;
+    result.reserve(regions.size());
+    for (const auto& entry:regions) {
+        const auto& r=entry.second;
+        result.push_back({r.type,r.ax,r.ay,r.az,r.cx*4+2,r.cy*4+2,r.cz*4+2,r.count});
+    }
+    std::sort(result.begin(),result.end(),[](const auto& a,const auto& b) {
+        return std::tie(a.type,a.anchorX,a.anchorZ,a.anchorY)<std::tie(b.type,b.anchorX,b.anchorZ,b.anchorY);
+    });
+    return result;
+}
+
+void MCWorld::WriteBiomePOIs(FILE* f, const std::string& previousPath)
+{
+    std::vector<MCBiomeRegion> anchors;
+    std::ifstream previous(previousPath,std::ios::binary);
+    if (previous) {
+        std::ostringstream bytes; bytes<<previous.rdbuf(); rapidjson::Document old; old.Parse(bytes.str().c_str());
+        if (old.IsObject()&&old.HasMember("biomes")&&old["biomes"].IsArray()) for (const auto& p:old["biomes"].GetArray()) {
+            if (!p.IsObject() || !p.HasMember("type") || !p["type"].IsString() || !p.HasMember("anchor") || !p["anchor"].IsArray()) continue;
+            const auto& a=p["anchor"]; if (a.Size()!=3 || !a[0].IsInt() || !a[1].IsInt() || !a[2].IsInt()) continue;
+            anchors.push_back({p["type"].GetString(),a[0].GetInt(),a[1].GetInt(),a[2].GetInt()});
+        }
+    }
+    const auto regions=CollectBiomeRegions(anchors);
+    fprintf(f,"  \"biomeCoverage\": {\"chunks\":%zu,\"incompleteChunks\":%zu},\n  \"biomes\": [\n",fBiomeChunks,fBiomeIncomplete);
+    bool first=true;
+    for (const auto& r:regions) {
+        fprintf(f,"%s    {\"type\":\"%s\",\"anchor\":[%d,%d,%d],\"x\":%d,\"y\":%d,\"z\":%d,\"samples\":%llu}",first?"":",\n",JSONEscape(r.type).c_str(),r.anchorX,r.anchorY,r.anchorZ,r.x,r.y,r.z,(unsigned long long)r.samples);
+        first=false;
+    }
+    fprintf(f,"\n  ],\n");
+}
+
 void MCWorld::ResetPOICollections()
 {
     for (size_t i = 0; i < fSigns.size(); i++)
@@ -3440,6 +3627,12 @@ void MCWorld::ResetPOICollections()
         delete fVillages[i];
     fVillages.clear();
     fIndexedVillagers.clear();
+    fBiomeRuns.clear();
+    fGeneratedStructures.clear();
+    fBuildCandidates.clear();
+    fBuildIncomplete=0;
+    fStructureIncomplete=0;
+    fBiomeChunks=fBiomeIncomplete=0;
 }
 
 void MCWorld::AccumulatePOIsFromChunk(
@@ -3455,6 +3648,7 @@ void MCWorld::AccumulatePOIsFromChunk(
     chunk->GetStructureList(fStructures);
     chunk->GetVillageList(fVillages);
     chunk->GetVillageEntityPoints(villagerPoints, ironGolemPoints);
+    GatherChunkTerrainPOIs(*chunk);
 }
 
 void MCWorld::FinalizePOICollections(
@@ -3477,10 +3671,11 @@ std::string MCWorld::EncodeRegionPOIs(MCRegion& region,const std::string& finger
     region.GetStructureList(raw.fStructures);
     region.GetVillageSeeds(raw.fVillages);
     region.GetVillageEntityPoints(villagers,golems);
+    raw.GatherRegionTerrainPOIs(region);
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::setprecision(std::numeric_limits<float>::max_digits10);
-    out << "CraftMasterPOI/5 " << fingerprint << '\n';
+    out << RegionPOISchema << ' ' << fingerprint << '\n';
     auto pos=[&](char kind,const MCTileEntity* p) {
         out << kind << ' ' << p->x << ' ' << p->y << ' ' << p->z;
     };
@@ -3517,9 +3712,25 @@ std::string MCWorld::EncodeRegionPOIs(MCRegion& region,const std::string& finger
             << ' ' << p->minX << ' ' << p->minZ << ' ' << p->maxX << ' ' << p->maxZ
             << ' ' << p->bellCount << ' ' << std::quoted(p->nameForSorting) << '\n';
     auto points=[&](char kind,const std::vector<MCVillageEntityPoint>& list) {
-        for (const auto& p:list) out << kind << ' ' << p.x << ' ' << p.z << ' ' << p.y << ' ' << std::quoted(p.extra) << ' ' << std::quoted(p.name) << ' ' << std::quoted(p.uuid) << '\n';
+        for (const auto& p:list) {
+            out << kind << ' ' << p.x << ' ' << p.z << ' ' << p.y << ' ' << std::quoted(p.extra) << ' ' << std::quoted(p.name) << ' ' << std::quoted(p.uuid) << ' ' << p.wandering << ' ' << p.level << ' ' << p.trades.size();
+            auto item=[&](const MCTradeItem& a) { out << ' ' << std::quoted(a.id) << ' ' << a.count << ' ' << std::quoted(a.enchantments); };
+            for (const auto& t:p.trades) {
+                item(t.buy); item(t.buyB); item(t.sell);
+                out << ' ' << t.uses << ' ' << t.maxUses << ' ' << t.demand << ' ' << t.specialPrice << ' ' << t.priceMultiplier;
+            }
+            out << '\n';
+        }
     };
     points('V',villagers); points('G',golems);
+    out << "D " << raw.fBiomeChunks << ' ' << raw.fBiomeIncomplete << ' ' << raw.fStructureIncomplete << ' ' << raw.fBuildIncomplete << '\n';
+    for (const auto& p:raw.fGeneratedStructures)
+        out << "J " << std::quoted(p.type) << ' ' << p.chunkX << ' ' << p.chunkZ << ' '
+            << p.minX << ' ' << p.minY << ' ' << p.minZ << ' ' << p.maxX << ' ' << p.maxY << ' ' << p.maxZ << '\n';
+    for (const auto& p:raw.fBuildCandidates)
+        out << "K " << p.chunkX << ' ' << p.chunkZ << ' ' << p.minX << ' ' << p.minY << ' ' << p.minZ << ' ' << p.maxX << ' ' << p.maxY << ' ' << p.maxZ << '\n';
+    for (const auto& b:raw.fBiomeRuns)
+        out << "I " << b.x << ' ' << b.z << ' ' << b.minY << ' ' << b.maxY << ' ' << std::quoted(b.type) << '\n';
     out << "END\n";
     return out.str();
 }
@@ -3535,19 +3746,26 @@ bool MCWorld::AppendRegionPOIs(const std::string& encoded,const std::string& fin
     std::istringstream in(encoded);
     in.imbue(std::locale::classic());
     std::string header,kind;
-    if (!std::getline(in,header) || header!="CraftMasterPOI/5 "+fingerprint) return false;
+    if (!std::getline(in,header) || header!=std::string(RegionPOISchema)+" "+fingerprint) return false;
     auto pos=[&](MCTileEntity* p) { return bool(in >> p->x >> p->y >> p->z); };
     size_t records=0;
+    bool biomeCoverage=false;
     while (in >> kind) {
         if (kind=="END") {
             std::string extra;
-            if (in >> extra) return false;
+            if (in >> extra || !biomeCoverage) return false;
             fSigns.insert(fSigns.end(),raw.fSigns.begin(),raw.fSigns.end()); raw.fSigns.clear();
             fChests.insert(fChests.end(),raw.fChests.begin(),raw.fChests.end()); raw.fChests.clear();
             fStructures.insert(fStructures.end(),raw.fStructures.begin(),raw.fStructures.end()); raw.fStructures.clear();
             MCRegion::MergeVillageSeeds(fVillages,raw.fVillages); raw.fVillages.clear();
             villagers.insert(villagers.end(),localVillagers.begin(),localVillagers.end());
             golems.insert(golems.end(),localGolems.begin(),localGolems.end());
+            fBiomeChunks+=raw.fBiomeChunks; fBiomeIncomplete+=raw.fBiomeIncomplete;
+            fStructureIncomplete+=raw.fStructureIncomplete;
+            fBuildIncomplete+=raw.fBuildIncomplete;
+            fBuildCandidates.insert(fBuildCandidates.end(),raw.fBuildCandidates.begin(),raw.fBuildCandidates.end());
+            fGeneratedStructures.insert(fGeneratedStructures.end(),std::make_move_iterator(raw.fGeneratedStructures.begin()),std::make_move_iterator(raw.fGeneratedStructures.end()));
+            fBiomeRuns.insert(fBiomeRuns.end(),std::make_move_iterator(raw.fBiomeRuns.begin()),std::make_move_iterator(raw.fBiomeRuns.end()));
             return true;
         }
         if (++records>1000000) return false;
@@ -3590,9 +3808,31 @@ bool MCWorld::AppendRegionPOIs(const std::string& encoded,const std::string& fin
             if (!(in >> p->bellX >> p->bellY >> p->bellZ >> p->minX >> p->minZ >> p->maxX >> p->maxZ
                 >> p->bellCount >> std::quoted(p->nameForSorting)) || p->bellCount!=1) return false;
             raw.fVillages.push_back(p.release());
+        } else if (kind=="D") {
+            if (biomeCoverage || !(in>>raw.fBiomeChunks>>raw.fBiomeIncomplete>>raw.fStructureIncomplete>>raw.fBuildIncomplete) || raw.fBuildIncomplete>raw.fBiomeChunks || raw.fBiomeChunks>1024 || raw.fBiomeIncomplete>raw.fBiomeChunks || raw.fStructureIncomplete>raw.fBiomeChunks) return false;
+            biomeCoverage=true;
+        } else if (kind=="J") {
+            MCGeneratedStructure p;
+            if (!(in>>std::quoted(p.type)>>p.chunkX>>p.chunkZ>>p.minX>>p.minY>>p.minZ>>p.maxX>>p.maxY>>p.maxZ) || !p.Valid()) return false;
+            raw.fGeneratedStructures.push_back(std::move(p));
+        } else if (kind=="K") {
+            MCGeneratedStructure p; p.type="minecraft:build";
+            if (!(in>>p.chunkX>>p.chunkZ>>p.minX>>p.minY>>p.minZ>>p.maxX>>p.maxY>>p.maxZ) || !p.Valid() || p.minX<p.chunkX*16 || p.maxX>p.chunkX*16+15 || p.minZ<p.chunkZ*16 || p.maxZ>p.chunkZ*16+15) return false;
+            raw.fBuildCandidates.push_back(std::move(p));
+        } else if (kind=="I") {
+            MCBiomeRun b;
+            if (!(in>>b.x>>b.z>>b.minY>>b.maxY>>std::quoted(b.type)) || b.x < -7500000 || b.x > 7500000 || b.z < -7500000 || b.z > 7500000 || b.minY < -512 || b.maxY > 511 || b.minY>b.maxY || b.type.empty() || b.type.size()>256) return false;
+            raw.fBiomeRuns.push_back(std::move(b));
         } else if (kind=="V" || kind=="G") {
             MCVillageEntityPoint p;
-            if (!(in >> p.x >> p.z >> p.y >> std::quoted(p.extra) >> std::quoted(p.name) >> std::quoted(p.uuid))) return false;
+            size_t count=0;
+            if (!(in >> p.x >> p.z >> p.y >> std::quoted(p.extra) >> std::quoted(p.name) >> std::quoted(p.uuid) >> p.wandering >> p.level >> count) || count>10000) return false;
+            auto item=[&](MCTradeItem& a) { return bool(in >> std::quoted(a.id) >> a.count >> std::quoted(a.enchantments)) && a.count>=0; };
+            for(size_t j=0;j<count;++j) {
+                MCTradeOffer t;
+                if(!item(t.buy)||!item(t.buyB)||!item(t.sell)||!(in>>t.uses>>t.maxUses>>t.demand>>t.specialPrice>>t.priceMultiplier)||!std::isfinite(t.priceMultiplier)||t.priceMultiplier<0||t.uses<0||t.maxUses<0||t.buy.count<=0||t.sell.count<=0) return false;
+                p.trades.push_back(std::move(t));
+            }
             (kind=="V"?localVillagers:localGolems).push_back(p);
         } else return false;
     }

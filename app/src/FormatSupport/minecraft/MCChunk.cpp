@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 //
 //  CraftMaster
@@ -215,7 +216,15 @@ void MCChunk::GetChestList(std::vector<MCChest *> &chests)
     for(auto* node:static_cast<MCListNode*>(list)->GetValue()) {
         if(!node || node->GetType()!=TAG_COMPOUND) continue;
         auto& fields=static_cast<MCCompoundNode*>(node)->GetNodeMap();
-        if(MCNBTString(fields["id"])!="minecraft:item_display") continue;
+        // Index displayed vanilla books using the ordinary storage reader, without
+        // representing their entity as a real chest or editable block container.
+        const auto actorID=MCNBTString(fields["id"]);
+        if(actorID=="minecraft:item_frame" || actorID=="minecraft:glow_item_frame" || actorID=="minecraft:item_display") {
+            auto* book=new MCChest();
+            if(MCJavaBookDisplay(fields,*book)) { chests.push_back(book); continue; }
+            delete book;
+        }
+        if(actorID!="minecraft:item_display") continue;
         std::string size; int x=0,y=0,z=0,dx=0,dz=0;
         if(!MCJavaTerminalPlacement(fields,size,x,y,z,dx,dz)) continue;
         auto* terminal=new MCChest();
@@ -300,147 +309,270 @@ void MCChunk::MergeEntityDataFrom(MCChunk *entityChunk)
 
 }
 
+namespace {
+MCNode* MerchantField(const MCNodeMap& fields, const char* key, const char* legacy=nullptr) {
+    auto it=fields.find(key);
+    if (it!=fields.end() && it->second) return it->second;
+    if (!legacy) return nullptr;
+    it=fields.find(legacy);
+    return it==fields.end()?nullptr:it->second;
+}
+const MCNodeMap* TradeFields(MCNode* n) {
+    return n && n->GetType()==TAG_COMPOUND ? &static_cast<MCCompoundNode*>(n)->GetNodeMap() : nullptr;
+}
+int TradeInteger(MCNode* n, int fallback=0) {
+    if (!n || (n->GetType()!=TAG_BYTE && n->GetType()!=TAG_SHORT && n->GetType()!=TAG_INT && n->GetType()!=TAG_LONG)) return fallback;
+    const double value=MCNBTNumber(n);
+    return value>=-2147483648.0 && value<=2147483647.0 ? int(value) : fallback;
+}
+MCTradeItem ReadTradeItem(MCNode* n) {
+    MCTradeItem item;
+    const auto* fields=TradeFields(n);
+    if (!fields) return item;
+    item.id=MCNBTString(MerchantField(*fields,"id"));
+    // Modern Java item stacks and trade costs omit a quantity of one.
+    // Explicit invalid counts still fail; an absent/empty buyB is not an item.
+    auto* count=MerchantField(*fields,"count","Count");
+    item.count=count ? TradeInteger(count) : 1;
+    if (item.count<=0 || item.id=="minecraft:air" || item.id.empty()) return {};
+    auto append=[&](const std::string& id,int level) {
+        if (id.empty() || level<=0) return;
+        if (!item.enchantments.empty()) item.enchantments += ", ";
+        item.enchantments += id+" "+std::to_string(level);
+    };
+    if (auto* components=TradeFields(MerchantField(*fields,"components"))) {
+        for (const auto* key:{"minecraft:stored_enchantments","minecraft:enchantments"}) {
+            const auto* enchant=TradeFields(MerchantField(*components,key));
+            if (!enchant) continue;
+            const auto* levels=TradeFields(MerchantField(*enchant,"levels"));
+            if (!levels) levels=enchant;
+            for (const auto& e:*levels) append(e.first,TradeInteger(e.second));
+        }
+    }
+    if (auto* tag=TradeFields(MerchantField(*fields,"tag"))) {
+        for (const auto* key:{"StoredEnchantments","Enchantments"}) {
+            auto* list=MerchantField(*tag,key);
+            if (!list || list->GetType()!=TAG_LIST) continue;
+            for (auto* e:static_cast<MCListNode*>(list)->GetValue()) {
+                const auto* enchant=TradeFields(e);
+                if (enchant) append(MCNBTString(MerchantField(*enchant,"id")),TradeInteger(MerchantField(*enchant,"lvl")));
+            }
+        }
+    }
+    return item;
+}
+void ReadMerchantOffers(const MCNodeMap& fields, MCVillageEntityPoint& point) {
+    const auto* offers=TradeFields(MerchantField(fields,"Offers","offers"));
+    auto* recipes=offers ? MerchantField(*offers,"Recipes","recipes") : nullptr;
+    if (!recipes || recipes->GetType()!=TAG_LIST) return;
+    for (auto* n:static_cast<MCListNode*>(recipes)->GetValue()) {
+        const auto* recipe=TradeFields(n);
+        if (!recipe) continue;
+        MCTradeOffer offer;
+        offer.buy=ReadTradeItem(MerchantField(*recipe,"buy"));
+        offer.buyB=ReadTradeItem(MerchantField(*recipe,"buyB","buy_b"));
+        offer.sell=ReadTradeItem(MerchantField(*recipe,"sell"));
+        // Minecraft's saved TradeOffer codec omits default values. In
+        // particular untraded offers have uses=0 and maxUses defaults to 4.
+        auto* uses=MerchantField(*recipe,"uses");
+        auto* maxUses=MerchantField(*recipe,"maxUses","max_uses");
+        offer.uses=uses ? TradeInteger(uses,-1) : 0;
+        offer.maxUses=maxUses ? TradeInteger(maxUses,-1) : 4;
+        offer.demand=TradeInteger(MerchantField(*recipe,"demand"));
+        offer.specialPrice=TradeInteger(MerchantField(*recipe,"specialPrice","special_price"));
+        offer.priceMultiplier=MCNBTNumber(MerchantField(*recipe,"priceMultiplier","price_multiplier"));
+        if (!std::isfinite(offer.priceMultiplier) || offer.priceMultiplier<0 || offer.buy.count<=0 || offer.sell.count<=0 || offer.uses<0 || offer.maxUses<0) continue;
+        point.trades.push_back(std::move(offer));
+    }
+}
+} // namespace
+
+bool MCGeneratedStructure::Valid() const
+{
+    // Reject invalid coordinates and inverted boxes before arithmetic/serialization.
+    return !type.empty() && type.size()<=256 && type.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_.:/-")==std::string::npos &&
+        chunkX>=-1875000 && chunkX<=1875000 && chunkZ>=-1875000 && chunkZ<=1875000 &&
+        minX>=-30000000 && maxX<=30000000 && minZ>=-30000000 && maxZ<=30000000 &&
+        minY>=-2048 && maxY<=2047 && minX<=maxX && minY<=maxY && minZ<=maxZ;
+}
+
+bool MCChunk::GetGeneratedStructures(std::vector<MCGeneratedStructure>& out)
+{
+    const auto* structures=TradeFields(FindNodeAny(chunkNodeMap,"structures","Structures"));
+    if (!structures) return false;
+    const auto* starts=TradeFields(MerchantField(*structures,"starts","Starts"));
+    if (!starts) return false;
+    bool complete=true;
+    for (const auto& pair:*starts) {
+        const auto* start=TradeFields(pair.second);
+        if (!start) { complete=false; continue; }
+        auto* id=MerchantField(*start,"id");
+        if (!id || id->GetType()!=TAG_STRING) { complete=false; continue; }
+        std::string type=static_cast<MCStringNode*>(id)->GetValue();
+        if (type=="INVALID" || type=="invalid" || type=="minecraft:invalid") continue;
+        // Legacy vanilla start IDs use capitalized names, unlike modern IDs.
+        for (char& c:type) if (c>='A' && c<='Z') c=char(c-'A'+'a');
+        MCGeneratedStructure result;
+        result.type=type; result.chunkX=xPos; result.chunkZ=zPos;
+        auto* cx=MerchantField(*start,"ChunkX","chunkX"), *cz=MerchantField(*start,"ChunkZ","chunkZ");
+        // Starts belong to their owning chunk, not a referenced chunk.
+        if ((cx && (cx->GetType()!=TAG_INT || TradeInteger(cx)!=xPos)) ||
+            (cz && (cz->GetType()!=TAG_INT || TradeInteger(cz)!=zPos))) { complete=false; continue; }
+        bool bounded=false;
+        auto include=[&](MCNode* n) {
+            if (!n || n->GetType()!=TAG_INT_ARRAY) return false;
+            auto* a=static_cast<MCIntArrayNode*>(n);
+            if (a->GetDataSize()!=6) return false;
+            const int* b=a->GetValue();
+            MCGeneratedStructure box=result;
+            box.minX=b[0];box.minY=b[1];box.minZ=b[2];box.maxX=b[3];box.maxY=b[4];box.maxZ=b[5];
+            if (!box.Valid()) return false;
+            if (!bounded) { result=box;bounded=true; }
+            else {
+                result.minX=std::min(result.minX,box.minX);result.minY=std::min(result.minY,box.minY);result.minZ=std::min(result.minZ,box.minZ);
+                result.maxX=std::max(result.maxX,box.maxX);result.maxY=std::max(result.maxY,box.maxY);result.maxZ=std::max(result.maxZ,box.maxZ);
+            }
+            return true;
+        };
+        auto* bb=MerchantField(*start,"BB","bb");
+        if (bb && !include(bb)) { complete=false; continue; }
+        auto* children=MerchantField(*start,"Children","children");
+        if (children) {
+            if (children->GetType()!=TAG_LIST) { complete=false; continue; }
+            bool valid=true;
+            for (auto* child:static_cast<MCListNode*>(children)->GetValue()) {
+                const auto* fields=TradeFields(child);
+                if (!fields || !include(MerchantField(*fields,"BB","bb"))) { valid=false; break; }
+            }
+            // Do not publish an incomplete box as a complete extraction bound.
+            if (!valid) { complete=false; continue; }
+        }
+        if (bounded) out.push_back(std::move(result));
+        else complete=false;
+    }
+    return complete;
+}
+
+// Modern Java sections contain 64 biome palette entries (Y,Z,X order).
+// A one-entry palette has no packed data. A mixed palette uses padded longs,
+// unlike block states it has a minimum of one bit per entry.
+bool MCChunk::GetBiomeRuns(std::vector<MCBiomeRun>& runs)
+{
+    auto* sections=FindNodeAny(chunkNodeMap,"sections","Sections");
+    if (!sections || sections->GetType()!=TAG_LIST) return false;
+    std::map<int,std::vector<std::string>> decoded;
+    bool complete=true;
+    for (auto* node:static_cast<MCListNode*>(sections)->GetValue()) {
+        const auto* fields=TradeFields(node);
+        if (!fields) { complete=false; continue; }
+        auto* biome=MerchantField(*fields,"biomes");
+        // Lighting-only sections may not carry terrain or biomes.
+        if (!biome) { if (MerchantField(*fields,"block_states","Palette")) complete=false; continue; }
+        const auto* paletteFields=TradeFields(biome);
+        auto* sy=MerchantField(*fields,"Y","y");
+        if (!paletteFields || !sy || (sy->GetType()!=TAG_BYTE && sy->GetType()!=TAG_INT)) { complete=false; continue; }
+        const int y=sy->GetType()==TAG_BYTE ? int(int8_t(static_cast<MCByteNode*>(sy)->GetValue())) : TradeInteger(sy);
+        auto* p=MerchantField(*paletteFields,"palette");
+        if (!p || p->GetType()!=TAG_LIST || y < -128 || y > 127 || decoded.count(y)) { complete=false; continue; }
+        std::vector<std::string> palette;
+        for (auto* entry:static_cast<MCListNode*>(p)->GetValue()) {
+            if (!entry || entry->GetType()!=TAG_STRING) { palette.clear(); break; }
+            auto id=static_cast<MCStringNode*>(entry)->GetValue();
+            if (id.empty() || id.size()>256) { palette.clear(); break; }
+            palette.push_back(std::move(id));
+        }
+        if (palette.empty() || palette.size()>64) { complete=false; continue; }
+        std::vector<std::string> cells(64,palette[0]);
+        if (palette.size()>1) {
+            int bits=1; while ((1u<<bits)<palette.size()) ++bits;
+            const int perLong=64/bits;
+            auto* d=MerchantField(*paletteFields,"data");
+            if (!d || d->GetType()!=TAG_LONG_ARRAY) { complete=false; continue; }
+            auto* packed=static_cast<MCLongArrayNode*>(d);
+            if (packed->GetDataSize()!=(64+perLong-1)/perLong) { complete=false; continue; }
+            bool valid=true;
+            for (int i=0;i<64;++i) {
+                const auto value=(uint64_t(packed->GetValue()[i/perLong])>>((i%perLong)*bits))&((1u<<bits)-1);
+                if (value>=palette.size()) { valid=false; break; }
+                cells[i]=palette[value];
+            }
+            if (!valid) { complete=false; continue; }
+        }
+        decoded.emplace(y,std::move(cells));
+    }
+    // Join consecutive sections within each column before caching.
+    for (int z=0;z<4;++z) for (int x=0;x<4;++x) {
+        MCBiomeRun run;
+        for (const auto& section:decoded) for (int y=0;y<4;++y) {
+            const int qy=section.first*4+y;
+            const auto& type=section.second[(y*4+z)*4+x];
+            if (!run.type.empty() && run.type==type && run.maxY+1==qy) { run.maxY=qy; continue; }
+            if (!run.type.empty()) runs.push_back(std::move(run));
+            run={xPos*4+x,zPos*4+z,qy,qy,type};
+        }
+        if (!run.type.empty()) runs.push_back(std::move(run));
+    }
+    return complete && !decoded.empty();
+}
+
 void MCChunk::GetVillageEntityPoints(std::vector<MCVillageEntityPoint> &villagers,
                                      std::vector<MCVillageEntityPoint> &ironGolems)
 {
-    MCListNode *entityList = NULL;
-
-    auto it = chunkNodeMap.find("Entities");
-    if (it != chunkNodeMap.end())
-        entityList = (MCListNode*)it->second;
-
-    if (!entityList)
-    {
-        auto it2 = chunkNodeMap.find("entities");
-        if (it2 != chunkNodeMap.end())
-            entityList = (MCListNode*)it2->second;
-    }
-
-    if (!entityList)
-        return;
-
-    std::vector<MCNode*> &nodeList = entityList->GetValue();
-    for (size_t i = 0; i < nodeList.size(); i++)
-    {
-        MCCompoundNode *entityNodes = (MCCompoundNode*)nodeList[i];
-        if (!entityNodes)
-            continue;
-
-        MCNodeMap &entityNodeMap = entityNodes->GetNodeMap();
-
-        MCStringNode *idNode = (MCStringNode*)entityNodeMap["id"];
-        if (!idNode)
-            continue;
-
-        std::string id = idNode->GetValue();
-        bool isVillager = (id == "Villager" || id == "minecraft:villager");
-        bool isIronGolem = (id == "VillagerGolem" || id == "minecraft:iron_golem");
-
-        if (!isVillager && !isIronGolem)
-            continue;
-
-        MCListNode *posNode = (MCListNode*)entityNodeMap["Pos"];
-        if (!posNode)
-            continue;
-
-        MCNodeList &posList = posNode->GetValue();
-        if (posList.size() < 3)
-            continue;
-
-        auto ReadCoord = [](MCNode *node) -> double
-        {
-            if (!node)
-                return 0.0;
-
-            switch (node->GetType())
-            {
-                case TAG_DOUBLE: return ((MCDoubleNode*)node)->GetValue();
-                case TAG_FLOAT:  return ((MCFloatNode*)node)->GetValue();
-                case TAG_INT:    return ((MCIntNode*)node)->GetValue();
-                case TAG_LONG:   return (double)((MCLongNode*)node)->GetValue();
-                case TAG_SHORT:  return ((MCShortNode*)node)->GetValue();
-                case TAG_BYTE:   return ((MCByteNode*)node)->GetValue();
-                default:         return 0.0;
-            }
-        };
-
-        MCVillageEntityPoint point;
-        const double x=ReadCoord(posList[0]), y=ReadCoord(posList[1]), z=ReadCoord(posList[2]);
+    auto* nodeList=GetRawActors();
+    if (!nodeList) return;
+    for (auto* node:*nodeList) {
+        const auto* fields=TradeFields(node);
+        if (!fields) continue;
+        const auto id=MCNBTString(MerchantField(*fields,"id"));
+        const bool isVillager=id=="Villager" || id=="minecraft:villager";
+        const bool isTrader=id=="minecraft:wandering_trader" || id=="WanderingTrader";
+        const bool isIronGolem=id=="VillagerGolem" || id=="minecraft:iron_golem";
+        if (!isVillager && !isTrader && !isIronGolem) continue;
+        auto* pos=MerchantField(*fields,"Pos","pos");
+        if (!pos || pos->GetType()!=TAG_LIST) continue;
+        const auto& coords=static_cast<MCListNode*>(pos)->GetValue();
+        if (coords.size()!=3) continue;
+        bool valid=true;
+        for(auto* n:coords) if(!n || (n->GetType()!=TAG_DOUBLE && n->GetType()!=TAG_FLOAT && n->GetType()!=TAG_INT && n->GetType()!=TAG_LONG && n->GetType()!=TAG_SHORT && n->GetType()!=TAG_BYTE)) valid=false;
+        if(!valid) continue;
+        const double x=MCNBTNumber(coords[0]), y=MCNBTNumber(coords[1]), z=MCNBTNumber(coords[2]);
         if (!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(z)||std::abs(x)>30000000||std::abs(z)>30000000||std::abs(y)>1000000) continue;
-        point.x = int(std::floor(x)); point.y=int(std::floor(y)); point.z = int(std::floor(z));
-        point.extra = "";
-
-        if (isVillager)
-        {
-            MCCompoundNode *villagerDataNode = NULL;
-
-            auto vdIt = entityNodeMap.find("VillagerData");
-            if (vdIt != entityNodeMap.end())
-                villagerDataNode = (MCCompoundNode*)vdIt->second;
-
-            if (!villagerDataNode)
-            {
-                auto vdIt2 = entityNodeMap.find("villagerdata");
-                if (vdIt2 != entityNodeMap.end())
-                    villagerDataNode = (MCCompoundNode*)vdIt2->second;
-            }
-
-            std::string profession = "none";
-            std::string biome = "plains";
-            int level = 1;
-
-            if (villagerDataNode)
-            {
-                MCNodeMap &villagerDataMap = villagerDataNode->GetNodeMap();
-
-                // profession
-                auto profIt = villagerDataMap.find("profession");
-                if (profIt != villagerDataMap.end())
-                {
-                    MCStringNode *professionNode = (MCStringNode*)profIt->second;
-                    if (professionNode)
-                        profession = professionNode->GetValue();
-                }
-
-                // biome type
-                auto typeIt = villagerDataMap.find("type");
-                if (typeIt != villagerDataMap.end())
-                {
-                    MCStringNode *typeNode = (MCStringNode*)typeIt->second;
-                    if (typeNode)
-                        biome = typeNode->GetValue();
-                }
-
-                // level
-                auto levelIt = villagerDataMap.find("level");
-                if (levelIt != villagerDataMap.end())
-                {
-                    MCIntNode *levelNode = (MCIntNode*)levelIt->second;
-                    if (levelNode)
-                        level = levelNode->GetValue();
-                }
-            }
-
-            point.name=MCNBTText(entityNodeMap["CustomName"]);
-            if(point.name.empty()) point.name=MCNBTText(entityNodeMap["custom_name"]);
-            auto* uuid=entityNodeMap["UUID"];
-            if(uuid && uuid->GetType()==TAG_INT_ARRAY) {
-                auto* array=static_cast<MCIntArrayNode*>(uuid);
-                if(array->GetDataSize()==4) {
-                    char value[33]; const auto* ids=array->GetValue();
-                    snprintf(value,sizeof(value),"%08x%08x%08x%08x",(unsigned)ids[0],(unsigned)ids[1],(unsigned)ids[2],(unsigned)ids[3]);
-                    point.uuid=value;
-                }
-            }
-            // Store all villager info in extra string
-            point.extra = biome + "|" + profession + "|" + std::to_string(level);
-
-            villagers.push_back(point);
+        MCVillageEntityPoint point;
+        point.x=int(std::floor(x)); point.y=int(std::floor(y)); point.z=int(std::floor(z));
+        if (isIronGolem) { ironGolems.push_back(point); continue; }
+        std::string profession="none", biome="plains";
+        int level=1;
+        const auto* data=TradeFields(MerchantField(*fields,"VillagerData","villagerdata"));
+        if (!data) data=TradeFields(MerchantField(*fields,"villager_data"));
+        if (data) {
+            const auto p=MCNBTString(MerchantField(*data,"profession")), b=MCNBTString(MerchantField(*data,"type"));
+            if (!p.empty()) profession=p;
+            if (!b.empty()) biome=b;
+            level=TradeInteger(MerchantField(*data,"level"),1);
         }
-        else if (isIronGolem)
-        {
-            ironGolems.push_back(point);
+        point.name=MCNBTText(MerchantField(*fields,"CustomName","custom_name"));
+        auto* uuid=MerchantField(*fields,"UUID","uuid");
+        if(uuid && uuid->GetType()==TAG_INT_ARRAY) {
+            auto* array=static_cast<MCIntArrayNode*>(uuid);
+            if(array->GetDataSize()==4) {
+                char value[33]; const auto* ids=array->GetValue();
+                snprintf(value,sizeof(value),"%08x%08x%08x%08x",(unsigned)ids[0],(unsigned)ids[1],(unsigned)ids[2],(unsigned)ids[3]);
+                point.uuid=value;
+            }
+        } else {
+            auto* most=MerchantField(*fields,"UUIDMost"), *least=MerchantField(*fields,"UUIDLeast");
+            if(most && least && most->GetType()==TAG_LONG && least->GetType()==TAG_LONG) {
+                char value[33];
+                snprintf(value,sizeof(value),"%016llx%016llx",(unsigned long long)static_cast<MCLongNode*>(most)->GetValue(),(unsigned long long)static_cast<MCLongNode*>(least)->GetValue());
+                point.uuid=value;
+            }
         }
+        point.wandering=isTrader;
+        point.level=isTrader?0:level;
+        if (isTrader) profession="wandering_trader";
+        point.extra=biome+"|"+profession+"|"+std::to_string(point.level);
+        ReadMerchantOffers(*fields,point);
+        villagers.push_back(std::move(point));
     }
 }
 
@@ -1691,7 +1823,7 @@ static bool GetModernSectionBlock(
 }
 
 
-bool MCChunk::BuildDecodedSection(MCCompoundNode* sectionNode, MCDecodedSection& outSection)
+bool MCChunk::BuildDecodedSection(MCCompoundNode* sectionNode, MCDecodedSection& outSection, bool resolveBlocks)
 {
     outSection = MCDecodedSection();
 
@@ -1726,12 +1858,12 @@ bool MCChunk::BuildDecodedSection(MCCompoundNode* sectionNode, MCDecodedSection&
         ? FindNodeAny(blockStatesMap, "palette", "Palette")
         : FindNodeAny(sectionMap, "Palette", "palette");
     if (!paletteBase || paletteBase->GetType() != TAG_LIST)
-        return BuildLegacyDecodedSection(sectionNode, outSection);
+        return resolveBlocks && BuildLegacyDecodedSection(sectionNode, outSection);
     MCListNode* paletteNode = static_cast<MCListNode*>(paletteBase);
 
     std::vector<MCNode*>& paletteNodes = paletteNode->GetValue();
     if (paletteNodes.empty())
-        return BuildLegacyDecodedSection(sectionNode, outSection);
+        return resolveBlocks && BuildLegacyDecodedSection(sectionNode, outSection);
 
     outSection.palette.reserve(paletteNodes.size());
 
@@ -1783,7 +1915,7 @@ bool MCChunk::BuildDecodedSection(MCCompoundNode* sectionNode, MCDecodedSection&
                        entry.fullName == "minecraft:void_air");
         entry.isRoof = (entry.fullName == "minecraft:bedrock");
 
-        entry.cmBlockIndex = ResolveCMBlockIndexForPaletteName(entry.shortName, entry.block);
+        if (resolveBlocks) entry.cmBlockIndex = ResolveCMBlockIndexForPaletteName(entry.shortName, entry.block);
         entry.hasCMBlockIndex = (entry.block != NULL);
 
         unsigned char alpha = 0;
@@ -1801,7 +1933,7 @@ bool MCChunk::BuildDecodedSection(MCCompoundNode* sectionNode, MCDecodedSection&
     }
 
     if (outSection.palette.empty())
-        return BuildLegacyDecodedSection(sectionNode, outSection);
+        return resolveBlocks && BuildLegacyDecodedSection(sectionNode, outSection);
 
     int paletteSize = (int)outSection.palette.size();
 
@@ -1874,6 +2006,53 @@ bool MCChunk::BuildDecodedSection(MCCompoundNode* sectionNode, MCDecodedSection&
 }
 
 
+
+// Conservative saved-block evidence, not a claim of player provenance.
+static bool AtlasBuildMaterial(const std::string& id)
+{
+    if (id.compare(0,10,"minecraft:")!=0) return false;
+    const auto name=id.substr(10);
+    auto ends=[&](const char* suffix) { const std::string x(suffix); return name.size()>=x.size() && name.compare(name.size()-x.size(),x.size(),x)==0; };
+    return ends("_planks") || ends("_glass") || ends("_glass_pane") || ends("_concrete") ||
+        ends("_glazed_terracotta") || ends("_bricks") || ends("_bookshelf") ||
+        ends("_stairs") || ends("_door") || ends("_trapdoor") || ends("_fence") || ends("_fence_gate") ||
+        name=="glass" || name=="glass_pane" || name=="bricks" || name=="bookshelf" || name=="stone_bricks" || name=="rail" || ends("_rail");
+}
+
+bool MCChunk::GetBuildCandidates(std::vector<MCGeneratedStructure>& builds)
+{
+    auto* sections=FindNodeAny(chunkNodeMap,"sections","Sections");
+    if (!sections || sections->GetType()!=TAG_LIST) return false;
+    bool complete=true, seen=false;
+    MCGeneratedStructure p; p.type="minecraft:build"; p.chunkX=xPos; p.chunkZ=zPos;
+    int count=0;
+    // One coarse candidate per chunk; neighboring evidence is joined globally.
+    // No full voxel volume or second region scan is needed.
+    ClearLegacySectionPackedStorage();
+    for (auto* node:static_cast<MCListNode*>(sections)->GetValue()) {
+        if (!node || node->GetType()!=TAG_COMPOUND) { complete=false; continue; }
+        auto* section=static_cast<MCCompoundNode*>(node);
+        auto& fields=section->GetNodeMap();
+        if (!FindNodeAny(fields,"block_states","Palette") && !FindNodeAny(fields,"Blocks")) continue;
+        MCDecodedSection decoded;
+        if (!BuildDecodedSection(section,decoded,false)) { complete=false; continue; }
+        seen=true;
+        const int sy=decoded.sectionY>127 && decoded.sectionY<=255 ? decoded.sectionY-256 : decoded.sectionY;
+        if (sy < -128 || sy > 127) { complete=false; continue; }
+        std::vector<bool> material; for (const auto& e:decoded.palette) material.push_back(AtlasBuildMaterial(e.fullName));
+        if (std::find(material.begin(),material.end(),true)==material.end()) continue;
+        for (int i=0;i<4096;++i) {
+            const int pi=DecodePaletteIndex(decoded,i);
+            if (pi<0) { complete=false; continue; }
+            if (!material[pi]) continue;
+            const int x=xPos*16+(i&15), y=sy*16+(i>>8), z=zPos*16+((i>>4)&15);
+            if (!count++) { p.minX=p.maxX=x; p.minY=p.maxY=y; p.minZ=p.maxZ=z; }
+            else { p.minX=std::min(p.minX,x);p.maxX=std::max(p.maxX,x);p.minY=std::min(p.minY,y);p.maxY=std::max(p.maxY,y);p.minZ=std::min(p.minZ,z);p.maxZ=std::max(p.maxZ,z); }
+        }
+    }
+    if (count>=12 && p.Valid()) builds.push_back(p);
+    return seen && complete;
+}
 
 bool MCChunk::HasNoTerrainSections() const
 {

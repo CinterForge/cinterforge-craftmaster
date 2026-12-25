@@ -153,6 +153,15 @@ def main() -> int:
     require(active_pois['volumes'] == [], 'Active region POI survived conversion completion')
     require(not (map_folder / 'Progress.png').exists(),
             'Obsolete composite Progress.png should not be generated')
+    # The two real regions in atest are a single contiguous Plains biome.
+    # No biome image is required, and the clean-run artifact checks below
+    # also guard the saved POI identity/bytes against unnecessary rewrites.
+    pois=json.loads((map_folder / 'atest POIs.json').read_text())
+    require(pois['biomeCoverage']=={'chunks':516,'incompleteChunks':0}, 'Real fixture biome coverage incomplete')
+    require(pois['structureCoverage']=={'chunks':516,'incompleteChunks':0} and pois['generatedStructures']==[],
+            'Real fixture has no generated structure starts; references or empty starts must not create places')
+    require(len(pois['biomes'])==1 and pois['biomes'][0]['type']=='minecraft:plains' and pois['biomes'][0]['samples']>0,
+            'Adjacent Plains regions did not merge into a named place')
     require('MAP ZFY tiles:' in baseline and 'MAP live viewer:' in baseline,
             'The native converter did not report its live unpacked ZFY tree and viewer')
     import xml.etree.ElementTree as ET

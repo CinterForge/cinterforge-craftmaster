@@ -17,7 +17,7 @@
     const packedMapURL = selected?.dataset.pff || mapCanvas.dataset.pff;
     if (!live && !packedMapURL)
         return;
-    const mapBase = selected?.dataset.mapBase || mapCanvas.dataset.mapBase || (live ? "./" : ""), dimensionName = live ? decodeURIComponent(location.pathname.split("/").slice(-2, -1)[0] || "Overworld").toLowerCase() : requestedDimension;
+    const mapBase = selected?.dataset.mapBase || mapCanvas.dataset.mapBase || (live ? "./" : ""), dimensionName = live ? decodeURIComponent(location.pathname.split("/").slice(-2, -1)[0] || "Overworld").toLowerCase() : (selected?.dataset.dimension || requestedDimension);
     const liveMapURL = mapCanvas.dataset.zfy, statusElement = document.querySelector('#status'), mapContext = mapCanvas.getContext('2d');
     let normalStatus = statusElement?.textContent || '', tpStatusTimer = 0, gpsFollow = '', gpsText = '';
     const statusText = () => gpsFollow ? gpsText : normalStatus;
@@ -423,6 +423,9 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         gpsFollow = params.get('gps') || ''; gpsScale = Number(params.get('gpsScale')) || 0;
         if (gpsFollow) gpsText = 'GPS — Finding player…';
     }
+    function normalizedDimension(value) {
+        return ({overworld:'overworld','minecraft:overworld':'overworld','0':'overworld',nether:'nether',the_nether:'nether','minecraft:nether':'nether','minecraft:the_nether':'nether','-1':'nether',end:'end',the_end:'end','minecraft:end':'end','minecraft:the_end':'end','1':'end'})[String(value)] || null;
+    }
     function playerLiveId(p) { return p.edition + ':' + p.name.toLowerCase(); }
     function displayedPeople() {
         const result = people.map(p => ({ ...p }));
@@ -481,6 +484,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         const tick = now => { if (gpsFollow !== id || gpsPointers.size) return; const t = Math.min(1, (now - start) / 180); map.center(sx + (x - sx) * t, sz + (z - sz) * t, a + turn * t); if (t < 1) gpsAnimation = requestAnimationFrame(tick); };
         gpsAnimation = requestAnimationFrame(tick);
     }
+    const dimensionScale = dimension => dimension === 'nether' ? 8 : 1;
     function updateGPS() {
         if (!gpsFollow) return;
         const p = livePeople.get(gpsFollow);
@@ -488,13 +492,13 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         gpsMessage('GPS — Following ' + p.name + ' · ' + [p.x, p.y, p.z].map(Math.floor).join(', ') + ' · ' + p.dimension);
         if (p.dimension !== dimensionName) {
             if (!links.some(link => link.dataset.dimension === p.dimension && link.dataset.pff)) { gpsMessage('GPS — ' + p.name + ' · ' + p.dimension + ' map unavailable'); return; }
-            const url = new URL(location.href); url.searchParams.set('dimension', p.dimension); url.searchParams.set('gps', gpsFollow); url.searchParams.set('gpsScale', String(map.viewport().scale)); location.assign(url.href); return;
+            const url = new URL(location.href); url.searchParams.delete('focus'); url.searchParams.delete('alignedView'); url.searchParams.set('dimension', p.dimension); url.searchParams.set('gps', gpsFollow); url.searchParams.set('gpsScale', String(map.viewport().scale * dimensionScale(p.dimension) / dimensionScale(dimensionName))); location.assign(url.href); return;
         }
         centerGPS(p);
     }
     function followPlayer(p) {
         setMobilePanel('');
-        if (!p.online || !p.liveId) { if (gpsFollow) releaseGPS(); if (visiblePlayer(p)) frame(p.posX - 32, p.posZ - 32, p.posX + 32, p.posZ + 32); if (p.connected) showTeleportStatus('Online — live position unavailable', 3500); return; }
+        if (!p.online || !p.liveId) { if (gpsFollow) releaseGPS(); if (visiblePlayer(p)) frame(p.posX - 32, p.posZ - 32, p.posX + 32, p.posZ + 32); else if(p.hasPosition&&p.dimension&&[p.posX,p.posZ].every(Number.isFinite))goToResult({dimension:p.dimension,x:p.posX,z:p.posZ}); if (p.connected) showTeleportStatus('Online — live position unavailable', 3500); return; }
         stopPlaceTour(); gpsFollow = p.liveId; gpsScale = 0; showTeleportStatus(''); syncGPSLayout(); metadataKey = ''; refreshLists();
         updateGPS(); draw();
     }
@@ -513,8 +517,9 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             }
             for (const p of livePeople.values()) p.online = false;
             for (const p of result.players) {
-                if (!['java', 'bedrock'].includes(p.edition) || typeof p.name !== 'string' || !['overworld', 'nether', 'end'].includes(p.dimension) || ![p.x, p.y, p.z].every(Number.isFinite)) continue;
-                livePeople.set(playerLiveId(p), { ...p, online: true, seen: performance.now() });
+                const dimension=normalizedDimension(p.dimension);
+                if (!['java', 'bedrock'].includes(p.edition) || typeof p.name !== 'string' || !dimension || ![p.x, p.y, p.z].every(Number.isFinite)) continue;
+                livePeople.set(playerLiveId(p), { ...p, dimension, online: true, seen: performance.now() });
             }
             gpsSeen = performance.now(); presenceKnown = true; unavailableEditions = new Set(Array.isArray(result.unavailable) ? result.unavailable : []);
             for (const [id, p] of livePeople) if (!p.online && id !== gpsFollow && gpsSeen - p.seen > 900000) livePeople.delete(id);
@@ -594,43 +599,46 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     mapCanvas.parentNode.insertBefore(body, mapCanvas);
     const mapPane = document.createElement('div');
     mapPane.className = 'atlas-map-pane';
-    body.append(sidebar, mapPane);
-    const divider = document.createElement('div');
-    divider.className = 'atlas-divider'; divider.tabIndex = 0;
-    divider.setAttribute('role', 'separator'); divider.setAttribute('aria-orientation', 'vertical');
-    divider.setAttribute('aria-label', 'Resize search panel');
-    const right = document.createElement('aside'); right.className = 'atlas-right';
-    right.id = 'atlas-right'; divider.setAttribute('aria-controls', right.id);
-    body.append(divider, right);
-    let preferredRightWidth = 560, resizing = null;
-    function rightWidthLimits() {
-        const available = Math.max(0, body.clientWidth - sidebar.getBoundingClientRect().width - divider.getBoundingClientRect().width);
-        const max = Math.max(0, Math.floor(available - Math.min(180, available * 0.35)));
-        return { min: Math.min(340, max), max };
+    const right = document.createElement('aside'); right.className = 'atlas-right'; right.id = 'atlas-right';
+    function panelDivider(panel, other, label, direction, initialWidth, minWidth) {
+        const handle = document.createElement('div');
+        handle.className = 'atlas-divider'; handle.tabIndex = 0;
+        handle.setAttribute('role', 'separator'); handle.setAttribute('aria-orientation', 'vertical');
+        handle.setAttribute('aria-label', label); handle.setAttribute('aria-controls', panel.id);
+        let preferred = initialWidth, drag = null;
+        const limits = () => {
+            const available = Math.max(0, body.clientWidth - 18 - other.getBoundingClientRect().width);
+            const max = Math.max(0, Math.floor(available - Math.min(180, available * .35)));
+            return {min: Math.min(minWidth, max), max};
+        };
+        function size(width = preferred, remember = false) {
+            const {min,max}=limits(), actual=Math.round(Math.max(min, Math.min(max,width)));
+            if (remember) preferred=actual;
+            panel.style.width=actual+'px';
+            for (const [k,v] of [['min',min],['max',max],['now',actual]]) handle.setAttribute('aria-value'+k,String(v));
+        }
+        handle.addEventListener('pointerdown', e => {
+            if (e.button !== 0 || drag) return;
+            e.preventDefault(); drag={id:e.pointerId,x:e.clientX,width:panel.getBoundingClientRect().width};
+            handle.setPointerCapture(e.pointerId); handle.classList.add('dragging');
+        });
+        handle.addEventListener('pointermove',e=>{if(drag?.id===e.pointerId) size(drag.width+direction*(e.clientX-drag.x),true);});
+        function finish(e){if(drag?.id!==e.pointerId)return;drag=null;handle.classList.remove('dragging');if(handle.hasPointerCapture(e.pointerId))handle.releasePointerCapture(e.pointerId);}
+        for (const type of ['pointerup','pointercancel','lostpointercapture']) handle.addEventListener(type,finish);
+        handle.addEventListener('keydown', e => {
+            if (!['ArrowLeft','ArrowRight','Home','End'].includes(e.key)) return;
+            e.preventDefault(); const {min,max}=limits(), step=e.shiftKey?50:10;
+            size(e.key==='Home'?min:e.key==='End'?max:panel.getBoundingClientRect().width+direction*(e.key==='ArrowRight'?step:-step),true);
+        });
+        return {handle,size};
     }
-    function sizeRightPanel(width = preferredRightWidth, remember = false) {
-        const { min, max } = rightWidthLimits(), actual = Math.round(Math.max(min, Math.min(max, width)));
-        if (remember) preferredRightWidth = actual;
-        right.style.width = actual + 'px';
-        divider.setAttribute('aria-valuemin', String(min)); divider.setAttribute('aria-valuemax', String(max)); divider.setAttribute('aria-valuenow', String(actual));
-    }
-    divider.addEventListener('pointerdown', e => {
-        if (e.button !== 0 || resizing) return;
-        e.preventDefault(); resizing = { id: e.pointerId, x: e.clientX, width: right.getBoundingClientRect().width };
-        divider.setPointerCapture(e.pointerId); divider.classList.add('dragging');
-    });
-    divider.addEventListener('pointermove', e => {
-        if (resizing?.id === e.pointerId) sizeRightPanel(resizing.width + resizing.x - e.clientX, true);
-    });
-    function endResize(e) { if (resizing?.id !== e.pointerId) return; resizing = null; divider.classList.remove('dragging'); if (divider.hasPointerCapture(e.pointerId)) divider.releasePointerCapture(e.pointerId); }
-    for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) divider.addEventListener(event, endResize);
-    divider.addEventListener('keydown', e => {
-        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
-        e.preventDefault(); const { min, max } = rightWidthLimits(), step = e.shiftKey ? 50 : 10;
-        sizeRightPanel(e.key === 'Home' ? min : e.key === 'End' ? max : right.getBoundingClientRect().width + (e.key === 'ArrowLeft' ? step : -step), true);
-    });
-    new ResizeObserver(() => sizeRightPanel()).observe(body);
-    sizeRightPanel();
+    sidebar.style.maxWidth = 'none';
+    const leftResize=panelDivider(sidebar,right,'Resize People, Places and Things panel',1,280,190);
+    const rightResize=panelDivider(right,sidebar,'Resize search panel',-1,560,340);
+    body.append(sidebar,leftResize.handle,mapPane,rightResize.handle,right);
+    function resizePanels(){leftResize.size();rightResize.size();}
+    new ResizeObserver(resizePanels).observe(body);
+    resizePanels();
     mapPane.append(mapCanvas);
     mapCanvas.style.minWidth = '0';
     mapCanvas.style.height = '100%';
@@ -657,7 +665,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         sidebar.append(d);
         return { list, title, label };
     }
-    const peopleSection = section('People'), placesSection = section('Places');
+    const peopleSection = section('People'), placesSection = section('Places'), thingsSection = section('Things');
     const orderStatus = document.createElement('div');
     orderStatus.setAttribute('role', 'status');
     orderStatus.style.cssText = 'font-size:12px;color:#614a30';
@@ -989,7 +997,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             annotationRevision++;
             metadataKey = '';
             refreshLists();
-            refreshSearch();
+            refreshSearch(true);
             draw();
             return true;
         }
@@ -1025,6 +1033,9 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     // Use an ordinary inline form, not window.prompt(): embedded WebViews may
     // suppress native JavaScript dialogs. A failed write keeps the draft open.
     function editPlaceName(v, placeRow) {
+        editPOIName(placeKey(v), townName(v), 'Village name', placeRow);
+    }
+    function editPOIName(key, currentName, label, placeRow) {
         if (orderSaving || placeDrag) return;
         if (activePlaceEditor) {
             activePlaceEditor.input.focus();
@@ -1035,9 +1046,9 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         const input = document.createElement('input');
         input.type = 'text';
         input.maxLength = 120;
-        input.value = townName(v);
+        input.value = currentName;
         input.placeholder = 'Blank = automatic name';
-        input.setAttribute('aria-label', 'Village name');
+        input.setAttribute('aria-label', label);
         input.style.cssText = 'width:100%;box-sizing:border-box;font:inherit;color:inherit;background:#fff4d7;border:1px solid #b59a6c;border-radius:3px;padding:4px';
         const actions = document.createElement('div');
         actions.style.cssText = 'display:flex;gap:4px;justify-content:flex-end';
@@ -1071,7 +1082,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             const name = input.value.trim();
             save.disabled = cancel.disabled = input.disabled = true;
             status.textContent = 'Saving…';
-            if (await saveAnnotation(placeKey(v), { name })) {
+            if (await saveAnnotation(key, { name })) {
                 close();
             } else {
                 save.disabled = cancel.disabled = input.disabled = false;
@@ -1175,9 +1186,232 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         });
         return handle;
     }
+    const atlasFolderOpen = new Map();
+    function atlasFolder(parent, key, label, initialOpen = false) {
+        const folder = document.createElement('details'), title = document.createElement('summary'), list = document.createElement('div');
+        title.textContent = label; title.style.cssText = 'cursor:pointer;font-weight:600;padding:5px 0';
+        list.style.paddingLeft = '9px'; folder.dataset.atlasFolder = key; folder.open = atlasFolderOpen.get(key) ?? initialOpen;
+        folder.addEventListener('toggle', () => { if(folder.isConnected)atlasFolderOpen.set(key, folder.open); });
+        folder.append(title, list); parent.append(folder); return list;
+    }
+    function villagerKey(p) {
+        const id = String(p.uuid || '').replace(/-/g, '').toLowerCase();
+        return /^[0-9a-f]{32}$/.test(id) ? 'villager:' + id : '';
+    }
+    function villagerName(p) {
+        const key = villagerKey(p);
+        if (key && annotations[key]?.name?.trim()) return annotations[key].name.trim();
+        if (p.name) return p.name;
+        if (!key) return p.wandering ? 'Unnamed wandering trader' : 'Unnamed villager';
+        // Stable names derived from identity, never from mutable coordinates.
+        const first = ['Edwin','Martha','Arthur','Beatrice','Thomas','Alice','Oswald','Clara','Hugh','Agnes','Silas','Rowan','Alden','Hazel','Walter','Eleanor','Iris','Gideon','Mabel','Felix','Ada','Milo','Edith','Cora','Finn','Dora','Hugo','Lydia','Nora','Owen','Ruth','Jasper'];
+        const last = ['Ash','Baker','Brook','Carter','Clay','Field','Fletcher','Ford','Green','Hill','Holt','Lake','Lane','Miller','Moss','Oak','Reed','Ridge','Rose','Shaw','Smith','Stone','Thorn','Vale','Ward','Wells','West','Wood','Wren','Hawthorn','Alder','Grove'];
+        const id = key.slice(9);
+        return first[parseInt(id.slice(0,8),16)%first.length] + ' ' + last[parseInt(id.slice(8,16),16)%last.length];
+    }
+    function biomeKey(p) {
+        return `biome:${p.dimension}:${p.type}:${p.anchor.join(':')}`;
+    }
+    function indexedBiomes() {
+        return worldPOIs.flatMap(({record, dimension}) => (Array.isArray(record.biomes) ? record.biomes : []).filter(p =>
+            p && typeof p.type === 'string' && /^[a-z0-9_.:/-]{1,256}$/.test(p.type) &&
+            Array.isArray(p.anchor) && p.anchor.length === 3 && p.anchor.every(Number.isSafeInteger) &&
+            [p.x,p.y,p.z].every(Number.isSafeInteger)).map(p => ({...p,dimension})));
+    }
+    function biomeName(p) {
+        const key=biomeKey(p), custom=annotations[key]?.name?.trim();
+        if (custom) return custom;
+        // Same stable vocabulary and hash as villages; identity is independent
+        // of the moving geographic center and includes biome type and dimension.
+        if (!townNames) return `${itemName(p.type)} (${p.anchor.join(', ')})`;
+        return resolveTown({name:''},[],worldFolder+':'+key).name;
+    }
+    function appendBiomeNavigation(parent,p,label='Go To') {
+        parent.append(smallButton(label,()=>goToResult(p)));
+        // A biome sample is not a safe landing point. Reuse the existing
+        // terrain surface height only in the selected Overworld.
+        if (p.dimension===dimensionName && p.dimension==='overworld') {
+            const tp=smallButton('Surface TP',()=>copyTerrainTP(terrainCommand([p.x,p.z])));
+            tp.title='Copy terrain surface TP at biome center X/Z (not the underground biome)'; parent.append(tp);
+        }
+    }
+    function appendBiomePlaces(parent,biomes) {
+        const list=atlasFolder(parent,'places-biomes',`Biomes (${biomes.length})`);
+        const coverage=worldPOIs.filter(({record})=>record.biomeCoverage);
+        const incomplete=coverage.reduce((n,{record})=>n+(record.biomeCoverage.incompleteChunks||0),0);
+        if (coverage.length!==worldPOIs.length || incomplete || !coverage.length) {
+            const note=document.createElement('div'); note.className='atlas-result-location';
+            note.textContent=!coverage.length?'Biome index unavailable; update the world map.':`Saved biome coverage is partial${incomplete?` (${incomplete} incomplete or unsupported chunks)`:''}.`;
+            list.append(note);
+        }
+        const groups=new Map();
+        for (const p of biomes) {
+            if (!groups.has(p.type)) groups.set(p.type,[]);
+            groups.get(p.type).push(p);
+        }
+        for (const [type,regions] of [...groups].sort(([a],[b])=>itemName(a).localeCompare(itemName(b)))) {
+            const folder=atlasFolder(list,'biomes-'+type,`${itemName(type)} (${regions.length})`);
+            for (const p of regions.sort((a,b)=>biomeName(a).localeCompare(biomeName(b))||a.x-b.x||a.z-b.z||a.y-b.y)) {
+                const r=row(folder), name=biomeName(p);
+                const label=labelButton(name,()=>goToResult(p));
+                label.title=`${itemName(type)} · ${p.dimension} · ${p.x}, ${p.y}, ${p.z} · Go to Map`;
+                r.append(label); appendBiomeNavigation(r,p);
+                if (editable && editing) r.append(smallButton('Edit',()=>editPOIName(biomeKey(p),name,'Biome name',r)));
+                const coords=document.createElement('div'); coords.className='atlas-result-location';
+                coords.textContent=`${p.dimension} · ${p.x}, ${p.y}, ${p.z}`; folder.append(coords);
+            }
+        }
+    }
+    function structureKey(p) { return `structure:${p.dimension}:${p.type}:${p.startChunk.join(':')}`; }
+    function indexedStructures(kind='generatedStructures') {
+        return worldPOIs.flatMap(({record,dimension}) => (Array.isArray(record[kind]) ? record[kind] : []).filter(p =>
+            p && typeof p.type==='string' && /^[a-z0-9_.:/-]{1,256}$/.test(p.type) &&
+            Array.isArray(p.startChunk) && p.startChunk.length===2 && p.startChunk.every(Number.isSafeInteger) &&
+            Array.isArray(p.bounds) && p.bounds.length===6 && p.bounds.every(Number.isSafeInteger) &&
+            p.bounds.slice(0,3).every((v,i)=>v<=p.bounds[i+3]) && [p.x,p.y,p.z].every(Number.isSafeInteger)
+        ).map(p=>({...p,dimension})));
+    }
+    function structureName(p) {
+        const key=structureKey(p), custom=annotations[key]?.name?.trim();
+        if (custom) return custom;
+        return townNames ? `${resolveTown({name:''},[],worldFolder+':'+key).name} ${itemName(p.type)}` : `${itemName(p.type)} (${p.startChunk.join(', ')})`;
+    }
+    function structureBoundsText(p) {
+        const b=p.bounds;
+        return `${p.dimension} · ${b[3]-b[0]+1} × ${b[4]-b[1]+1} × ${b[5]-b[2]+1} blocks · XYZ ${b.slice(0,3).join(', ')} to ${b.slice(3).join(', ')}`;
+    }
+    function goToStructure(p) {
+        if (p.dimension===dimensionName) { const b=p.bounds; frame(b[0]-4,b[2]-4,b[3]+5,b[5]+5); }
+        else goToResult(p);
+    }
+    function appendStructureNavigation(parent,p) {
+        parent.append(smallButton('Go To',()=>goToStructure(p)));
+        if (p.dimension===dimensionName && p.dimension==='overworld') {
+            const tp=smallButton('Surface TP',()=>copyTerrainTP(terrainCommand([p.x,p.z])));
+            tp.title='Copy terrain surface TP at structure center X/Z, not a guaranteed safe landing'; parent.append(tp);
+        }
+    }
+    function appendStructurePlaces(parent,structures) {
+        const list=atlasFolder(parent,'places-structures',`Structures (${structures.length})`);
+        const generated=atlasFolder(list,'structures-generated',`Generated (${structures.length})`);
+        const coverage=worldPOIs.filter(({record})=>record.structureCoverage);
+        const incomplete=coverage.reduce((n,{record})=>n+(record.structureCoverage.incompleteChunks||0),0);
+        if (!coverage.length || coverage.length!==worldPOIs.length || incomplete) {
+            const note=document.createElement('div'); note.className='atlas-result-location';
+            note.textContent=!coverage.length?'Structure index unavailable; update the world map.':`Saved structure coverage is partial${incomplete?` (${incomplete} incomplete or unsupported chunks)`:''}.`;
+            generated.append(note);
+        }
+        const groups=new Map();
+        for (const p of structures) { if (!groups.has(p.type)) groups.set(p.type,[]); groups.get(p.type).push(p); }
+        for (const [type,entries] of [...groups].sort(([a],[b])=>itemName(a).localeCompare(itemName(b)))) {
+            const folder=atlasFolder(generated,'structures-generated-'+type,`${itemName(type)} (${entries.length})`);
+            for (const p of entries.sort((a,b)=>structureName(a).localeCompare(structureName(b)))) {
+                const r=row(folder), name=structureName(p), label=labelButton(name,()=>goToStructure(p));
+                label.title=structureBoundsText(p); r.append(label); appendStructureNavigation(r,p);
+                if (editable && editing) r.append(smallButton('Edit',()=>editPOIName(structureKey(p),name,'Structure name',r)));
+                const coords=document.createElement('div');coords.className='atlas-result-location';coords.textContent=structureBoundsText(p);folder.append(coords);
+            }
+        }
+    }
+    // Group by actual dimension-local village bounds, never by a nearby village
+    // across a dimension. Records beyond every village remain independently visible.
+    function groupByVillage(entries) {
+        const villages = new Map(worldPOIs.map(({record,dimension})=>[dimension,dimensionVillages(record,dimension)]));
+        const groups = new Map();
+        for (const p of entries) {
+            const v=closestVillage(p,(villages.get(p.dimension)||[]).filter(v=>inVillage(p,v)));
+            if(v && !shownPlace(v)) continue;
+            const key=v?placeKey(v):'outside:'+p.dimension;
+            if(!groups.has(key))groups.set(key,{name:(v?townName(v):'Outside villages')+' · '+p.dimension,entries:[]});
+            groups.get(key).entries.push(p);
+        }
+        return [...groups].sort((a,b)=>a[0].startsWith('outside:')-b[0].startsWith('outside:') || a[1].name.localeCompare(b[1].name));
+    }
+    function populateOnOpen(list, render) {
+        const detail=list.parentElement; let populated=false;
+        const populate=()=>{if(!detail.open||populated)return;populated=true;render();};
+        detail.addEventListener('toggle',populate);populate();
+    }
+    function appendVillageGroups(parent,key,entries,render) {
+        for(const [id,group] of groupByVillage(entries)) {
+            const list=atlasFolder(parent,key+'-'+id,`${group.name} (${group.entries.length})`);
+            populateOnOpen(list,()=>render(list,group.entries));
+        }
+    }
+    function appendBuildPlaces(parent,builds) {
+        const folder=atlasFolder(parent,'places-builds',`Builds (${builds.length})`);
+        const note=document.createElement('div'); note.className='atlas-result-location';
+        const coverage=worldPOIs.filter(({record})=>record.buildCoverage);
+        note.textContent=!coverage.length?'Build index unavailable; update the world map.':
+            'Possible player builds · estimated bounds, not verified authorship.' + (coverage.length!==worldPOIs.length || coverage.some(({record})=>record.buildCoverage.incompleteChunks) ? ' Partial terrain coverage.' : '');
+        folder.append(note);
+        appendVillageGroups(folder,'builds-village',builds,(list,entries)=>{
+            for (const p of entries.sort((a,b)=>structureName(a).localeCompare(structureName(b)))) {
+                const r=row(list), name=structureName(p), label=document.createElement('span');
+                label.textContent=name; label.style.cssText='flex:1;min-width:0;overflow-wrap:anywhere'; label.title=structureBoundsText(p);
+                r.append(label,smallButton('Go To',()=>goToStructure(p)));
+                if(editable && editing)r.append(smallButton('Edit',()=>editPOIName(structureKey(p),name,'Build name',r)));
+                const coords=document.createElement('div');coords.className='atlas-result-location';coords.textContent=structureBoundsText(p);list.append(coords);
+            }
+        });
+    }
+    const thingGroups=[['signs','Signs'],['books','Books'],['chests','Chests']];
+    const cinterThingGroups=[['collections','Collection Boxes'],['terminals','Terminals'],['binders','Binders'],['cards','Cards'],['graphic_novels','Graphic Novels'],['magazine_racks','Magazine Racks']];
+    function indexedThings(kind) {
+        return worldPOIs.flatMap(({record,dimension})=>(Array.isArray(record[kind])?record[kind]:[])
+            .filter(p=>p && [p.x,p.y,p.z].every(Number.isFinite)).map(p=>({...p,dimension})))
+            .filter(p=>editing || !places.some(v=>v.dimension===p.dimension && hiddenPlace(v) && inVillage(p,v)));
+    }
+    function thingLabel(kind,label,p) {
+        if (kind==='signs') return (p.lines || [p.text]).filter(Boolean).join(' / ') || 'Blank sign';
+        if (kind==='chests') return `Chest (${(p.contents || []).length} slots)`;
+        if (kind==='books' || kind==='graphic_novels') return (p.title || (kind==='books'?(p.item?itemName(p.item):'Untitled book'):'Untitled graphic novel')) + (p.count>1?' × '+p.count:'');
+        return `${label}${p.size?' '+p.size:''}${p.count>1?' × '+p.count:''}${p.placed===false?' · Stored':''}`;
+    }
+    function appendThingRows(list,kind,label,entries) {
+        for(const p of entries) {
+            const r=row(list); r.style.flexWrap='wrap';
+            const b=labelButton(thingLabel(kind,label,p),()=>goToResult(p)); b.title=`${p.dimension} · ${p.x}, ${p.y}, ${p.z}`;
+            r.append(b,smallButton('Go To',()=>goToResult(p)),smallButton('TP',()=>copyResult(p)));
+            if(kind==='books'||kind==='graphic_novels')r.append(smallButton('Read',()=>showBook(p)));
+            if(kind==='chests') {
+                const inventory=atlasFolder(list,`thing-chest-${p.dimension}:${p.x}:${p.y}:${p.z}`,'Contents');
+                populateOnOpen(inventory,()=>{for(const item of p.contents||[]){const line=document.createElement('div');line.className='atlas-result-location';line.textContent=`${itemName(item.item)} × ${item.count}`;inventory.append(line);}});
+            }
+        }
+    }
+    function appendThings(parent,groups) {
+        for(const [kind,label,entries] of groups) {
+            const list=atlasFolder(parent,'things-'+kind,`${label} (${entries.length})`);
+            populateOnOpen(list,()=>{
+                if(!entries.length){const empty=document.createElement('div');empty.className='atlas-result-location';empty.textContent=worldPOIs.some(({record})=>Array.isArray(record[kind]))?'No indexed objects':'Index unavailable';list.append(empty);return;}
+                if(['signs','books','chests'].includes(kind))appendVillageGroups(list,'things-'+kind,entries,(folder,items)=>appendThingRows(folder,kind,label,items));
+                else appendThingRows(list,kind,label,entries);
+            });
+        }
+    }
+    function refreshThings(groups,cinterGroups,portfolioURL) {
+        const list=thingsSection.list;
+        list.replaceChildren();
+        const count=groups.concat(cinterGroups).reduce((n,g)=>n+g[2].length,0);
+        thingsSection.title.textContent=`Things (${count})`;
+        const portfolio=atlasFolder(list,'things-portfolio','Portfolio');
+        if (portfolioURL) {const link=document.createElement('a');link.href=portfolioURL;link.textContent='Open Portfolio';portfolio.append(link);}
+        else {const note=document.createElement('div');note.className='atlas-result-location';note.textContent='Portfolio unavailable for this map';portfolio.append(note);}
+        appendThings(list,groups);
+        const cinter=atlasFolder(list,'things-cinterforge',`CinterForge (${cinterGroups.reduce((n,g)=>n+g[2].length,0)})`);
+        appendThings(cinter,cinterGroups);
+    }
     function refreshLists() {
         const shownPeople = displayedPeople();
-        const key = JSON.stringify([presenceKnown, [...unavailableEditions], places, shownPeople.map(p => p.liveId ? { ...p, posX: 0, posY: 0, posZ: 0, yaw: 0 } : p), annotations, editing, gpsFollow]);
+        const biomes = indexedBiomes();
+        const structures = indexedStructures();
+        const builds = indexedStructures('builds');
+        const things=thingGroups.map(([kind,label])=>[kind,label,indexedThings(kind)]);
+        const cinterThings=cinterThingGroups.map(([kind,label])=>[kind,label,indexedThings(kind)]);
+        const portfolioURL=document.querySelector('header a[href="/portfolio"]')?.getAttribute('href') || '';
+        const indexedPeople = worldPOIs.flatMap(({record,dimension}) => (record.villagers || []).filter(p => [p.x,p.y,p.z].every(Number.isFinite)).map(p => ({...p,dimension})));
+        const key = JSON.stringify([presenceKnown, [...unavailableEditions], places, biomes, structures, builds, things, cinterThings, portfolioURL, worldPOIs.map(({record,dimension})=>[dimension,record.biomeCoverage,record.structureCoverage,record.buildCoverage]), indexedPeople, shownPeople.map(p => p.liveId ? { ...p, posX: 0, posY: 0, posZ: 0, yaw: 0 } : p), annotations, editing, gpsFollow]);
         if (key === metadataKey)
             return;
         // Metadata polling must never replace an open editor or discard a draft.
@@ -1185,13 +1419,15 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             return;
         metadataKey = key;
         const scrollTop = sidebar.scrollTop;
+        for (const folder of sidebar.querySelectorAll('details[data-atlas-folder]')) atlasFolderOpen.set(folder.dataset.atlasFolder,folder.open);
         placesSection.list.replaceChildren();
         peopleSection.list.replaceChildren();
         const ordered = orderedPlaces().filter(({ v }) => shownPlace(v));
-        placesSection.title.textContent = `Places (${ordered.length})`;
+        placesSection.title.textContent = `Places (${ordered.length + biomes.length + structures.length + builds.length})`;
         peopleSection.title.textContent = `People (${shownPeople.length}${presenceKnown ? ` · ${shownPeople.filter(p => presence(p) === 'online').length} online${unavailableEditions.size ? ' · partial' : ''}` : ''})`;
+        const villageList = atlasFolder(placesSection.list, 'places-villages', `Villages (${ordered.length})`);
         ordered.forEach(({ v, i }) => {
-            const k = placeKey(v), r = row(placesSection.list), name = townName(v);
+            const k = placeKey(v), r = row(villageList), name = townName(v);
             r.classList.add('place-row');
             r.dataset.placeKey = k;
             const label = labelButton(`${name} (${v.villagerCount})`, () => { selectedVillage = k; frame(v.minX, v.minZ, v.maxX + 1, v.maxZ + 1); refreshSearch(); draw(); });
@@ -1209,8 +1445,13 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             edit.addEventListener('click', () => editPlaceName(v, r));
             r.append(edit);
         });
+        appendBiomePlaces(placesSection.list,biomes);
+        appendStructurePlaces(placesSection.list,structures);
+        appendBuildPlaces(placesSection.list,builds);
+        refreshThings(things,cinterThings,portfolioURL);
+        const playerList = atlasFolder(peopleSection.list, 'people-players', `Players (${shownPeople.length})`);
         orderedPeople().forEach(({ p, seed }, i) => {
-            const k = playerKey(p), n = i + 1, r = row(peopleSection.list);
+            const k = playerKey(p), n = i + 1, r = row(playerList);
             r.classList.add("place-row"); r.dataset.placeKey = k; if (p.liveOnly) r.dataset.liveOnly = "true";
             if (editing && !p.liveOnly) r.append(placeDragHandle(p, r, "player"), inputColor(k, seed - 1));
             else { const swatch = document.createElement('span'); swatch.className = 'atlas-player-swatch'; swatch.dataset.state = presence(p); swatch.style.setProperty('--player-color', colorFor(k, seed - 1)); swatch.setAttribute('aria-hidden', 'true'); r.append(swatch); }
@@ -1233,7 +1474,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             b.classList.add('atlas-player-name'); b.dataset.state = state;
             b.setAttribute('aria-label', `${b.textContent} · ${stateLabel}`);
             b.title = p.online ? 'Online — follow live position' : p.connected ? 'Online — live position unavailable' : p.hasPosition ? `${stateLabel} — ${p.dimension}: last known position` : `${stateLabel} — last position unavailable`;
-            b.disabled = !p.online && !p.connected && !visiblePlayer(p);
+            b.disabled = !p.online && !p.connected && !(p.hasPosition&&p.dimension&&[p.posX,p.posZ].every(Number.isFinite));
             if (p.liveId && p.liveId === gpsFollow) { b.setAttribute('aria-pressed', 'true'); b.style.background = '#c9e2b0'; b.style.fontWeight = 'bold'; }
             const badge = document.createElement('span'); badge.className = 'atlas-player-presence'; badge.dataset.state = state; badge.textContent = stateLabel; badge.setAttribute('aria-hidden', 'true'); r.append(b, badge);
             // Player save-file mutations are intentionally unavailable. Live
@@ -1242,13 +1483,44 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         if (!ordered.length) {
             const e = document.createElement('p');
             e.textContent = 'No detected villages';
-            placesSection.list.append(e);
+            villageList.append(e);
         }
         if (!shownPeople.length) {
             const e = document.createElement('p');
             e.textContent = 'No player records available';
-            peopleSection.list.append(e);
+            playerList.append(e);
         }
+        const residents = indexedPeople.filter(p => !p.wandering), traders = indexedPeople.filter(p => p.wandering);
+        const residentList = atlasFolder(peopleSection.list, 'people-villagers', `Villagers (${residents.length})`);
+        const traderList = atlasFolder(peopleSection.list, 'people-traders', `Wandering Traders (${traders.length})`);
+        const groups = new Map();
+        function personRow(parent,p,town) {
+            const trades = Array.isArray(p.trades) ? p.trades : [];
+            const list = atlasFolder(parent, 'people-merchant-'+merchantFolderKey(p), `${villagerName(p)} (${trades.length})`);
+            const info = document.createElement('div'); info.className = 'atlas-result-location';
+            info.textContent = `${itemName(p.profession)}${p.level ? ' · Level '+p.level : ''} · ${town} · ${p.x}, ${p.y}, ${p.z}`;
+            list.append(info);
+            const r = row(list);
+            r.style.flexWrap = 'wrap';
+            r.append(smallButton('Go To', () => goToResult(p)),smallButton('TP', () => copyResult(p)));
+            if (editable && editing && villagerKey(p)) r.append(smallButton('Edit', () => editPOIName(villagerKey(p),villagerName(p),'Person name',r)));
+            appendMerchantTrades(list,p);
+        }
+        for (const {record,dimension} of worldPOIs) {
+            const villages = dimensionVillages(record, dimension);
+            for (const p of residents.filter(p => p.dimension === dimension)) {
+                const village = closestVillage(p,villages.filter(v => inVillage(p,v)));
+                if (village && !shownPlace(village)) continue;
+                const key = village ? placeKey(village) : 'outside:'+dimension;
+                if (!groups.has(key)) groups.set(key,{name:(village ? townName(village) : 'Outside villages')+' · '+dimension,people:[]});
+                groups.get(key).people.push(p);
+            }
+        }
+        for (const [key,group] of groups) {
+            const list = atlasFolder(residentList,'people-'+key,`${group.name} (${group.people.length})`);
+            for (const p of group.people.sort((a,b)=>villagerName(a).localeCompare(villagerName(b)))) personRow(list,p,group.name);
+        }
+        for (const p of traders) personRow(traderList,p,p.dimension);
         sidebar.scrollTop = scrollTop;
     }
     // World statistics use the existing save snapshot, not the selected village
@@ -1276,7 +1548,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             if (Number.isFinite(v.bellX) && Number.isFinite(v.bellZ))
                 villages.set(placeKey({ ...v, dimension }), v);
         }
-        const population = records.reduce((total, { record }) => total + (Array.isArray(record.villagers) ? record.villagers.length : (record.villages || []).reduce((n, v) => n + (Number.isFinite(v.villagerCount) ? v.villagerCount : 0), 0)), 0);
+        const population = records.reduce((total, { record }) => total + (Array.isArray(record.villagers) ? record.villagers.filter(p => !p.wandering).length : (record.villages || []).reduce((n, v) => n + (Number.isFinite(v.villagerCount) ? v.villagerCount : 0), 0)), 0);
         const dates = [...villages.values()].map(v => v.firstSeen).filter(v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)).sort();
         const populationText = document.createElement('span');
         populationText.textContent = 'Population: ' + (records.length ? population.toLocaleString() : 'Unknown');
@@ -1326,7 +1598,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             if (geometry && [geometry.originX, geometry.originZ].every(Number.isFinite))
                 worldOrigin = { x: geometry.originX, z: geometry.originZ };
             worldFolder = folder;
-            if (!annotationWrites && revision === annotationRevision) people = (players?.players || []).filter(p => typeof p.uuid === 'string').map(p => ({ ...p, ...(profiles.get(p.uuid) || {}) }));
+            if (!annotationWrites && revision === annotationRevision) people = (players?.players || []).filter(p => typeof p.uuid === 'string').map(p => ({ ...p, dimension: normalizedDimension(p.dimension), ...(profiles.get(p.uuid) || {}) }));
             for (const p of people) {
                 if (!profiles.get(p.uuid)?.skin && Date.now() >= (profileRetry.get(p.uuid) || 0)) {
                     profileRetry.set(p.uuid, Date.now() + 60000);
@@ -1404,10 +1676,10 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     let scope = 'world', searchTab = 'chests', contentMarkers = [];
     // Future portable objects join the existing dimension POI feed when their owners
     // implement indexing. Missing arrays mean no index, never invented locations.
-    const contentKinds = { villagers: { label: 'Villagers', color: '#a8c96a' }, chests: { label: 'Chests', color: '#ffd24a' }, signs: { label: 'Signs', color: '#55e8ff' }, books: { label: 'Books', color: '#f78bd4' }, terminals: { label: 'Terminals', color: '#83f28e' }, binders: { label: 'Binders', color: '#ff9b51' }, cards: { label: 'Cards', color: '#bca4ff' }, graphic_novels: { label: 'Graphic Novels', color: '#ff8fa5' }, collections: { label: 'Collections', color: '#6ab0ef' }, magazine_racks: { label: 'Magazine Racks', color: '#c9ab78' }, arcades: { label: 'CinterForge Arcades', color: '#ff783b' } };
+    const contentKinds = { generatedStructures: { label: 'Structures', searchOnly: true }, builds: { label: 'Builds', searchOnly: true }, biomes: { label: 'Biomes', searchOnly: true }, villagers: { label: 'Villagers', color: '#a8c96a' }, trades: { label: 'Trades', color: '#39ad76' }, chests: { label: 'Chests', color: '#ffd24a' }, signs: { label: 'Signs', color: '#55e8ff' }, books: { label: 'Books', color: '#f78bd4' }, terminals: { label: 'Terminals', color: '#83f28e' }, binders: { label: 'Binders', color: '#ff9b51' }, cards: { label: 'Cards', color: '#bca4ff' }, graphic_novels: { label: 'Graphic Novels', color: '#ff8fa5' }, collections: { label: 'Collections', color: '#6ab0ef' }, magazine_racks: { label: 'Magazine Racks', color: '#c9ab78' }, arcades: { label: 'CinterForge Arcades', color: '#ff783b' } };
     Object.assign(contentKinds, window.CinterForgeAtlasEditor?.layers || {});
     const enabledContentKinds = new Set(['villagers']);
-    const searchStates = Object.fromEntries(Object.keys(contentKinds).map(k => [k, { query: '', page: 0, dimension: 'all', minCount: 0, nonempty: false, author: '' }]));
+    const searchStates = Object.fromEntries(Object.keys(contentKinds).map(k => [k, { query: '', page: 0, dimension: 'all', minCount: 0, nonempty: false, author: '', tradeDirection: 'buy', tradeSort: 'availability' }]));
     function smallButton(text, fn) { const b = document.createElement('button'); b.type = 'button'; b.textContent = text; b.onclick = fn; return b; }
     function panMap(dx, dz) {
         const { w, h, px, py, scale } = map.viewport();
@@ -1438,17 +1710,18 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
             button.setAttribute('aria-pressed', String(searchTab === kind));
             button.hidden = isDesignLayer(kind) && !designLayersAvailable();
         }
-        searchInput.placeholder = { villagers: 'Search villager names or professions…', chests: 'Search item names…', signs: 'Search sign text…', books: 'Search book text…' }[searchTab] || `Search ${contentKinds[searchTab].label.toLowerCase()}…`;
+        searchInput.placeholder = { generatedStructures: 'Search structure names or types…', biomes: 'Search biome names or types…', villagers: 'Search villager names or professions…', trades: 'Search trade items or enchantments…', chests: 'Search item names…', signs: 'Search sign text…', books: 'Search book text…' }[searchTab] || `Search ${contentKinds[searchTab].label.toLowerCase()}…`;
         searchInput.value = searchStates[searchTab].query;
         const state = searchStates[searchTab]; dimensionFilter.value = state.dimension;
         minCount.hidden = searchTab !== 'chests'; minCount.value = String(state.minCount || '');
         signFilter.hidden = searchTab !== 'signs'; signFilter.value = state.nonempty ? 'nonempty' : 'all';
         authorFilter.hidden = searchTab !== 'books' && searchTab !== 'graphic_novels'; authorFilter.value = state.author;
+        tradeDirection.hidden = tradeSort.hidden = searchTab !== 'trades'; tradeDirection.value = state.tradeDirection; tradeSort.value = state.tradeSort;
     }
     const scopeButtons = ['village', 'world'].map(k => [k, smallButton(k === 'village' ? 'Place' : 'World', () => { scope = k; searchStates[searchTab].page = 0; updateSearchControls(); refreshSearch(true); draw(); })]);
     for (const [, b] of scopeButtons) { b.style.flex = '1'; scopeRow.append(b); }
     const overlayButton = smallButton('Show all', () => {
-        const availableKinds = Object.keys(contentKinds).filter(kind => !isDesignLayer(kind) || designLayersAvailable());
+        const availableKinds = Object.keys(contentKinds).filter(kind => !contentKinds[kind].searchOnly && (!isDesignLayer(kind) || designLayersAvailable()));
         const all = availableKinds.every(kind => enabledContentKinds.has(kind));
         enabledContentKinds.clear();
         if (!all) {
@@ -1459,7 +1732,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     overlayButton.setAttribute('aria-label', 'Show all content overlays');
     overlayButton.title = 'Toggle all content overlays at every height in the selected scope';
     layerControls.append(overlayButton);
-    const overlayButtons = Object.entries(contentKinds).map(([kind, { label, color }]) => {
+    const overlayButtons = Object.entries(contentKinds).filter(([,kind])=>!kind.searchOnly).map(([kind, { label, color }]) => {
         const entry = smallButton(label, () => {
             if (enabledContentKinds.has(kind)) enabledContentKinds.delete(kind); else enabledContentKinds.add(kind);
             updateOverlayControls(); refreshContentMarkers(); draw();
@@ -1468,7 +1741,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         const dot = document.createElement('span'); dot.style.cssText = `display:inline-block;width:7px;height:7px;background:${color};border:1px solid #352719;margin-right:3px`; entry.prepend(dot); layerControls.append(entry); return [kind, entry];
     });
     function updateOverlayControls() {
-        const availableKinds = Object.keys(contentKinds).filter(kind => !isDesignLayer(kind) || designLayersAvailable());
+        const availableKinds = Object.keys(contentKinds).filter(kind => !contentKinds[kind].searchOnly && (!isDesignLayer(kind) || designLayersAvailable()));
         const all = availableKinds.every(kind => enabledContentKinds.has(kind));
         overlayButton.textContent = all ? 'Hide all' : 'Show all';
         overlayButton.setAttribute('aria-label', all ? 'Hide all content overlays' : 'Show all content overlays');
@@ -1476,14 +1749,14 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         const record = worldPOIs.find(p => p.dimension === dimensionName)?.record;
         for (const [kind, b] of overlayButtons) {
             b.hidden = isDesignLayer(kind) && !designLayersAvailable();
-            const available = isDesignLayer(kind) ? designLayersAvailable() : Array.isArray(record?.[kind]);
+            const available = isDesignLayer(kind) ? designLayersAvailable() : kind === 'trades' ? record?.villagers?.some(p => Array.isArray(p.trades)) : Array.isArray(record?.[kind]);
             b.setAttribute('aria-pressed', String(enabledContentKinds.has(kind)));
             b.title = available ? `Toggle ${contentKinds[kind].label.toLowerCase()} locations` : `${contentKinds[kind].label} not indexed in this dimension yet`;
             b.style.opacity = available ? '1' : '.65';
         }
     }
     updateOverlayControls();
-    const tabButtons = Object.keys(contentKinds).map(k => [k, smallButton(contentKinds[k].label, () => { searchTab = k; updateSearchControls(); refreshSearch(true); })]);
+    const tabButtons = Object.keys(contentKinds).map(k => [k, smallButton(contentKinds[k].label, () => { searchTab = k; if (k==='biomes' || k==='generatedStructures' || k==='builds') scope='world'; updateSearchControls(); refreshSearch(true); })]);
     tabRow.style.flexWrap = 'wrap';
     for (const [, b] of tabButtons) { b.style.flex = '1 0 auto'; tabRow.append(b); }
     const searchInput = document.createElement('input'); searchInput.type = 'search'; searchInput.style.cssText = 'min-width:0;flex:1;padding:6px';
@@ -1497,6 +1770,14 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     const minCount = document.createElement('input'); minCount.type = 'number'; minCount.min = '1'; minCount.placeholder = 'Min count'; minCount.title = 'Minimum item quantity per chest'; minCount.style.cssText = 'min-width:0;width:90px'; minCount.oninput = () => { const state = searchStates.chests; state.minCount = Math.max(0, Number(minCount.value) || 0); state.page = 0; refreshSearch(true); };
     const signFilter = document.createElement('select'); signFilter.setAttribute('aria-label', 'Sign text filter'); for (const [value, label] of [['all', 'All signs'], ['nonempty', 'With text']]) { const o = document.createElement('option'); o.value = value; o.textContent = label; signFilter.append(o); } signFilter.onchange = () => { searchStates.signs.nonempty = signFilter.value === 'nonempty'; searchStates.signs.page = 0; refreshSearch(true); };
     const authorFilter = document.createElement('input'); authorFilter.placeholder = 'Author'; authorFilter.setAttribute('aria-label', 'Book author filter'); authorFilter.style.cssText = 'min-width:0;width:100px'; authorFilter.oninput = () => { searchStates.books.author = authorFilter.value; searchStates.books.page = 0; refreshSearch(true); }; filterRow.append(minCount, signFilter, authorFilter);
+    function tradeFilter(label, options, field) {
+        const select = document.createElement('select'); select.setAttribute('aria-label', label);
+        for (const [value,text] of options) { const o=document.createElement('option'); o.value=value; o.textContent=text; select.append(o); }
+        select.onchange=()=>{searchStates.trades[field]=select.value;searchStates.trades.page=0;refreshSearch(true);};
+        filterRow.append(select); return select;
+    }
+    const tradeDirection = tradeFilter('Trade direction',[['buy','Buy items'],['sell','Sell items']],'tradeDirection');
+    const tradeSort = tradeFilter('Trade order',[['availability','Availability'],['price','Emerald price'],['name','Trader name']],'tradeSort');
     updateSearchControls();
     function activeVillage() {
         const candidates = orderedPlaces().filter(({ v }) => shownPlace(v));
@@ -1536,11 +1817,11 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         // All indexed locations, not the paginated or text-filtered search results.
         // A book and its chest may share a block; retain both types in one marker.
         const positions = new Map();
-        for (const kind of enabledContentKinds) for (const p of Array.isArray(record[kind]) ? record[kind] : []) {
+        for (const kind of enabledContentKinds) for (const p of kind === 'trades' ? (record.villagers || []).filter(p => p.trades?.length) : Array.isArray(record[kind]) ? record[kind] : []) {
             if (!inContentScope(p, places)) continue;
             const key = `${p.x}:${p.z}`;
             if (!positions.has(key)) positions.set(key, { x: p.x, z: p.z, kinds: new Set(), names: [] });
-            const marker = positions.get(key); marker.kinds.add(kind); if (kind === 'villagers' && p.name) marker.names.push(p.name);
+            const marker = positions.get(key); marker.kinds.add(kind); if (kind === 'villagers') marker.names.push(villagerName(p));
         }
         contentMarkers = [...positions.values()];
     }
@@ -1567,7 +1848,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     }
     function dimensionVillages(record, dimension) {
         if (dimension === dimensionName) return places;
-        return (record.villages || []).filter(v => [v.bellX, v.bellZ, v.minX, v.minZ, v.maxX, v.maxZ].every(Number.isFinite)).map(raw => { const v = effectiveVillage(raw, dimension); return { ...v, autoName: resolveTown(v, record.signs || [], dimension + ':' + placeKey(v)).name }; });
+        return (record.villages || []).filter(v => [v.bellX, v.bellZ, v.minX, v.minZ, v.maxX, v.maxZ].every(Number.isFinite)).map(raw => { const v = effectiveVillage(raw, dimension); return { ...v, autoName: resolveTown(v, record.signs || [], worldFolder + ':' + placeKey(v)).name }; });
     }
     function closestVillage(p, villages) { let nearest = null, distance = Infinity; for (const v of villages) { const d = (p.x - v.bellX) ** 2 + (p.z - v.bellZ) ** 2; if (d < distance) { distance = d; nearest = v; } } return nearest; }
     function searchResults() {
@@ -1575,16 +1856,34 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         const query = state.query.trim().toLowerCase();
         const results = [];
         if (isDesignLayer(searchTab)) return atlasEditor?.searchable(searchTab, query) || [];
+        if (searchTab==='generatedStructures' || searchTab==='builds') return indexedStructures(searchTab).filter(p =>
+            (state.dimension==='all' || state.dimension===p.dimension) &&
+            (scope==='world' || (p.dimension===dimensionName && inContentScope(p,places))) &&
+            `${structureName(p)} ${p.type} ${itemName(p.type)}`.toLowerCase().includes(query)
+        ).map(p=>({...p,name:structureName(p)})).sort((a,b)=>a.name.localeCompare(b.name));
+        if (searchTab==='biomes') return indexedBiomes().filter(p =>
+            (state.dimension==='all' || state.dimension===p.dimension) &&
+            (scope==='world' || (p.dimension===dimensionName && inContentScope(p,places))) &&
+            `${biomeName(p)} ${p.type} ${itemName(p.type)}`.toLowerCase().includes(query)
+        ).map(p=>({...p,name:biomeName(p)})).sort((a,b)=>a.name.localeCompare(b.name)||a.x-b.x||a.z-b.z||a.y-b.y);
         for (const { record, dimension } of worldPOIs) {
             if (state.dimension !== 'all' && state.dimension !== dimension) continue;
             const villages = dimensionVillages(record, dimension);
             const visible = villages.filter(shownPlace);
-            for (const p of record[searchTab] || []) {
+            for (const p of record[searchTab === 'trades' ? 'villagers' : searchTab] || []) {
                 if (!inContentScope(p, villages)) continue;
                 const member = scope === 'village' ? visible.find(v => placeKey(v) === selectedVillage) : closestVillage(p, visible.filter(v => inVillage(p, v)));
                 const nearest = member || closestVillage(p, visible), town = member ? townName(member) : nearest ? 'Near ' + townName(nearest) : 'No place';
                 if (searchTab === 'villagers') {
-                    if ((String(p.name || 'Unnamed villager') + ' ' + itemName(p.profession)).toLowerCase().includes(query)) results.push({ ...p, dimension, town });
+                    if ((villagerName(p) + ' ' + itemName(p.profession)).toLowerCase().includes(query)) results.push({ ...p, dimension, town });
+                } else if (searchTab === 'trades') {
+                    for (const t of p.trades || []) {
+                        if (!t.buy?.count || !t.sell?.count || !Number.isFinite(t.maxUses) || !Number.isFinite(t.uses)) continue;
+                        const items = state.tradeDirection === 'buy' ? [t.sell] : [t.buy,t.buyB];
+                        if (!items.some(i => i?.count && `${i.item} ${itemName(i.item)} ${i.enchantments || ''} ${itemName(i.enchantments)}`.toLowerCase().includes(query))) continue;
+                        const {trades, ...merchant} = p;
+                        results.push({...merchant,dimension,town,trade:t,remaining:Math.max(0,t.maxUses-t.uses)});
+                    }
                 } else if (searchTab === 'chests') {
                     // Combine matching stacks in this chest, not across locations.
                     // Editing needs the actual slot, not an aggregated chest total.
@@ -1610,20 +1909,62 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
                 } else if (searchTab === 'signs') {
                     const text = (Array.isArray(p.lines) ? p.lines.join('\n') : String(p.text || '')) + '\n' + (p.backLines || []).join('\n'); if ((!state.nonempty || text.trim()) && text.toLowerCase().includes(query)) results.push({ ...p, dimension, town });
                 } else if (searchTab === 'books' || searchTab === 'graphic_novels') {
-                    const text = (Array.isArray(p.pages) ? p.pages.join('\n') : String(p.text || '')); if ((text + ' ' + (p.title || '')).toLowerCase().includes(query) && String(p.author || '').toLowerCase().includes(state.author.trim().toLowerCase())) results.push({ ...p, dimension, town });
+                    const text = (Array.isArray(p.pages) ? p.pages.join('\n') : String(p.text || '')); if ((text + ' ' + (p.title || '') + ' ' + itemName(p.item || '')).toLowerCase().includes(query) && String(p.author || '').toLowerCase().includes(state.author.trim().toLowerCase())) results.push({ ...p, dimension, town });
                 } else if (`${contentKinds[searchTab].label} ${p.size || ''} ${p.title || ''} ${p.placed ? 'placed' : 'stored'} ${p.path || ''}`.toLowerCase().includes(query)) results.push({ ...p, dimension, town });
             }
         }
+        if (searchTab === 'trades') {
+            const price = p => {
+                const t=p.trade;
+                const item=state.tradeDirection==='buy'?t.buy:t.sell;
+                return item.item==='minecraft:emerald' ? (state.tradeDirection==='buy'?savedTradeCount(t):item.count) : Infinity;
+            };
+            results.sort((a,b)=>state.tradeSort==='name'?villagerName(a).localeCompare(villagerName(b)):
+                state.tradeSort==='price'?(price(a)-price(b)||b.remaining-a.remaining):b.remaining-a.remaining);
+        }
         return results;
+    }
+    function savedTradeCount(t) {
+        // The live client can apply player-specific discounts. Emerald stack
+        // limit is known; for other items retain the base count, not a guess.
+        if (t.buy.item !== 'minecraft:emerald') return t.buy.count;
+        const adjustment = Math.max(0,Math.floor(t.buy.count*t.demand*t.priceMultiplier)) + t.specialPrice;
+        return Number.isFinite(adjustment) ? Math.min(64,Math.max(1,t.buy.count+adjustment)) : t.buy.count;
+    }
+    function tradeItemText(item,count=item.count) {
+        return `${count} × ${itemName(item.item)}${item.enchantments ? ' ('+itemName(item.enchantments)+')' : ''}`;
+    }
+    function tradeDescription(t) {
+        return `${tradeItemText(t.buy,savedTradeCount(t))}${t.buyB?.count?' + '+tradeItemText(t.buyB):''} → ${tradeItemText(t.sell)}`;
+    }
+    function merchantFolderKey(p) {
+        return villagerKey(p) || `${p.dimension}:${p.x}:${p.y}:${p.z}`;
+    }
+    function appendMerchantTrades(parent,p) {
+        const trades = Array.isArray(p.trades) ? p.trades : [];
+        if (!trades.length) {
+            const empty = document.createElement('div'); empty.className = 'atlas-result-location';
+            empty.textContent = Array.isArray(p.trades) ? 'No saved offers' : 'Trade index unavailable';
+            parent.append(empty); return;
+        }
+        for (const t of trades) {
+            const remaining = Math.max(0,t.maxUses-t.uses);
+            const line = document.createElement('div'); line.className = 'atlas-result-location';
+            line.style.cssText = 'padding:3px 0;overflow-wrap:anywhere';
+            const title = document.createElement('strong'); title.textContent = tradeDescription(t);
+            const stock = document.createElement('div'); stock.textContent = `${remaining} trades left · ${remaining*t.sell.count} output items (saved)`;
+            line.append(title,stock); parent.append(line);
+        }
     }
     function goToResult(p) {
         if (p.dimension === dimensionName) { frame(p.x - 16, p.z - 16, p.x + 17, p.z + 17); return; }
         const url = new URL(location.href); const label = { overworld: 'Overworld', nether: 'Nether', end: 'End' }[p.dimension];
+        if(!label || (!live && !links.some(link=>link.dataset.dimension===p.dimension&&link.dataset.pff))) {showTeleportStatus('Destination map unavailable',5000);return;}
         if (live) url.pathname = url.pathname.replace(/\/(Overworld|Nether|End)\//, '/' + label + '/'); else url.searchParams.set('dimension', p.dimension);
-        url.searchParams.set('follow', '0'); url.searchParams.set('focus', `${p.x},${p.z}`); location.href = url.href;
+        url.searchParams.delete('gps'); url.searchParams.delete('gpsScale'); url.searchParams.delete('alignedView'); url.searchParams.set('follow', '0'); url.searchParams.set('focus', `${p.x},${p.z}`); location.href = url.href;
     }
     async function copyResult(p) {
-        const d = { overworld: 'overworld', nether: 'the_nether', end: 'the_end' }[p.dimension]; const command = `/execute in minecraft:${d} run tp @s ${p.x} ${p.y} ${p.z}`;
+        const command = dimensionTP(p.dimension,p.x,p.y,p.z); if(!command){showTeleportStatus('Destination coordinates unavailable',5000);return;}
         await copyTerrainTP(Promise.resolve(command), command);
     }
     function addLocation(entry, text, p) {
@@ -1636,7 +1977,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         entry.append(actions);
     }
     function showBook(p) {
-        const dialog = document.createElement('dialog'), title = document.createElement('h2'), content = document.createElement('div'); title.textContent = p.title || 'Untitled book'; content.style.cssText = 'white-space:pre-wrap;overflow:auto;max-height:55vh;max-width:520px'; content.textContent = (p.author ? 'By ' + p.author + '\n\n' : '') + (Array.isArray(p.pages) ? p.pages.join('\n\n') : p.text || ''); dialog.append(title, content, smallButton('Close', () => dialog.close())); dialog.addEventListener('close', () => dialog.remove()); document.body.append(dialog); dialog.showModal();
+        const dialog = document.createElement('dialog'), title = document.createElement('h2'), content = document.createElement('div'); title.textContent = p.title || (p.item?itemName(p.item):'Untitled book'); content.style.cssText = 'white-space:pre-wrap;overflow:auto;max-height:55vh;max-width:520px'; content.textContent = (p.author ? 'By ' + p.author + '\n\n' : '') + (p.pages?.length ? p.pages.join('\n\n') : p.text || 'No saved readable pages.'); dialog.append(title, content, smallButton('Close', () => dialog.close())); dialog.addEventListener('close', () => dialog.remove()); document.body.append(dialog); dialog.showModal();
     }
     function editVillageBounds(v, draft = v) {
         if (!editable || !editing || annotationWrites) return;
@@ -1690,13 +2031,35 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         for (const p of results.slice(state.page * 20, state.page * 20 + 20)) {
             const entry = document.createElement('div'), text = document.createElement('div'); entry.className = 'atlas-result'; text.className = 'atlas-result-text'; entry.append(text); resultPane.append(entry);
             if (isDesignLayer(searchTab)) { atlasEditor?.renderResult(entry, text, p); continue; }
-            if (searchTab === 'villagers') { const name = document.createElement('strong'); name.textContent = p.name || 'Unnamed villager'; const profession = document.createElement('div'); profession.textContent = itemName(p.profession) || 'Unknown profession'; const face = document.createElement('span'); face.className = 'atlas-villager-face'; face.setAttribute('aria-hidden', 'true'); name.prepend(face); text.append(name, profession); }
+            if (searchTab==='generatedStructures' || searchTab==='builds') {
+                const name=document.createElement('strong'), details=document.createElement('div');
+                name.textContent=p.name; details.textContent=structureBoundsText(p); text.append(name,details);
+                const actions=document.createElement('div'); actions.className='atlas-result-actions';appendStructureNavigation(actions,p);entry.append(actions);continue;
+            }
+            if (searchTab==='biomes') {
+                const name=document.createElement('strong'), type=document.createElement('div');
+                name.textContent=p.name; type.textContent=`${itemName(p.type)} · ${p.dimension} · ${p.x}, ${p.y}, ${p.z}`; text.append(name,type);
+                const actions=document.createElement('div'); actions.className='atlas-result-actions'; appendBiomeNavigation(actions,p,'Go to Map'); entry.append(actions);
+                continue;
+            }
+            if (searchTab === 'villagers') { const name = document.createElement('strong'); name.textContent = villagerName(p); const profession = document.createElement('div'); profession.textContent = (itemName(p.profession) || 'Unknown profession') + (p.level ? ` · Level ${p.level}` : '') + ' · Saved location'; const face = document.createElement('span'); face.className = 'atlas-villager-face'; face.setAttribute('aria-hidden', 'true'); name.prepend(face); text.append(name, profession); }
+            else if (searchTab === 'trades') {
+                const t=p.trade, title=document.createElement('strong'), details=document.createElement('div'), stock=document.createElement('div');
+                title.textContent = tradeDescription(t);
+                details.textContent = `${villagerName(p)} · ${itemName(p.profession)}`;
+                stock.textContent = `${p.remaining} trades left · ${p.remaining*t.sell.count} output items · Last indexed (${t.buy.item==='minecraft:emerald'?'saved price estimate':'base input price'}; actual prices may vary)`;
+                text.append(title,details,stock);
+            }
             else if (searchTab === 'signs') { const sign = document.createElement('div'); sign.className = 'atlas-sign'; const lines = Array.isArray(p.lines) ? p.lines : [p.text || '']; for (let i = 0; i < 4; i++) { const line = document.createElement('span'); line.textContent = lines[i] || ''; sign.append(line); } text.append(sign); }
-            else if (searchTab === 'books' || searchTab === 'graphic_novels') { text.append(labelButton(p.title || 'Untitled book', () => showBook(p))); }
+            else if (searchTab === 'books' || searchTab === 'graphic_novels') { text.append(labelButton(thingLabel(searchTab,contentKinds[searchTab].label,p), () => showBook(p))); }
             else { const title = document.createElement('strong'); title.textContent = searchTab === 'chests' ? `${itemName(p.item)} × ${p.count}` : `${contentKinds[searchTab].label}${p.size ? ' ' + p.size : ''} × ${p.count} · ${p.placed ? 'Placed' : 'Stored ' + (p.path || '')}`; text.append(title); }
             addLocation(entry, text, p);
+            if (searchTab === 'villagers') {
+                const list=atlasFolder(entry,'trade-inventory-'+merchantFolderKey(p),`Trades (${p.trades?.length || 0})`);
+                appendMerchantTrades(list,p);
+            }
         }
-        if (!results.length) { const e = document.createElement('p'); e.textContent = searchTab === 'villagers' && !worldPOIs.some(({ record }) => Array.isArray(record.villagers)) ? 'Villager index unavailable; update the world map with the new converter.' : searchTab === 'books' && !worldPOIs.some(({ record }) => Array.isArray(record.books)) ? 'Book index unavailable; update this world with a book-capable converter.' : 'No matching results'; resultPane.append(e); }
+        if (!results.length) { const e = document.createElement('p'); e.textContent = searchTab==='builds' && !worldPOIs.some(({record})=>Array.isArray(record.builds)) ? 'Build index unavailable; update the world map.' : searchTab==='generatedStructures' && !worldPOIs.some(({record})=>Array.isArray(record.generatedStructures)) ? 'Structure index unavailable; update the world map.' : searchTab==='biomes' && !worldPOIs.some(({record})=>Array.isArray(record.biomes)) ? 'Biome index unavailable; update the world map.' : searchTab === 'trades' && !worldPOIs.some(({record}) => record.villagers?.some(p => Array.isArray(p.trades))) ? 'Trade index unavailable or no merchants indexed; update the world map with the new converter.' : searchTab === 'villagers' && !worldPOIs.some(({ record }) => Array.isArray(record.villagers)) ? 'Villager index unavailable; update the world map with the new converter.' : searchTab === 'books' && !worldPOIs.some(({ record }) => Array.isArray(record.books)) ? 'Book index unavailable; update this world with a book-capable converter.' : 'No matching results'; resultPane.append(e); }
         pageRow.replaceChildren(); const prev = smallButton('‹', () => { state.page--; refreshSearch(true); }), next = smallButton('›', () => { state.page++; refreshSearch(true); }), first = smallButton('«', () => { state.page = 0; refreshSearch(true); }), last = smallButton('»', () => { state.page = pages - 1; refreshSearch(true); }); first.disabled = prev.disabled = state.page === 0; last.disabled = next.disabled = state.page === pages - 1; const indicator = document.createElement('span'); indicator.style.fontSize = '11px'; indicator.textContent = `${results.length ? state.page * 20 + 1 : 0}–${Math.min(results.length, (state.page + 1) * 20)} of ${results.length} · ${state.page + 1}/${pages}`; pageRow.append(first, prev, indicator, next, last); resultPane.scrollTop = 0;
     }
     function boundsHandles() {
@@ -1764,8 +2127,27 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
     for (const type of ['pointercancel', 'lostpointercapture']) mapCanvas.addEventListener(type, e => endBoundsDrag(e, false), true);
     mapCanvas.addEventListener('wheel', e => { if (boundsDrag || atlasEditor?.isDragging()) { e.preventDefault(); e.stopImmediatePropagation(); } }, { capture: true, passive: false });
     window.addEventListener('keydown', e => { if (e.key === 'Escape' && boundsDrag) { e.preventDefault(); e.stopImmediatePropagation(); const id = boundsDrag.id; boundsDrag = null; mapCanvas.style.cursor = ''; if (mapCanvas.hasPointerCapture(id)) mapCanvas.releasePointerCapture(id); draw(); } }, true);
-    let pendingFocus = new URLSearchParams(location.search).get('focus');
-    function focusFromURL() { if (!pendingFocus || !worldOrigin || !map.viewport().w) return; const coords = pendingFocus.split(',').map(Number); pendingFocus = null; if (coords.length === 2 && coords.every(Number.isFinite)) frame(coords[0] - 16, coords[1] - 16, coords[0] + 17, coords[1] + 17); }
+    const initialMapParams = new URLSearchParams(location.search);
+    let pendingFocus = initialMapParams.get('focus');
+    let pendingAlignedView=initialMapParams.get('alignedView');
+    function focusFromURL() {
+        if(!worldOrigin||!map.viewport().w)return;
+        if(pendingAlignedView){
+            const [x,z,scale]=pendingAlignedView.split(',').map(Number);pendingAlignedView=null;
+            if([x,z,scale].every(Number.isFinite)&&scale>0&&!gpsFollow){map.zoom(scale/map.viewport().scale);map.center(x-worldOrigin.x,z-worldOrigin.z,0);}
+        }else if(pendingFocus){const coords=pendingFocus.split(',').map(Number);pendingFocus=null;if(coords.length===2&&coords.every(Number.isFinite))frame(coords[0]-16,coords[1]-16,coords[0]+17,coords[1]+17);}
+    }
+    function alignedDimensionView(target) {
+        const view=map.viewport();if(!worldOrigin||!view.w||!view.scale)return null;
+        const [x,z]=map.screenToImage(mapCanvas.clientWidth/2,mapCanvas.clientHeight/2);
+        const ratio=dimensionScale(dimensionName)/dimensionScale(target);
+        return [(worldOrigin.x+x)*ratio,(worldOrigin.z+z)*ratio,view.scale/ratio];
+    }
+    for(const link of links)link.addEventListener('click',event=>{
+        const target=link.dataset.dimension;if(live||target===dimensionName||!link.dataset.pff||event.button!==0||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
+        const aligned=alignedDimensionView(target);if(!aligned)return;
+        event.preventDefault();const url=new URL(link.href,location.href);url.searchParams.set('alignedView',aligned.join(','));location.assign(url.href);
+    });
     // Reuse the same ordered Places and camera flight as manual navigation.
     let tourTimer = 0, touring = false, tourIndex = 0;
     function stopPlaceTour() {
@@ -1775,7 +2157,7 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         if (w && scale) map.center((mapCanvas.clientWidth / 2 - px) / scale, (mapCanvas.clientHeight / 2 - py) / scale);
     }
     function startPlaceTour() {
-        if (gpsFollow || live || new URLSearchParams(location.search).has('focus') || editing || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+        if (gpsFollow || live || (new URLSearchParams(location.search).has('focus') || initialMapParams.has('alignedView')) || editing || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
         touring = true; tourIndex = 0;
         function visit() {
             if (!touring) return;
@@ -1865,7 +2247,11 @@ main[data-gps=active] .atlas-gps-zoom{display:flex}
         hoverSerial++;
         coords.textContent = '';
     });
-    const terrainCommand = p => depthAt(...p).then(y => y === null ? null : `tp @s ${p[0]} ${y + 1} ${p[1]}`);
+    function dimensionTP(dimension,x,y,z) {
+        const d={overworld:'overworld',nether:'the_nether',end:'the_end'}[normalizedDimension(dimension)];
+        return d&&[x,y,z].every(Number.isFinite)?`/execute in minecraft:${d} run tp @s ${x} ${y} ${z}`:null;
+    }
+    const terrainCommand = p => depthAt(...p).then(y => y === null ? null : dimensionTP(dimensionName,p[0],y+1,p[1]));
     // A selected, attached field gives iOS a synchronous clipboard path even
     // when the asynchronous Clipboard API is unavailable or rejects the write.
     function copySelectedText(command) {

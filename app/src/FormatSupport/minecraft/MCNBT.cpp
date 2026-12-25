@@ -130,13 +130,23 @@ MCSign::MCSign(MCNodeMap &entityNodeMap) : MCTileEntity(entityNodeMap)
 
 
 
+std::string MCJavaBookID(const std::string& id)
+{
+    const std::string name = id.find(':') == std::string::npos ? "minecraft:" + id : id;
+    if(name=="minecraft:written_book" || name=="minecraft:writable_book" || name=="minecraft:book" || name=="minecraft:enchanted_book") return name;
+    return {};
+}
+
 static void ReadBook(MCNodeMap& item, MCSlot& slot)
 {
     if (slot.fBlockName != "minecraft:written_book" && slot.fBlockName != "minecraft:writable_book") return;
     MCNode* data = item["tag"];
     if (auto* components = item["components"]; components && components->GetType() == TAG_COMPOUND) {
         auto& fields=static_cast<MCCompoundNode*>(components)->GetNodeMap();
-        data=fields[slot.fBlockName=="minecraft:written_book"?"minecraft:written_book_content":"minecraft:writable_book_content"];
+        const char* key=slot.fBlockName=="minecraft:written_book"?"written_book_content":"writable_book_content";
+        auto* content=fields[std::string("minecraft:")+key];
+        if(!content) content=fields[key];
+        if(content && content->GetType()==TAG_COMPOUND) data=content;
     }
     if (!data || data->GetType()!=TAG_COMPOUND) return;
     auto& fields=static_cast<MCCompoundNode*>(data)->GetNodeMap();
@@ -384,7 +394,8 @@ static void ReadStoredItem(MCNodeMap& item,std::vector<MCSlot>& result,int slot,
     const auto id=javaID.empty()?MCNBTString(item["Name"]):javaID;
     if(id.empty() || id=="minecraft:air") return;
     auto* count=item["count"]?item["count"]:item["Count"];
-    MCSlot info(id,slot,count?int(MCNBTNumber(count)):1);
+    const auto bookID=MCJavaBookID(id);
+    MCSlot info(bookID.empty()?id:bookID,slot,count?int(MCNBTNumber(count)):1);
     if(info.fCount<=0) return;
     info.slotPath=path;
     info.objectKind=MCJavaObjectKind(item,&info.objectSize);
@@ -429,6 +440,31 @@ MCChest::MCChest(MCNodeMap &entityNodeMap) : MCTileEntity(entityNodeMap)
     auto* items=entityNodeMap["Items"]?entityNodeMap["Items"]:entityNodeMap["items"];
     ReadStoredItems(items,contents,"",0,false);
     if(auto* book=CompoundFields(entityNodeMap["Book"]?entityNodeMap["Book"]:entityNodeMap["book"])) ReadStoredItem(*book,contents,0,"0",0);
+}
+
+bool MCJavaBookDisplay(MCNodeMap& fields, MCChest& book)
+{
+    const auto entity=MCNBTString(fields["id"]);
+    if(entity!="minecraft:item_frame" && entity!="minecraft:glow_item_frame" && entity!="minecraft:item_display") return false;
+    auto* item=CompoundFields(fields["Item"]?fields["Item"]:fields["item"]);
+    if(!item) return false;
+    auto id=MCNBTString((*item)["id"]); if(id.empty()) id=MCNBTString((*item)["Name"]);
+    if(MCJavaBookID(id).empty()) return false;
+    auto* pos=fields["Pos"];
+    if(!pos || pos->GetType()!=TAG_LIST) return false;
+    auto& coordinates=static_cast<MCListNode*>(pos)->GetValue();
+    if(coordinates.size()!=3) return false;
+    int xyz[3];
+    for(size_t i=0;i<3;++i) {
+        auto* node=coordinates[i];
+        if(!node || (node->GetType()!=TAG_DOUBLE && node->GetType()!=TAG_FLOAT)) return false;
+        const double v=MCNBTNumber(node); if(!std::isfinite(v)||std::abs(v)>30000000) return false;
+        xyz[i]=int(std::floor(v));
+    }
+    ReadStoredItem(*item,book.contents,0,"0",0);
+    if(book.contents.empty() || !book.contents.front().objectKind.empty()) return false;
+    book.entityID=entity;book.x=xyz[0];book.y=xyz[1];book.z=xyz[2];book.ordinaryChest=false;book.villageName="None";
+    return true;
 }
 
 namespace {

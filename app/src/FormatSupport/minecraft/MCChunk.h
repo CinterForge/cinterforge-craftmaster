@@ -75,10 +75,36 @@ struct MCDecodedSection
     int packedCount = 0;
 };
 
+// Saved merchant offer; player-specific discounts can change in game.
+struct MCTradeItem {
+    std::string id, enchantments;
+    int count=0;
+};
+struct MCTradeOffer {
+    MCTradeItem buy, buyB, sell;
+    int uses=0, maxUses=0, demand=0, specialPrice=0;
+    double priceMultiplier=0;
+};
 struct MCVillageEntityPoint
 {
     int x=0, z=0, y=0;
     std::string extra, name, uuid;
+    bool wandering=false;
+    int level=0;
+    std::vector<MCTradeOffer> trades;
+};
+// Saved biome samples use the Java 4-block lattice. Inclusive vertical
+// runs keep uniform columns compact; never allocate a biome image.
+struct MCBiomeRun {
+    int x=0, z=0, minY=0, maxY=0;
+    std::string type;
+};
+// Inclusive block bounds from saved Java structure starts (not references).
+struct MCGeneratedStructure {
+    std::string type;
+    int chunkX=0, chunkZ=0;
+    int minX=0, minY=0, minZ=0, maxX=0, maxY=0, maxZ=0;
+    bool Valid() const;
 };
 class MCChunk{
 public:
@@ -102,6 +128,9 @@ public:
     void GetStructureList(std::vector<MCStructure *> &structures);
 
     void GetVillageList(std::vector<MCVillageInfo *> &villages);
+    bool GetBiomeRuns(std::vector<MCBiomeRun>& runs);
+    bool GetGeneratedStructures(std::vector<MCGeneratedStructure>& structures);
+    bool GetBuildCandidates(std::vector<MCGeneratedStructure>& builds);
     void GetVillageEntityPoints(std::vector<MCVillageEntityPoint> &villagers,
                                 std::vector<MCVillageEntityPoint> &ironGolems);
 
@@ -122,7 +151,7 @@ private:
     
     void ReadJavaPaletteStates(MCCompoundNode* palEntryNode,
                                std::map<std::string, std::string>& outStates);
-    bool BuildDecodedSection(MCCompoundNode* sectionNode, MCDecodedSection& outSection);
+    bool BuildDecodedSection(MCCompoundNode* sectionNode, MCDecodedSection& outSection, bool resolveBlocks = true);
     MCNodeMap chunkNodeMap;
     MCNodeList chunkNodeList;
     

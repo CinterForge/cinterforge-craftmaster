@@ -253,7 +253,8 @@ class Players:
         """Parse only bounded native console replies; never expose raw log text."""
         rows = {}
         dimensions = {'minecraft:overworld':'overworld', 'minecraft:the_nether':'nether',
-                      'minecraft:nether':'nether', 'minecraft:the_end':'end'}
+                      'minecraft:nether':'nether', 'minecraft:the_end':'end', 'minecraft:end':'end',
+                      'overworld':'overworld','nether':'nether','the_nether':'nether','end':'end','the_end':'end'}
         if edition == 'java':
             sample=self._java_sample(raw,token)
             if sample is None: return None

@@ -71,6 +71,7 @@ def main() -> int:
     p.add_argument('--smoke',action='store_true',help='Lifecycle: small real-world conversion and one incremental update')
     a=p.parse_args()
     if not a.cli.is_file() or not a.fixture.is_file():raise RuntimeError('Missing CLI or fixture')
+    run(a.cli, 'self-test', '--data-dir', a.data_dir)
     root=a.acceptance_root
     root.mkdir(parents=True,exist_ok=True)
     # Run on a fresh dedicated fixture root to avoid touching the user's saves.
