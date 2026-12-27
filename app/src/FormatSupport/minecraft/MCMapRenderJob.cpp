@@ -1364,46 +1364,40 @@ static bool MCStreamLayerOverview(const std::string& root, const std::string& la
     const int width = std::min(512,fullWidth);
     const int height = std::min(512,fullHeight);
     std::vector<unsigned char> pixels((size_t)width*height*channels,0);
-    struct Slot { MCTileCoord key; MCImageBuffer image; uint64_t touch; };
-    std::vector<Slot> loaded;
-    uint64_t tick = 0;
-    auto release = [&loaded]() { for (Slot& s:loaded) MCStreamImageFree(s.image); };
-    auto get = [&](const MCTileCoord& coord) -> const MCImageBuffer*
-    {
-        for (Slot& slot : loaded)
-            if (slot.key == coord) { slot.touch=++tick; return &slot.image; }
-        MCImageBuffer decoded;
-        if (!MCStreamImageLoad(MCStreamLayerPath(root,layer,coord.first,coord.second),decoded))
-            return nullptr;
-        if (decoded.channels != channels || decoded.imageSize.h != 512 || decoded.imageSize.v != 512)
-        {
-            MCStreamImageFree(decoded);
-            return nullptr;
+    // Group the original nearest-neighbour samples by source tile. A scanline
+    // traversing more than eight tiles repeatedly evicted and decoded the same
+    // PNGs on every row. Tile-major traversal decodes each needed tile once,
+    // retaining the exact sample coordinates and bounded image memory.
+    struct SampleSpan { int tile, begin, end; };
+    auto samples=[](int full, int count, std::vector<int>& offsets) {
+        std::vector<SampleSpan> spans;
+        offsets.resize(count);
+        for (int p=0;p<count;++p) {
+            const int64_t sample=std::min<int64_t>(full-1,((int64_t)p*full + full/2)/count);
+            const int tile=int(sample/512);
+            offsets[p]=int(sample%512);
+            if (spans.empty() || spans.back().tile!=tile) spans.push_back({tile,p,p+1});
+            else spans.back().end=p+1;
         }
-        if (loaded.size() == 8)
-        {
-            auto oldest=std::min_element(loaded.begin(),loaded.end(),[](const Slot& a,const Slot& b)
-            { return a.touch<b.touch; });
-            MCStreamImageFree(oldest->image);
-            *oldest=Slot{coord,decoded,++tick};
-            return &oldest->image;
-        }
-        loaded.push_back(Slot{coord,decoded,++tick});
-        return &loaded.back().image;
+        return spans;
     };
-    for (int py=0;py<height;++py)
-        for (int px=0;px<width;++px)
-        {
-            const int64_t sx=std::min<int64_t>(fullWidth-1,((int64_t)px*fullWidth + fullWidth/2)/width);
-            const int64_t sy=std::min<int64_t>(fullHeight-1,((int64_t)py*fullHeight + fullHeight/2)/height);
-            const MCTileCoord key(minRX + (int)(sx/512), minRZ + (int)(sy/512));
-            if (source.find(key)==source.end()) continue;
-            const MCImageBuffer* tile=get(key);
-            if (!tile) { release(); return false; }
-            const unsigned char* p=tile->pixels+(sy%512)*tile->rowBytes+(sx%512)*channels;
+    std::vector<int> xOffsets,yOffsets;
+    const auto xs=samples(fullWidth,width,xOffsets), ys=samples(fullHeight,height,yOffsets);
+    for (const auto& y:ys) for (const auto& x:xs) {
+        const MCTileCoord key(minRX+x.tile,minRZ+y.tile);
+        if (source.find(key)==source.end()) continue;
+        MCImageBuffer tile{};
+        if (!MCStreamImageLoad(MCStreamLayerPath(root,layer,key.first,key.second),tile)) return false;
+        if (tile.channels!=channels || tile.imageSize.h!=512 || tile.imageSize.v!=512) {
+            MCStreamImageFree(tile);
+            return false;
+        }
+        for (int py=y.begin;py<y.end;++py) for (int px=x.begin;px<x.end;++px) {
+            const unsigned char* p=tile.pixels+yOffsets[py]*tile.rowBytes+xOffsets[px]*channels;
             memcpy(pixels.data()+((size_t)py*width+px)*channels,p,channels);
         }
-    release();
+        MCStreamImageFree(tile);
+    }
     MCImageBuffer output{};
     output.imageSize.h=width;
     output.imageSize.v=height;
@@ -2609,6 +2603,8 @@ void MCMapRenderJob::WorkerMainStreaming()
           " Bedrock replaced=" + std::to_string(replacedBedrock) +
           " Bedrock reused=" + std::to_string(reusedBedrock),fStatePath);
 
+    fPhase = kRenderPhaseWritingFinalImages;
+    MCLog("STREAM finalizing: packaging map tiles and PFF",fStatePath);
     bool changed = !changedBase.empty();
     bool propertyChanged = false;
     if (!MCStreamWriteProperties(zoomifyRoot,levels,propertyChanged))
@@ -2628,6 +2624,7 @@ void MCMapRenderJob::WorkerMainStreaming()
         const std::string output = fMapPathPartial + layer.second.second;
         if (changed || !fs::is_regular_file(output))
         {
+            MCLog("STREAM finalizing: composing " + layer.first + " overview",fStatePath);
             if (!MCStreamLayerOverview(zoomifyRoot,layer.first,byCoord,
                     minRX,minRZ,(int)fullWidth,(int)fullHeight,layer.second.first,output))
             {
@@ -2647,6 +2644,7 @@ void MCMapRenderJob::WorkerMainStreaming()
     if (poiDecoded || !fs::is_regular_file(poiPath) ||
         !MCStreamReadText(poiIndexPath.string(),oldPOIIndex) || oldPOIIndex!=poiIndex.str())
     {
+        MCLog("STREAM finalizing: merging cached POI regions",fStatePath);
         fWorld->ResetPOICollections();
         std::vector<MCVillageEntityPoint> villagers,golems;
         for (const auto& entry:poiReceipts)
@@ -2680,7 +2678,9 @@ void MCMapRenderJob::WorkerMainStreaming()
                 if (!activeRegion(false)) { fail("Cannot clear active region POI."); return; }
             }
         }
+        MCLog("STREAM finalizing: assigning village objects",fStatePath);
         fWorld->FinalizePOICollections(villagers,golems);
+        MCLog("STREAM finalizing: writing world POI index",fStatePath);
         if (!fWorld->WriteCollectedPOIs(fMapPathPartial))
         { fail("Streaming POI export failed."); return; }
         bool indexChanged=false;
@@ -2748,7 +2748,7 @@ void MCMapRenderJob::WorkerMainStreaming()
     }
     if (ec) { fail("Cannot enumerate completed pyramid journal."); return; }
 
-    fPhase = kRenderPhaseWritingFinalImages;
+    MCLog("STREAM finalizing: committing map artifacts",fStatePath);
     if (bedrockNeedsExport) bedrock.ReportEntityDiagnostics(fStatePath);
     if (last)
     {
@@ -2776,6 +2776,7 @@ void MCMapRenderJob::WorkerMainStreaming()
         }
         if (bedrockNeedsExport)
         {
+            MCLog("STREAM finalizing: packaging Bedrock world",fStatePath);
             if (!bedrock.PackageToMCWorld(bedrockArchive,fStatePath))
             { fail("Bedrock mcworld packaging failed."); return; }
             bool archiveHashOK=false;

@@ -99,15 +99,20 @@ class RangeHandler(SimpleHTTPRequestHandler):
         return stream
 
     def copyfile(self, source, output):
-        if self.byte_range is None:
-            return super().copyfile(source, output)
-        remaining = self.byte_range[1] - self.byte_range[0] + 1
-        while remaining:
-            data = source.read(min(1024 * 1024, remaining))
-            if not data:
-                break
-            output.write(data)
-            remaining -= len(data)
+        try:
+            if self.byte_range is None:
+                return super().copyfile(source, output)
+            remaining = self.byte_range[1] - self.byte_range[0] + 1
+            while remaining:
+                data = source.read(min(1024 * 1024, remaining))
+                if not data:
+                    break
+                output.write(data)
+                remaining -= len(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # Browser navigation/refresh may abandon a tile or PFF response.
+            # The caller still closes the source; do not report a server fault.
+            self.close_connection = True
 
 
 SOUND_FILES = ('Atlas.mp3', 'Updating.mp3')
@@ -594,6 +599,14 @@ class TestPreview:
             return "/atlas/" + key + atlas.state()["url"]
         return None
 
+    def current_live_atlas(self, key):
+        if key != self.management.selected or self.management.rows.get(key, {}).get('edition') != 'java':
+            return None
+        atlas = self.live_conversions.get(key)
+        if atlas and not any(p.is_symlink() for p in (atlas.root, *atlas.root.parents)):
+            return atlas
+        return None
+
     def current_atlas_url(self, handler):
         """Select the current world, never an arbitrary or private public map."""
         key = self.management.selected
@@ -608,6 +621,9 @@ class TestPreview:
         url = self.editable_atlas_url(key)
         if url:
             return url
+        live = self.current_live_atlas(key)
+        if live and live.phase not in ('failed', 'complete'):
+            return '/atlas/' + key + '/live/'
         if not (os.environ.get('CINTER_DEPLOY_PUBLIC_HOST') or self.bind_address == '127.0.0.1'):
             return None
         folder = Path(row['path'])
@@ -663,11 +679,27 @@ class TestPreview:
                 .replace('__WORLD_DATA__', escape(json.dumps(card), quote=True)).encode('utf-8'))
 
     def public_current_asset(self, path):
-        """Anonymous GET/HEAD is limited to the selected completed Atlas.
+        """Anonymous GET/HEAD is limited to the selected public Atlas.
 
-        Use its existing scoped route and final viewer assets, not the entire
-        world folder, a live conversion, or any game-world archive.
+        Use only existing scoped viewer routes for the selected public world,
+        including the live rendition during an update. Never expose raw saves,
+        private worlds, management APIs, or game-world archives.
         """
+        live = re.fullmatch(r'/atlas/([0-9a-f]{24})/live(/(?:test-state|Maps/.+|Sounds/.+)?)', path)
+        if live:
+            key, relative = live.groups()
+            atlas = self.current_live_atlas(key)
+            if atlas is None or relative is None:
+                return False
+            if relative in ('/', '/test-state'):
+                return True
+            # Only allow assets recognized by the existing scoped renderer.
+            # Capabilities is synthesized as read-only for a live conversion.
+            if unquote(relative) == '/Maps/' + atlas.world + '/MapCapabilities.json':
+                return True
+            if relative == '/Sounds/Tracks.json':
+                return True
+            return atlas.allowed(relative)
         match = re.fullmatch(r'/atlas/([0-9a-f]{24})(/(?:Worlds|Maps|Sounds)/.+)', path)
         if not match or match.group(1) != self.management.selected:
             return False
@@ -1086,7 +1118,7 @@ class TestPreview:
                     # Same visibility boundary as the current public Atlas. Other
                     # worlds require admin access; published static snapshots are offline.
                     if key not in owner.management.rows or (not owner.management_authorized(self) and
-                            (key != owner.management.selected or not owner.editable_atlas_url(key))):
+                            (key != owner.management.selected or not (owner.editable_atlas_url(key) or owner.current_live_atlas(key)))):
                         self.send_error(403); return None
                     body=json.dumps(owner.management.players.live_positions(key),allow_nan=False).encode('utf-8')
                     self.send_response(200); self.send_header('Content-Type','application/json')
@@ -1116,8 +1148,12 @@ class TestPreview:
                 if owner.management and path == '/':
                     body = owner.current_world_card(self)
                     if body is None:
-                        self.send_response(302); self.send_header('Location', '/admin/')
-                        self.send_header('Content-Length', '0'); self.end_headers(); return None
+                        if owner.management_authorized(self):
+                            self.send_response(302); self.send_header('Location', '/admin/')
+                            self.send_header('Content-Length', '0'); self.end_headers(); return None
+                        # Visitors should never be sent to a login just because
+                        # the current map has not finished its first update.
+                        self.send_error(404, 'No current world map available'); return None
                     self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8')
                     self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Length', str(len(body)))
                     self.end_headers(); return io.BytesIO(body)
@@ -1398,6 +1434,8 @@ class TestPreview:
                                     prefix = '/atlas/' + key if state['phase'] == 'complete' else live_scope
                                     state['url'] = prefix + state['url']
                                 if state['phase'] == 'failed':
+                                    if anonymous:
+                                        state.pop('message', None)  # Operational diagnostics are admin-only.
                                     previous = listener.catalog.get(key, {}).get('atlas')
                                     if previous and previous.completed_atlas():
                                         state['previous_url'] = '/atlas/' + key + previous.state()['url']

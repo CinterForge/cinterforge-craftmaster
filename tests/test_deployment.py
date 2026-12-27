@@ -1267,7 +1267,7 @@ def test_current_atlas_is_entry_for_local_and_remote(tmp_path,monkeypatch):
         page.unlink()
         assert request('/')[2]=='/admin/'
         management.selected=None
-        assert request('/')[2]=='/admin/' and request('/',proxy)[2]=='/admin/'
+        assert request('/')[2]=='/admin/' and request('/',proxy)[0]==404
         assert request('/atlas',proxy)[0]==404
         assert request('/portfolio',proxy)[0]==404
         assert request('/editor',shortcut_session)[0]==404
@@ -1527,3 +1527,56 @@ def test_deployment_controller_owners_are_separate(tmp_path, monkeypatch):
     assert ssh.controller(tmp_path, tmp_path/'Published.zip') == ssh.install + '/Controllers/PublishedDeployment'
     assert ssh.install + '/Controllers/Deployment' in commands[1]
     assert ssh.install + '/Controllers/PublishedDeployment' in commands[3]
+
+
+def test_current_live_atlas_public_read_only(tmp_path, monkeypatch):
+    from urllib.parse import urlencode
+    monkeypatch.setenv('CINTER_DEPLOY_PUBLIC_HOST','example.org')
+    monkeypatch.setenv('CINTER_DEPLOY_ADMIN_HTTPS_PROXY','1')
+    key='a'*24; other='b'*24
+    world=tmp_path/'Candlewood'; world.mkdir(); (world/'level.dat').touch()
+    row={'id':key,'edition':'java','path':str(world),'export':'Candlewood','name':'Candlewood','current':False}
+    management=Mock(); management.selected=key; management.rows={key:row,other:{**row,'id':other}}
+    management.inventory.return_value={}; management.players.live_positions.return_value={'players':[]}
+    view=Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=management,hosted_catalog={'worlds':[row]})
+    view.admin_verifier=dep.admin_verifier('fixture-password')
+    live=view.begin_live_conversion(row); view.live_conversions[other]=live
+    maps=live.maps; dim=maps/'Overworld'; dim.mkdir(parents=True)
+    (maps/'LiveMap.json').write_text(json.dumps({'dimensions':[{'name':'Overworld','state':'rendering'}]}))
+    (dim/'Live Map.htm').write_text('<html>live viewer</html>'); (dim/'LiveMap.status').write_text('rendering')
+    (dim/'LiveMap POIs.json').write_text('{}')
+    tiles=dim/'Candlewood Zoomify'/'TileGroup0'; tiles.mkdir(parents=True); (tiles/'0-0-0.png').write_bytes(b'1234567890')
+    (maps/'MapPlayers.json').write_text('{"players":[]}')
+    proxy={'Host':'example.org','X-Forwarded-Proto':'https','Origin':'https://example.org'}
+    prefix='/atlas/'+key; live_url=prefix+'/live/'; map_url=live_url+'Maps/Candlewood/'
+    with view:
+        def request(path, method='GET', headers=None, body=None):
+            conn=http.client.HTTPConnection('127.0.0.1',view.server.server_port,timeout=5)
+            conn.request(method,path,headers={**proxy,**(headers or {})},body=body)
+            res=conn.getresponse(); result=res.status,res.read(),res.getheader('Location'),res.getheader('Set-Cookie');conn.close();return result
+        assert request('/atlas/')[2]==live_url
+        assert live_url.encode() in request('/')[1]
+        assert request(live_url)[0]==200
+        assert json.loads(request(live_url+'test-state')[1])['url'].startswith(live_url)
+        assert request(map_url+'Overworld/Live%20Map.htm')[:2]==(200,b'<html>live viewer</html>')
+        assert request(map_url+'LiveMap.json')[0]==200
+        assert request(map_url+'MapCapabilities.json')[:2]==(200,b'{"editable":false}')
+        assert request(map_url+'Overworld/Candlewood%20Zoomify/TileGroup0/0-0-0.png',headers={'Range':'bytes=2-5'})[:2]==(206,b'3456')
+        assert request(map_url+'Overworld/Candlewood%20Zoomify/TileGroup0/0-0-0.png',method='HEAD')[0]==200
+        assert request(prefix+'/positions')[0]==200
+        assert request('/atlas/'+other+'/live/')[0]==403
+        assert request('/atlas/'+other+'/live/test-state')[0]==403
+        assert request(prefix+'/live')[0]==403
+        assert request(live_url+'Maps/Candlewood/../../level.dat')[0]==403
+        assert request(live_url+'Maps/Candlewood/Overworld/private.dat')[0]==403
+        assert request(live_url+'Worlds/Candlewood/Candlewood.mcworld')[0]==403
+        assert request(prefix+'/Maps/Candlewood/MapAnnotations.json',method='POST',headers={'Content-Type':'application/json'},body='{}')[0]==403
+        assert request('/api/bedrock/report')[0]==403
+        assert b'type="password"' in request('/admin/')[1]
+        assert b'type="password"' in request('/editor')[1]
+        status,_,_,cookie=request('/admin/login',method='POST',headers={'Content-Type':'application/x-www-form-urlencoded'},body=urlencode({'password':'fixture-password'}))
+        assert status==303
+        assert request(map_url+'MapCapabilities.json',headers={'Cookie':cookie.split(';')[0]})[1]==b'{"editable":false}'
+        live.phase='failed'; live.failure_message='private origin path'
+        assert b'private origin path' not in request(live_url+'test-state')[1]
+        assert request('/')[0]==404 and request('/atlas')[0]==404
