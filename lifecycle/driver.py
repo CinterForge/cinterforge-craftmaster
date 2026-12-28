@@ -5825,6 +5825,9 @@ def main(argv: list[str]) -> int:
         sys.stdout, sys.stderr = Tee(original_out), Tee(original_err)
         try:
             say('START ' + ' '.join(logged_argv))
+            if argv and (argv[0] in ('publish', 'deploy') or (argv[0] == 'all' and argv[2:3] == ['publish'])):
+                subprocess.run([sys.executable, '-B', '-m', 'cf.hosted.federation_publish',
+                                'craftmaster', *logged_argv], cwd=REPO.parent / 'CinterForgeServer', check=True)
             dispatch(argv)
             code = 0
         except KeyboardInterrupt:
