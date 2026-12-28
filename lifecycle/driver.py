@@ -32,7 +32,7 @@ import time
 import urllib.request
 import urllib.error
 import uuid
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 from lifecycle import minecraft_data
 from data import CinterForgeJava as java_runtime
@@ -533,12 +533,37 @@ def _runtime_env_publication(doc: dict, target: str, arch: str) -> dict:
     return entry
 
 
+def _local_runtime_env(archive, staged, target, arch):
+    """Read the owner's exact accepted Build/Stage/Test closure."""
+    test_path = staged.with_suffix('.test.json')
+    if not all(_runtime_env_regular(p) for p in (archive, staged, test_path)):
+        raise RuntimeError(f'Local Server RuntimeEnv not accepted for {target}/{arch}')
+    test = json.loads(test_path.read_text(encoding='utf-8'))
+    if not isinstance(test, dict):
+        raise RuntimeError('Invalid local Server RuntimeEnv Test receipt')
+    digest, size = test.get('archive_sha256'), test.get('bytes')
+    _runtime_env_test(test, target, arch, digest, size)
+    _runtime_env_archive(archive, target, arch, digest, size)
+    if staged.stat().st_size != size or sha(staged) != digest:
+        raise RuntimeError('Local Server RuntimeEnv Build and Stage differ')
+    return test
+
+
+def _prepare_server_dependency(owner, operation, target, offline):
+    # Use exact authored owner code, not a timestamp-valid stale .pyc.
+    producer = owner / 'cf/build_cinterforge/runtime/developer_runtime_bundle.py'
+    code = ('import runpy, sys; runpy.run_path(sys.argv[1])[sys.argv[2]]'
+            '(sys.argv[3], offline=sys.argv[4] == "1")')
+    subprocess.run([sys.executable, '-B', '-c', code, str(producer), operation, target, '1' if offline else '0'],
+                   cwd=owner, env=dict(os.environ, CINTER_BUILDS_ROOT=str(BUILDS), PYTHONPATH=str(owner)), check=True)
+
+
 def setup_runtime_env(target: str, *, offline: bool, foreign_test: bool = False) -> dict | None:
     """Acquire only the native hosting dependency, not the converter's toolchain.
 
-    Do not launch another owner lifecycle over a running Server all-platform
-    build. A complete local checkout consumes the current accepted owner ZIP;
-    an absent checkout consumes the owner's exact beta publication instead.
+    A complete local checkout consumes the accepted owner ZIP, reconciling
+    incomplete or changed generated outputs through the owner during Setup.
+    An absent checkout consumes the exact beta publication instead.
     """
     if foreign_test:
         if target != 'win' or native_target() != 'mac' or os.environ.get('CINTER_CRAFTMASTER_REFERENCE_ROOT'):
@@ -556,22 +581,16 @@ def setup_runtime_env(target: str, *, offline: bool, foreign_test: bool = False)
         if not all(_runtime_env_regular(p) for p in (owner / 'Cinter', owner / 'requirements.txt',
                                                      owner / 'cf/io/CinterIO.py', producer)):
             raise RuntimeError('Incomplete or linked local Server checkout: ' + str(owner))
-        test_path = staged.with_suffix('.test.json')
-        if not all(_runtime_env_regular(p) for p in (archive, staged, test_path)):
-            raise RuntimeError(f'Local Server RuntimeEnv not accepted; finish local Server ./Cinter all {target}')
-        test = json.loads(test_path.read_text(encoding='utf-8'))
-        if not isinstance(test, dict):
-            raise RuntimeError('Invalid local Server RuntimeEnv Test receipt')
-        digest, size = test.get('archive_sha256'), test.get('bytes')
-        _runtime_env_test(test, target, arch, digest, size)
-        # The owner Test receipt identifies an accepted artifact, not a
-        # particular checkout revision. Use the same versioned receipt
-        # contract as the published distribution; producer SHA is provenance.
-        # Server alone decides when to invalidate/reissue its Test receipts.
-        # A consumer must not maintain a second producer-source allowlist.
-        _runtime_env_archive(archive, target, arch, digest, size)
-        if staged.stat().st_size != size or sha(staged) != digest:
-            raise RuntimeError('Local Server RuntimeEnv Build and Stage differ; finish Server lifecycle')
+        # Unsafe paths are not a stale dependency and must never be repaired.
+        for path in (archive, staged, staged.with_suffix('.test.json')):
+            if any(p.is_symlink() for p in (path, *path.parents)) or (path.exists() and not path.is_file()):
+                raise RuntimeError('Unsafe generated Server RuntimeEnv output: ' + str(path))
+        try:
+            test = _local_runtime_env(archive, staged, target, arch)
+        except (FileNotFoundError, RuntimeError, ValueError, KeyError, TypeError, BadZipFile) as exc:
+            say(f'Server RuntimeEnv {target}/{arch} requires preparation: {exc}')
+            _prepare_server_dependency(owner, 'prepare_runtimeenv', target, offline)
+            test = _local_runtime_env(archive, staged, target, arch)
         origin = 'local-server-test'
     else:
         from lifecycle.world_artifacts import public_request, public_http_error
@@ -726,9 +745,9 @@ def setup_standalone_host(target, *, offline):
     """Acquire the entire beta hosting closure in Setup, never at Start."""
     owner = REPO.parent / 'CinterForgeServer'
     if owner.exists() or owner.is_symlink():
-        # Existing local development uses owner Build/Stage, provider and launcher.
-        # Do not download or modify another active owner checkout.
-        candidate, built, provider, launcher, origin = _standalone_sources(target)
+        # Setup prepares the local dependency through its actual owner. Do not
+        # force a developer to rebuild unrelated Server environments manually.
+        candidate, built, provider, launcher, origin = _standalone_sources(target, prepare=True, offline=offline)
         _verify_standalone_payload(candidate, provider, launcher, 'win' if target == 'win' else 'linux')
         return {'origin': 'local-server'}
     from lifecycle.world_artifacts import public_request, public_http_error
@@ -832,21 +851,23 @@ def _verify_local_essentials(candidate: Path, data: Path) -> None:
                            'rebuild and stage Server before CraftMaster Setup/Start. Candidate: ' + str(candidate))
 
 
-def _standalone_sources(target):
-    """Resolve exact local owner inputs or the Setup-bound published closure."""
+def _standalone_sources(target, *, prepare=False, offline=False):
+    """Resolve exact owner inputs; only Setup may prepare local dependencies."""
     server = BUILDS / 'Applications/CinterForgeServer'
     owner = REPO.parent / 'CinterForgeServer'
     provider_target = 'win' if target == 'win' else 'linux'
     if owner.exists() or owner.is_symlink():
+        # The owner is the only freshness authority. In Setup it can refresh
+        # its generated outputs; all other consumers remain read-only.
+        if prepare:
+            _prepare_server_dependency(owner, 'prepare_hosting', target, offline)
+        else:
+            command = [sys.executable, '-B', '-c',
+                       'from cf.build_cinterforge.runtime.developer_runtime_bundle import verify_hosting_status; verify_hosting_status()']
+            subprocess.run(command, cwd=owner,
+                           env=dict(os.environ, CINTER_BUILDS_ROOT=str(BUILDS), PYTHONPATH=str(owner)), check=True)
         candidate = server / 'Staged/0.1.0/CinterForgeRuntime-0.1.0.zip'
         built = server / candidate.name
-        if not all(_runtime_env_regular(p) for p in (candidate, built)):
-            raise RuntimeError('Missing local Server deployment candidate; finish Server Build and Stage first')
-        if sha(built) != sha(candidate):
-            raise RuntimeError('Server deployment Build and Stage differ; finish the active Server lifecycle')
-        subprocess.run([sys.executable, '-B', '-c',
-                        'from cf.build_cinterforge.runtime.developer_runtime_bundle import verify_hosting_status; verify_hosting_status()'],
-                       cwd=owner, env=dict(os.environ, CINTER_BUILDS_ROOT=str(BUILDS), PYTHONPATH=str(owner)), check=True)
         _verify_local_essentials(candidate, REPO / 'data')
         return (candidate, built, BUILDS / 'Applications/CinterForgeServer/Dependencies/BedrockDisplay' / provider_target,
                 server / 'ServerSDK/Stage/ServerSDK/Bedrock/Display/launch.py', 'local-server')
@@ -5679,6 +5700,9 @@ def dispatch(args: list[str]) -> None:
                             or not _runtime_env_regular(staged.with_suffix('.test.json'))
                             or json.loads(staged.with_suffix('.test.json').read_text('utf-8')) != test):
                         raise RuntimeError('CraftMaster Setup references obsolete Server RuntimeEnv; rerun Setup for ' + target)
+                hosting = receipt.get('server_bedrock_hosting')
+                if isinstance(hosting, dict) and hosting.get('origin') == 'local-server':
+                    _standalone_sources(target)
                 say('Setup CURRENT ' + target + ': Server RuntimeEnv ' + digest)
             else:
                 say('Setup CURRENT ' + target + ': converter-only; no standalone RuntimeEnv binding')
