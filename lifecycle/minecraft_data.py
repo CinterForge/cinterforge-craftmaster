@@ -292,25 +292,35 @@ def discover_java_release(builds: Path, log) -> dict:
         raise RuntimeError('Invalid official Minecraft version metadata checksum')
     if metadata_url != f'https://piston-meta.mojang.com/v1/packages/{metadata_sha1}/{latest}.json':
         raise RuntimeError('Unexpected official Minecraft version metadata URL')
-    if latest == current['version']:
-        if metadata_sha1 != current['metadata_sha1'] or metadata_url != current['metadata_url']:
-            raise RuntimeError('Mojang changed metadata for the selected Java release; review required')
+    if latest == current['version'] and metadata_sha1 == current['metadata_sha1']:
         log(f'Minecraft Java latest stable release: {latest} (current)')
         return current
-    log(f'Minecraft Java stable update: {current["version"]} -> {latest}')
+    if latest == current['version']:
+        log(f'Minecraft Java {latest} metadata updated upstream; verifying official server identity')
+    else:
+        log(f'Minecraft Java stable update: {current["version"]} -> {latest}')
     metadata_path = data_root() / 'Java' / latest / 'version.json'
-    _download(metadata_url, metadata_path, log, sha1=metadata_sha1)
-    metadata = json_read(metadata_path)
-    if metadata['id'] != latest or metadata.get('type') != 'release':
-        raise RuntimeError('Official Minecraft version metadata does not match the stable release')
-    if metadata['javaVersion']['majorVersion'] != 25:
-        raise RuntimeError(f'Minecraft Java {latest} requires a different JDK; compatibility review required')
-    server = metadata['downloads']['server']
-    pin = _validate_java_pin({'version': latest, 'metadata_sha1': metadata_sha1,
-                              'metadata_url': metadata_url, 'server_sha1': server['sha1']})
-    if server['url'] != f"https://piston-data.mojang.com/v1/objects/{server['sha1']}/server.jar":
-        raise RuntimeError('Unexpected official Minecraft server download URL')
-    return pin
+
+    def metadata_pin(path):
+        try:
+            metadata = json_read(path)
+            if metadata['id'] != latest or metadata.get('type') != 'release':
+                raise RuntimeError('Official Minecraft version metadata does not match the stable release')
+            if metadata['javaVersion']['majorVersion'] != 25:
+                raise RuntimeError(f'Minecraft Java {latest} requires a different JDK; compatibility review required')
+            server = metadata['downloads']['server']
+            pin = _validate_java_pin({'version': latest, 'metadata_sha1': metadata_sha1,
+                                      'metadata_url': metadata_url, 'server_sha1': server['sha1']})
+            if server['url'] != f"https://piston-data.mojang.com/v1/objects/{server['sha1']}/server.jar":
+                raise RuntimeError('Unexpected official Minecraft server download URL')
+            return pin
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError(f'Invalid official Minecraft Java {latest} metadata: {exc}') from exc
+
+    # Validate the replacement before the downloader promotes it over an
+    # existing same-version metadata file. Never trust a changed hash alone.
+    _download(metadata_url, metadata_path, log, sha1=metadata_sha1, validator=metadata_pin)
+    return metadata_pin(metadata_path)
 
 
 def java_root(builds: Path) -> Path:
@@ -360,25 +370,30 @@ def verify_java(builds: Path) -> dict:
         if digest(metadata_path, 'sha1') != VERSION_SHA1:
             raise RuntimeError('Wrong Java metadata checksum; run ./Cinter setup data')
         metadata = json_read(metadata_path)
-        server = root / f'minecraft_server_{JAVA_VERSION}.jar'
         if metadata['id'] != JAVA_VERSION or metadata['downloads']['server']['sha1'] != SERVER_SHA1:
             raise RuntimeError('Wrong Java version or server pin')
-        # The official server pin and local generation receipt bind both reports
-        # to this version; never reuse an unsealed 26.2 or third-party report.
-        if digest(server, 'sha1') != SERVER_SHA1:
-            raise RuntimeError('Java server JAR checksum mismatch')
-        hashes = _report_hashes(root)
-        receipt = json_read(root / 'Datagen.json')
-        if receipt != {'version': JAVA_VERSION, 'server_sha1': SERVER_SHA1,
-                       'metadata_sha1': VERSION_SHA1, 'reports': hashes}:
-            raise RuntimeError('Java datagen receipt mismatch; run ./Cinter setup data')
-        blocks, registries = read_reports(root)
-        return {'version': JAVA_VERSION, 'server_sha1': SERVER_SHA1, 'reports': hashes,
-                'blocks': len(blocks), 'states': sum(len(b['states']) for b in blocks.values()),
-                'entities': len(registries['minecraft:entity_type']['entries']),
-                'block_entities': len(registries['minecraft:block_entity_type']['entries'])}
+        return _verify_java_reports(root, _java_pin())
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise RuntimeError('Minecraft data missing or invalid; run ./Cinter setup data: ' + str(exc)) from exc
+
+
+def _verify_java_reports(root: Path, pin: dict) -> dict:
+    # Datagen depends on the server JAR. Validate its exact bytes and the
+    # previous receipt before reusing reports after metadata-only revisions.
+    version = pin['version']
+    server = root / f'minecraft_server_{version}.jar'
+    if digest(server, 'sha1') != pin['server_sha1']:
+        raise RuntimeError('Java server JAR checksum mismatch')
+    hashes = _report_hashes(root)
+    receipt = json_read(root / 'Datagen.json')
+    if receipt != {'version': version, 'server_sha1': pin['server_sha1'],
+                   'metadata_sha1': pin['metadata_sha1'], 'reports': hashes}:
+        raise RuntimeError('Java datagen receipt mismatch; run ./Cinter setup data')
+    blocks, registries = read_reports(root)
+    return {'version': version, 'server_sha1': pin['server_sha1'], 'reports': hashes,
+            'blocks': len(blocks), 'states': sum(len(b['states']) for b in blocks.values()),
+            'entities': len(registries['minecraft:entity_type']['entries']),
+            'block_entities': len(registries['minecraft:block_entity_type']['entries'])}
 
 
 def _download(url: str, path: Path, log, *, sha1=None, validator=None, force=False, request=None):
@@ -422,7 +437,8 @@ def _download(url: str, path: Path, log, *, sha1=None, validator=None, force=Fal
                 raise RuntimeError('Download integrity failure: ' + url)
             os.replace(pending, path)
         except BaseException:
-            log("Failed download retained: " + str(pending))
+            stream.close()
+            pending.unlink(missing_ok=True)
             raise
 
 
@@ -527,9 +543,9 @@ def setup_java(builds: Path, log, run, *, offline=False) -> dict:
     selected = discover_java_release(builds, log)
     _select_java_pin(selected)
     try:
-        result = _setup_selected_java(builds, log, run)
+        result = _setup_selected_java(builds, log, run, previous=previous)
         # Do not advertise a new release until its JAR and generated reports
-        # are verified. Old versioned directories remain intact.
+        # are verified. Other versioned directories remain intact.
         if selected != previous:
             json_write(java_release_path(), selected)
             log(f'Minecraft Java {selected["version"]} verified and selected')
@@ -539,7 +555,7 @@ def setup_java(builds: Path, log, run, *, offline=False) -> dict:
         raise
 
 
-def _setup_selected_java(builds: Path, log, run, *, offline=False) -> dict:
+def _setup_selected_java(builds: Path, log, run, *, offline=False, previous=None) -> dict:
     try:
         result = verify_java(builds)
         log(f"Java {JAVA_VERSION} data cache verified: {result['blocks']} blocks, {result['states']} states")
@@ -555,6 +571,19 @@ def _setup_selected_java(builds: Path, log, run, *, offline=False) -> dict:
     if metadata['id'] != JAVA_VERSION or info['sha1'] != SERVER_SHA1:
         raise RuntimeError('Mojang metadata does not match the pinned server')
     server = root / f'minecraft_server_{JAVA_VERSION}.jar'
+    if (previous and previous['version'] == JAVA_VERSION
+            and previous['server_sha1'] == SERVER_SHA1
+            and previous['metadata_sha1'] != VERSION_SHA1):
+        try:
+            result = _verify_java_reports(root, previous)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            log(f'Java {JAVA_VERSION} cached reports need regeneration')
+        else:
+            json_write(root / 'Datagen.json', {'version': JAVA_VERSION,
+                       'server_sha1': SERVER_SHA1, 'metadata_sha1': VERSION_SHA1,
+                       'reports': result['reports']})
+            log(f'Java {JAVA_VERSION} metadata refreshed; verified server and datagen reports reused')
+            return result
     _download(info['url'], server, log, sha1=SERVER_SHA1)
     # Reuse the original RAG generator invocation, but require the full reports.
     # A partial --reports or jar-extraction fallback is not an accepted cache.

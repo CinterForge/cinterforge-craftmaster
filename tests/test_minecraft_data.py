@@ -2499,24 +2499,13 @@ console.log('Assembled Bedrock imports, native transport, forms, inventory and p
     def test_stable_java_patch_setup_verifies_and_persists_selection(self):
         previous = m._java_pin()
         self.addCleanup(m._select_java_pin, previous)
-        server = b'official server fixture'
-        server_hash = m.hashlib.sha1(server).hexdigest()
-        metadata = json.dumps({
-            'id': '26.4.1', 'type': 'release', 'javaVersion': {'majorVersion': 25},
-            'downloads': {'server': {'sha1': server_hash,
-                'url': f'https://piston-data.mojang.com/v1/objects/{server_hash}/server.jar'}}
-        }).encode()
-        metadata_hash = m.hashlib.sha1(metadata).hexdigest()
-        metadata_url = f'https://piston-meta.mojang.com/v1/packages/{metadata_hash}/26.4.1.json'
-        manifest = {'latest': {'release': '26.4.1', 'snapshot': '26.5-snapshot-1'},
-                    'versions': [{'id': '26.4.1', 'type': 'release',
-                                  'url': metadata_url, 'sha1': metadata_hash}]}
-        def acquire(url, path, log, *, sha1=None, **kwargs):
-            payload = metadata if url == metadata_url else server
-            self.assertEqual(m.hashlib.sha1(payload).hexdigest(), sha1)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(payload)
+        builds = Path('/unused-builds')
+        logs = []
+        datagen_calls = []
+        downloads = []
+
         def datagen(command, *, cwd, stage):
+            datagen_calls.append(command)
             reports = cwd / 'datagen/reports'
             m.json_write(reports / 'blocks.json', {'minecraft:fixture': {
                 'states': [{'id': 0, 'default': True}]}})
@@ -2524,20 +2513,92 @@ console.log('Assembled Bedrock imports, native transport, forms, inventory and p
                 'minecraft:block': {'entries': {'minecraft:fixture': {}}},
                 'minecraft:entity_type': {'entries': {'minecraft:fixture': {}}},
                 'minecraft:block_entity_type': {'entries': {'minecraft:fixture': {}}}})
-        builds = Path('/unused-builds')
-        with (patch.object(m.urllib.request, 'urlopen', return_value=io.BytesIO(json.dumps(manifest).encode())),
-              patch.object(m, '_download', side_effect=acquire),
-              patch.object(m, 'java_command', return_value='java')):
-            result = m.setup_java(builds, lambda _: None, datagen)
+
+        def acquire(server, revision, *, invalid=False, corrupt=False):
+            server_hash = m.hashlib.sha1(server).hexdigest()
+            server_url = f'https://piston-data.mojang.com/v1/objects/{server_hash}/server.jar'
+            metadata = json.dumps({
+                'id': '26.4.1', 'type': 'release', 'javaVersion': {'majorVersion': 26 if invalid else 25},
+                'downloads': {'server': {'sha1': server_hash, 'url': server_url}},
+                'releaseTime': revision,
+            }).encode()
+            metadata_hash = m.hashlib.sha1(metadata).hexdigest()
+            metadata_url = f'https://piston-meta.mojang.com/v1/packages/{metadata_hash}/26.4.1.json'
+            manifest = {'latest': {'release': '26.4.1', 'snapshot': '26.5-snapshot-1'},
+                        'versions': [{'id': '26.4.1', 'type': 'release',
+                                      'url': metadata_url, 'sha1': metadata_hash}]}
+            responses = {m.JAVA_RELEASE_MANIFEST: json.dumps(manifest).encode(),
+                         metadata_url: b'corrupt metadata' if corrupt else metadata,
+                         server_url: server}
+
+            def fetch(request, **kwargs):
+                url = request.full_url
+                downloads.append(url)
+                return io.BytesIO(responses[url])
+
+            with (patch.object(m.urllib.request, 'urlopen', side_effect=fetch),
+                  patch.object(m, 'java_command', return_value='java')):
+                return m.setup_java(builds, logs.append, datagen)
+
+        server = b'official server fixture'
+        result = acquire(server, 'initial')
         self.assertEqual(result['version'], '26.4.1')
         selected = m._java_pin()
         self.assertEqual(m.json_read(m.java_release_path()), selected)
-        self.assertEqual(m.digest(m.java_root(builds) / 'minecraft_server_26.4.1.jar', 'sha1'), server_hash)
+        root = m.java_root(builds)
+        jar = root / 'minecraft_server_26.4.1.jar'
+        self.assertEqual(m.digest(jar, 'sha1'), selected['server_sha1'])
+        self.assertEqual(len(datagen_calls), 1)
+        jar_mtime = jar.stat().st_mtime_ns
+        reports = {name: (root / 'datagen/reports' / name).stat().st_mtime_ns for name in m.REPORT_NAMES}
+
+        # Mojang can revise release metadata without changing the server.
+        # Reproduce the exact same-version rejection from the real Setup log.
+        downloads.clear()
+        refreshed = acquire(server, 'metadata revision')
+        revised = m._java_pin()
+        self.assertEqual(refreshed, result)
+        self.assertNotEqual(revised['metadata_sha1'], selected['metadata_sha1'])
+        self.assertEqual(revised['server_sha1'], selected['server_sha1'])
+        self.assertEqual(downloads, [m.JAVA_RELEASE_MANIFEST, revised['metadata_url']])
+        self.assertEqual(len(datagen_calls), 1)
+        self.assertEqual(jar.stat().st_mtime_ns, jar_mtime)
+        self.assertEqual({name: (root / 'datagen/reports' / name).stat().st_mtime_ns for name in m.REPORT_NAMES}, reports)
+        self.assertEqual(m.json_read(m.java_release_path()), revised)
+        self.assertEqual(m.json_read(root / 'Datagen.json')['metadata_sha1'], revised['metadata_sha1'])
+        self.assertTrue(any('verified server and datagen reports reused' in line for line in logs))
+
+        # Invalid official metadata or a corrupt response cannot replace the
+        # existing metadata or selection, and must leave no failed candidate.
+        for invalid, corrupt, message in ((True, False, 'different JDK'),
+                                          (False, True, 'Download integrity failure')):
+            with self.subTest(invalid=invalid, corrupt=corrupt):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    acquire(server, 'invalid revision', invalid=invalid, corrupt=corrupt)
+                self.assertEqual(m._java_pin(), revised)
+                self.assertEqual(m.json_read(m.java_release_path()), revised)
+                self.assertEqual(m.verify_java(builds), refreshed)
+                self.assertEqual(list(root.glob('version.json-*')), [])
+        self.assertEqual(len(datagen_calls), 1)
+
+        # A verified server reissue is a real data input change, not a
+        # metadata-only update. Rebuild through the same owner acquisition.
+        downloads.clear()
+        result = acquire(b'official revised server fixture', 'server revision')
+        reissued = m._java_pin()
+        self.assertNotEqual(reissued['server_sha1'], revised['server_sha1'])
+        self.assertEqual(len(datagen_calls), 2)
+        self.assertEqual(m.digest(jar, 'sha1'), reissued['server_sha1'])
+        self.assertEqual(m.json_read(m.java_release_path()), reissued)
+        self.assertEqual(m.verify_java(builds), result)
+        self.assertEqual(downloads, [m.JAVA_RELEASE_MANIFEST, reissued['metadata_url'],
+                         f"https://piston-data.mojang.com/v1/objects/{reissued['server_sha1']}/server.jar"])
+
         # A separate Build/Stage process resolves the persisted pin without HTTP.
         m._select_java_pin(previous)
         with patch.object(m.urllib.request, 'urlopen', side_effect=AssertionError('offline network')):
             m._load_java_pin()
-            self.assertEqual(m._java_pin(), selected)
+            self.assertEqual(m._java_pin(), reissued)
             self.assertEqual(m.setup_java(builds, lambda _: None, datagen, offline=True), result)
 
     def test_java_owner_provider_uses_explicit_native_reference_root(self):
