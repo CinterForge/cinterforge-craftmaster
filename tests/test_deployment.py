@@ -1060,7 +1060,9 @@ def test_admin_http_login_and_public_boundary(tmp_path,monkeypatch):
     from urllib.parse import urlencode
     monkeypatch.setenv('CINTER_DEPLOY_PUBLIC_HOST','example.org')
     monkeypatch.setenv('CINTER_DEPLOY_ADMIN_HTTPS_PROXY','1')
-    management=Mock(); management.rows={}; management.inventory.return_value={}
+    management=Mock(); management.rows={}
+    worlds=[{'id':str(i)*24,'name':name,'edition':'java'} for i,name in enumerate(('Candlewood','AFC','Lobby','TestGrounds'),1)]
+    management.inventory.return_value={'java_worlds':worlds,'worlds':[]}
     view=Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=management)
     view.admin_verifier=dep.admin_verifier('fixture-password')
     from lifecycle import minecraft_data as cm
@@ -1090,7 +1092,9 @@ def test_admin_http_login_and_public_boundary(tmp_path,monkeypatch):
         code,_,cookie=request('POST','/admin/login',{**proxy,**form},body)
         assert code==303 and all(x in cookie for x in ('Secure','HttpOnly','SameSite=Strict'))
         session={**proxy,'Cookie':cookie.split(';')[0]}
-        assert request('GET','/api/bedrock/report',session)[0]==200
+        code,data,_=request('GET','/api/bedrock/report',session)
+        assert code==200 and json.loads(data)['java_worlds']==worlds
+        assert b'id="worlds"' in request('GET','/admin/',session)[1]
         assert json.loads(request('GET',content+'catalog.json',session)[1])==receipt
         assert request('GET',content+receipt['sha256']+'.zip',session)[:2]==(200,archive.read_bytes())
         assert request('GET',content+'0'*64+'.zip',session)[0]==404
@@ -1580,3 +1584,66 @@ def test_current_live_atlas_public_read_only(tmp_path, monkeypatch):
         live.phase='failed'; live.failure_message='private origin path'
         assert b'private origin path' not in request(live_url+'test-state')[1]
         assert request('/')[0]==404 and request('/atlas')[0]==404
+
+
+def test_public_deployment_catalog_and_live_status(monkeypatch):
+    from lifecycle import deployment_registry as reg
+    import http.client
+    key=reg.identity('interserver','Candlewood')
+    host='candlewood.ucreg.io'; ip='93.184.216.34'
+    path='/published/Candlewood/Output/Candlewood.htm'
+    entry={'id':key,'name':'Candlewood','target':'interserver','ip':ip,'hostname':host,
+           'atlasUrl':'http://'+host+':20330'+path,
+           'thumbnail':'thumbs/'+key+'-'+'a'*16+'.png','sshPassword':'not-returned'}
+    conn=Mock(); response=conn.getresponse.return_value; response.status=200
+    response.read.return_value=json.dumps({'schema':reg.SCHEMA,'worlds':[entry]}).encode()
+    https=Mock(return_value=conn);monkeypatch.setattr(http.client,'HTTPSConnection',https)
+    rows=reg.public_worlds()
+    assert rows[key]['published'] is True and rows[key]['hostname']==host
+    assert 'sshPassword' not in rows[key]
+    assert rows[key]['server_ip']==ip and rows[key]['java_address']==ip+':25565'
+    assert rows[key]['bedrock_address']==ip+':19132'
+    assert rows[key]['map_url']=='http://'+ip+':20330'+path
+    https.assert_called_once_with('cinterforge.ucreg.io',timeout=8)
+    conn.close.assert_called_once()
+    response.status=302
+    with pytest.raises(RuntimeError,match='HTTP 302'):reg.public_worlds()
+    response.status=200
+    for bad in ('127.0.0.1','10.0.0.1','169.254.169.254','224.0.0.1','0.0.0.0','candlewood.ucreg.io'):
+        response.read.return_value=json.dumps({'schema':reg.SCHEMA,'worlds':[{**entry,'ip':bad}]}).encode()
+        row=reg.public_worlds()[key]
+        assert row['server_ip'] is None and row['map_url'] is None and row['java_address'] is None
+    response.read.return_value=json.dumps({'schema':reg.SCHEMA,'worlds':[{**entry,'atlasUrl':'https://elsewhere.test/evil'}]}).encode()
+    assert reg.public_worlds()[key]['map_url'] is None
+
+
+def test_public_view_resolves_existing_world_card_without_snapshot(monkeypatch):
+    from lifecycle import deployment_registry as reg
+    from html import escape
+    import http.client
+    host='candlewood.ucreg.io'; ip='93.184.216.34'; base='http://'+ip+':20330'
+    row={'hostname':host,'server_ip':ip,'name':'Candlewood','map_url':None}
+    path='/atlas/'+'a'*24+'/Worlds/Candlewood/Candlewood.htm'
+    def body(name,target,java=True,bedrock=False):
+        data=escape(json.dumps({'name':name,'map':target,'java':{'online':java},'bedrock':{'online':bedrock}}),quote=True)
+        return ('<article id="world-card" data-world="'+data+'"></article>').encode()
+    legacy=Mock(); legacy_connect=Mock(return_value=legacy); secure=Mock()
+    monkeypatch.setattr(http.client,'HTTPSConnection',secure)
+    monkeypatch.setattr(http.client,'HTTPConnection',legacy_connect)
+    reply=legacy.getresponse.return_value; reply.status=200; reply.read.return_value=body('Candlewood',path)
+    assert reg.public_view(row)=={'site_url':base+'/', 'map_url':base+path,'status':'live','java':True,'bedrock':False}
+    legacy_connect.assert_called_once_with(ip,port=20330,timeout=3)
+    legacy.request.assert_called_once_with('GET','/',headers={'Accept':'text/html','Cache-Control':'no-cache'})
+    secure.assert_not_called()
+    reply.read.return_value=body('Candlewood',path,False,False)
+    assert reg.public_view(row)['status']=='stopped'
+    reply.read.return_value=body('Other',path)
+    assert reg.public_view(row)['status']=='inactive' and reg.public_view(row)['map_url'] is None
+    for bad in ['https://other.test/atlas/','//other.test/atlas/','/admin/','/atlas/'+'a'*24+'/Worlds/%2e%2e/admin.htm',path+'?edit=1']:
+        reply.read.return_value=body('Candlewood',bad)
+        assert reg.public_view(row)['map_url'] is None
+    reply.status=302
+    assert reg.public_view(row)['status']=='unknown'
+    snapshot=base+'/published/Candlewood/Output/Candlewood.htm'
+    assert reg.public_view({**row,'map_url':snapshot})['map_url']==snapshot
+    assert reg.public_view({**row,'server_ip':'127.0.0.1'})['site_url'] is None

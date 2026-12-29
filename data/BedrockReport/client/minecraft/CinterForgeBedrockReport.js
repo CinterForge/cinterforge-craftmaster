@@ -123,6 +123,8 @@
   const publishBar = $('publish-modes'), publishContent = $('publish-content');
   if (embeddedPublish && publishBar) publishBar.hidden = true;
   function publishURL(mode) {
+    const online=selectedOnlineWorld();
+    if(online) return mode==='map' ? onlinePublicURL(online,mode) : '';
     const world = selectedWorld();
     const value = mode === 'map' ? world?.atlas_url : mode === 'site' ? world?.website_url : world?.game_url;
     if (!value) return '';
@@ -137,7 +139,7 @@
     const urls = Object.fromEntries(['map','site','game'].map(mode => [mode,publishURL(mode)]));
     if (embeddedPublish) {
       if (publishBar) publishBar.hidden = true;
-      parent.postMessage({type:'cinterforge-admin-world',website:urls.site,map:urls.map,game:urls.game,story:selectedWorld()?.story_id || ''},navigationParent);
+      parent.postMessage({type:'cinterforge-admin-world',admin:selectedOnlineWorld()?onlineAdminURL(selectedOnlineWorld()):'',website:urls.site,map:urls.map,game:urls.game,story:selectedOnlineWorld()?'':selectedWorld()?.story_id || '',online_host:selectedOnlineWorld()?.server_ip||'',online_selected:!!selectedOnlineWorld()},navigationParent);
       return;
     }
     if (!publishBar || !publishContent) return;
@@ -152,12 +154,23 @@
     publishBar.addEventListener('click', event => {
       const mode = event.target.closest('[data-publish-mode]')?.dataset.publishMode;
       if (!mode || (mode !== 'admin' && !publishURL(mode))) return;
+      const online=selectedOnlineWorld();
+      if(mode==='admin' && online){
+        const url=onlineAdminURL(online);
+        if(url) location.assign(url);
+        else report('Hosted Admin unavailable: no server IP.');
+        return;
+      }
       publishMode = mode;
       for (const control of publishBar.querySelectorAll('[data-publish-mode]')) control.setAttribute('aria-pressed',String(control.dataset.publishMode===mode));
       $('admin-layout').hidden = mode !== 'admin';
       publishContent.hidden = mode === 'admin';
-      if (mode !== 'admin') publishContent.src = publishURL(mode);
-      else publishContent.removeAttribute('src');
+      if (mode !== 'admin') {
+        const url=publishURL(mode);
+        if(selectedOnlineWorld()){publishContent.setAttribute('sandbox','allow-scripts allow-same-origin');publishContent.referrerPolicy='no-referrer';}
+        else publishContent.removeAttribute('sandbox');
+        publishContent.src=url;
+      }else publishContent.removeAttribute('src');
     });
   }
   const binding = adminWorkspace && parent !== window &&
@@ -183,6 +196,7 @@
       if((hasDraft('java')||hasDraft('bedrock'))&&!confirm('Discard unsaved server property edits?'))return;
       await operation('Selecting '+world.command_name+'…',async()=>{await management('select',{id:world.id});return 'Current World: '+world.command_name;});
     }
+    if(selectedOnlineWorld() && (world.current||currentId()===world.id)) {setOnlineSelection('');render();updatePublishModes();}
     if(binding&&!binding.pending&&!binding.complete)binding.error=false;
   }
   function downloadSave(world){if(world?.last_save?.url){const link=document.createElement('a');link.href=world.last_save.url;link.download='';document.body.append(link);link.click();link.remove();report('Downloading the last complete save for '+world.command_name+'…');}}
@@ -200,7 +214,6 @@
         $('bind-story-status').textContent = !allowed || !inventory.owner_access ? 'Binding requires local owner access.' : !java ? 'Select a Java world to attach this Story.' : inventory.running ? 'Stop both Minecraft servers before binding '+world.command_name+'.' : busy ? 'Another world operation is in progress.' : 'Attach this Story to '+world.command_name+'.';
       }
     }
-    if ($('world-discord')) $('world-discord').disabled = !allowed || busy || !selectedWorld();
     $('world-update').disabled=!allowed||busy||!java;
     const update=inventory.bedrock_update;
     if($('auto-bedrock-update')){
@@ -240,6 +253,7 @@
       });
     }
     setupDiscordEditor();
+    setupOnlineWorlds();
     $('world-update').onclick=()=>{const world=inspectedWorld();if(world)void act(['update',world]);};
     if($('auto-map-update'))$('auto-map-update').onchange=()=>{
       const enabled=$('auto-map-update').checked;
@@ -270,54 +284,62 @@
       await transferWorld(direction==='pull'?'pull-saved':'push',target,world.id,world.folder);
     };
   }
+  let discordRequest = 0, discordWorld = null;
+  function discordFields() {
+    return Object.fromEntries(['server','text_channel','voice_channel','invite_url','server_id','text_channel_id','voice_channel_id'].map(name=>[name,$('discord-'+name.replaceAll('_','-'))]));
+  }
+  function discordLinks(record={}) {
+    for (const kind of ['text','voice']) {
+      const link=$('discord-open-'+kind), guild=record.server_id, channel=record[kind+'_channel_id'];
+      const valid=id=>typeof id==='string'&&/^[1-9][0-9]{16,19}$/.test(id);
+      link.hidden=!(valid(guild)&&valid(channel));
+      if(link.hidden)link.removeAttribute('href');else link.href='https://discord.com/channels/'+guild+'/'+channel;
+    }
+  }
+  async function loadDiscord() {
+    const world=selectedWorld(), request=++discordRequest, fields=discordFields(), save=$('discord-save'), status=$('discord-status');
+    discordWorld=null;discordLinks();save.disabled=true;
+    for(const field of Object.values(fields)){field.value='';field.disabled=true;}
+    $('discord-world').textContent=world?.command_name||'Select a world';
+    $('publisher-discord-world').textContent=$('discord-world').textContent;
+    $('discord-channel-summary').textContent='';
+    if(!world){status.textContent='Select a world in Worlds.';return;}
+    status.textContent='Loading…';
+    try {
+      const record=await api('/api/craftmaster/world/discord?id='+encodeURIComponent(world.id));
+      if(request!==discordRequest||currentId()!==world.id)return;
+      discordWorld=world.id;discordLinks(record);
+      for(const [name,field] of Object.entries(fields)){field.value=record[name]||'';field.disabled=!hostingAllowed();}
+      save.disabled=!hostingAllowed();
+      $('discord-channel-summary').textContent=[record.server,record.text_channel&&'# '+record.text_channel,record.voice_channel&&'Voice: '+record.voice_channel].filter(Boolean).join(' · ');
+      status.textContent='Channel access is enforced by Discord.';
+    }catch(error){if(request===discordRequest){status.textContent=error.message;$('discord-channel-summary').textContent=error.message;}}
+  }
   function setupDiscordEditor() {
-    const dialog = $('discord-dialog');
-    const button = $('world-discord');
-    if (!dialog || !button) return;
-    const fields = {
-      server: $('discord-server'),
-      text_channel: $('discord-text-channel'),
-      voice_channel: $('discord-voice-channel'),
-      invite_url: $('discord-invite-url')
-    };
-    const status = $('discord-status');
-    const save = $('discord-save');
-    let editedWorldId = null;
-    button.onclick = async () => {
-      const world = selectedWorld();
-      if (!world) return;
-      editedWorldId = world.id;
-      $('discord-world').textContent = world.command_name;
-      for (const field of Object.values(fields)) field.value = '';
-      save.disabled = true;
-      status.textContent = 'Loading…';
-      dialog.showModal();
-      try {
-        const record = await api('/api/craftmaster/world/discord?id=' + encodeURIComponent(world.id));
-        if (!dialog.open || editedWorldId !== world.id) return;
-        for (const [name, field] of Object.entries(fields)) field.value = record[name] || '';
-        status.textContent = '';
-        save.disabled = false;
-      } catch (error) {
-        status.textContent = error.message;
-      }
-    };
-    $('discord-cancel').onclick = () => dialog.close();
-    $('discord-form').onsubmit = async event => {
+    if(embeddedPublish){
+      const state=$('discord-account'), connect=$('discord-connect-account');
+      state.hidden=false;state.textContent='Checking Discord account…';
+      connect.onclick=()=>parent.postMessage({type:'cinterforge-admin-discord-connect'},navigationParent);
+      window.addEventListener('message',event=>{
+        if(event.source!==parent||event.origin!==navigationParent||event.data?.type!=='cinterforge-admin-discord-state')return;
+        const {linked,status}=event.data;
+        if(typeof linked!=='boolean'||!['authenticated','anonymous','loading','offline','expired','error','unavailable'].includes(status))return;
+        state.textContent=linked?'Discord account connected':status==='loading'?'Checking Discord account…':'Discord account not connected';
+        connect.hidden=linked||status==='loading';
+      });
+      parent.postMessage({type:'cinterforge-admin-discord'},navigationParent);
+    }
+    $('discord-cancel').onclick=()=>void loadDiscord();
+    $('discord-form').onsubmit=async event=>{
       event.preventDefault();
-      const settings = {};
-      for (const [name, field] of Object.entries(fields)) settings[name] = field.value;
-      save.disabled = true;
-      status.textContent = 'Saving…';
-      try {
-        await management('discord-update', {world: editedWorldId, settings});
-        dialog.close();
-        report('World Discord settings saved.');
-      } catch (error) {
-        status.textContent = error.message;
-      } finally {
-        save.disabled = false;
-      }
+      const world=discordWorld,request=discordRequest,save=$('discord-save'),status=$('discord-status');
+      if(!world||world!==currentId()||!hostingAllowed())return;
+      const settings=Object.fromEntries(Object.entries(discordFields()).map(([name,field])=>[name,field.value]));
+      save.disabled=true;status.textContent='Saving…';
+      try{
+        await management('discord-update',{world,settings});
+        if(request===discordRequest){report('World Discord settings saved.');await loadDiscord();}
+      }catch(error){if(request===discordRequest){status.textContent=error.message;save.disabled=false;}}
     };
   }
   const selectedWorld=()=>[...(inventory?.java_worlds||[]),...(inventory?.worlds||[])].find(w=>w.id===currentId());
@@ -325,6 +347,7 @@
   const hasDraft=e=>!!editors[e] && Object.keys(editors[e].changes).length>0;
 
   function switchWorkspace(name){
+    if(selectedOnlineWorld()&&name!=='worlds')return;
     workspace=name;
     for(const tab of document.querySelectorAll('[data-workspace]')){
       tab.setAttribute('aria-selected',String(tab.dataset.workspace===name));
@@ -332,7 +355,8 @@
     }
     // Keep the console and its Start/Stop control on the same edition.
     if(name==='java'||name==='bedrock')switchProperties(name);
-    if(name==='players')void loadPlayers(true);else if(name==='hosting')void loadHosting();else void pollConsole();
+    if(name==='players')void loadPlayers(true);else if(name==='hosting'){void loadHosting();void loadDiscord();}else if(name==='discord')void loadDiscord();else void pollConsole();
+    const properties=document.querySelector('.property-panel'),hideProperties=name==='discord'||name==='hosting';if(properties)properties.hidden=hideProperties;$('admin-layout').classList.toggle('no-properties',hideProperties);
   }
   function switchProperties(edition){
     propertyEdition=edition;shownEditor=null;
@@ -423,7 +447,7 @@
       $(e+'-command').disabled=!enabled;$(e+'-send').disabled=!enabled;
     }
     if(workspaceWorld!==currentId()){
-      workspaceWorld=currentId();shownEditor=null;playerState=null;playerRendered='';playerRequest++;if(workspace==='players')void loadPlayers(true);
+      workspaceWorld=currentId();shownEditor=null;playerState=null;playerRendered='';playerRequest++;if(workspace==='players')void loadPlayers(true);if(workspace==='discord'||workspace==='hosting')void loadDiscord();
       for(const e of ['java','bedrock']){editors[e]=null;editorRequests[e]++;editorLoading[e]=false;editorErrors[e]='';editorStatus[e]=null;}
     }
     renderPropertyPanel();
@@ -558,11 +582,12 @@
   }
   let hostingProfiles=[],hostingLoaded=false,hostingLoading=false,hostingConnected='',hostingDirty=false;
   const hostingFields={'name':'hosting-name','host':'hosting-host','sshUser':'hosting-user','sshPort':'hosting-port','installRoot':'hosting-install','dataRoot':'hosting-data','publicHost':'hosting-public','sshKey':'hosting-key'};
-  const hostingAllowed=()=>!!inventory?.authorized&&!!inventory?.owner_access&&!inventory?.hosted_deployment;
+  const hostingAllowed=()=>!!inventory?.authorized&&!!inventory?.owner_access&&inventory?.publisher_access===true&&!inventory?.hosted_deployment;
   const hostingProfile=()=>hostingProfiles.find(p=>p.name===$('hosting-profile').value);
   function renderHosting(){
     if(!adminWorkspace||!$('hosting-profile'))return;
     const allowed=hostingAllowed(), profile=hostingProfile(), remote=$('hosting-remote').value;
+    if(!allowed){$('discord-save').disabled=true;for(const field of Object.values(discordFields()))field.disabled=true;}
     const tab=document.querySelector('[data-workspace="hosting"]');tab.hidden=!allowed;
     if(!allowed&&workspace==='hosting'){switchWorkspace('worlds');return;}
     $('hosting-profile').disabled=!allowed||busy||hostingLoading;
@@ -828,14 +853,181 @@
       }
     });
   }
+  let onlineWorldData=null,onlineWorldPending=false,onlineWorldLast=0;
+  // Registry entries discover servers; their authenticated report enumerates
+  // the actual worlds. This projection is held only in the current UI session,
+  // never persisted as publication records or copied into another account store.
+  let hostedInventories=new Map();
+  function onlineWorldRows(){
+    const catalog=onlineWorldData?.worlds||[], result=[];
+    const seen=new Set();
+    for(const entry of catalog){
+      const host=entry.server_ip, remote=hostedInventories.get(host);
+      if(!remote){result.push(entry);continue;}
+      if(seen.has(host))continue;seen.add(host);
+      const published=catalog.filter(w=>w.server_ip===host), used=new Set();
+      for(const row of remote){
+        const matches=published.filter(w=>w.name===row.name&&!used.has(w.id));
+        const match=matches.length===1&&row.edition==='java'?matches[0]:null;
+        if(match)used.add(match.id);
+        result.push({...match,id:match?.id||'remote:'+host+':'+row.id,name:row.name,
+          hostname:match?.hostname||host,server_ip:host,hosted_inventory:true,remote_world_id:row.id,
+          published:match?.published===true,configured_hosting:!!entry.configured_hosting,
+          bookmarked:!!(match?.bookmarked||entry.bookmarked),server_bookmark_id:match?.server_bookmark_id||entry.server_bookmark_id,edition:row.edition,remote_current:row.current,
+          status:row.java||row.bedrock?'live':row.current?'stopped':'inactive',java:row.java,bedrock:row.bedrock,
+          java_address:host+':25565',bedrock_address:host+':19132'});
+      }
+      // A stale publication may no longer correspond to any installed world.
+      // Do not present it as another live hosted world.
+    }
+    return result;
+  }
+  if(embeddedPublish) window.addEventListener('message',event=>{
+    if(event.source!==parent||event.origin!==navigationParent||event.data?.type!=='cinterforge-admin-hosted-inventory'||!Array.isArray(event.data.servers))return;
+    const allowed=new Set((onlineWorldData?.worlds||[]).map(w=>w.server_ip));
+    const next=new Map();
+    for(const server of event.data.servers){
+      if(!server||!allowed.has(server.host)||!Array.isArray(server.worlds))continue;
+      const ids=new Set(), rows=[];
+      for(const row of server.worlds){
+        if(!row||typeof row.id!=='string'||!/^[a-f0-9]{24}$/.test(row.id)||ids.has(row.id)||typeof row.name!=='string'||!row.name||row.name.length>255||!['java','bedrock'].includes(row.edition))continue;
+        ids.add(row.id);rows.push({id:row.id,name:row.name,edition:row.edition,current:row.current===true,java:row.java===true,bedrock:row.bedrock===true});
+      }
+      next.set(server.host,rows);
+    }
+    const previous=selectedOnlineWorld();
+    hostedInventories=next;
+    if(onlineSelection&&!selectedOnlineWorld()){
+      const replacement=onlineWorldRows().find(w=>w.server_ip===previous?.server_ip&&w.name===previous?.name)||onlineWorldRows().find(w=>w.server_ip===previous?.server_ip);
+      setOnlineSelection(replacement?.id||'');
+    }
+    if(inventory){render();updatePublishModes();}
+  });
+  // Client viewing context is independent of the world served by local Minecraft.
+  // This is navigation state, not a persisted world grant or server selection.
+  let onlineSelection='';
+  if(adminWorkspace)try{onlineSelection=sessionStorage.getItem('craftmaster.onlineSelection')||'';}catch(_){}
+  function selectedOnlineWorld(){return onlineWorldRows().find(w=>w.id===onlineSelection)||null;}
+  function setOnlineSelection(id){
+    onlineSelection=id;
+    try{if(id)sessionStorage.setItem('craftmaster.onlineSelection',id);else sessionStorage.removeItem('craftmaster.onlineSelection');}catch(_){}
+  }
+  function onlinePublicURL(world,mode){
+    // Use the validated registry server IP, never a domain fallback or private admin URL.
+    const ip=world.server_ip;
+    if(world.published!==true||typeof ip!=='string'||!/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$/.test(ip))return '';
+    const value=mode==='site'?world.site_url:mode==='map'?world.map_url:'';
+    if(!value)return '';
+    try{
+      const url=new URL(value),path=decodeURIComponent(url.pathname);
+      if(url.origin!=='http://'+ip+':20330'||url.username||url.password||url.search||url.hash||path.includes('\\')||path.split('/').some(part=>part==='.'||part==='..'))return '';
+      return (mode==='site'?path==='/':/^\/(?:published\/[^/]+\/Output\/[^/]+\.htm|atlas\/[a-f0-9]{24}\/(?:live\/|Worlds\/[^/]+\/[^/]+\.htm))$/.test(path))?url.href:'';
+    }catch(_){return '';}
+  }
+  function onlineAdminURL(world){
+    const ip=world.server_ip;
+    if((world.published!==true&&!world.hosted_inventory)||typeof ip!=='string'||!/^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$/.test(ip))return '';
+    try{const url=new URL('https://'+ip+'/admin/');return url.hostname===ip?url.href:'';}catch(_){return '';}
+  }
+  function selectOnlineWorld(world,openAdmin=true){
+    if(busy||!onlineWorldAllowed())return;
+    setOnlineSelection(world.id);switchWorkspace('worlds');render();updatePublishModes();
+    report('Viewing '+world.name+' (online). Local Minecraft servers are unchanged.');
+    const url=onlineAdminURL(world);
+    if(openAdmin&&embeddedPublish&&url)parent.postMessage({type:'cinterforge-admin-open-server',url},navigationParent);
+  }
+  function renderOnlineSelection(){
+    const world=selectedOnlineWorld(), layout=$('admin-layout'), note=$('online-world-selection');
+    layout.classList.toggle('online-selection',!!world);
+    note.hidden=!world;
+    if(world){
+      $('current-world').textContent=world.name+' (online)';
+      note.textContent='Current world: '+world.name+' (online) · '+(world.server_ip||'Server IP unavailable')+' · '+(world.status==='live'?'Live':world.status==='stopped'?'Not live':'Status unverified')+'. '+(onlinePublicURL(world,'map')?'Select Map to open its public Atlas.':'No public Atlas link found for this world. Refresh to check the hosted World Card again.')+ (onlineAdminURL(world)?' Select Admin to open the full hosted console here. The server requires its own administrator sign-in.':' Hosted Admin unavailable: no server IP.')+' Site, Game and embedded communications are unavailable for this online world.';
+      layout.classList.add('no-properties');
+    }else if(workspace!=='discord'&&workspace!=='hosting'){layout.classList.remove('no-properties');}
+  }
+  const onlineWorldAllowed=()=>adminWorkspace&&!!inventory?.authorized&&!!inventory?.owner_access&&!inventory?.hosted_deployment;
+  function renderOnlineWorlds(){
+    const section=$('online-world-section');if(!section)return;
+    section.hidden=!onlineWorldAllowed();if(section.hidden){if(onlineSelection)setOnlineSelection('');renderOnlineSelection();return;}
+    const selector=$('online-world-available'),add=$('online-world-add');
+    $('online-world-refresh').disabled=onlineWorldPending;
+    if(!onlineWorldData){selector.disabled=true;add.disabled=onlineWorldPending;return;}
+    const serverKey=w=>w.server_ip||w.id;
+    const saved=new Set(onlineWorldData.worlds.map(serverKey));
+    const available=[];
+    for(const candidate of onlineWorldData.available){
+      const key=serverKey(candidate);
+      if(saved.has(key))continue;
+      saved.add(key); available.push(candidate);
+    }
+    const options=JSON.stringify(available.map(w=>[w.id,w.name,w.hostname]));
+    if(selector.dataset.options!==options){const previous=selector.value;selector.replaceChildren(new Option('Select a published server',''),...available.map(w=>new Option(w.name+' — '+w.hostname,w.id)));selector.value=available.some(w=>w.id===previous)?previous:'';selector.dataset.options=options;}
+    selector.disabled=onlineWorldPending||!onlineWorldData.catalog_available;
+    add.disabled=onlineWorldPending;
+    add.title=selector.value?'Add the selected published server':'Choose a published server to add';
+    if(!onlineWorldPending){const note=$('online-world-status');if(onlineWorldData.catalog_available&&!available.length)note.textContent='All discovered servers are added. Open hosted Admin to see the complete server inventory.';}
+    const root=$('online-worlds'), rows=onlineWorldRows(), signature=JSON.stringify([onlineWorldPending,onlineSelection,rows]);
+    if(root.dataset.signature!==signature){root.replaceChildren(...rows.map(onlineWorldCard));root.dataset.signature=signature;}
+    renderOnlineSelection();
+  }
+  function onlineWorldCard(world){
+    const card=document.createElement('article');card.className='cf-card cf-card--world world-slot-card';card.dataset.worldId=world.id;
+    card.classList.toggle('selected',world.id===onlineSelection);card.classList.toggle('current-world',world.id===onlineSelection);
+    card.addEventListener('click',event=>{if(!event.target.closest('button'))selectOnlineWorld(world);});
+    const slot=(tag,name)=>{const node=document.createElement(tag);node.className='slot slot-'+name;if(tag==='button')node.type='button';card.append(node);return node;};
+    const state=slot('div','current');state.textContent=world.status==='live'?'● Live':world.status==='stopped'?'Not live':world.status==='inactive'?'Not active':'Status unknown';
+    const remove=slot('button','top');remove.classList.add('slot-action');
+    const inventoryOnly=world.hosted_inventory&&!world.bookmarked;
+    remove.textContent=inventoryOnly?(world.published?'Published':'Hosted'):world.configured_hosting&&!world.bookmarked?'Published':'Remove';
+    remove.disabled=onlineWorldPending||inventoryOnly||world.configured_hosting&&!world.bookmarked;
+    remove.title=inventoryOnly?'World reported by the authenticated server':world.configured_hosting&&!world.bookmarked?'Listed by your configured hosting profile':'Remove this server bookmark';
+    remove.onclick=()=>void changeOnlineWorld('remove',world.server_bookmark_id||world.id);
+    const map=slot('button','map');map.classList.add('slot-action');map.title=onlinePublicURL(world,'map')?'Open public Atlas':'Select this world and show Atlas availability';
+    if(world.thumbnail_url){const img=document.createElement('img');img.src=world.thumbnail_url;img.alt='';map.append(img);}
+    const label=document.createElement('span');label.textContent='Map';map.append(label);
+    map.onclick=()=>{if(busy)return;const url=onlinePublicURL(world,'map');selectOnlineWorld(world,false);if(!url){report('No public Atlas link found for '+world.name+'. Open the hosted Admin console for its available maps.');return;}if(embeddedPublish)parent.postMessage({type:'cinterforge-admin-online-map',url,hostname:world.server_ip},navigationParent);else if(publishBar)publishBar.querySelector('[data-publish-mode=map]')?.click();else location.assign(url);};
+    const details=slot('button','details'),title=document.createElement('strong'),meta=document.createElement('small');
+    details.classList.add('world-selection');details.setAttribute('aria-label','Select '+world.name+' (online)');details.setAttribute('aria-pressed',String(world.id===onlineSelection));details.onclick=()=>selectOnlineWorld(world);title.textContent=world.name+' (online)';meta.textContent=(world.published===true?'Published':world.hosted_inventory?'Hosted':world.published===false?'No longer listed':'Publication unverified')+' · '+(world.configured_hosting?'Configured hosting · ':'')+world.hostname;details.append(title,meta);
+    for(const edition of ['java','bedrock']){const node=slot('button',edition);node.classList.add('slot-action');node.textContent=edition==='java'?'Java':'Bedrock';const status=document.createElement('small');status.className='slot-edition-state';status.textContent=(world[edition]?'Live':'Copy address');node.classList.toggle('online',!!world[edition]);node.append(status);node.disabled=(!world.hosted_inventory&&world.published!==true)||!world[edition+'_address']||(world.hosted_inventory&&!world[edition]);node.onclick=()=>copyServerAddress(world[edition+'_address'],edition);}
+    slot('div','brand').textContent='CRAFTMASTER · ONLINE';return card;
+  }
+  async function changeOnlineWorld(action,id){
+    if(onlineWorldPending||!onlineWorldAllowed())return;
+    onlineWorldPending=true;renderOnlineWorlds();const note=$('online-world-status');note.textContent='Checking published servers…';
+    try{
+      if(action==='remove')await management('online-world-remove',{id});
+      const result=await management(action==='add'?'online-world-add':'online-world-list',action==='add'?{id}:{});
+      if(!Array.isArray(result.worlds)||!Array.isArray(result.available)||typeof result.catalog_available!=='boolean')throw new Error('Invalid online world catalog response');
+      onlineWorldData=result;
+      const hosts=new Set(result.worlds.map(w=>w.server_ip));
+      for(const host of hostedInventories.keys())if(!hosts.has(host))hostedInventories.delete(host);
+      if(onlineSelection&&!selectedOnlineWorld())setOnlineSelection('');
+      if(embeddedPublish)parent.postMessage({type:'cinterforge-admin-hosted-inventory-request'},navigationParent);
+      note.textContent=onlineWorldData.catalog_available?'Known servers · sign in to hosted Admin to discover all installed worlds.':'Catalog unavailable · publication and live status unverified.';
+    }catch(error){note.textContent=error.message;if(onlineWorldData){onlineWorldData={worlds:onlineWorldData.worlds.map(w=>({...w,published:null,status:'unknown',java:false,bedrock:false})),available:[],catalog_available:false};}}
+    finally{onlineWorldPending=false;onlineWorldLast=Date.now();if(inventory)render();updatePublishModes();}
+  }
+  function setupOnlineWorlds(){
+    if(!$('online-world-section'))return;
+    $('online-world-refresh').onclick=()=>void changeOnlineWorld('list');
+    $('online-world-available').onchange=()=>renderOnlineWorlds();
+    $('online-world-add').onclick=()=>{
+      const selector=$('online-world-available');
+      if(selector.value){void changeOnlineWorld('add',selector.value);return;}
+      if(!onlineWorldData?.catalog_available){void changeOnlineWorld('list');return;}
+      if(selector.options.length>1){selector.focus();if(typeof selector.showPicker==='function')try{selector.showPicker();}catch(_){}$('online-world-status').textContent='Choose a published server, then select Add Server.';}
+      else $('online-world-status').textContent='All published servers are already added. Refresh to discover new ones.';
+    };
+  }
   function managedWorldCard(world){
     const card=document.createElement('article');card.className='cf-card cf-card--world world-slot-card';card.dataset.worldId=world.id;
-    if(world.current)card.classList.add('current-world');
-    if(world.current)card.classList.add('selected');
+    if(world.current&&!selectedOnlineWorld())card.classList.add('current-world');
+    if(world.current&&!selectedOnlineWorld())card.classList.add('selected');
     const canSelect=!busy&&!!inventory.authorized&&(world.current||!inventory.running);
     card.addEventListener('click',()=>{if(canSelect)void selectCard(world);});
     const slot=(tag,name,action=false)=>{const node=document.createElement(tag);node.className='slot slot-'+name+(action?' slot-action':'');card.append(node);if(tag==='button')node.type='button';if(action)node.addEventListener('click',e=>e.stopPropagation());return node;};
-    const current=slot('div','current');if(world.current){current.textContent='✓ Current';current.title='Current world';}
+    const current=slot('div','current');if(world.current){current.textContent=selectedOnlineWorld()?'Local server':'✓ Current';current.title='Current world';}
     const top=slot('button','top',true),bedrock=connection('bedrock');
     const online=e=>inventory[e+'_status']==='running'&&inventory[e+'_world_id']===world.id;
     const play=mobileClient&&online('bedrock')&&bedrock;
@@ -845,7 +1037,7 @@
     if(world.thumbnail){const img=document.createElement('img');img.src='/api/bedrock/world/icon?id='+encodeURIComponent(world.id);img.alt='';map.append(img);}
     const label=document.createElement('span');label.textContent=world.atlas_updating?'Live Map':'Map';map.append(label);map.onclick=()=>{if(world.atlas_url)navigateWorld(world.atlas_url);};
     const details=slot('button','details'),title=document.createElement('strong'),state=document.createElement('small');title.textContent=world.command_name;
-    details.classList.add('world-selection');details.dataset.worldId=world.id;details.setAttribute('aria-pressed',String(!!world.current));details.setAttribute('aria-label','Select '+world.command_name);details.disabled=!canSelect;
+    details.classList.add('world-selection');details.dataset.worldId=world.id;details.setAttribute('aria-pressed',String(!!world.current&&!selectedOnlineWorld()));details.setAttribute('aria-label','Select '+world.command_name);details.disabled=!canSelect;
     details.addEventListener('click',event=>{event.stopPropagation();if(canSelect)void selectCard(world);});
     state.textContent=(world.edition==='java'?'Java':'Bedrock')+' · '+(world.atlas_updating?'Atlas updating':world.atlas_ready?'Atlas available':'No Atlas')+(world.public_atlas_url?' · Shared Atlas':'');details.append(title,state);details.title=!canSelect&&inventory.running?'Stop both servers to switch worlds':state.textContent;
     for(const edition of ['java','bedrock']){const node=slot('button',edition,true),conn=connection(edition),status=document.createElement('small'),name=edition==='java'?'Java':'Bedrock';node.textContent=name;status.className='slot-edition-state';status.textContent=(online(edition)?'Online':'Offline')+' · Copy';node.classList.toggle('online',online(edition));node.append(status);node.disabled=!conn||!world.current||(edition==='java'&&world.edition!=='java');node.title=node.disabled?'Set this world current to connect':'Copy '+name+' server address';node.onclick=()=>{if(!conn)return;if(copyServerAddress(conn.address,name))report(edition==='java'?'Copied '+conn.address+'. Open Minecraft Java → Multiplayer → Add Server and paste the address.':'Copied '+conn.address+'. Open Minecraft Bedrock → Play → Servers → Add Server; enter '+conn.host+' and port '+conn.port+'.');};}
@@ -985,7 +1177,7 @@
       $('refresh').disabled=!allowed||busy;
       const javaSelected=inventory.java_worlds.some(w=>w.current);
       if(!adminWorkspace){$('save-world').hidden=!inventory.hosted_deployment;$('save-world').disabled=!allowed||busy||!javaSelected;}
-      $('pull-publish').hidden=!!inventory.hosted_deployment||!inventory.sync_targets?.length||!inventory.publication_channels?.length||!inventory.owner_access;
+      $('pull-publish').hidden=!hostingAllowed()||!inventory.sync_targets?.length||!inventory.publication_channels?.length;
       $('pull-publish').disabled=!allowed||busy||inventory.running||!javaSelected;
       for(const edition of ['java','bedrock']){const status=inventory[edition+'_status'], node=$(edition+'-server');const active=['running','starting','external'].includes(status);node.textContent=(active?'Stop ':'Start ')+(edition==='java'?'Java':'Bedrock');node.className=active?'stop':'primary';node.disabled=!allowed||busy||(!active&&!inventory.current_world)||(edition==='java'&&!active&&!inventory.java_worlds.some(w=>w.current))||status==='external';}
     }else if(!hosted){
@@ -1003,6 +1195,8 @@
     $('inventory-status').textContent=errors.join(' · ');
     $('inventory-status').classList.toggle('error',errors.length>0);
     refreshWorkspace();
+    renderOnlineWorlds();
+    if(onlineWorldAllowed()&&workspace==='worlds'&&!onlineWorldPending&&Date.now()-onlineWorldLast>=30000)void changeOnlineWorld('list');
   }
   async function refresh(){
     const sequence=++refreshSequence;

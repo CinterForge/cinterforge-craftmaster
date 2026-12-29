@@ -232,7 +232,7 @@ def test_admin_http_console_and_property_routes(tmp_path,monkeypatch):
         conn.request('GET','/admin/');response=conn.getresponse();html=response.read()
         assert response.status==200 and b'id="current-world-thumb"' in html
         assert response.getheader('Cache-Control')=='no-store'
-        assert all(f'data-workspace="{name}"'.encode() in html for name in ['worlds','java','bedrock'])
+        assert all(f'data-workspace="{name}"'.encode() in html for name in ['worlds','java','bedrock','discord'])
         assert b'id="property-update"' in html and b'id="property-load"' in html
         # The uploaded UI constructs server-actions in its JavaScript, not static HTML.
         conn.request('GET','/client/minecraft/CinterForgeBedrockReport.js')
@@ -933,10 +933,10 @@ def test_hosting_routes_are_local_only(tmp_path,monkeypatch):
         assert post('hosting-unpublish',{'target':'interserver','folder':'Remote only','confirm':True})[0]==200
         assert transfer.call_args.args[2]=='unpublish' and transfer.call_args.kwargs['folder']=='Remote only'
         monkeypatch.setenv('CINTER_DEPLOY_PUBLIC_HOST','example.org')
-        assert post('hosting-profiles',{})[0]==409
-        assert post('hosting-delete',{'target':'interserver','confirm':True})[0]==409
+        assert post('hosting-profiles',{})[0]==403
+        assert post('hosting-delete',{'target':'interserver','confirm':True})[0]==403
         delete.assert_called_once_with('interserver')
-        assert post('hosting-unpublish',{'target':'interserver','folder':'Remote only','confirm':True})[0]==409
+        assert post('hosting-unpublish',{'target':'interserver','folder':'Remote only','confirm':True})[0]==403
         conn.close()
 
 
@@ -1129,15 +1129,18 @@ def test_world_discord_settings_http(tmp_path, monkeypatch):
     route = '/api/craftmaster/world/discord'
     save_route = '/api/craftmaster/manage/discord-update'
     settings = {'server': 'CinterForge', 'text_channel': 'candlewood-chat',
-                'voice_channel': 'Candlewood Voice', 'invite_url': 'https://discord.gg/example'}
+                'voice_channel': 'Candlewood Voice', 'invite_url': 'https://discord.gg/example',
+                'server_id':'123456789012345678','text_channel_id':'123456789012345679','voice_channel_id':'123456789012345680'}
     empty = dict.fromkeys(settings, '')
     defaults = {'server': 'CinterForge Internal', 'text_channel': 'minecraft-comms',
-                'voice_channel': 'minecraft-voice', 'invite_url': ''}
+                'voice_channel': 'minecraft-voice', 'invite_url': '', 'server_id':'',
+                'text_channel_id':'','voice_channel_id':''}
     proxy = {'Host': 'example.org', 'X-Forwarded-Proto': 'https', 'Origin': 'https://example.org'}
     with view:
-        def request(method, path, body=None, headers=None):
+        def request(method, path, body=None, headers=None, local=False):
             conn = http.client.HTTPConnection('127.0.0.1', view.server.server_port, timeout=5)
-            conn.request(method, path, body=body, headers={**proxy, **(headers or {})})
+            base={'Origin':f'http://127.0.0.1:{view.server.server_port}'} if local else proxy
+            conn.request(method, path, body=body, headers={**base, **(headers or {})})
             response = conn.getresponse()
             result = (response.status, response.read(), response.getheader('Set-Cookie'))
             conn.close()
@@ -1158,15 +1161,24 @@ def test_world_discord_settings_http(tmp_path, monkeypatch):
         assert code == 303
         session = {'Cookie': cookie.split(';')[0], 'Content-Type': 'application/json'}
         assert request('POST', save_route, body, {**session, 'Origin': 'https://wrong.org'})[0] == 403
-        assert request('POST', save_route, body, session)[0] == 200
-        assert json.loads(request('GET', route)[1]) == {'current_world': 'Candlewood', **settings}
-        assert json.loads((world / 'CinterForge/Discord.json').read_text()) == settings
-        assert json.loads(request('GET', route + '?id=' + other_id, headers=session)[1]) == {'current_world': 'Other', **defaults}
+        assert request('POST', save_route, body, session)[0] == 403
+        assert not (world / 'CinterForge/Discord.json').exists()
+        # A hosted admin session is not a Publisher entitlement. Configure
+        # locally with the Publisher grant and preserve public read access.
+        monkeypatch.delenv('CINTER_DEPLOY_PUBLIC_HOST')
+        view.publisher_authorizer=lambda handler: False
+        local_headers={'Content-Type':'application/json'}
+        assert request('POST',save_route,body,local_headers,local=True)[0]==403
+        view.publisher_authorizer=lambda handler: True
+        assert request('POST',save_route,body,local_headers,local=True)[0]==200
         invalid = json.dumps({'world': first_id, 'settings': {**settings, 'server': 123}})
-        assert request('POST', save_route, invalid, session)[0] == 409
+        assert request('POST',save_route,invalid,local_headers,local=True)[0]==409
         assert json.loads((world / 'CinterForge/Discord.json').read_text()) == settings
         invalid = json.dumps({'world': first_id, 'settings': {**settings, 'server_id': '123'}})
-        assert request('POST', save_route, invalid, session)[0] == 409
+        assert request('POST',save_route,invalid,local_headers,local=True)[0]==409
+        monkeypatch.setenv('CINTER_DEPLOY_PUBLIC_HOST','example.org')
+        assert json.loads(request('GET', route)[1]) == {'current_world': 'Candlewood', **settings}
+        assert json.loads(request('GET', route + '?id=' + other_id, headers=session)[1]) == {'current_world': 'Other', **defaults}
         control.selected = other_id
         assert json.loads(request('GET', route)[1]) == {'current_world': 'Other', **defaults}
         assert request('GET', route + '?id=' + first_id)[0] == 403
@@ -1176,9 +1188,98 @@ def test_world_discord_settings_http(tmp_path, monkeypatch):
         assert json.loads(request('GET', route)[1]) == {'current_world': 'Renamed Candlewood', **settings}
         assert json.loads((world / 'CinterForge/Discord.json').read_text()) == settings
         control.rows[first_id]['name'] = 'Candlewood'
-        assert request('POST', save_route, json.dumps({'world': first_id, 'settings': {}}), session)[0] == 200
+        monkeypatch.delenv('CINTER_DEPLOY_PUBLIC_HOST')
+        assert request('POST', save_route, json.dumps({'world': first_id, 'settings': {}}), local_headers,local=True)[0] == 200
+        monkeypatch.setenv('CINTER_DEPLOY_PUBLIC_HOST','example.org')
         assert json.loads(request('GET', route)[1]) == {'current_world': 'Candlewood', **empty}
         manager.console_command.assert_not_called()
+
+
+def test_discord_tab_uses_current_world_record(tmp_path):
+    import re, shutil
+    playwright = pytest.importorskip('playwright.sync_api')
+    chromium = shutil.which('chromium') or shutil.which('chromium-browser')
+    if not chromium: pytest.skip('Chromium unavailable')
+    report=Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=Mock())
+    html=re.sub(r'<script src="[^"]*" defer></script>','',report.hosted_report().decode())
+    js=report.hosted_report_asset('client/minecraft/CinterForgeBedrockReport.js').decode()
+    with playwright.sync_playwright() as pw:
+        browser=pw.chromium.launch(executable_path=chromium,headless=True)
+        try:
+            page=browser.new_page(viewport={'width':1280,'height':800})
+            page.set_content(html)
+            errors=[];page.on('pageerror',lambda error:errors.append(str(error)))
+            page.evaluate("""()=>{
+              const world={id:'a'.repeat(24),name:'Candlewood',command_name:'Candlewood',edition:'java',current:true};
+              const inventory={authorized:true,owner_access:true,publisher_access:false,selected:world.id,current_world:world.name,
+                java_status:'stopped',bedrock_status:'stopped',java_worlds:[world],worlds:[],running:false};
+              let settings={server:'CinterForge Internal',text_channel:'minecraft-comms',voice_channel:'minecraft-voice',invite_url:'',
+                server_id:'123456789012345678',text_channel_id:'123456789012345679',voice_channel_id:'123456789012345680'};
+              window.discordSaves=[];window.testInventory=inventory;
+              window.fetch=async(url,opts={})=>{
+                let result={};
+                if(url==='/api/bedrock/report')result=inventory;
+                else if(url.endsWith('/online-world-list'))result={worlds:[],available:[],catalog_available:true};
+                else if(url.endsWith('/hosting-profiles'))result={profiles:[]};
+                else if(url.startsWith('/api/craftmaster/world/discord?'))result={current_world:world.name,...settings};
+                else if(url.endsWith('/discord-update')){const body=JSON.parse(opts.body);window.discordSaves.push(body);settings=body.settings;}
+                else if(url.endsWith('/properties-load'))result={world:inventory.selected,edition:JSON.parse(opts.body).edition,properties:[]};
+                return {ok:true,status:200,json:async()=>result};
+              };
+            }""")
+            page.add_script_tag(content=js)
+            page.wait_for_function("document.getElementById('current-world').textContent==='Candlewood'")
+            assert page.locator('[data-workspace="hosting"]').is_hidden()
+            assert page.locator('#world-discord').count()==0
+            page.locator('[data-workspace="discord"]').click()
+            assert page.locator('#discord-workspace').is_visible()
+            assert page.locator('.property-panel').is_hidden()
+            page.wait_for_function("document.getElementById('discord-voice-channel').value==='minecraft-voice'")
+            assert page.locator('#discord-open-voice').get_attribute('href')=='https://discord.com/channels/123456789012345678/123456789012345680'
+            assert page.locator('#discord-open-text').get_attribute('href')=='https://discord.com/channels/123456789012345678/123456789012345679'
+            assert page.locator('#discord-form').is_hidden()
+            assert page.locator('#discord-save').is_disabled()
+            page.evaluate('window.testInventory.publisher_access=true')
+            page.locator('[data-workspace="hosting"]').wait_for(state='visible',timeout=7000)
+            page.locator('[data-workspace="hosting"]').click()
+            page.wait_for_function("!document.getElementById('discord-save').disabled")
+            page.locator('#discord-voice-channel').fill('renamed-voice')
+            page.locator('#discord-save').click()
+            page.wait_for_function('window.discordSaves.length===1')
+            assert page.evaluate('window.discordSaves[0].world')=='a'*24
+            assert page.evaluate('window.discordSaves[0].settings.voice_channel')=='renamed-voice'
+            page.locator('[data-workspace="java"]').click()
+            assert page.locator('.property-panel').is_visible()
+            assert not errors,errors
+        finally: browser.close()
+
+
+def test_publisher_entitlement_boundary(tmp_path, monkeypatch):
+    control, _, _ = owner(tmp_path, monkeypatch)
+    control.action = Mock(return_value={'ok':True})
+    control.inventory = Mock(return_value={'selected':control.selected})
+    allowed = False
+    with Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=control) as view:
+        view.publisher_authorizer = lambda handler: allowed
+        port=view.server.server_port
+        def post(action):
+            conn=http.client.HTTPConnection('127.0.0.1',port,timeout=5)
+            conn.request('POST','/api/craftmaster/manage/'+action,'{}',{'Content-Type':'application/json','Origin':f'http://127.0.0.1:{port}'})
+            response=conn.getresponse();status=response.status;response.read();conn.close();return status
+        def inventory():
+            conn=http.client.HTTPConnection('127.0.0.1',port,timeout=5)
+            conn.request('GET','/api/bedrock/report');response=conn.getresponse();assert response.status==200
+            result=json.loads(response.read());conn.close();return result
+        assert inventory()['publisher_access'] is False
+        assert post('refresh')==200
+        for action in ('hosting-profiles','hosting-push','hosting-pull','hosting-unpublish','pull-publish','library-publish','discord-update'):
+            assert post(action)==403
+        assert control.action.call_count==1
+        allowed=True
+        assert inventory()['publisher_access'] is True
+        assert post('hosting-profiles')==200
+        allowed=False
+        assert post('hosting-profiles')==403
 
 
 def test_story_session_management_routes(tmp_path, monkeypatch):
@@ -2740,6 +2841,79 @@ def test_portable_entity_native_catalog_and_scripts(tmp_path, monkeypatch):
         minecraft_data.story_item_pack_inputs(project)
 
 
+@pytest.mark.parametrize('installed', [True, False])
+def test_management_startup_preserves_publisher_authorizer(tmp_path, monkeypatch, installed):
+    """Exercise the real public launcher, controller, preview and HTTP boundary.
+
+    Empty game inventories and an ephemeral test listener avoid touching real
+    saves or competing with a running native app. No controller is stubbed.
+    """
+    import http.server
+    import threading
+    from lifecycle import runtime_api
+
+    monkeypatch.setattr(driver, 'ROOT', tmp_path / 'Builds/Applications/CinterForgeCraftMaster')
+    monkeypatch.setattr(driver, 'LOGS', tmp_path / 'Logs/CinterForgeCraftMaster/Lifecycle')
+    monkeypatch.setattr(driver, 'INSTALLED_SERVERS', tmp_path / 'Servers')
+    monkeypatch.delenv('CINTER_DEPLOY_PUBLIC_HOST', raising=False)
+    monkeypatch.delattr(driver, 'DISCORD_LOBBY_CONFIG', raising=False)
+    manager = Mock()
+    manager.status.return_value = {'running': False}
+    manager._world_settings.return_value = {}
+    manager.list_worlds.return_value = {'worlds': []}
+    monkeypatch.setattr(driver, 'standalone_manager', lambda target: manager)
+    monkeypatch.setattr(driver, 'discover_java_worlds', lambda binary: [])
+    paths = (driver.REPO / 'bin' / driver.target_exe(driver.native_target()), driver.REPO / 'data')
+    monkeypatch.setattr(driver, 'staged_paths', lambda target: paths)
+    previous_data = runtime_api.installed_data
+    servers = []
+    server_class = http.server.ThreadingHTTPServer
+
+    def test_listener(address, handler):
+        assert address == ('127.0.0.1', 20330)
+        server = server_class((address[0], 0), handler)
+        servers.append(server)
+        return server
+
+    monkeypatch.setattr(http.server, 'ThreadingHTTPServer', test_listener)
+    stop = threading.Event()
+    allowed = False
+    observed = []
+
+    def authorizer(handler):
+        observed.append(handler.path)
+        return allowed
+
+    def inspect_running_service(timeout):
+        nonlocal allowed
+        port = servers[0].server_port
+        def get(path):
+            connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+            try:
+                connection.request('GET', path)
+                response = connection.getresponse()
+                assert response.status == 200
+                return response.read()
+            finally:
+                connection.close()
+        assert b'data-management' in get('/admin/')
+        report = json.loads(get('/api/bedrock/report'))
+        assert report['authorized'] is True
+        assert report['publisher_access'] is (not installed)
+        allowed = True
+        assert json.loads(get('/api/bedrock/report'))['publisher_access'] is True
+        allowed = False
+        assert json.loads(get('/api/bedrock/report'))['publisher_access'] is (not installed)
+        return True
+
+    monkeypatch.setattr(stop, 'wait', inspect_running_service)
+    driver.start_craftmaster(installed=paths if installed else None,
+                             bind_address='127.0.0.1', stop_event=stop,
+                             publisher_authorizer=authorizer if installed else None)
+    assert observed == (['/api/bedrock/report'] * 3 if installed else [])
+    assert runtime_api.installed_data == previous_data
+
+
 @pytest.mark.parametrize('mode', ['developer', 'installed'])
 def test_management_controller_accepts_exact_stage_or_sealed_resources(tmp_path, mode):
     """Run the actual staged entrypoint in isolated Python, not a mocked resolver."""
@@ -2760,7 +2934,9 @@ def test_management_controller_accepts_exact_stage_or_sealed_resources(tmp_path,
 from pathlib import Path
 def native_target(): return %r
 def target_exe(target): return 'CinterForgeCraftMaster.exe' if target == 'win' else 'CinterForgeCraftMaster'
-def start_craftmaster(*, installed, bind_address, stop_event):
+def start_craftmaster(*, installed, bind_address, stop_event, publisher_authorizer):
+    assert callable(publisher_authorizer)
+    assert publisher_authorizer(None) is False
     print(json.dumps({'resources': str(INSTALLED_RESOURCES), 'repo': str(REPO),
         'binary': str(installed[0]), 'data': str(installed[1]), 'bind': bind_address,
         'state': os.environ['CINTER_BUILDS_ROOT'], 'servers': str(INSTALLED_SERVERS)}))
@@ -2805,3 +2981,210 @@ def test_developer_management_mac_guest_uses_builds_not_applications(tmp_path, m
     assert manager.resources == resources
     assert manager._run_command() == (['launcher'], {})
     launcher.assert_called_once_with(builds, manager.run_root)
+
+
+def test_online_world_bookmarks_and_shared_status(tmp_path, monkeypatch):
+    from lifecycle import deployment, deployment_registry as registry
+    control, manager, _ = owner(tmp_path, monkeypatch)
+    control.inventory=Mock(return_value={'selected':control.selected})
+    state={}
+    manager._world_settings.side_effect=lambda: dict(state)
+    manager._save_world_settings.side_effect=lambda value: state.update(value)
+    key=registry.identity('interserver','Candlewood')
+    other=registry.identity('friend','Candlewood')
+    second=registry.identity('friend','Lobby')
+    def entry(identity,target,host,ip):
+        return {'id':identity,'name':'Candlewood','hostname':host,'published':True,
+                'registry_target':target,'registry_ip':ip,'server_ip':ip,'map_url':None,'thumbnail_url':None,
+                'java_address':host+':25565','bedrock_address':host+':19132'}
+    entries={key:entry(key,'interserver','candlewood.ucreg.io','192.0.2.1'),
+             other:entry(other,'friend','friend.ucreg.io','192.0.2.2'),
+             second:{**entry(second,'friend','lobby.ucreg.io','192.0.2.2'),'name':'Lobby'}}
+    import copy
+    catalog=Mock(side_effect=lambda:copy.deepcopy(entries))
+    monkeypatch.setattr(registry,'public_worlds',catalog)
+    monkeypatch.setattr(deployment,'targets',lambda:{'interserver':{'host':'192.0.2.1','sshPassword':'private'}})
+    probe=Mock(return_value={'status':'live','java':True,'bedrock':False})
+    monkeypatch.setattr(registry,'public_view',lambda row:{**probe(row),'site_url':'http://'+row['server_ip']+':20330/', 'map_url':'http://'+row['server_ip']+':20330/atlas/'+'a'*24+'/Worlds/Candlewood/Candlewood.htm'})
+    with Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=control) as view:
+        view.publisher_authorizer=lambda handler:False
+        port=view.server.server_port
+        def post(action,body):
+            conn=http.client.HTTPConnection('127.0.0.1',port,timeout=5)
+            conn.request('POST','/api/craftmaster/manage/online-world-'+action,json.dumps(body),
+                         {'Content-Type':'application/json','Origin':f'http://127.0.0.1:{port}'})
+            response=conn.getresponse();status=response.status;raw=response.read();conn.close()
+            return status,json.loads(raw) if raw.startswith(b'{') else raw
+        status,result=post('list',{})
+        assert status==200 and [row['id'] for row in result['worlds']]==[key]
+        assert result['worlds'][0]['configured_hosting'] is True and result['worlds'][0]['status']=='live'
+        assert result['worlds'][0]['map_url']=='http://192.0.2.1:20330/atlas/'+'a'*24+'/Worlds/Candlewood/Candlewood.htm'
+        assert 'private' not in json.dumps(result) and 'registry_ip' not in json.dumps(result)
+        status,result=post('add',{'id':other})
+        assert status==200 and {row['id'] for row in result['worlds']}=={key,other,second}
+        assert state['online_worlds'][other]['hostname']=='friend.ucreg.io'
+        assert next(row for row in result['worlds'] if row['id']==second)['server_bookmark_id']==other
+        assert post('add',{'id':second})[0]==200 and set(state['online_worlds'])=={other}
+        assert control.selected=='a'*24 and not control.java
+        assert post('add',{'id':'f'*24})[0]==409
+        assert post('add',{'id':'https://127.0.0.1'})[0]==409
+        assert post('add',{'id':other,'url':'https://127.0.0.1'})[0]==409
+        assert post('list',{})[1]['worlds'][0]['status']=='live'
+        probe.return_value={'status':'stopped','java':False,'bedrock':False}
+        assert all(row['status']=='stopped' for row in post('list',{})[1]['worlds'])
+        catalog.side_effect=OSError('offline')
+        status,result=post('list',{})
+        assert status==200 and not result['catalog_available'] and result['worlds'][0]['published'] is None
+        assert result['worlds'][0]['status']=='unknown'
+        assert post('add',{'id':other})[0]==409
+        assert post('remove',{'id':other})[0]==200 and state['online_worlds']=={}
+
+
+def test_public_world_status_does_not_expose_inventory(tmp_path, monkeypatch):
+    control, _, _=owner(tmp_path,monkeypatch)
+    control.java_key=control.selected
+    control.java_status=Mock(return_value='running')
+    control.bedrock_key='b'*24
+    control.bedrock_status=Mock(return_value='running')
+    monkeypatch.setenv('CINTER_DEPLOY_PUBLIC_HOST','candlewood.ucreg.io')
+    monkeypatch.setenv('CINTER_DEPLOY_ADMIN_HTTPS_PROXY','1')
+    with Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=control) as view:
+        def get(path,headers):
+            conn=http.client.HTTPConnection('127.0.0.1',view.server.server_port,timeout=5)
+            conn.request('GET',path,headers=headers);response=conn.getresponse()
+            status=response.status;body=response.read();conn.close();return status,body
+        proxy={'Host':'candlewood.ucreg.io','X-Forwarded-Proto':'https'}
+        route='/api/craftmaster/world/status'
+        code,body=get(route,proxy)
+        assert code==200 and json.loads(body)=={'schema':'cinterforge.world-status.v1','world':'Candlewood','java':True,'bedrock':False}
+        assert get('/api/bedrock/report',proxy)[0]==403
+        assert get(route,{'Host':'wrong.ucreg.io','X-Forwarded-Proto':'https'})[0]==403
+        assert get(route,{'Host':'candlewood.ucreg.io'})[0]==403
+        control.java_status.return_value='stopped'
+        assert json.loads(get(route,proxy)[1])['java'] is False
+
+
+def test_online_world_cards_add_and_remove(tmp_path):
+    import re, shutil
+    playwright=pytest.importorskip('playwright.sync_api')
+    chromium=shutil.which('chromium') or shutil.which('chromium-browser')
+    if not chromium: pytest.skip('Chromium unavailable')
+    report=Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=Mock())
+    html=re.sub(r'<script src="[^"]*" defer></script>','',report.hosted_report().decode())
+    js=report.hosted_report_asset('client/minecraft/CinterForgeBedrockReport.js').decode()
+    with playwright.sync_playwright() as pw:
+        browser=pw.chromium.launch(executable_path=chromium,headless=True)
+        try:
+            page=browser.new_page(viewport={'width':1280,'height':800})
+            page.set_content(html)
+            errors=[];page.on('pageerror',lambda error:errors.append(str(error)))
+            page.evaluate("""()=>{
+              const local={id:'a'.repeat(24),name:'Candlewood',command_name:'Candlewood',edition:'java',current:true};
+              const inventory={authorized:true,owner_access:true,publisher_access:false,selected:local.id,current_world:local.name,
+                java_status:'running',bedrock_status:'stopped',java_worlds:[local],worlds:[],running:true};
+              const owner={id:'b'.repeat(24),name:'Candlewood',hostname:'candlewood.ucreg.io',server_ip:'93.184.216.34',published:true,configured_hosting:true,bookmarked:false,status:'live',java:true,bedrock:false,site_url:'http://93.184.216.34:20330/',map_url:'http://93.184.216.34:20330/atlas/'+'d'.repeat(24)+'/Worlds/Candlewood/Candlewood.htm'};
+              const friend={id:'c'.repeat(24),name:'Friends World',hostname:'friend.ucreg.io',published:true,configured_hosting:false,bookmarked:true,status:'stopped',java:false,bedrock:false};
+              window.onlineCalls=[];let added=false;
+              window.fetch=async(url,opts={})=>{
+                let result={};
+                if(url==='/api/bedrock/report')result=inventory;
+                else if(url.includes('/online-world-')){
+                  const action=url.split('/').pop();window.onlineCalls.push({action,body:JSON.parse(opts.body||'{}')});
+                  if(action==='online-world-add')added=true;
+                  if(action==='online-world-remove')added=false;
+                  result={worlds:added?[owner,friend]:[owner],available:[owner,friend],catalog_available:true};
+                }else if(url.endsWith('/properties-load'))result={world:inventory.selected,edition:JSON.parse(opts.body).edition,properties:[]};
+                return {ok:true,status:200,json:async()=>result};
+              };
+            }""")
+            page.add_script_tag(content=js)
+            root=page.locator('#online-worlds')
+            root.get_by_text('Candlewood (online)',exact=True).wait_for()
+            assert root.get_by_text('● Live',exact=True).is_visible()
+            assert root.get_by_text('Published · Configured hosting · candlewood.ucreg.io',exact=True).is_visible()
+            assert page.locator('#worlds').get_by_text('Candlewood',exact=True).is_visible()
+            assert page.evaluate("Boolean(document.querySelector('#online-world-section').compareDocumentPosition(document.querySelector('#worlds')) & Node.DOCUMENT_POSITION_FOLLOWING)")
+            assert page.locator('#online-world-add').is_enabled()
+            root.get_by_role('button',name='Select Candlewood (online)',exact=True).click()
+            assert page.locator('#current-world').inner_text()=='Candlewood (online)'
+            assert page.locator('#server-controls').is_hidden()
+            assert page.locator('[data-workspace="java"]').is_hidden()
+            assert page.locator('[data-publish-mode=map]').is_enabled()
+            assert page.locator('[data-publish-mode=site]').is_disabled()
+            assert page.locator('[data-publish-mode=game]').is_disabled()
+            assert page.evaluate("window.onlineCalls.every(c=>c.action!=='select')")
+            page.locator('#worlds').get_by_role('button',name='Select Candlewood',exact=True).click()
+            assert page.locator('#current-world').inner_text()=='Candlewood'
+            assert page.locator('#server-controls').is_visible()
+            assert page.locator('[data-workspace="hosting"]').is_hidden()
+            page.locator('#online-world-available').select_option('c'*24)
+            page.locator('#online-world-add').click()
+            root.get_by_text('Friends World (online)',exact=True).wait_for()
+            assert root.get_by_text('Not live',exact=True).is_visible()
+            assert page.locator('#current-world').inner_text()=='Candlewood'
+            friend_card=root.locator('[data-world-id="'+'c'*24+'"]')
+            friend_card.get_by_role('button',name='Map',exact=True).click()
+            assert 'No public Atlas link found' in page.locator('#online-world-selection').inner_text()
+            assert page.locator('[data-publish-mode=map]').is_disabled()
+            root.get_by_role('button',name='Remove',exact=True).click()
+            root.get_by_text('Friends World (online)',exact=True).wait_for(state='detached')
+            assert page.evaluate("window.onlineCalls.filter(c=>c.action==='online-world-add')")==[{'action':'online-world-add','body':{'id':'c'*24}}]
+            page.route('http://93.184.216.34:20330/**', lambda route: route.fulfill(status=200, body='Public map fixture', content_type='text/plain'))
+            root.get_by_role('button',name='Map',exact=True).click()
+            assert page.locator('#publish-content').get_attribute('src')=='http://93.184.216.34:20330/atlas/'+'d'*24+'/Worlds/Candlewood/Candlewood.htm'
+            assert page.locator('#publish-content').get_attribute('sandbox')=='allow-scripts allow-same-origin'
+            assert not errors,errors
+        finally: browser.close()
+
+
+
+def test_authenticated_hosted_server_inventory_replaces_publication_subset(tmp_path):
+    """Actual existing Worlds UI consumes the four authorized server rows, not the R2 subset."""
+    import re, shutil
+    playwright=pytest.importorskip('playwright.sync_api')
+    chromium=shutil.which('chromium') or shutil.which('chromium-browser')
+    if not chromium: pytest.skip('Chromium unavailable')
+    report=Preview(tmp_path,'NoAtlas','NoAtlas',browser=False,hosted=True,management=Mock())
+    html=re.sub(r'<script src="[^"]*" defer></script>','',report.hosted_report().decode())
+    js=report.hosted_report_asset('client/minecraft/CinterForgeBedrockReport.js').decode()
+    with playwright.sync_playwright() as pw:
+        browser=pw.chromium.launch(executable_path=chromium,headless=True,args=['--no-sandbox'])
+        try:
+            page=browser.new_page(viewport={'width':1280,'height':800})
+            # This runner prohibits loopback navigation even for intercepted
+            # requests. Supply only the document URL context and native reply
+            # at the boundary; run the authored UI unchanged in the child.
+            import html as html_module
+            page.set_content('<iframe style="width:1200px;height:760px" srcdoc="'+html_module.escape(html,quote=True)+'"></iframe>')
+            child=page.frames[1]
+            child.evaluate("""()=>{
+              const ActualParams=URLSearchParams;
+              window.URLSearchParams=class extends ActualParams{constructor(value){super(value===location.search?'publish_embed=1&navigation_parent=http%3A%2F%2F127.0.0.1%3A20300':value);}};
+              window.deliverHostedInventory=servers=>dispatchEvent(new MessageEvent('message',{source:parent,origin:'http://127.0.0.1:20300',data:{type:'cinterforge-admin-hosted-inventory',servers}}));
+              const local={id:'a'.repeat(24),name:'Local World',command_name:'Local World',edition:'java',current:true};
+              const inventory={authorized:true,owner_access:true,publisher_access:false,selected:local.id,current_world:local.name,
+                java_status:'stopped',bedrock_status:'stopped',java_worlds:[local],worlds:[],running:true};
+              const published={id:'b'.repeat(24),name:'Candlewood',hostname:'candlewood.ucreg.io',server_ip:'93.184.216.34',published:true,configured_hosting:true,bookmarked:false,status:'live',java:true,bedrock:false,site_url:'http://93.184.216.34:20330/',map_url:'http://93.184.216.34:20330/atlas/'+'d'.repeat(24)+'/Worlds/Candlewood/Candlewood.htm'};
+              window.fetch=async(url,opts={})=>({ok:true,status:200,json:async()=>url==='/api/bedrock/report'?inventory:url.includes('/online-world-')?{worlds:[published],available:[published],catalog_available:true}:{}});
+            }""")
+            child.add_script_tag(content=js)
+            root=child.locator('#online-worlds')
+            root.get_by_text('Candlewood (online)',exact=True).wait_for()
+            assert root.locator('article').count()==1
+            child.evaluate("""()=>{
+              const rows=['Candlewood','CinterForge Lobby','CinterForge TestGrounds','Fourth World'].map((name,i)=>({id:String(i+1).repeat(24),name,edition:'java',current:i===0,java:i===0,bedrock:false}));
+              deliverHostedInventory([{host:'93.184.216.34',worlds:rows}]);
+            }""")
+            root.get_by_text('Fourth World (online)',exact=True).wait_for()
+            assert root.locator('article').count()==4
+            assert root.get_by_text('● Live',exact=True).count()==1
+            assert root.get_by_text('Not active',exact=True).count()==3
+            assert root.get_by_text('Published',exact=True).count()==1
+            assert child.locator('#worlds').get_by_text('Local World',exact=True).is_visible()
+            root.get_by_role('button',name='Select Fourth World (online)',exact=True).click()
+            assert child.locator('#current-world').inner_text()=='Fourth World (online)'
+            # Revoked/closed remote session clears private rows immediately.
+            child.evaluate('deliverHostedInventory([])')
+            root.get_by_text('Fourth World (online)',exact=True).wait_for(state='detached')
+            assert root.locator('article').count()==1
+        finally: browser.close()

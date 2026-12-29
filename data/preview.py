@@ -534,6 +534,14 @@ class TestPreview:
                 and hosts[0].lower() in (f'127.0.0.1:{self.server.server_port}',f'localhost:{self.server.server_port}')
                 and not any(handler.headers.get(k) for k in ('Forwarded','X-Forwarded-For','X-Forwarded-Host','X-Real-IP','X-Forwarded-Proto')))
 
+    def publisher_allowed(self, handler):
+        if not self.owner_loopback(handler) or os.environ.get('CINTER_DEPLOY_PUBLIC_HOST'):
+            return False
+        authorizer = getattr(self, 'publisher_authorizer', None)
+        # Standalone authoring lifecycle remains a trusted local owner. The
+        # installed controller always supplies the Terminal authority callback.
+        return authorizer(handler) if authorizer is not None else True
+
     def admin_https(self, handler):
         # Only a same-machine TLS terminator may assert HTTPS. Its public Host
         # must be the configured deployment host; direct HTTP clients cannot spoof it.
@@ -1002,9 +1010,13 @@ class TestPreview:
                         match = re.fullmatch(r'/api/craftmaster/manage/([a-z]+(?:-[a-z]+)*)', self.path)
                         atlas = re.fullmatch(r'/atlas/([0-9a-f]{24})/Maps/([^/]+)/(MapAnnotations.json|MapPlayers.json|WorldDesign.json|WorldObject.json)', self.path)
                         if match:
-                            if (match.group(1) in ('pull-publish','java-connection-observation') or match.group(1).startswith(('hosting-', 'story-', 'library-'))) and not owner.owner_loopback(self):
+                            if (match.group(1) in ('pull-publish','java-connection-observation') or match.group(1).startswith(('hosting-', 'story-', 'library-', 'online-world-'))) and not owner.owner_loopback(self):
                                 self.send_error(403,'Use the trusted local owner console (SSH tunnel for hosted worlds)');return
-                            result = owner.management.action(match.group(1), payload)
+                            action = match.group(1)
+                            if (action == 'pull-publish' or action.startswith('hosting-') or
+                                    action in ('library-publish', 'discord-update')) and not owner.publisher_allowed(self):
+                                self.send_error(403, 'Publisher entitlement required'); return
+                            result = owner.management.action(action, payload)
                         elif atlas:
                             entry = owner.catalog.get(atlas.group(1), {})
                             viewer = entry.get('atlas')
@@ -1123,6 +1135,20 @@ class TestPreview:
                     body=json.dumps(owner.management.players.live_positions(key),allow_nan=False).encode('utf-8')
                     self.send_response(200); self.send_header('Content-Type','application/json')
                     self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(body)))
+                    self.end_headers(); return io.BytesIO(body)
+                if owner.management and path == '/api/craftmaster/world/status':
+                    # A published TLS host can expose current game readiness without
+                    # exposing its admin inventory, player data or credentials.
+                    if not owner.admin_https(self):
+                        self.send_error(403); return None
+                    result=owner.management.public_world_status()
+                    if result is None:
+                        self.send_error(404, 'No current world'); return None
+                    body=json.dumps(result).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type','application/json')
+                    self.send_header('Cache-Control','no-store')
+                    self.send_header('Content-Length',str(len(body)))
                     self.end_headers(); return io.BytesIO(body)
                 if owner.management and path == '/api/craftmaster/world/discord':
                     # Connection metadata for the current public world; admins
@@ -1368,6 +1394,7 @@ class TestPreview:
                                 if owner.management:
                                     report['authorized'] = owner.management_authorized(self)
                                     report['owner_access'] = owner.owner_loopback(self)
+                                    report['publisher_access'] = owner.publisher_allowed(self)
                                 body = json.dumps(report).encode('utf-8'); ctype = 'application/json'
                             elif path in report_assets:
                                 asset, ctype = report_assets[path]; body = owner.hosted_report_asset(asset)

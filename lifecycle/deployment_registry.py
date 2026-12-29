@@ -229,6 +229,138 @@ def unpublish(driver,cfg,target,world,config):
     save(config,doc,etag);publish_index(config)
 
 
+def public_server_ip(value):
+    """Only literal, globally routable IPv4 addresses from the public registry."""
+    try:
+        address=ipaddress.IPv4Address(value) if isinstance(value,str) else None
+        return str(address) if address and address.is_global and not address.is_multicast and not address.is_reserved else None
+    except ValueError:
+        return None
+
+
+def public_worlds():
+    """Read the same public deployment registry used by the published index.
+
+    Return only visitor-facing fields. Registry presence is publication, not
+    game availability, account ownership, or an administrative grant.
+    """
+    import http.client
+    url=urllib.parse.urlsplit(PUBLIC+'deployed_worlds.json')
+    connection=http.client.HTTPSConnection(url.hostname,timeout=8)
+    try:
+        connection.request('GET',url.path,headers={'Accept':'application/json','Cache-Control':'no-cache',
+                                                  'User-Agent':'CinterForgeCraftMaster/0.2'})
+        response=connection.getresponse()
+        if response.status!=200: raise RuntimeError('Deployment catalog HTTP '+str(response.status))
+        raw=response.read(4*1024**2+1)
+    except http.client.HTTPException:
+        raise RuntimeError('Deployment catalog response unavailable') from None
+    finally:
+        connection.close()
+    if len(raw)>4*1024**2: raise RuntimeError('Oversized deployment catalog')
+    doc=json.loads(raw)
+    if not isinstance(doc,dict) or doc.get('schema')!=SCHEMA or not isinstance(doc.get('worlds'),list):
+        raise ValueError('Invalid deployed worlds registry')
+    result={}
+    for row in doc['worlds']:
+        if not isinstance(row,dict): raise ValueError('Invalid deployed world')
+        key, name, host = (row.get(k) for k in ('id','name','hostname'))
+        if (not isinstance(key,str) or not re.fullmatch(r'[a-f0-9]{24}',key) or key in result or
+                not isinstance(name,str) or not name.strip() or len(name)>255 or
+                not isinstance(host,str) or not host.endswith('.ucreg.io') or
+                not LABEL.fullmatch(host.removesuffix('.ucreg.io'))):
+            # This client currently only accepts the operator's published UCReg aliases.
+            # A different DNS zone is not an arbitrary user-supplied network target.
+            if isinstance(host,str) and not host.endswith('.ucreg.io'): continue
+            raise ValueError('Invalid deployed world identity')
+        ip=public_server_ip(row.get('ip'))
+        public_base='http://'+host+':20330'
+        atlas=row.get('atlasUrl')
+        if (not isinstance(atlas,str) or not atlas.startswith(public_base+'/published/') or
+                '\\' in atlas or any(ord(ch)<32 for ch in atlas)):
+            atlas=None
+        atlas='http://'+ip+':20330'+urllib.parse.urlsplit(atlas).path if ip and atlas else None
+        thumbnail=row.get('thumbnail')
+        if not isinstance(thumbnail,str) or not re.fullmatch(r'thumbs/[a-f0-9]{24}-[a-f0-9]{16}\.(?:png|jpg)',thumbnail):
+            thumbnail=None
+        result[key]={'id':key,'name':name,'hostname':host,'published':True,
+                     'registry_target':row.get('target'),'registry_ip':ip,'server_ip':ip,
+                     'map_url':atlas,'thumbnail_url':PUBLIC+thumbnail if thumbnail else None,
+                     'java_address':ip+':25565' if ip else None,'bedrock_address':ip+':19132' if ip else None}
+    return result
+
+
+def public_view(row):
+    """Resolve the current public Atlas from the existing hosted World Card.
+
+    Older deployment records may have no exported snapshot URL even when the
+    current public Atlas is available. Do not use a private inventory or guess
+    a save path; check the hosted card's world name and its scoped map route.
+    """
+    import http.client
+    from html.parser import HTMLParser
+
+    ip=public_server_ip(row.get('server_ip'))
+    unknown={'status':'unknown','java':False,'bedrock':False}
+    if not ip:
+        return {'site_url':None,'map_url':None,**unknown}
+    base='http://'+ip+':20330'
+
+    class WorldCard(HTMLParser):
+        def __init__(self):
+            super().__init__(); self.cards=[]
+        def handle_starttag(self, tag, attrs):
+            attrs=dict(attrs)
+            if tag=='article' and attrs.get('id')=='world-card' and 'data-world' in attrs:
+                self.cards.append(attrs['data-world'])
+
+    def scoped_map(value):
+        if not isinstance(value,str) or not value.startswith('/') or value.startswith('//'):
+            return False
+        try:
+            parts=urllib.parse.urlsplit(value)
+            path=urllib.parse.unquote(parts.path)
+            if (parts.scheme or parts.netloc or parts.query or parts.fragment or '\\' in path or
+                    any(ord(ch)<32 for ch in path) or any(x in ('.','..') for x in path.split('/'))):
+                return False
+            return bool(re.fullmatch(r'/atlas/[a-f0-9]{24}/(?:live/|Worlds/[^/]+/[^/]+\.htm)',path) or
+                        re.fullmatch(r'/published/[^/]+/Output/[^/]+\.htm',path))
+        except ValueError:
+            return False
+
+    # This is the same public World Card the hosting service already serves.
+    # Never follow redirects or use domain resolution, credentials, or the
+    # private administration API for direct visitor connections.
+    fallback=row.get('map_url')
+    if not isinstance(fallback,str) or not fallback.startswith(base+'/') or not scoped_map(fallback[len(base):]):
+        fallback=None
+    result={'site_url':base+'/','map_url':fallback,**unknown}
+    connection=http.client.HTTPConnection(ip,port=20330,timeout=3)
+    try:
+        connection.request('GET','/',headers={'Accept':'text/html','Cache-Control':'no-cache'})
+        response=connection.getresponse()
+        if response.status!=200: return result
+        raw=response.read(262145)
+        if len(raw)>262144: return result
+        card=WorldCard(); card.feed(raw.decode('utf-8'))
+        if len(card.cards)!=1: return result
+        data=json.loads(card.cards[0])
+        if not isinstance(data,dict) or not isinstance(data.get('name'),str): return result
+        if data['name']!=row['name']:
+            return {**result,'status':'inactive'}
+        if scoped_map(data.get('map')):
+            result['map_url']=base+data['map']
+        if all(isinstance(data.get(edition),dict) and type(data[edition].get('online')) is bool
+               for edition in ('java','bedrock')):
+            result.update({edition:data[edition]['online'] for edition in ('java','bedrock')})
+            result['status']='live' if result['java'] or result['bedrock'] else 'stopped'
+        return result
+    except (OSError,ValueError,http.client.HTTPException):
+        return result
+    finally:
+        connection.close()
+
+
 def publish_index(config):
     from pathlib import Path
     html=Path(__file__).resolve().parents[1]/'data/DeployedWorlds.htm'

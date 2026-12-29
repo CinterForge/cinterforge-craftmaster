@@ -3349,10 +3349,11 @@ class CraftMasterManagement:
         row = self.world(key)
         folder = Path(row['path']) / 'CinterForge'
         path = folder / 'Discord.json'
-        fields = ('server', 'text_channel', 'voice_channel', 'invite_url')
+        fields = ('server', 'text_channel', 'voice_channel', 'invite_url', 'server_id', 'text_channel_id', 'voice_channel_id')
         empty = dict.fromkeys(fields, '')
         defaults = {'server': 'CinterForge Internal', 'text_channel': 'minecraft-comms',
-                    'voice_channel': 'minecraft-voice', 'invite_url': ''}
+                    'voice_channel': 'minecraft-voice', 'invite_url': '', 'server_id': '',
+                    'text_channel_id': '', 'voice_channel_id': ''}
 
         def normalize(values):
             if not isinstance(values, dict) or set(values) - set(fields):
@@ -3362,7 +3363,11 @@ class CraftMasterManagement:
                 value = values.get(field, '')
                 if not isinstance(value, str):
                     raise ValueError('Discord values must be strings')
+                if field.endswith('_id') and value and (not re.fullmatch(r'[1-9][0-9]{16,19}', value) or int(value) >= 2**64):
+                    raise ValueError('Discord IDs must be valid numeric snowflakes')
                 result[field] = value
+            if (result['text_channel_id'] or result['voice_channel_id']) and not result['server_id']:
+                raise ValueError('Discord server ID is required with channel IDs')
             return result
 
         with self.discord_lock:
@@ -3943,9 +3948,112 @@ class CraftMasterManagement:
             time.sleep(.05)
         raise RuntimeError('Java API reload acknowledgement not received; inspect Java log')
 
+    def online_worlds(self, operation, payload):
+        """Discover/bookmark servers by IP, using existing publication receipts.
+
+        The public catalog is discovery metadata, not the server's inventory
+        or an administrative grant. Keep existing saved receipts compatible;
+        the selected server IP, not the publication's world ID, is the unit
+        of adding/removing a connection. Private inventory remains behind
+        the actual hosted Admin session.
+        """
+        from lifecycle import deployment_registry as registry
+        if os.environ.get('CINTER_DEPLOY_PUBLIC_HOST'):
+            raise ValueError('Online server bookmarks belong to the local client')
+        key=payload.get('id')
+        if operation not in ('list','add','remove') or set(payload) != (set() if operation=='list' else {'id'}):
+            raise ValueError('Invalid online server operation')
+        if operation!='list' and (not isinstance(key,str) or not re.fullmatch(r'[a-f0-9]{24}',key)):
+            raise ValueError('Select a published server')
+        catalog=None
+        if operation!='remove':
+            try:
+                catalog=registry.public_worlds()
+            except (OSError,ValueError,RuntimeError):
+                if operation=='add': raise RuntimeError('Published server catalog unavailable; no server added') from None
+        if operation=='add' and (key not in catalog or not catalog[key].get('server_ip')):
+            raise ValueError('Server is not listed in the public deployment catalog')
+        configured=set()
+        if catalog is not None:
+            from lifecycle import deployment
+            try:
+                profiles=deployment.targets()
+            except (OSError,ValueError,RuntimeError,TypeError):
+                profiles={}
+            for identity,row in catalog.items():
+                target=row.pop('registry_target',None); ip=row.pop('registry_ip',None)
+                profile=profiles.get(target) if isinstance(target,str) else None
+                if (isinstance(profile,dict) and isinstance(ip,str) and profile.get('host')==ip and
+                        registry.identity(target,row['name'])==identity):
+                    configured.add(ip)
+        with self.lock:
+            settings=self.manager._world_settings()
+            saved=settings.get('online_worlds',{})
+            if not isinstance(saved,dict): raise ValueError('Invalid saved online worlds')
+            saved=dict(saved)
+            if operation=='add':
+                entry=catalog[key]
+                ip=entry['server_ip']
+                if not any(row.get('server_ip')==ip for row in saved.values()):
+                    if len({row.get('server_ip') or identity for identity,row in saved.items()})>=32:
+                        raise ValueError('Remove an online server before adding another')
+                    saved[key]=entry
+            elif operation=='remove':
+                entry=saved.get(key)
+                if entry:
+                    ip=entry.get('server_ip')
+                    saved={identity:row for identity,row in saved.items() if identity!=key and (not ip or row.get('server_ip')!=ip)}
+            if operation!='list':
+                settings['online_worlds']=saved
+                self.manager._save_world_settings(settings)
+        if operation=='remove': return {'removed':key}
+        bookmarks={}
+        for identity,row in saved.items():
+            if row.get('server_ip'): bookmarks.setdefault(row['server_ip'],identity)
+        rows=[]
+        known_ips=configured|set(bookmarks)
+        listed=(catalog or {})
+        # Once a server has been added, use all of its published metadata,
+        # independent of which particular World Card discovered the server.
+        identities=dict.fromkeys([*saved,*(identity for identity,row in listed.items() if row.get('server_ip') in known_ips)])
+        for identity in identities:
+            entry=saved.get(identity,{})
+            row=listed.get(identity)
+            if row is None:
+                ip=entry.get('server_ip')
+                rows.append({**entry,'published':None if catalog is None else False,
+                             'configured_hosting':ip in configured,'bookmarked':identity in saved,
+                             'server_bookmark_id':bookmarks.get(ip,identity if identity in saved else None),
+                             'status':'unknown','java':False,'bedrock':False})
+            else:
+                ip=row.get('server_ip')
+                rows.append({**row,'configured_hosting':ip in configured,'bookmarked':ip in bookmarks,
+                             'server_bookmark_id':bookmarks.get(ip)})
+        from concurrent.futures import ThreadPoolExecutor
+        known=[row for row in rows if row.get('published') is True]
+        for row in known: row.update({'status':'unknown','java':False,'bedrock':False})
+        known=known[:64]
+        if known:
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                for row,details in zip(known,executor.map(registry.public_view,known)):
+                    row.update(details)
+        return {'worlds':rows,'available':list(listed.values()),'catalog_available':catalog is not None}
+
+    def public_world_status(self):
+        """Only the current world and its verified managed game processes."""
+        with self.lock:
+            key=self.selected
+            row=self.rows.get(key)
+            if row is None: return None
+            return {'schema':'cinterforge.world-status.v1','world':row['name'],
+                    'java':self.java_key==key and self.java_status()=='running',
+                    'bedrock':self.bedrock_key==key and self.bedrock_status()=='running'}
+
     def action(self, action, payload):
         if not isinstance(payload, dict):
             raise ValueError('Invalid management request')
+        if action.startswith('online-world-'):
+            return self.online_worlds(action.removeprefix('online-world-'),payload)
         if action == 'java-connection-observation':
             # Read-only local observation must never cancel a map conversion,
             # start a server, or wait behind an expensive administration task.
@@ -4299,7 +4407,7 @@ class CraftMasterManagement:
                 finally: self.stop_bedrock()
 
 
-def start_craftmaster(*, installed=None, bind_address=None, open_browser=False, stop_event=None):
+def start_craftmaster(*, installed=None, bind_address=None, open_browser=False, stop_event=None, publisher_authorizer=None):
     from lifecycle.server_logs import capture
     from lifecycle import runtime_api
     previous_data = runtime_api.installed_data
@@ -4308,12 +4416,12 @@ def start_craftmaster(*, installed=None, bind_address=None, open_browser=False, 
     runtime_api.installed_data = Path(installed[1]).absolute() if installed is not None else None
     try:
         with capture(LOGS.parent / 'Runtime') as service_log:
-            return _start_craftmaster(installed=installed, bind_address=bind_address, service_log=service_log, open_browser=open_browser, stop_event=stop_event)
+            return _start_craftmaster(installed=installed, bind_address=bind_address, service_log=service_log, open_browser=open_browser, stop_event=stop_event, publisher_authorizer=publisher_authorizer)
     finally:
         runtime_api.installed_data = previous_data
 
 
-def _start_craftmaster(*, installed=None, bind_address=None, service_log=None, open_browser=False, stop_event=None):
+def _start_craftmaster(*, installed=None, bind_address=None, service_log=None, open_browser=False, stop_event=None, publisher_authorizer=None):
     import importlib.util
     import signal
     import threading
@@ -4347,6 +4455,7 @@ def _start_craftmaster(*, installed=None, bind_address=None, service_log=None, o
                 hosted=True, port=20330, management=control)
             if bind_address is not None: preview.bind_address = bind_address
             preview.admin_verifier=globals().get('ADMIN_VERIFIER')
+            preview.publisher_authorizer=publisher_authorizer
             control.preview = preview; control.refresh(); control.setup_background_update()
             stop = stop_event if stop_event is not None else threading.Event()
             def terminate(signum, frame): stop.set()

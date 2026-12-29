@@ -85,7 +85,35 @@ def main():
             stop.set()
 
     threading.Thread(target=watch_owner, daemon=True).start()
-    driver.start_craftmaster(installed=(binary, data), bind_address='127.0.0.1', stop_event=stop)
+    # The owning Terminal is the only account/entitlement authority. Strip
+    # the private grant from the environment before starting any game process.
+    from http.client import HTTPConnection, HTTPException
+    import json
+    import re
+    owner_port = os.environ.pop('CINTER_CRAFTMASTER_OWNER_PORT', '')
+    owner_grant = os.environ.pop('CINTER_CRAFTMASTER_OWNER_GRANT', '')
+    def publisher_authorizer(handler):
+        if not owner_port.isdecimal() or not 0 < int(owner_port) < 65536 or not re.fullmatch(r'[A-Za-z0-9_-]{64}', owner_grant):
+            return False
+        connection = HTTPConnection('127.0.0.1', int(owner_port), timeout=5)
+        try:
+            # Cookies are scoped to the loopback host, not to its port. Forward
+            # only the UCReg cookie; do not expose it to remote worlds.
+            from http.cookies import SimpleCookie, CookieError
+            cookies = SimpleCookie(handler.headers.get('Cookie', ''))
+            cookie = cookies.get('cinterforge_ucreg_session')
+            headers = {'X-Cinter-Owner': owner_grant}
+            if cookie and re.fullmatch(r'[0-9a-f]{64}', cookie.value):
+                headers['Cookie'] = cookie.key + '=' + cookie.value
+            connection.request('GET', '/_craftmaster_publisher', headers=headers)
+            with connection.getresponse() as response:
+                return response.status == 200 and json.loads(response.read(4096)).get('allowed') is True
+        except (OSError, HTTPException, ValueError, TypeError, CookieError):
+            return False
+        finally:
+            connection.close()
+    driver.start_craftmaster(installed=(binary, data), bind_address='127.0.0.1', stop_event=stop,
+                             publisher_authorizer=publisher_authorizer)
 
 
 if __name__ == '__main__':
