@@ -3131,6 +3131,7 @@ class CraftMasterManagement:
         self.discord_lock = threading.RLock()
         self.discord_sync_stop = None
         self.java = None; self.java_log = None; self.java_key = None
+        self.java_profile_session = None; self.java_profile_online = False
         self.service_log = None
         self.bedrock_key = None; self.bedrock_offset = 0; self.bedrock_started = 0
         self.bedrock_npc = None; self.bedrock_npc_offset = 0
@@ -3440,6 +3441,12 @@ class CraftMasterManagement:
         command = java_runtime.controller_command(self.binary, self.data, root, world, 'serve',
             prepared=prepared, extra=tuple(extra))
         self.players.apply(row,'java')
+        # Record the effective online-mode policy at the actual owned launch.
+        # Do not infer identity from the mutable properties of a running game.
+        from lifecycle.admin_properties import _java_lines, _read_java
+        props=dict((k,v) for k,v,_ in _java_lines(_read_java(self.players._java_root(row)/'server.properties')) if k)
+        self.java_profile_online=props.get('online-mode','').strip().lower()=='true'
+        self.java_profile_session=uuid.uuid4().hex
         with self.java_log.open('ab') as log:
             self.java = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
                 start_new_session=(os.name != 'nt'))
@@ -3939,6 +3946,14 @@ class CraftMasterManagement:
     def action(self, action, payload):
         if not isinstance(payload, dict):
             raise ValueError('Invalid management request')
+        if action == 'java-connection-observation':
+            # Read-only local observation must never cancel a map conversion,
+            # start a server, or wait behind an expensive administration task.
+            if os.environ.get('CINTER_DEPLOY_PUBLIC_HOST') or payload:
+                raise ValueError('Local Java observation requires the local owner')
+            if not self.lock.acquire(blocking=False): return {'busy':True}
+            try: return self.players.java_connection_observation()
+            finally: self.lock.release()
         if action == 'story-reload-api':
             with self.lock:
                 if self.closing: raise RuntimeError('Management service is shutting down')

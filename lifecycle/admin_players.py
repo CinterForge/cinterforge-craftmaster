@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import ipaddress
 import threading
 import re
 import time
@@ -29,6 +30,34 @@ TEXTURE = re.compile(r'[a-f0-9]{32,64}\Z')
 BDS_EVENT = re.compile(r'^(?:\[[^\]\r\n]* INFO\]:?\s*)?Player (connected|disconnected|Spawned):\s*(.+?),\s*xuid:\s*(\d+)(?:,\s*pfid:\s*[^\r\n]*)?\s*$', re.I)
 JAVA_UUID = re.compile(r'UUID of player ([A-Za-z0-9_]{1,16}) is ([a-fA-F0-9-]{36})')
 JAVA_EVENT = re.compile(r'\b([A-Za-z0-9_]{1,16}) (joined|left) the game\b')
+# Only native authenticator/server messages are evidence of a direct login.
+# The public player inventory, saved usercache, chat and lookups are not.
+JAVA_AUTHENTICATED = re.compile(r'\[\d{2}:\d{2}:\d{2}\] \[User Authenticator #\d+/INFO\](?: \[[^\r\n]+?\])?: UUID of player ([A-Za-z0-9_]{1,16}) is ([a-fA-F0-9-]{36})')
+JAVA_LOGIN = re.compile(r'([A-Za-z0-9_]{1,16})\[/(\[[0-9a-fA-F:.]+\]|[0-9.]+):([0-9]{1,5})\] logged in with entity id -?[0-9]+ at \([^\r\n]+\)')
+
+
+
+def _local_java_peer(peer):
+    """Recognize this machine's actual interface, not an entire LAN subnet.
+
+    A Minecraft client can use the same host's advertised LAN address instead
+    of localhost. Ask the OS whether that exact address is locally bindable;
+    do not send traffic, trust a hostname, or accept arbitrary private IPs.
+    This is only a local display observation, never a sign-in credential.
+    """
+    try:
+        address=ipaddress.ip_address(peer.strip('[]'))
+        if address.version==6 and address.ipv4_mapped is not None:
+            address=address.ipv4_mapped
+        if address.is_loopback: return True
+        if address.is_unspecified or address.is_multicast or address.is_link_local:
+            return False
+        family=socket.AF_INET if address.version==4 else socket.AF_INET6
+        with socket.socket(family,socket.SOCK_DGRAM) as probe:
+            probe.bind((str(address),0))
+        return True
+    except (OSError,ValueError):
+        return False
 
 
 def _bedrock_message(line):
@@ -332,7 +361,10 @@ class Players:
             # A rotated/truncated BDS log cannot use the old offset.
             offset=start if state is None or state['key'][0]!=session else 0
             if offset>stat.st_size: offset=0
-            state={'key':key,'offset':offset,'names':set(),'started':False}
+            same_session = state is not None and state['key'][0] == session
+            state={'key':key,'offset':offset,'names':set(),'started':False,
+                   'auth':{},'local_pending':{},'local_online':set(),
+                   'local_sequence':0,'local_player':None,'local_unsafe':same_session}
             self.presence_logs[edition]=state
         with path.open('rb') as stream:
             stream.seek(state['offset']);raw=stream.read(1024*1024)
@@ -342,15 +374,40 @@ class Players:
             state['offset']+=last+1
             for line in raw[:last+1].decode('utf-8','replace').splitlines():
                 if edition=='java':
+                    auth=JAVA_AUTHENTICATED.fullmatch(line)
+                    if auth:
+                        name,key=auth.groups();key=identity('java',key)
+                        if key and state['started']:
+                            state['auth'][name]=key
+                            state['local_pending'].pop(name,None)
+                        continue
                     message=next(self._java_messages(line),None)
                     if message is None: continue
                     if message.startswith('Done (') and 'For help' in message:
                         state['started']=True
+                    login=JAVA_LOGIN.fullmatch(message)
+                    if login and 'System chat: ' not in line:
+                        name,peer,port=login.groups()
+                        key=state['auth'].pop(name,None)
+                        state['local_pending'].pop(name,None)
+                        if key and 1<=int(port)<=65535 and _local_java_peer(peer):
+                            state['local_pending'][name]=key
                     match=JAVA_EVENT.fullmatch(message)
                     if match:
                         name,kind=match.groups()
-                        if kind=='joined': state['names'].add(name)
-                        else: state['names'].discard(name)
+                        if kind=='joined':
+                            state['names'].add(name)
+                            key=state['local_pending'].pop(name,None)
+                            if key:
+                                state['local_sequence']+=1
+                                state['local_online'].add(name)
+                                state['local_player']=({'name':name,'uuid':key}
+                                    if len(state['local_online'])==1 else None)
+                        else:
+                            state['names'].discard(name)
+                            state['local_online'].discard(name)
+                            state['auth'].pop(name,None)
+                            state['local_pending'].pop(name,None)
                 else:
                     line=_bedrock_message(line)
                     if re.fullmatch(r'(?:\[[^\]\r\n]* INFO\]:?\s*)?Server started\.',line):
@@ -363,7 +420,26 @@ class Players:
                         else: state['names'].add(name)
         # Never return stale partial history while catching up on a large log.
         caught_up=end>=stat.st_size and (not raw or last==len(raw)-1)
+        state['caught_up']=caught_up
         return (set(state['names']),state['started']) if caught_up else (set(),False)
+
+    def java_connection_observation(self):
+        """Private local-owner observation; never establish sign-in or ownership."""
+        c=self.control
+        if c.closing or not c.java or not c.java_key or c.java_status()!='running':
+            return {'session':None,'sequence':0,'player':None}
+        generation=getattr(c,'java_profile_session',None)
+        if not generation or not getattr(c,'java_profile_online',False):
+            return {'session':None,'sequence':0,'player':None}
+        # Reuse the same incremental native presence reader as Atlas. Do not
+        # query coordinates, start servers, inspect historical saves or acquire
+        # the WorldTransfer lock for this optional read.
+        _,known=self._native_presence('java',c.java_log,(c.java_key,generation),0)
+        state=self.presence_logs.get('java')
+        if not state or not known or not state.get('caught_up') or state['local_unsafe']:
+            return {'busy':True}
+        return {'session':generation,'sequence':state['local_sequence'],
+                'player':state['local_player']}
 
     def _sample_diagnostic(self, edition, failure, roster_known):
         # Once per state transition, not one line per browser poll. Do not log
@@ -422,7 +498,7 @@ class Players:
                 if java_active:
                     def java_send(command):
                         c.java.stdin.write((command+'\n').encode('utf-8'));c.java.stdin.flush()
-                    collect('java',c.java_log,(world_id,id(c.java)),0,java_send)
+                    collect('java',c.java_log,(world_id,getattr(c,'java_profile_session',None) or id(c.java)),0,java_send)
                 if bedrock_active:
                     collect('bedrock',c.manager._log_path(),(world_id,c.bedrock_started),c.bedrock_offset,c.manager.console_command)
                 self.position_cache={key:value for key,value in self.position_cache.items() if time.monotonic()-value[0]<3}

@@ -1023,6 +1023,54 @@ def test_atlas_live_positions_from_managed_console(tmp_path,monkeypatch,native_p
     assert not c.players.registry.exists()
 
 
+@pytest.mark.parametrize('connection', ['loopback','same_host_lan'])
+def test_passive_java_profile_observation(tmp_path,monkeypatch,connection):
+    import ipaddress, socket
+    peer='127.0.0.1'
+    if connection=='same_host_lan':
+        # Discover a real OS-assigned non-loopback address using the same
+        # multicast routing query as the Java LAN announcement; no packet sent.
+        try:
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as probe:
+                probe.connect(('224.0.2.60',4445))
+                peer=probe.getsockname()[0]
+        except OSError:
+            pytest.skip('No IPv4 LAN interface available')
+        if ipaddress.ip_address(peer).is_loopback:
+            pytest.skip('No non-loopback IPv4 interface available')
+    c,_,_=owner(tmp_path,monkeypatch)
+    assert c.action('java-connection-observation',{})=={'session':None,'sequence':0,'player':None}
+    c.java=Mock();c.java.poll.return_value=None;c.java_ready=True
+    c.java_key=c.selected;c.java_log=tmp_path/'java.log'
+    c.java_profile_online=True;c.java_profile_session='a'*32
+    player='01234567-89ab-4cde-8fab-0123456789ab'
+    other='01234567-89ab-4cde-8fab-0123456789ac'
+    start='[20:00:00] [Server thread/INFO]: Done (1.0s)! For help, type "help"\n'
+    def login(name,key,peer):
+        return (f'[20:00:01] [User Authenticator #1/INFO]: UUID of player {name} is {key}\n'
+            f'[20:00:02] [Server thread/INFO]: {name}[/{peer}:12345] logged in with entity id 12 at (0.0, 64.0, 0.0)\n'
+            f'[20:00:03] [Server thread/INFO]: System chat: {name} joined the game\n')
+    c.java_log.write_text(start+login('Guest',other,'192.0.2.1')+
+        '[20:00:04] [Server thread/INFO]: System chat: <Guest> Fake joined the game\n')
+    def observe(): return c.action('java-connection-observation',{})
+    assert observe()=={'session':'a'*32,'sequence':0,'player':None}
+    from lifecycle.admin_players import _local_java_peer
+    guest=next((candidate for candidate in ('192.168.255.254','10.255.255.254','172.31.255.254')
+                if not _local_java_peer(candidate)),None)
+    assert guest is not None
+    with c.java_log.open('a') as f:f.write(login('LanGuest',other,guest))
+    assert observe()=={'session':'a'*32,'sequence':0,'player':None}
+    with c.java_log.open('a') as f:f.write(login('LocalPlayer',player,peer))
+    expected={'session':'a'*32,'sequence':1,'player':{'name':'LocalPlayer','uuid':player}}
+    assert observe()==expected
+    assert observe()==expected
+    with c.java_log.open('a') as f:f.write(login('AnotherLocal',other,'[::1]'))
+    assert observe()=={'session':'a'*32,'sequence':2,'player':None}
+    c.java_profile_online=False
+    assert observe()=={'session':None,'sequence':0,'player':None}
+    assert not c.players.registry.exists()
+
+
 @pytest.mark.parametrize('edition', ['java','bedrock'])
 def test_atlas_presence_independent_of_gps_replies(tmp_path,monkeypatch,edition):
     c,m,_=owner(tmp_path,monkeypatch)
